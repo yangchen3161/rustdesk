@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_controller.dart';
 import 'package:flutter_hbb/models/model.dart';
 
@@ -54,12 +55,18 @@ class MacGestureCapsuleOverlay extends StatefulWidget {
   final FFI ffi;
   final MacGestureActionSink? sinkOverride;
   final MacGestureConfigStore? configStore;
+  final VoidCallback? onToggleKeyboard;
+  final VoidCallback? onToggleBottomBar;
+  final bool isBottomBarVisible;
 
   const MacGestureCapsuleOverlay({
     super.key,
     required this.ffi,
     this.sinkOverride,
     this.configStore,
+    this.onToggleKeyboard,
+    this.onToggleBottomBar,
+    this.isBottomBarVisible = true,
   });
 
   @override
@@ -133,6 +140,7 @@ class _MacGestureCapsuleOverlayState extends State<MacGestureCapsuleOverlay> {
     _longPressTimer = Timer(_kLongPressTrackpadDelay, () {
       if (!mounted || _movedBeyondTap) return;
       _sink.triggerHaptic(MacHapticType.medium);
+      MacTouchFeedbackBus.instance.showReticle(sticky: true);
       setState(() {
         _trackpadMode = true;
         _expanded = false;
@@ -174,6 +182,8 @@ class _MacGestureCapsuleOverlayState extends State<MacGestureCapsuleOverlay> {
     _longPressTimer?.cancel();
     if (_trackpadMode) {
       setState(() => _trackpadMode = false);
+      MacTouchFeedbackBus.instance
+          .hideReticle(delay: const Duration(milliseconds: 220));
       _showBadge(null);
       _resetDragState();
       return;
@@ -210,6 +220,7 @@ class _MacGestureCapsuleOverlayState extends State<MacGestureCapsuleOverlay> {
     _longPressTimer?.cancel();
     if (_trackpadMode) {
       setState(() => _trackpadMode = false);
+      MacTouchFeedbackBus.instance.hideReticle();
       _showBadge(null);
     }
     _resetDragState();
@@ -412,6 +423,41 @@ class _MacGestureCapsuleOverlayState extends State<MacGestureCapsuleOverlay> {
               _showBadge(isDirect ? '已切换：增强妙控板' : '已切换：直觉触屏滑');
             },
           ),
+          _trayChip(
+            icon: config.shouldHideLegacyArrow
+                ? Icons.visibility_off
+                : Icons.near_me,
+            label: config.shouldHideLegacyArrow ? '隐形光标' : '经典箭头',
+            active: config.shouldHideLegacyArrow,
+            onTap: () {
+              final nextVis = config.shouldHideLegacyArrow
+                  ? MacCursorVisibilityMode.alwaysVisible
+                  : MacCursorVisibilityMode.smartAuto;
+              unawaited(_store.update(config.copyWith(cursorVisibility: nextVis)));
+              _showBadge(nextVis == MacCursorVisibilityMode.smartAuto
+                  ? '光标：智能隐身（按需浮现圆点）'
+                  : '光标：经典箭头常显');
+            },
+          ),
+          if (widget.onToggleKeyboard != null)
+            _trayChip(
+              icon: Icons.keyboard,
+              label: '键盘',
+              onTap: () {
+                setState(() => _expanded = false);
+                widget.onToggleKeyboard!.call();
+              },
+            ),
+          if (widget.onToggleBottomBar != null)
+            _trayChip(
+              icon: widget.isBottomBarVisible
+                  ? Icons.fullscreen
+                  : Icons.fullscreen_exit,
+              label: widget.isBottomBarVisible ? '隐藏底栏' : '显示底栏',
+              onTap: () {
+                widget.onToggleBottomBar!.call();
+              },
+            ),
           _trayChip(
             icon: isLocked ? Icons.lock : Icons.lock_open,
             label: isLocked ? '已锁画布' : '锁画布',

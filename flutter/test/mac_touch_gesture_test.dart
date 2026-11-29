@@ -1,9 +1,9 @@
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_capsule.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_controller.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -510,6 +510,73 @@ void main() {
       );
 
       expect(tester.getSize(find.byKey(canvasKey)), const Size(390, 500));
+    });
+
+    testWidgets(
+        'cursorless touch emits ripples, upward-offset precision reticle, and optional auto-click',
+        (tester) async {
+      final sink = _RecordingSink();
+      final bus = MacTouchFeedbackBus.instance..resetAll();
+      var config = const MacGestureConfig(
+        preset: MacGesturePreset.directTouchScroll,
+        cursorVisibility: MacCursorVisibilityMode.smartAuto,
+        precisionAutoClickOnRelease: true,
+      );
+      final controller = MacTouchGestureController(
+        sink: sink,
+        configProvider: () => config,
+        feedback: bus,
+      );
+      try {
+        expect(config.shouldHideLegacyArrow, isTrue);
+
+        // Single-finger tap emits leftTap ripple and keeps reticle hidden.
+        controller.handlePointerDown(_down(1, const Offset(180, 300), 0));
+        expect(bus.holdOrigin, const Offset(180, 300));
+        controller.handlePointerUp(_up(1, const Offset(180, 300), 50));
+        await tester.pump();
+        expect(bus.ripples, hasLength(1));
+        expect(bus.ripples.last.kind, MacTouchRippleKind.leftTap);
+        expect(bus.reticleVisible, isFalse);
+
+        // Long press -> move reveals upward-offset reticle (-36px) & auto-clicks on lift.
+        sink.cursorMovesTo.clear();
+        sink.mouseEvents.clear();
+        controller.handlePointerDown(_down(2, const Offset(200, 300), 200));
+        await tester.pump(const Duration(milliseconds: 450));
+        expect(bus.holdArmed, isTrue);
+
+        controller.handlePointerMove(_move(2, const Offset(215, 300), 670));
+        expect(bus.reticleVisible, isTrue);
+        expect(
+          sink.cursorMovesTo.last,
+          computePrecisionOffsetOrigin(const Offset(200, 300)),
+        );
+
+        controller.handlePointerUp(_up(2, const Offset(215, 300), 700));
+        await tester.pump();
+        expect(sink.mouseEvents, [('tap', MouseButtons.left)]);
+
+        // Reticle auto-fades after brief release delay.
+        await tester.pump(const Duration(milliseconds: 260));
+        expect(bus.reticleVisible, isFalse);
+
+        // Cursor screen coordinate math matches CursorPaint mapping.
+        expect(
+          computeRemoteCursorScreenPos(
+            cursorX: 100,
+            cursorY: 50,
+            canvasX: 10,
+            canvasY: 20,
+            canvasScale: 2.0,
+            adjustY: 5,
+          ),
+          const Offset(210, 125),
+        );
+      } finally {
+        controller.dispose();
+        bus.resetAll();
+      }
     });
   });
 }

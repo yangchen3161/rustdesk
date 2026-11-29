@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_controller.dart';
 import 'package:flutter_hbb/models/model.dart';
 
@@ -43,6 +44,7 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface> {
     _controller = MacTouchGestureController(
       sink: _sink,
       configProvider: () => _store.config,
+      feedback: MacTouchFeedbackBus.instance,
     );
   }
 
@@ -63,6 +65,7 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface> {
   void dispose() {
     _hintTimer?.cancel();
     _controller.dispose();
+    MacTouchFeedbackBus.instance.resetAll();
     super.dispose();
   }
 
@@ -78,6 +81,10 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface> {
           onPointerUp: _controller.handlePointerUp,
           onPointerCancel: _controller.handlePointerCancel,
           child: widget.child,
+        ),
+        MacTouchVisualOverlay(
+          ffi: widget.ffi,
+          configStore: _store,
         ),
         if (_hintMessage != null)
           Positioned(

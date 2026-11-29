@@ -513,6 +513,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         !inputModel.isPhysicalMouse.value;
   }
 
+  bool _shouldHideLegacyCursorPaint() {
+    return _isMacGestureActive() &&
+        !inputModel.isPhysicalMouse.value &&
+        !inputModel.relativeMouseMode.value &&
+        MacGestureConfigStore.instance.config.shouldHideLegacyArrow;
+  }
+
   Widget _bottomWidget() => _showGestureHelp
       ? getGestureHelp()
       : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
@@ -619,7 +626,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                             ffi: gFFI,
                                           ),
                                     if (_shouldShowMacGestureCapsule())
-                                      MacGestureCapsuleOverlay(ffi: gFFI),
+                                      MacGestureCapsuleOverlay(
+                                        ffi: gFFI,
+                                        onToggleKeyboard: openKeyboard,
+                                        onToggleBottomBar: () => setState(
+                                            () => _showBar = !_showBar),
+                                        isBottomBarVisible: _showBar,
+                                      ),
                                   ],
                                 ),
                               );
@@ -806,7 +819,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     ).workaroundFreezeLinuxMint(),
             ),
           ];
-          if (showCursorPaint) {
+          if (showCursorPaint && !_shouldHideLegacyCursorPaint()) {
             paints.add(CursorPaint(widget.id));
           }
           if (gFFI.ffiModel.touchMode) {

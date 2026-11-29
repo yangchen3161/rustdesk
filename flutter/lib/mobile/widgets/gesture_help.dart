@@ -146,7 +146,37 @@ class _GestureHelpState extends State<GestureHelp> {
                 },
               ),
             ),
+            const SizedBox(height: 8),
+            const Text(
+              '光标显示方式',
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+            ),
+            const SizedBox(height: 4),
+            Center(
+              child: ToggleSwitch(
+                initialLabelIndex: cfg.cursorVisibility.index,
+                activeFgColor: Colors.white,
+                inactiveFgColor: Colors.white60,
+                activeBgColor: [MyTheme.accent],
+                inactiveBgColor: Theme.of(context).hintColor,
+                totalSwitches: 3,
+                minWidth: 88,
+                fontSize: 12,
+                labels: const ['智能隐身', '纯隐身', '经典箭头'],
+                onToggle: (index) {
+                  final mode = MacCursorVisibilityMode.values[index ?? 0];
+                  unawaited(
+                      _macStore.update(cfg.copyWith(cursorVisibility: mode)));
+                },
+              ),
+            ),
             const SizedBox(height: 6),
+            _macSwitchRow(
+              '长按精准微调松手自动点击',
+              cfg.precisionAutoClickOnRelease,
+              (v) => unawaited(_macStore
+                  .update(cfg.copyWith(precisionAutoClickOnRelease: v))),
+            ),
             _macSwitchRow(
               '自然滚动方向',
               cfg.naturalScroll,

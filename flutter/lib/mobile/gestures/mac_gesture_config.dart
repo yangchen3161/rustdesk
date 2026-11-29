@@ -14,9 +14,23 @@ enum MacGesturePreset {
   enhancedTrackpad,
 }
 
+enum MacCursorVisibilityMode {
+  /// Hide PC mouse arrow in direct-touch mode; fade in an iPadOS-style dot
+  /// reticle only when precision-tuning, using capsule trackpad, or in trackpad preset.
+  smartAuto,
+
+  /// Never draw a persistent cursor; only show touch ripples and hold rings.
+  alwaysHidden,
+
+  /// Always render the classic remote macOS arrow cursor.
+  alwaysVisible,
+}
+
 class MacGestureConfig {
   final bool? enabledOverride;
   final MacGesturePreset preset;
+  final MacCursorVisibilityMode cursorVisibility;
+  final bool precisionAutoClickOnRelease;
   final bool naturalScroll;
   final double scrollSensitivity;
   final double trackpadSensitivity;
@@ -32,6 +46,8 @@ class MacGestureConfig {
   const MacGestureConfig({
     this.enabledOverride,
     this.preset = MacGesturePreset.directTouchScroll,
+    this.cursorVisibility = MacCursorVisibilityMode.smartAuto,
+    this.precisionAutoClickOnRelease = false,
     this.naturalScroll = true,
     this.scrollSensitivity = 1.0,
     this.trackpadSensitivity = 1.2,
@@ -53,10 +69,16 @@ class MacGestureConfig {
     return peerPlatform == kPeerPlatformMacOS;
   }
 
+  /// Whether the legacy PC mouse arrow [CursorPaint] should be hidden.
+  bool get shouldHideLegacyArrow =>
+      cursorVisibility != MacCursorVisibilityMode.alwaysVisible;
+
   MacGestureConfig copyWith({
     bool? enabledOverride,
     bool clearEnabledOverride = false,
     MacGesturePreset? preset,
+    MacCursorVisibilityMode? cursorVisibility,
+    bool? precisionAutoClickOnRelease,
     bool? naturalScroll,
     double? scrollSensitivity,
     double? trackpadSensitivity,
@@ -73,6 +95,9 @@ class MacGestureConfig {
           ? null
           : (enabledOverride ?? this.enabledOverride),
       preset: preset ?? this.preset,
+      cursorVisibility: cursorVisibility ?? this.cursorVisibility,
+      precisionAutoClickOnRelease:
+          precisionAutoClickOnRelease ?? this.precisionAutoClickOnRelease,
       naturalScroll: naturalScroll ?? this.naturalScroll,
       scrollSensitivity: (scrollSensitivity ?? this.scrollSensitivity)
           .clamp(0.4, 3.0)
@@ -99,6 +124,8 @@ class MacGestureConfig {
   Map<String, dynamic> toJson() => {
         if (enabledOverride != null) 'enabledOverride': enabledOverride,
         'preset': preset.name,
+        'cursorVisibility': cursorVisibility.name,
+        'precisionAutoClickOnRelease': precisionAutoClickOnRelease,
         'naturalScroll': naturalScroll,
         'scrollSensitivity': scrollSensitivity,
         'trackpadSensitivity': trackpadSensitivity,
@@ -117,11 +144,20 @@ class MacGestureConfig {
       (e) => e.name == presetName,
       orElse: () => MacGesturePreset.directTouchScroll,
     );
+    final visName = json['cursorVisibility'];
+    final cursorVisibility = MacCursorVisibilityMode.values.firstWhere(
+      (e) => e.name == visName,
+      orElse: () => MacCursorVisibilityMode.smartAuto,
+    );
     return MacGestureConfig(
       enabledOverride: json['enabledOverride'] is bool
           ? json['enabledOverride'] as bool
           : null,
       preset: preset,
+      cursorVisibility: cursorVisibility,
+      precisionAutoClickOnRelease: json['precisionAutoClickOnRelease'] is bool
+          ? json['precisionAutoClickOnRelease'] as bool
+          : false,
       naturalScroll: json['naturalScroll'] is bool
           ? json['naturalScroll'] as bool
           : true,
@@ -178,6 +214,8 @@ class MacGestureConfig {
         (other is MacGestureConfig &&
             other.enabledOverride == enabledOverride &&
             other.preset == preset &&
+            other.cursorVisibility == cursorVisibility &&
+            other.precisionAutoClickOnRelease == precisionAutoClickOnRelease &&
             other.naturalScroll == naturalScroll &&
             other.scrollSensitivity == scrollSensitivity &&
             other.trackpadSensitivity == trackpadSensitivity &&
@@ -194,6 +232,8 @@ class MacGestureConfig {
   int get hashCode => Object.hash(
         enabledOverride,
         preset,
+        cursorVisibility,
+        precisionAutoClickOnRelease,
         naturalScroll,
         scrollSensitivity,
         trackpadSensitivity,
