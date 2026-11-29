@@ -182,7 +182,8 @@ void main() {
   });
 
   group('Direct touch scroll preset', () {
-    testWidgets('single-finger tap moves cursor and left clicks',
+    testWidgets(
+        'single-finger tap pre-hovers on down, absorbs 12px thumb jitter, and emits pulsed click',
         (tester) async {
       final sink = _RecordingSink();
       final controller = MacTouchGestureController(
@@ -193,11 +194,20 @@ void main() {
       );
       try {
         controller.handlePointerDown(_down(1, const Offset(120, 200), 0));
-        controller.handlePointerUp(_up(1, const Offset(121, 201), 60));
-        await tester.pump();
+        // Pre-hover fires immediately on finger down.
+        expect(sink.cursorMovesTo, [const Offset(120, 200)]);
 
-        expect(sink.cursorMovesTo, [const Offset(121, 201)]);
-        expect(sink.mouseEvents, [('tap', MouseButtons.left)]);
+        // 12px finger-pad jitter must stay within kTouchSlop (16px) and still click.
+        controller.handlePointerMove(_move(1, const Offset(132, 200), 25));
+        controller.handlePointerUp(_up(1, const Offset(132, 200), 60));
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(sink.trackpadScrolls, isEmpty);
+        expect(sink.cursorMovesTo.last, const Offset(132, 200));
+        expect(
+          sink.mouseEvents,
+          [('down', MouseButtons.left), ('up', MouseButtons.left)],
+        );
       } finally {
         controller.dispose();
       }
@@ -252,7 +262,7 @@ void main() {
         // First quick tap
         controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
         controller.handlePointerUp(_up(1, const Offset(100, 100), 40));
-        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 40));
         sink.mouseEvents.clear();
 
         // Second tap held & dragged within window
@@ -535,7 +545,7 @@ void main() {
         controller.handlePointerDown(_down(1, const Offset(180, 300), 0));
         expect(bus.holdOrigin, const Offset(180, 300));
         controller.handlePointerUp(_up(1, const Offset(180, 300), 50));
-        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 40));
         expect(bus.ripples, hasLength(1));
         expect(bus.ripples.last.kind, MacTouchRippleKind.leftTap);
         expect(bus.reticleVisible, isFalse);
@@ -555,8 +565,11 @@ void main() {
         );
 
         controller.handlePointerUp(_up(2, const Offset(215, 300), 1100));
-        await tester.pump();
-        expect(sink.mouseEvents, [('tap', MouseButtons.left)]);
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(
+          sink.mouseEvents,
+          [('down', MouseButtons.left), ('up', MouseButtons.left)],
+        );
 
         // Reticle auto-fades after brief release delay.
         await tester.pump(const Duration(milliseconds: 260));

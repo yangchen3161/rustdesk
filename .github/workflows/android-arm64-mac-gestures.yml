@@ -205,16 +205,40 @@ jobs:
           name: librustdesk.so.aarch64-linux-android
           path: ./target/aarch64-linux-android/release/liblibrustdesk.so
 
-      - name: Build installable debug-signed APK (arm64-v8a)
+      - name: Cache Gradle dependencies
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('flutter/android/**/*.gradle*', 'flutter/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-android-
+
+      - name: Build installable fixed-signed APK (arm64-v8a)
         shell: bash
         env:
           JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          MACTOUCH_KEYSTORE_B64: ${{ secrets.MACTOUCH_KEYSTORE_B64 }}
+          MACTOUCH_KEYSTORE_PASSWORD: ${{ secrets.MACTOUCH_KEYSTORE_PASSWORD }}
+          MACTOUCH_KEY_ALIAS: ${{ secrets.MACTOUCH_KEY_ALIAS }}
+          MACTOUCH_KEY_PASSWORD: ${{ secrets.MACTOUCH_KEY_PASSWORD }}
         run: |
           export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
-          # Sign with Android debug keystore so the APK can be installed directly without custom release secrets.
-          sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+          if [[ -n "${MACTOUCH_KEYSTORE_B64}" ]]; then
+            printf '%s' "${MACTOUCH_KEYSTORE_B64}" | base64 -d > ./flutter/android/app/rustdesk-mactouch-release.jks
+            {
+              printf 'storeFile=rustdesk-mactouch-release.jks\n'
+              printf 'storePassword=%s\n' "${MACTOUCH_KEYSTORE_PASSWORD}"
+              printf 'keyAlias=%s\n' "${MACTOUCH_KEY_ALIAS}"
+              printf 'keyPassword=%s\n' "${MACTOUCH_KEY_PASSWORD}"
+            } > ./flutter/android/key.properties
+          else
+            # Fallback to debug keystore if signing secrets are absent.
+            sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+          fi
           mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
           cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/
           cp ./target/aarch64-linux-android/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so

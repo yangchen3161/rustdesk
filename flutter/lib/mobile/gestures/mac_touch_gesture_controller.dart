@@ -48,13 +48,16 @@ class _ActivePointer {
 /// - Separates single-finger scroll, tap-and-drag, long-press right-click, and long-press precision cursor.
 /// - Prevents accidental single-finger taps/drags when lifting multi-finger gestures asynchronously.
 class MacTouchGestureController {
-  static const double kTouchSlop = 8.0;
+  // Matches Android's natural thumb tap tolerance so tiny finger-pad jitter
+  // on tap doesn't accidentally trigger scrolling and drop the click.
+  static const double kTouchSlop = 16.0;
   static const double kPrecisionMoveSlop = 6.0;
   static const double kTwoFingerTapSlop = 14.0;
   static const double kDoubleTapDistanceSlop = 36.0;
   static const Duration kTapDragWindow = Duration(milliseconds: 280);
   static const Duration kLongPressTimeout = Duration(milliseconds: 420);
   static const Duration kTwoFingerTapMaxDuration = Duration(milliseconds: 280);
+  static const Duration kDefaultClickPulse = Duration(milliseconds: 25);
   static const double kThreeFingerTriggerDistance = 48.0;
   static const double kRemoteZoomStepRatio = 0.14;
   static const double kTwoFingerPinchRatioThreshold = 0.14;
@@ -70,6 +73,7 @@ class MacTouchGestureController {
   final MacShortcutDispatcher shortcuts;
   final MacGestureConfig Function() configProvider;
   final MacTouchFeedbackBus? feedback;
+  final Duration clickPulseDuration;
 
   final Map<int, _ActivePointer> _pointers = {};
   MacGesturePhase _phase = MacGesturePhase.idle;
@@ -106,6 +110,7 @@ class MacTouchGestureController {
     required this.sink,
     required this.configProvider,
     this.feedback,
+    this.clickPulseDuration = kDefaultClickPulse,
   }) : shortcuts = MacShortcutDispatcher(sink);
 
   MacGesturePhase get phase => _phase;
@@ -232,6 +237,13 @@ class MacTouchGestureController {
       feedback?.beginHold(event.localPosition);
       _startLongPressTimer(event.localPosition);
     }
+
+    // Pre-hover on finger down in direct-touch mode so macOS/Electron apps
+    // finish processing mouseMoved/mouseEntered before the click arrives on lift.
+    if (_config.preset == MacGesturePreset.directTouchScroll &&
+        sink.isInRemoteRect(event.localPosition)) {
+      unawaited(sink.moveCursorToLocal(event.localPosition));
+    }
   }
 
   void _startLongPressTimer(Offset downPos) {
@@ -270,10 +282,6 @@ class MacTouchGestureController {
         _phase = MacGesturePhase.scrolling;
         _scrollRemX = 0.0;
         _scrollRemY = 0.0;
-        // Place Mac cursor under the finger so scrolling targets the touched window/pane.
-        if (sink.isInRemoteRect(track.downPosition)) {
-          unawaited(sink.moveCursorToLocal(track.downPosition));
-        }
         _emitTrackpadScroll(track.position - track.downPosition);
       } else {
         _phase = MacGesturePhase.cursorMoving;
@@ -390,12 +398,12 @@ class MacTouchGestureController {
           if (sink.isInRemoteRect(tapPos)) {
             _recordTapForPotentialDoubleTap(tapPos, event.timeStamp);
             feedback?.emitRipple(tapPos, kind: MacTouchRippleKind.leftTap);
-            unawaited(_performDirectTap(tapPos));
+            unawaited(_performDirectTap(tapPos, downPos: track.downPosition));
           }
         } else {
           _recordTapForPotentialDoubleTap(tapPos, event.timeStamp);
           feedback?.showReticle(sticky: false);
-          unawaited(sink.tapMouse(MouseButtons.left));
+          unawaited(_performPulsedClick(MouseButtons.left));
         }
         break;
       case MacGesturePhase.longPressArmed:
@@ -410,7 +418,7 @@ class MacTouchGestureController {
         feedback?.updatePrecisionFinger(null);
         sink.showStatusHint(null);
         if (_config.precisionAutoClickOnRelease) {
-          unawaited(sink.tapMouse(MouseButtons.left));
+          unawaited(_performPulsedClick(MouseButtons.left));
         }
         feedback?.hideReticle(delay: const Duration(milliseconds: 220));
         break;
@@ -437,11 +445,29 @@ class MacTouchGestureController {
     }
   }
 
-  Future<void> _performDirectTap(Offset localPosition) async {
-    final moved = await sink.moveCursorToLocal(localPosition);
-    if (moved) {
-      await sink.tapMouse(MouseButtons.left);
+  Future<void> _performDirectTap(
+    Offset localPosition, {
+    required Offset downPos,
+  }) async {
+    // Only re-send move if finger shifted noticeably from the pre-hovered downPos.
+    if ((localPosition - downPos).distance > 2.0) {
+      final moved = await sink.moveCursorToLocal(localPosition);
+      if (!moved) return;
+      if (clickPulseDuration > Duration.zero) {
+        await Future<void>.delayed(const Duration(milliseconds: 12));
+      }
     }
+    await _performPulsedClick(MouseButtons.left);
+  }
+
+  /// Holds the mouse button briefly so macOS WindowServer / Electron / Web apps
+  /// reliably register the click instead of treating a 0ms down+up as focus-only.
+  Future<void> _performPulsedClick(MouseButtons button) async {
+    await sink.mouseDown(button);
+    if (clickPulseDuration > Duration.zero) {
+      await Future<void>.delayed(clickPulseDuration);
+    }
+    await sink.mouseUp(button);
   }
 
   // --- Two-finger handling ---
