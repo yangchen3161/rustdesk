@@ -132,8 +132,6 @@ PointerCancelEvent _cancel(int pointer, Offset pos, int ms) => PointerCancelEven
     );
 
 void main() {
-  TestWidgetsFlutterBinding.ensureInitialized();
-
   group('MacGestureConfig & MacBackNavigationGuard', () {
     test('activates by default only for macOS peers and disables 3-finger down',
         () {
@@ -182,181 +180,248 @@ void main() {
   });
 
   group('Direct touch scroll preset', () {
-    late _RecordingSink sink;
-    late MacGestureConfig config;
-    late MacTouchGestureController controller;
+    testWidgets('single-finger tap moves cursor and left clicks',
+        (tester) async {
+      final sink = _RecordingSink();
+      final controller = MacTouchGestureController(
+        sink: sink,
+        configProvider: () => const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+        ),
+      );
+      try {
+        controller.handlePointerDown(_down(1, const Offset(120, 200), 0));
+        controller.handlePointerUp(_up(1, const Offset(121, 201), 60));
+        await tester.pump();
 
-    setUp(() {
-      sink = _RecordingSink();
-      config = const MacGestureConfig(
+        expect(sink.cursorMovesTo, [const Offset(121, 201)]);
+        expect(sink.mouseEvents, [('tap', MouseButtons.left)]);
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'single-finger swipe scrolls smoothly with inertia and stops on touch',
+        (tester) async {
+      final sink = _RecordingSink();
+      final controller = MacTouchGestureController(
+        sink: sink,
+        configProvider: () => const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+        ),
+      );
+      try {
+        controller.handlePointerDown(_down(1, const Offset(200, 400), 0));
+        controller.handlePointerMove(_move(1, const Offset(200, 380), 16));
+        controller.handlePointerMove(_move(1, const Offset(200, 340), 32));
+        controller.handlePointerMove(_move(1, const Offset(200, 290), 48));
+        controller.handlePointerUp(_up(1, const Offset(200, 290), 52));
+
+        expect(sink.cursorMovesTo, [const Offset(200, 400)]);
+        expect(sink.trackpadScrolls, isNotEmpty);
+        expect(sink.trackpadScrolls.every((e) => e.$2 < 0), isTrue);
+        expect(controller.isFlingActive, isTrue);
+
+        final countBeforeFling = sink.trackpadScrolls.length;
+        await tester.pump(const Duration(milliseconds: 80));
+        expect(sink.trackpadScrolls.length, greaterThan(countBeforeFling));
+
+        // Touching again halts fling immediately.
+        controller.handlePointerDown(_down(2, const Offset(200, 300), 150));
+        expect(controller.isFlingActive, isFalse);
+        controller.handlePointerCancel(_cancel(2, const Offset(200, 300), 160));
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'tap-and-drag holds left button and releases cleanly on cancel',
+        (tester) async {
+      final sink = _RecordingSink();
+      final controller = MacTouchGestureController(
+        sink: sink,
+        configProvider: () => const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+        ),
+      );
+      try {
+        // First quick tap
+        controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
+        controller.handlePointerUp(_up(1, const Offset(100, 100), 40));
+        await tester.pump();
+        sink.mouseEvents.clear();
+
+        // Second tap held & dragged within window
+        controller.handlePointerDown(_down(2, const Offset(102, 101), 120));
+        controller.handlePointerMove(_move(2, const Offset(130, 101), 150));
+        await tester.pump();
+        expect(controller.isLeftButtonHeld, isTrue);
+        expect(sink.mouseEvents, [('down', MouseButtons.left)]);
+
+        controller.handlePointerCancel(_cancel(2, const Offset(130, 101), 170));
+        expect(controller.isLeftButtonHeld, isFalse);
+        expect(
+          sink.mouseEvents,
+          [('down', MouseButtons.left), ('up', MouseButtons.left)],
+        );
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'long press triggers right click on lift, precision cursor on move',
+        (tester) async {
+      final sink = _RecordingSink();
+      final controller = MacTouchGestureController(
+        sink: sink,
+        configProvider: () => const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+        ),
+      );
+      try {
+        // Long press -> lift => right click
+        controller.handlePointerDown(_down(1, const Offset(150, 150), 0));
+        await tester.pump(const Duration(milliseconds: 450));
+        controller.handlePointerUp(_up(1, const Offset(150, 150), 460));
+        await tester.pump();
+        expect(sink.mouseEvents, [('tap', MouseButtons.right)]);
+
+        sink.mouseEvents.clear();
+        sink.cursorDeltas.clear();
+
+        // Long press -> move => precision damped cursor movement, no right click
+        controller.handlePointerDown(_down(2, const Offset(150, 150), 600));
+        await tester.pump(const Duration(milliseconds: 450));
+        controller.handlePointerMove(_move(2, const Offset(170, 150), 1060));
+        controller.handlePointerMove(_move(2, const Offset(190, 150), 1080));
+        controller.handlePointerUp(_up(2, const Offset(190, 150), 1100));
+        await tester.pump();
+
+        expect(sink.mouseEvents, isEmpty);
+        expect(sink.cursorDeltas, isNotEmpty);
+        expect(sink.cursorDeltas.first.dx, closeTo(20 * 0.35, 0.01));
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'two-finger pinch zooms canvas unlocked and sends Cmd +/- when locked',
+        (tester) async {
+      final sink = _RecordingSink();
+      final controller = MacTouchGestureController(
+        sink: sink,
+        configProvider: () => const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+        ),
+      );
+      try {
+        // Unlocked: scales local canvas
+        controller.handlePointerDown(_down(1, const Offset(100, 200), 0));
+        controller.handlePointerDown(_down(2, const Offset(200, 200), 10));
+        controller.handlePointerMove(_move(1, const Offset(70, 200), 30));
+        controller.handlePointerMove(_move(2, const Offset(230, 200), 30));
+        controller.handlePointerUp(_up(1, const Offset(70, 200), 60));
+        controller.handlePointerUp(_up(2, const Offset(230, 200), 75));
+
+        expect(sink.canvasScales, isNotEmpty);
+        expect(sink.combos, isEmpty);
+        // Async finger lift must not emit a stray left tap.
+        await tester.pump();
+        expect(sink.mouseEvents, isEmpty);
+
+        // Locked: translates pinch into remote Cmd + '+'
+        sink.isCanvasLocked = true;
+        sink.canvasScales.clear();
+        controller.handlePointerDown(_down(3, const Offset(100, 200), 200));
+        controller.handlePointerDown(_down(4, const Offset(200, 200), 210));
+        controller.handlePointerMove(_move(3, const Offset(80, 200), 230));
+        controller.handlePointerMove(_move(4, const Offset(220, 200), 230));
+        controller.handlePointerUp(_up(3, const Offset(80, 200), 250));
+        controller.handlePointerUp(_up(4, const Offset(220, 200), 260));
+
+        expect(sink.canvasScales, isEmpty);
+        expect(sink.combos, contains('Cmd+VK_PLUS'));
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    testWidgets('two-finger quick tap triggers right click', (tester) async {
+      final sink = _RecordingSink();
+      final controller = MacTouchGestureController(
+        sink: sink,
+        configProvider: () => const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+        ),
+      );
+      try {
+        controller.handlePointerDown(_down(1, const Offset(100, 200), 0));
+        controller.handlePointerDown(_down(2, const Offset(160, 200), 15));
+        controller.handlePointerUp(_up(1, const Offset(100, 200), 80));
+        controller.handlePointerUp(_up(2, const Offset(160, 200), 90));
+        await tester.pump();
+
+        expect(sink.mouseEvents, [('tap', MouseButtons.right)]);
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    testWidgets('three-finger gestures map Mac shortcuts and guard swipe-down',
+        (tester) async {
+      final sink = _RecordingSink();
+      var config = const MacGestureConfig(
         preset: MacGesturePreset.directTouchScroll,
       );
-      controller = MacTouchGestureController(
+      final controller = MacTouchGestureController(
         sink: sink,
         configProvider: () => config,
       );
-    });
+      try {
+        // Three-finger swipe right -> previous desktop (Ctrl+VK_LEFT)
+        controller.handlePointerDown(_down(1, const Offset(100, 200), 0));
+        controller.handlePointerDown(_down(2, const Offset(130, 200), 5));
+        controller.handlePointerDown(_down(3, const Offset(160, 200), 10));
+        controller.handlePointerMove(_move(1, const Offset(170, 200), 40));
+        controller.handlePointerMove(_move(2, const Offset(200, 200), 40));
+        controller.handlePointerMove(_move(3, const Offset(230, 200), 40));
+        controller.handlePointerUp(_up(1, const Offset(170, 200), 60));
+        controller.handlePointerUp(_up(2, const Offset(200, 200), 65));
+        controller.handlePointerUp(_up(3, const Offset(230, 200), 70));
+        expect(sink.combos, ['Ctrl+VK_LEFT']);
 
-    tearDown(() => controller.dispose());
+        // Three-finger swipe down is disabled by default (OEM screenshot guard)
+        sink.combos.clear();
+        controller.handlePointerDown(_down(4, const Offset(100, 200), 100));
+        controller.handlePointerDown(_down(5, const Offset(130, 200), 105));
+        controller.handlePointerDown(_down(6, const Offset(160, 200), 110));
+        controller.handlePointerMove(_move(4, const Offset(100, 270), 140));
+        controller.handlePointerMove(_move(5, const Offset(130, 270), 140));
+        controller.handlePointerMove(_move(6, const Offset(160, 270), 140));
+        controller.handlePointerUp(_up(4, const Offset(100, 270), 160));
+        controller.handlePointerUp(_up(5, const Offset(130, 270), 165));
+        controller.handlePointerUp(_up(6, const Offset(160, 270), 170));
+        expect(sink.combos, isEmpty);
 
-    test('single-finger tap moves cursor and left clicks', () async {
-      controller.handlePointerDown(_down(1, const Offset(120, 200), 0));
-      controller.handlePointerUp(_up(1, const Offset(121, 201), 60));
-      await Future<void>.delayed(Duration.zero);
-
-      expect(sink.cursorMovesTo, [const Offset(121, 201)]);
-      expect(sink.mouseEvents, [('tap', MouseButtons.left)]);
-    });
-
-    test('single-finger swipe scrolls smoothly with inertia and stops on touch',
-        () async {
-      controller.handlePointerDown(_down(1, const Offset(200, 400), 0));
-      controller.handlePointerMove(_move(1, const Offset(200, 380), 16));
-      controller.handlePointerMove(_move(1, const Offset(200, 340), 32));
-      controller.handlePointerMove(_move(1, const Offset(200, 290), 48));
-      controller.handlePointerUp(_up(1, const Offset(200, 290), 52));
-
-      expect(sink.cursorMovesTo, [const Offset(200, 400)]);
-      expect(sink.trackpadScrolls, isNotEmpty);
-      expect(sink.trackpadScrolls.every((e) => e.$2 < 0), isTrue);
-      expect(controller.isFlingActive, isTrue);
-
-      final countBeforeFling = sink.trackpadScrolls.length;
-      await Future<void>.delayed(const Duration(milliseconds: 70));
-      expect(sink.trackpadScrolls.length, greaterThan(countBeforeFling));
-
-      // Touching again halts fling immediately.
-      controller.handlePointerDown(_down(2, const Offset(200, 300), 150));
-      expect(controller.isFlingActive, isFalse);
-      controller.handlePointerCancel(_cancel(2, const Offset(200, 300), 160));
-    });
-
-    test('tap-and-drag holds left button and releases cleanly on up or cancel',
-        () async {
-      // First quick tap
-      controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
-      controller.handlePointerUp(_up(1, const Offset(100, 100), 40));
-      await Future<void>.delayed(Duration.zero);
-      sink.mouseEvents.clear();
-
-      // Second tap held & dragged within window
-      controller.handlePointerDown(_down(2, const Offset(102, 101), 120));
-      controller.handlePointerMove(_move(2, const Offset(130, 101), 150));
-      await Future<void>.delayed(Duration.zero);
-      expect(controller.isLeftButtonHeld, isTrue);
-      expect(sink.mouseEvents, [('down', MouseButtons.left)]);
-
-      controller.handlePointerCancel(_cancel(2, const Offset(130, 101), 170));
-      expect(controller.isLeftButtonHeld, isFalse);
-      expect(
-        sink.mouseEvents,
-        [('down', MouseButtons.left), ('up', MouseButtons.left)],
-      );
-    });
-
-    test('long press triggers right click on lift, precision cursor on move',
-        () async {
-      // Long press -> lift => right click
-      controller.handlePointerDown(_down(1, const Offset(150, 150), 0));
-      await Future<void>.delayed(const Duration(milliseconds: 450));
-      controller.handlePointerUp(_up(1, const Offset(150, 150), 460));
-      await Future<void>.delayed(Duration.zero);
-      expect(sink.mouseEvents, [('tap', MouseButtons.right)]);
-
-      sink.mouseEvents.clear();
-      sink.cursorDeltas.clear();
-
-      // Long press -> move => precision damped cursor movement, no right click
-      controller.handlePointerDown(_down(2, const Offset(150, 150), 600));
-      await Future<void>.delayed(const Duration(milliseconds: 450));
-      controller.handlePointerMove(_move(2, const Offset(170, 150), 1060));
-      controller.handlePointerMove(_move(2, const Offset(190, 150), 1080));
-      controller.handlePointerUp(_up(2, const Offset(190, 150), 1100));
-      await Future<void>.delayed(Duration.zero);
-
-      expect(sink.mouseEvents, isEmpty);
-      expect(sink.cursorDeltas, isNotEmpty);
-      expect(sink.cursorDeltas.first.dx, closeTo(20 * 0.35, 0.01));
-    });
-
-    test('two-finger pinch zooms canvas unlocked and sends Cmd +/- when locked',
-        () async {
-      // Unlocked: scales local canvas
-      controller.handlePointerDown(_down(1, const Offset(100, 200), 0));
-      controller.handlePointerDown(_down(2, const Offset(200, 200), 10));
-      controller.handlePointerMove(_move(1, const Offset(70, 200), 30));
-      controller.handlePointerMove(_move(2, const Offset(230, 200), 30));
-      controller.handlePointerUp(_up(1, const Offset(70, 200), 60));
-      controller.handlePointerUp(_up(2, const Offset(230, 200), 75));
-
-      expect(sink.canvasScales, isNotEmpty);
-      expect(sink.combos, isEmpty);
-      // Async finger lift must not emit a stray left tap.
-      await Future<void>.delayed(Duration.zero);
-      expect(sink.mouseEvents, isEmpty);
-
-      // Locked: translates pinch into remote Cmd + '+'
-      sink.isCanvasLocked = true;
-      sink.canvasScales.clear();
-      controller.handlePointerDown(_down(3, const Offset(100, 200), 200));
-      controller.handlePointerDown(_down(4, const Offset(200, 200), 210));
-      controller.handlePointerMove(_move(3, const Offset(80, 200), 230));
-      controller.handlePointerMove(_move(4, const Offset(220, 200), 230));
-      controller.handlePointerUp(_up(3, const Offset(80, 200), 250));
-      controller.handlePointerUp(_up(4, const Offset(220, 200), 260));
-
-      expect(sink.canvasScales, isEmpty);
-      expect(sink.combos, contains('Cmd+VK_PLUS'));
-    });
-
-    test('two-finger quick tap triggers right click', () async {
-      controller.handlePointerDown(_down(1, const Offset(100, 200), 0));
-      controller.handlePointerDown(_down(2, const Offset(160, 200), 15));
-      controller.handlePointerUp(_up(1, const Offset(100, 200), 80));
-      controller.handlePointerUp(_up(2, const Offset(160, 200), 90));
-      await Future<void>.delayed(Duration.zero);
-
-      expect(sink.mouseEvents, [('tap', MouseButtons.right)]);
-    });
-
-    test('three-finger gestures map Mac shortcuts and guard swipe-down', () {
-      // Three-finger swipe right -> previous desktop (Ctrl+VK_LEFT)
-      controller.handlePointerDown(_down(1, const Offset(100, 200), 0));
-      controller.handlePointerDown(_down(2, const Offset(130, 200), 5));
-      controller.handlePointerDown(_down(3, const Offset(160, 200), 10));
-      controller.handlePointerMove(_move(1, const Offset(170, 200), 40));
-      controller.handlePointerMove(_move(2, const Offset(200, 200), 40));
-      controller.handlePointerMove(_move(3, const Offset(230, 200), 40));
-      controller.handlePointerUp(_up(1, const Offset(170, 200), 60));
-      controller.handlePointerUp(_up(2, const Offset(200, 200), 65));
-      controller.handlePointerUp(_up(3, const Offset(230, 200), 70));
-      expect(sink.combos, ['Ctrl+VK_LEFT']);
-
-      // Three-finger swipe down is disabled by default (OEM screenshot guard)
-      sink.combos.clear();
-      controller.handlePointerDown(_down(4, const Offset(100, 200), 100));
-      controller.handlePointerDown(_down(5, const Offset(130, 200), 105));
-      controller.handlePointerDown(_down(6, const Offset(160, 200), 110));
-      controller.handlePointerMove(_move(4, const Offset(100, 270), 140));
-      controller.handlePointerMove(_move(5, const Offset(130, 270), 140));
-      controller.handlePointerMove(_move(6, const Offset(160, 270), 140));
-      controller.handlePointerUp(_up(4, const Offset(100, 270), 160));
-      controller.handlePointerUp(_up(5, const Offset(130, 270), 165));
-      controller.handlePointerUp(_up(6, const Offset(160, 270), 170));
-      expect(sink.combos, isEmpty);
-
-      // Explicitly enabling three-finger swipe down triggers App Exposé
-      config = config.copyWith(enableThreeFingerSwipeDown: true);
-      controller.handlePointerDown(_down(7, const Offset(100, 200), 200));
-      controller.handlePointerDown(_down(8, const Offset(130, 200), 205));
-      controller.handlePointerDown(_down(9, const Offset(160, 200), 210));
-      controller.handlePointerMove(_move(7, const Offset(100, 270), 240));
-      controller.handlePointerMove(_move(8, const Offset(130, 270), 240));
-      controller.handlePointerMove(_move(9, const Offset(160, 270), 240));
-      controller.handlePointerUp(_up(7, const Offset(100, 270), 260));
-      controller.handlePointerUp(_up(8, const Offset(130, 270), 265));
-      controller.handlePointerUp(_up(9, const Offset(160, 270), 270));
-      expect(sink.combos, ['Ctrl+VK_DOWN']);
+        // Explicitly enabling three-finger swipe down triggers App Exposé
+        config = config.copyWith(enableThreeFingerSwipeDown: true);
+        controller.handlePointerDown(_down(7, const Offset(100, 200), 200));
+        controller.handlePointerDown(_down(8, const Offset(130, 200), 205));
+        controller.handlePointerDown(_down(9, const Offset(160, 200), 210));
+        controller.handlePointerMove(_move(7, const Offset(100, 270), 240));
+        controller.handlePointerMove(_move(8, const Offset(130, 270), 240));
+        controller.handlePointerMove(_move(9, const Offset(160, 270), 240));
+        controller.handlePointerUp(_up(7, const Offset(100, 270), 260));
+        controller.handlePointerUp(_up(8, const Offset(130, 270), 265));
+        controller.handlePointerUp(_up(9, const Offset(160, 270), 270));
+        expect(sink.combos, ['Ctrl+VK_DOWN']);
+      } finally {
+        controller.dispose();
+      }
     });
   });
 
@@ -369,8 +434,9 @@ void main() {
       expect(fast, greaterThan(2.0));
     });
 
-    test('two-finger parallel drag scrolls smoothly in enhanced trackpad mode',
-        () {
+    testWidgets(
+        'two-finger parallel drag scrolls smoothly in enhanced trackpad mode',
+        (tester) async {
       final sink = _RecordingSink();
       final controller = MacTouchGestureController(
         sink: sink,
@@ -378,19 +444,21 @@ void main() {
           preset: MacGesturePreset.enhancedTrackpad,
         ),
       );
-      addTearDown(controller.dispose);
+      try {
+        controller.handlePointerDown(_down(1, const Offset(120, 300), 0));
+        controller.handlePointerDown(_down(2, const Offset(180, 300), 10));
+        controller.handlePointerMove(_move(1, const Offset(120, 270), 30));
+        controller.handlePointerMove(_move(2, const Offset(180, 270), 30));
+        controller.handlePointerMove(_move(1, const Offset(120, 230), 50));
+        controller.handlePointerMove(_move(2, const Offset(180, 230), 50));
+        controller.handlePointerUp(_up(1, const Offset(120, 230), 70));
+        controller.handlePointerUp(_up(2, const Offset(180, 230), 75));
 
-      controller.handlePointerDown(_down(1, const Offset(120, 300), 0));
-      controller.handlePointerDown(_down(2, const Offset(180, 300), 10));
-      controller.handlePointerMove(_move(1, const Offset(120, 270), 30));
-      controller.handlePointerMove(_move(2, const Offset(180, 270), 30));
-      controller.handlePointerMove(_move(1, const Offset(120, 230), 50));
-      controller.handlePointerMove(_move(2, const Offset(180, 230), 50));
-      controller.handlePointerUp(_up(1, const Offset(120, 230), 70));
-      controller.handlePointerUp(_up(2, const Offset(180, 230), 75));
-
-      expect(sink.trackpadScrolls, isNotEmpty);
-      expect(sink.canvasScales, isEmpty);
+        expect(sink.trackpadScrolls, isNotEmpty);
+        expect(sink.canvasScales, isEmpty);
+      } finally {
+        controller.dispose();
+      }
     });
 
     test('classifyCapsuleSwipe identifies all 4 directions and deadzone', () {
