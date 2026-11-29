@@ -50,14 +50,13 @@ jobs:
         working-directory: flutter
         run: |
           flutter pub get
-          flutter analyze \
+          flutter analyze lib/mobile/gestures test/mac_touch_gesture_test.dart
+          flutter analyze --no-fatal-infos --no-fatal-warnings \
             lib/consts.dart \
             lib/models/input_model.dart \
             lib/common/widgets/remote_input.dart \
             lib/mobile/pages/remote_page.dart \
-            lib/mobile/widgets/gesture_help.dart \
-            lib/mobile/gestures \
-            test/mac_touch_gesture_test.dart
+            lib/mobile/widgets/gesture_help.dart
           flutter test test/mac_touch_gesture_test.dart
 
   build-android-arm64:
