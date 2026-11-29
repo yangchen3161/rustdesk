@@ -481,33 +481,35 @@ void main() {
       const canvasKey = ValueKey('remote-canvas-container');
       await tester.pumpWidget(
         MaterialApp(
-          home: SizedBox(
-            width: 390,
-            height: 800,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                Container(
-                  key: canvasKey,
-                  child: Stack(
-                    children: [
-                      CustomPaint(painter: _NoopPainter()),
-                    ],
+          home: Center(
+            child: SizedBox(
+              width: 390,
+              height: 500,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Container(
+                    key: canvasKey,
+                    child: Stack(
+                      children: [
+                        CustomPaint(painter: _NoopPainter()),
+                      ],
+                    ),
                   ),
-                ),
-                const Positioned.fill(
-                  child: Align(
-                    alignment: Alignment.bottomCenter,
-                    child: SizedBox(width: 100, height: 32),
+                  const Positioned.fill(
+                    child: Align(
+                      alignment: Alignment.bottomCenter,
+                      child: SizedBox(width: 100, height: 32),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
       );
 
-      expect(tester.getSize(find.byKey(canvasKey)), const Size(390, 800));
+      expect(tester.getSize(find.byKey(canvasKey)), const Size(390, 500));
     });
   });
 }

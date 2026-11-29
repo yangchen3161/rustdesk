@@ -140,7 +140,15 @@ jobs:
           ndk-version: ${{ env.NDK_VERSION }}
           add-to-path: true
 
+      - name: Cache compiled librustdesk.so (arm64-v8a)
+        id: cache-so
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v4
+        with:
+          path: target/aarch64-linux-android/release/liblibrustdesk.so
+          key: librustdesk-so-arm64-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'src/**', 'libs/**') }}
+
       - name: Setup vcpkg with Github Actions binary cache
+        if: steps.cache-so.outputs.cache-hit != 'true'
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
         with:
           vcpkgDirectory: /opt/artifacts/vcpkg
@@ -148,6 +156,7 @@ jobs:
           doNotCache: false
 
       - name: Install vcpkg dependencies (arm64-v8a)
+        if: steps.cache-so.outputs.cache-hit != 'true'
         shell: bash
         run: |
           if ! ./flutter/build_android_deps.sh "arm64-v8a"; then
@@ -179,6 +188,7 @@ jobs:
           key: aarch64-linux-android
 
       - name: Build rustdesk lib (arm64-v8a)
+        if: steps.cache-so.outputs.cache-hit != 'true'
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
