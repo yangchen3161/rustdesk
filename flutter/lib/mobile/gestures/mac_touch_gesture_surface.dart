@@ -69,7 +69,7 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface> {
   @override
   Widget build(BuildContext context) {
     return Stack(
-      fit: StackFit.passthrough,
+      fit: StackFit.expand,
       children: [
         Listener(
           behavior: HitTestBehavior.translucent,

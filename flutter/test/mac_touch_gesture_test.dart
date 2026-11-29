@@ -1,4 +1,5 @@
 import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_capsule.dart';
@@ -473,5 +474,48 @@ void main() {
       expect(classifyCapsuleSwipe(const Offset(-6, 40)),
           CapsuleSwipeDirection.down);
     });
+
+    testWidgets(
+        'expanding stack keeps zero-intrinsic-size CustomPaint canvas full-screen',
+        (tester) async {
+      const canvasKey = ValueKey('remote-canvas-container');
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SizedBox(
+            width: 390,
+            height: 800,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Container(
+                  key: canvasKey,
+                  child: Stack(
+                    children: [
+                      CustomPaint(painter: _NoopPainter()),
+                    ],
+                  ),
+                ),
+                const Positioned.fill(
+                  child: Align(
+                    alignment: Alignment.bottomCenter,
+                    child: SizedBox(width: 100, height: 32),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      expect(tester.getSize(find.byKey(canvasKey)), const Size(390, 800));
+    });
   });
+}
+
+class _NoopPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {}
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }

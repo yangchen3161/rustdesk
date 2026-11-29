@@ -610,6 +610,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               return Container(
                                 color: MyTheme.canvasColor,
                                 child: Stack(
+                                  fit: StackFit.expand,
                                   children: [
                                     inputModel.isPhysicalMouse.value
                                         ? getBodyForMobile()
