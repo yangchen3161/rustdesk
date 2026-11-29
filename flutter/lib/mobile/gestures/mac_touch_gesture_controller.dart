@@ -1,0 +1,708 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/gestures.dart';
+import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
+import 'package:flutter_hbb/models/input_model.dart';
+
+enum MacGesturePhase {
+  idle,
+  singlePending,
+  longPressArmed,
+  precisionCursor,
+  dragging,
+  scrolling,
+  cursorMoving,
+  twoFingerUndecided,
+  twoFingerCanvas,
+  twoFingerScroll,
+  twoFingerRemoteZoom,
+  threeFingerTracking,
+  settled,
+}
+
+class _ActivePointer {
+  final int pointer;
+  final Offset downPosition;
+  Offset position;
+  final Duration downTimestamp;
+  final VelocityTracker velocityTracker;
+
+  _ActivePointer({
+    required this.pointer,
+    required this.downPosition,
+    required this.downTimestamp,
+    required PointerDeviceKind kind,
+  })  : position = downPosition,
+        velocityTracker = VelocityTracker.withKind(kind);
+}
+
+/// Zero-latency multi-touch gesture engine tuned for controlling macOS from Android phones.
+///
+/// Key properties:
+/// - Eliminates the legacy 200ms debounce timer in [CustomTouchGestureRecognizer].
+/// - Feeds macOS pixel-level bidirectional trackpad scrolling (`type: 'trackpad'`) with inertial fling.
+/// - Separates single-finger scroll, tap-and-drag, long-press right-click, and long-press precision cursor.
+/// - Prevents accidental single-finger taps/drags when lifting multi-finger gestures asynchronously.
+class MacTouchGestureController {
+  static const double kTouchSlop = 8.0;
+  static const double kPrecisionMoveSlop = 6.0;
+  static const double kTwoFingerTapSlop = 14.0;
+  static const double kDoubleTapDistanceSlop = 36.0;
+  static const Duration kTapDragWindow = Duration(milliseconds: 280);
+  static const Duration kLongPressTimeout = Duration(milliseconds: 420);
+  static const Duration kTwoFingerTapMaxDuration = Duration(milliseconds: 280);
+  static const double kThreeFingerTriggerDistance = 48.0;
+  static const double kRemoteZoomStepRatio = 0.14;
+  static const double kTwoFingerPinchRatioThreshold = 0.14;
+  static const double kTwoFingerPinchPixelThreshold = 18.0;
+  static const double kAxisLockRatio = 2.0;
+  static const double kAxisNoiseThreshold = 1.5;
+  static const double kMinFlingSpeedPxPerSec = 140.0;
+  static const double kFlingDecayPerFrame = 0.94;
+  static const double kFlingStopThresholdPx = 0.45;
+  static const Duration kFlingFrameDuration = Duration(milliseconds: 16);
+
+  final MacGestureActionSink sink;
+  final MacShortcutDispatcher shortcuts;
+  final MacGestureConfig Function() configProvider;
+
+  final Map<int, _ActivePointer> _pointers = {};
+  MacGesturePhase _phase = MacGesturePhase.idle;
+  int _maxPointersInGesture = 0;
+  bool _leftButtonHeld = false;
+  bool _isSecondTapCandidate = false;
+  bool _gestureBlocked = false;
+
+  Timer? _longPressTimer;
+  Duration? _lastSingleTapUpTs;
+  Offset? _lastSingleTapUpPos;
+
+  // Scroll fractional remainder & inertial fling state.
+  double _scrollRemX = 0.0;
+  double _scrollRemY = 0.0;
+  Timer? _flingTimer;
+  double _flingStepX = 0.0;
+  double _flingStepY = 0.0;
+
+  // Two-finger tracking state.
+  Duration _twoFingerDownTs = Duration.zero;
+  Offset _twoFingerInitialFocal = Offset.zero;
+  Offset _twoFingerLastFocal = Offset.zero;
+  double _twoFingerInitialSpan = 0.0;
+  double _twoFingerLastSpan = 0.0;
+  double _remoteZoomAccum = 0.0;
+  VelocityTracker? _twoFingerFocalVelocity;
+
+  // Three-finger tracking state.
+  Offset _threeFingerInitialFocal = Offset.zero;
+  bool _threeFingerTriggered = false;
+
+  MacTouchGestureController({
+    required this.sink,
+    required this.configProvider,
+  }) : shortcuts = MacShortcutDispatcher(sink);
+
+  MacGesturePhase get phase => _phase;
+  bool get isFlingActive => _flingTimer != null;
+  bool get isLeftButtonHeld => _leftButtonHeld;
+
+  MacGestureConfig get _config => configProvider();
+
+  void handlePointerDown(PointerDownEvent event) {
+    if (!kTouchBasedDeviceKinds.contains(event.kind)) return;
+
+    // Native mobile feel: any touch immediately halts inertial scrolling.
+    stopFling();
+
+    final track = _ActivePointer(
+      pointer: event.pointer,
+      downPosition: event.localPosition,
+      downTimestamp: event.timeStamp,
+      kind: event.kind,
+    );
+    track.velocityTracker.addPosition(event.timeStamp, event.localPosition);
+    _pointers[event.pointer] = track;
+
+    final count = _pointers.length;
+    if (count > _maxPointersInGesture) {
+      _maxPointersInGesture = count;
+    }
+
+    if (count == 1) {
+      _onFirstFingerDown(event);
+    } else if (count == 2) {
+      _onSecondFingerDown(event);
+    } else if (count >= 3) {
+      _onThirdFingerDown(event);
+    }
+  }
+
+  void handlePointerMove(PointerMoveEvent event) {
+    if (!kTouchBasedDeviceKinds.contains(event.kind)) return;
+    final track = _pointers[event.pointer];
+    if (track == null || _gestureBlocked) return;
+
+    final delta = event.localPosition - track.position;
+    track.position = event.localPosition;
+    track.velocityTracker.addPosition(event.timeStamp, event.localPosition);
+
+    final count = _pointers.length;
+    if (count == 1 && _maxPointersInGesture == 1) {
+      _onSingleFingerMove(track, delta);
+    } else if (count == 2 && _maxPointersInGesture == 2) {
+      _onTwoFingerMove(event.timeStamp);
+    } else if (count >= 3) {
+      _onThreeFingerMove();
+    }
+  }
+
+  void handlePointerUp(PointerUpEvent event) {
+    if (!kTouchBasedDeviceKinds.contains(event.kind)) return;
+    final track = _pointers.remove(event.pointer);
+    if (track == null) return;
+
+    final remaining = _pointers.length;
+    if (!_gestureBlocked) {
+      if (_maxPointersInGesture == 1 && remaining == 0) {
+        _onSingleFingerUp(track, event);
+      } else if (_maxPointersInGesture == 2 && remaining == 0) {
+        _onTwoFingerAllUp(event.timeStamp);
+      } else if (_maxPointersInGesture == 2 &&
+          remaining == 1 &&
+          _phase == MacGesturePhase.twoFingerScroll) {
+        // Trigger fling as soon as two-finger scroll releases one finger.
+        _startFlingFromTracker(_twoFingerFocalVelocity);
+        _phase = MacGesturePhase.settled;
+      }
+    }
+
+    if (remaining == 0) {
+      _resetGestureCycle();
+    }
+  }
+
+  void handlePointerCancel(PointerCancelEvent event) {
+    if (!kTouchBasedDeviceKinds.contains(event.kind)) return;
+    _pointers.remove(event.pointer);
+    _cancelLongPressTimer();
+    _releaseLeftButtonIfHeld();
+    if (_pointers.isEmpty) {
+      sink.showStatusHint(null);
+      _resetGestureCycle();
+    }
+  }
+
+  void stopFling() {
+    _flingTimer?.cancel();
+    _flingTimer = null;
+    _flingStepX = 0.0;
+    _flingStepY = 0.0;
+  }
+
+  void dispose() {
+    stopFling();
+    _cancelLongPressTimer();
+    _releaseLeftButtonIfHeld();
+    _pointers.clear();
+  }
+
+  // --- Single-finger handling ---
+
+  void _onFirstFingerDown(PointerDownEvent event) {
+    _gestureBlocked = sink.isBlocked(event.localPosition);
+    if (_gestureBlocked) {
+      _phase = MacGesturePhase.settled;
+      return;
+    }
+
+    _phase = MacGesturePhase.singlePending;
+    _isSecondTapCandidate = _lastSingleTapUpTs != null &&
+        _lastSingleTapUpPos != null &&
+        (event.timeStamp - _lastSingleTapUpTs!) <= kTapDragWindow &&
+        (event.localPosition - _lastSingleTapUpPos!).distance <=
+            kDoubleTapDistanceSlop;
+
+    if (!_isSecondTapCandidate) {
+      _startLongPressTimer(event.localPosition);
+    }
+  }
+
+  void _startLongPressTimer(Offset downPos) {
+    _cancelLongPressTimer();
+    _longPressTimer = Timer(kLongPressTimeout, () {
+      if (_phase != MacGesturePhase.singlePending ||
+          _pointers.length != 1 ||
+          _maxPointersInGesture != 1) {
+        return;
+      }
+      _phase = MacGesturePhase.longPressArmed;
+      sink.triggerHaptic(MacHapticType.medium);
+      sink.showStatusHint('松手右键 · 移动微调光标', transient: false);
+      if (_config.preset == MacGesturePreset.directTouchScroll &&
+          sink.isInRemoteRect(downPos)) {
+        unawaited(sink.moveCursorToLocal(downPos));
+      }
+    });
+  }
+
+  void _onSingleFingerMove(_ActivePointer track, Offset delta) {
+    final totalDistance = (track.position - track.downPosition).distance;
+
+    if (_phase == MacGesturePhase.singlePending) {
+      if (totalDistance < kTouchSlop) return;
+      _cancelLongPressTimer();
+
+      if (_isSecondTapCandidate) {
+        _beginTapAndDrag(track);
+        return;
+      }
+
+      if (_config.preset == MacGesturePreset.directTouchScroll) {
+        _phase = MacGesturePhase.scrolling;
+        _scrollRemX = 0.0;
+        _scrollRemY = 0.0;
+        // Place Mac cursor under the finger so scrolling targets the touched window/pane.
+        if (sink.isInRemoteRect(track.downPosition)) {
+          unawaited(sink.moveCursorToLocal(track.downPosition));
+        }
+        _emitTrackpadScroll(track.position - track.downPosition);
+      } else {
+        _phase = MacGesturePhase.cursorMoving;
+        _moveCursorAccelerated(
+          track.position - track.downPosition,
+          track.velocityTracker.getVelocity().pixelsPerSecond.distance,
+        );
+      }
+      return;
+    }
+
+    switch (_phase) {
+      case MacGesturePhase.longPressArmed:
+        if (totalDistance >= kPrecisionMoveSlop) {
+          _phase = MacGesturePhase.precisionCursor;
+          sink.triggerHaptic(MacHapticType.selection);
+          sink.showStatusHint('精准微调光标', transient: false);
+          _moveCursorPrecision(delta);
+        }
+        break;
+      case MacGesturePhase.precisionCursor:
+        _moveCursorPrecision(delta);
+        break;
+      case MacGesturePhase.dragging:
+        if (_config.preset == MacGesturePreset.directTouchScroll) {
+          if (sink.isInRemoteRect(track.position)) {
+            unawaited(sink.moveCursorToLocal(track.position));
+          }
+        } else {
+          _moveCursorAccelerated(
+            delta,
+            track.velocityTracker.getVelocity().pixelsPerSecond.distance,
+          );
+        }
+        break;
+      case MacGesturePhase.scrolling:
+        _emitTrackpadScroll(delta);
+        break;
+      case MacGesturePhase.cursorMoving:
+        _moveCursorAccelerated(
+          delta,
+          track.velocityTracker.getVelocity().pixelsPerSecond.distance,
+        );
+        break;
+      default:
+        break;
+    }
+  }
+
+  void _beginTapAndDrag(_ActivePointer track) {
+    _phase = MacGesturePhase.dragging;
+    _isSecondTapCandidate = false;
+    _lastSingleTapUpTs = null;
+    _lastSingleTapUpPos = null;
+    sink.triggerHaptic(MacHapticType.light);
+    sink.showStatusHint('拖拽中', transient: false);
+
+    if (_config.preset == MacGesturePreset.directTouchScroll) {
+      if (!sink.isInRemoteRect(track.downPosition)) {
+        _phase = MacGesturePhase.settled;
+        return;
+      }
+      _leftButtonHeld = true;
+      unawaited(_startDirectDragAsync(track.downPosition, track.position));
+    } else {
+      _leftButtonHeld = true;
+      unawaited(sink.mouseDown(MouseButtons.left));
+      _moveCursorAccelerated(
+        track.position - track.downPosition,
+        track.velocityTracker.getVelocity().pixelsPerSecond.distance,
+      );
+    }
+  }
+
+  Future<void> _startDirectDragAsync(Offset startPos, Offset currentPos) async {
+    final moved = await sink.moveCursorToLocal(startPos);
+    if (!moved || !_leftButtonHeld) return;
+    await sink.mouseDown(MouseButtons.left);
+    if (_leftButtonHeld && sink.isInRemoteRect(currentPos)) {
+      await sink.moveCursorToLocal(currentPos);
+    }
+  }
+
+  void _onSingleFingerUp(_ActivePointer track, PointerUpEvent event) {
+    _cancelLongPressTimer();
+
+    switch (_phase) {
+      case MacGesturePhase.singlePending:
+        final tapPos = event.localPosition;
+        if (_config.preset == MacGesturePreset.directTouchScroll) {
+          if (sink.isInRemoteRect(tapPos)) {
+            _recordTapForPotentialDoubleTap(tapPos, event.timeStamp);
+            unawaited(_performDirectTap(tapPos));
+          }
+        } else {
+          _recordTapForPotentialDoubleTap(tapPos, event.timeStamp);
+          unawaited(sink.tapMouse(MouseButtons.left));
+        }
+        break;
+      case MacGesturePhase.longPressArmed:
+        sink.showStatusHint('右键');
+        unawaited(sink.tapMouse(MouseButtons.right));
+        break;
+      case MacGesturePhase.precisionCursor:
+        sink.showStatusHint(null);
+        break;
+      case MacGesturePhase.dragging:
+        _releaseLeftButtonIfHeld();
+        sink.showStatusHint(null);
+        break;
+      case MacGesturePhase.scrolling:
+        _startFlingFromTracker(track.velocityTracker);
+        break;
+      default:
+        break;
+    }
+  }
+
+  void _recordTapForPotentialDoubleTap(Offset pos, Duration timeStamp) {
+    if (_isSecondTapCandidate) {
+      // Clear after second tap so a triple tap starts cleanly.
+      _lastSingleTapUpTs = null;
+      _lastSingleTapUpPos = null;
+    } else {
+      _lastSingleTapUpTs = timeStamp;
+      _lastSingleTapUpPos = pos;
+    }
+  }
+
+  Future<void> _performDirectTap(Offset localPosition) async {
+    final moved = await sink.moveCursorToLocal(localPosition);
+    if (moved) {
+      await sink.tapMouse(MouseButtons.left);
+    }
+  }
+
+  // --- Two-finger handling ---
+
+  void _onSecondFingerDown(PointerDownEvent event) {
+    _cancelLongPressTimer();
+    _releaseLeftButtonIfHeld();
+    if (_phase == MacGesturePhase.longPressArmed ||
+        _phase == MacGesturePhase.precisionCursor ||
+        _phase == MacGesturePhase.dragging) {
+      sink.showStatusHint(null);
+    }
+
+    _phase = MacGesturePhase.twoFingerUndecided;
+    _twoFingerDownTs = event.timeStamp;
+    _twoFingerInitialFocal = _computeFocalPoint();
+    _twoFingerLastFocal = _twoFingerInitialFocal;
+    _twoFingerInitialSpan = _computeTwoFingerSpan();
+    _twoFingerLastSpan = _twoFingerInitialSpan;
+    _remoteZoomAccum = 0.0;
+    _scrollRemX = 0.0;
+    _scrollRemY = 0.0;
+    _twoFingerFocalVelocity = VelocityTracker.withKind(event.kind)
+      ..addPosition(event.timeStamp, _twoFingerInitialFocal);
+  }
+
+  void _onTwoFingerMove(Duration timeStamp) {
+    final focal = _computeFocalPoint();
+    final span = _computeTwoFingerSpan();
+    final focalDelta = focal - _twoFingerLastFocal;
+    _twoFingerFocalVelocity?.addPosition(timeStamp, focal);
+
+    if (_phase == MacGesturePhase.twoFingerUndecided) {
+      final totalFocalDist = (focal - _twoFingerInitialFocal).distance;
+      final spanDiff = (span - _twoFingerInitialSpan).abs();
+      final spanRatioDiff = _twoFingerInitialSpan > 1.0
+          ? ((span / _twoFingerInitialSpan) - 1.0).abs()
+          : 0.0;
+
+      final isPinchIntent = spanRatioDiff >= kTwoFingerPinchRatioThreshold &&
+          spanDiff >= kTwoFingerPinchPixelThreshold;
+      final isMoveIntent = totalFocalDist >= kTwoFingerTapSlop;
+
+      if (!isPinchIntent && !isMoveIntent) {
+        return;
+      }
+
+      if (_config.preset == MacGesturePreset.directTouchScroll) {
+        if (sink.isCanvasLocked) {
+          _phase = MacGesturePhase.twoFingerRemoteZoom;
+        } else {
+          _phase = MacGesturePhase.twoFingerCanvas;
+        }
+      } else {
+        if (isPinchIntent) {
+          _phase = sink.isCanvasLocked
+              ? MacGesturePhase.twoFingerRemoteZoom
+              : MacGesturePhase.twoFingerCanvas;
+        } else {
+          _phase = MacGesturePhase.twoFingerScroll;
+        }
+      }
+    }
+
+    switch (_phase) {
+      case MacGesturePhase.twoFingerCanvas:
+        if (!sink.isCanvasLocked) {
+          if (_twoFingerLastSpan > 1.0 && span > 1.0) {
+            final factor = span / _twoFingerLastSpan;
+            if ((factor - 1.0).abs() > 0.0005) {
+              sink.scaleCanvas(factor, focal);
+            }
+          }
+          if (focalDelta != Offset.zero) {
+            sink.panCanvas(focalDelta);
+          }
+        }
+        break;
+      case MacGesturePhase.twoFingerRemoteZoom:
+        if (_twoFingerLastSpan > 1.0 && span > 1.0) {
+          _remoteZoomAccum += (span / _twoFingerLastSpan) - 1.0;
+          if (_remoteZoomAccum >= kRemoteZoomStepRatio) {
+            _remoteZoomAccum = 0.0;
+            unawaited(shortcuts.zoomIn());
+          } else if (_remoteZoomAccum <= -kRemoteZoomStepRatio) {
+            _remoteZoomAccum = 0.0;
+            unawaited(shortcuts.zoomOut());
+          }
+        }
+        break;
+      case MacGesturePhase.twoFingerScroll:
+        _emitTrackpadScroll(focalDelta);
+        break;
+      default:
+        break;
+    }
+
+    _twoFingerLastFocal = focal;
+    _twoFingerLastSpan = span;
+  }
+
+  void _onTwoFingerAllUp(Duration timeStamp) {
+    if (_phase == MacGesturePhase.twoFingerUndecided) {
+      final elapsed = timeStamp - _twoFingerDownTs;
+      if (elapsed <= kTwoFingerTapMaxDuration) {
+        if (_config.preset == MacGesturePreset.directTouchScroll) {
+          if (sink.isInRemoteRect(_twoFingerInitialFocal)) {
+            unawaited(_performDirectRightTap(_twoFingerInitialFocal));
+          }
+        } else {
+          unawaited(sink.tapMouse(MouseButtons.right));
+        }
+      }
+    } else if (_phase == MacGesturePhase.twoFingerScroll) {
+      _startFlingFromTracker(_twoFingerFocalVelocity);
+    }
+  }
+
+  Future<void> _performDirectRightTap(Offset localPosition) async {
+    final moved = await sink.moveCursorToLocal(localPosition);
+    if (moved) {
+      await sink.tapMouse(MouseButtons.right);
+    }
+  }
+
+  // --- Three-finger handling ---
+
+  void _onThirdFingerDown(PointerDownEvent event) {
+    _cancelLongPressTimer();
+    _releaseLeftButtonIfHeld();
+    _phase = MacGesturePhase.threeFingerTracking;
+    _threeFingerInitialFocal = _computeFocalPoint();
+    _threeFingerTriggered = false;
+  }
+
+  void _onThreeFingerMove() {
+    if (_phase != MacGesturePhase.threeFingerTracking ||
+        _threeFingerTriggered) {
+      return;
+    }
+    final focal = _computeFocalPoint();
+    final total = focal - _threeFingerInitialFocal;
+    final absX = total.dx.abs();
+    final absY = total.dy.abs();
+
+    if (absX >= kThreeFingerTriggerDistance && absX >= absY * 1.25) {
+      if (_config.enableThreeFingerHorizontal) {
+        _threeFingerTriggered = true;
+        if (total.dx > 0) {
+          unawaited(shortcuts.switchSpaceLeft());
+        } else {
+          unawaited(shortcuts.switchSpaceRight());
+        }
+      }
+      return;
+    }
+
+    if (absY >= kThreeFingerTriggerDistance && absY >= absX * 1.25) {
+      if (total.dy < 0 && _config.enableThreeFingerSwipeUp) {
+        _threeFingerTriggered = true;
+        unawaited(shortcuts.missionControl());
+      } else if (total.dy > 0 && _config.enableThreeFingerSwipeDown) {
+        _threeFingerTriggered = true;
+        unawaited(shortcuts.appExpose());
+      }
+    }
+  }
+
+  // --- Motion curves & scroll physics ---
+
+  /// Nonlinear trackpad acceleration: fine 0.75x at low speed, up to 2.6x on fast swipes.
+  static double computeCursorGain(double speedPxPerSec, double baseSensitivity) {
+    final accel = 0.75 + 1.85 * (speedPxPerSec / (speedPxPerSec + 550.0));
+    return baseSensitivity * accel;
+  }
+
+  void _moveCursorAccelerated(Offset delta, double speedPxPerSec) {
+    if (delta == Offset.zero) return;
+    final gain = computeCursorGain(speedPxPerSec, _config.trackpadSensitivity);
+    unawaited(sink.moveCursorByDelta(delta * gain, isTouchMode: false));
+  }
+
+  void _moveCursorPrecision(Offset delta) {
+    if (delta == Offset.zero) return;
+    final scaled = delta * _config.precisionCursorFactor;
+    unawaited(sink.moveCursorByDelta(scaled, isTouchMode: false));
+  }
+
+  Offset _filterScrollAxis(Offset delta) {
+    final absX = delta.dx.abs();
+    final absY = delta.dy.abs();
+    if (absX < kAxisNoiseThreshold && absY < kAxisNoiseThreshold) {
+      return delta;
+    }
+    if (absY >= absX * kAxisLockRatio) {
+      return Offset(0, delta.dy);
+    }
+    if (absX >= absY * kAxisLockRatio) {
+      return Offset(delta.dx, 0);
+    }
+    return delta;
+  }
+
+  void _emitTrackpadScroll(Offset rawDelta) {
+    if (rawDelta == Offset.zero) return;
+    final filtered = _filterScrollAxis(rawDelta);
+    final sign = _config.naturalScroll ? 1.0 : -1.0;
+    final scale = _config.scrollSensitivity * sign;
+
+    _scrollRemX += filtered.dx * scale;
+    _scrollRemY += filtered.dy * scale;
+
+    final dx = _scrollRemX.truncate();
+    final dy = _scrollRemY.truncate();
+    _scrollRemX -= dx;
+    _scrollRemY -= dy;
+
+    if (dx != 0 || dy != 0) {
+      sink.sendTrackpadScroll(dx, dy);
+    }
+  }
+
+  void _startFlingFromTracker(VelocityTracker? tracker) {
+    if (tracker == null) return;
+    final v = tracker.getVelocity().pixelsPerSecond;
+    if (v.distance < kMinFlingSpeedPxPerSec) return;
+
+    final filteredV = _filterScrollAxis(v);
+    final sign = _config.naturalScroll ? 1.0 : -1.0;
+    final scale = _config.scrollSensitivity * sign;
+    // Convert px/sec into per-frame (16ms) pixel delta.
+    _flingStepX = (filteredV.dx / 62.5) * scale;
+    _flingStepY = (filteredV.dy / 62.5) * scale;
+
+    _flingTimer?.cancel();
+    _flingTimer = Timer.periodic(kFlingFrameDuration, (timer) {
+      _flingStepX *= kFlingDecayPerFrame;
+      _flingStepY *= kFlingDecayPerFrame;
+
+      if (_flingStepX.abs() < kFlingStopThresholdPx &&
+          _flingStepY.abs() < kFlingStopThresholdPx) {
+        stopFling();
+        return;
+      }
+
+      _scrollRemX += _flingStepX;
+      _scrollRemY += _flingStepY;
+      final dx = _scrollRemX.truncate();
+      final dy = _scrollRemY.truncate();
+      _scrollRemX -= dx;
+      _scrollRemY -= dy;
+
+      if (dx != 0 || dy != 0) {
+        sink.sendTrackpadScroll(dx, dy);
+      }
+    });
+  }
+
+  // --- Helpers ---
+
+  Offset _computeFocalPoint() {
+    if (_pointers.isEmpty) return Offset.zero;
+    double sumX = 0;
+    double sumY = 0;
+    for (final p in _pointers.values) {
+      sumX += p.position.dx;
+      sumY += p.position.dy;
+    }
+    return Offset(sumX / _pointers.length, sumY / _pointers.length);
+  }
+
+  double _computeTwoFingerSpan() {
+    if (_pointers.length < 2) return 0.0;
+    final it = _pointers.values.iterator;
+    it.moveNext();
+    final a = it.current.position;
+    it.moveNext();
+    final b = it.current.position;
+    return math.sqrt(math.pow(a.dx - b.dx, 2) + math.pow(a.dy - b.dy, 2));
+  }
+
+  void _cancelLongPressTimer() {
+    _longPressTimer?.cancel();
+    _longPressTimer = null;
+  }
+
+  void _releaseLeftButtonIfHeld() {
+    if (_leftButtonHeld) {
+      _leftButtonHeld = false;
+      unawaited(sink.mouseUp(MouseButtons.left));
+    }
+  }
+
+  void _resetGestureCycle() {
+    _cancelLongPressTimer();
+    _releaseLeftButtonIfHeld();
+    _phase = MacGesturePhase.idle;
+    _maxPointersInGesture = 0;
+    _isSecondTapCandidate = false;
+    _gestureBlocked = false;
+    _twoFingerFocalVelocity = null;
+    _threeFingerTriggered = false;
+  }
+}

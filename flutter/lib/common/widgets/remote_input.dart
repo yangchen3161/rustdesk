@@ -10,6 +10,9 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_surface.dart';
+import 'package:get/get.dart';
 
 import './gestures.dart';
 
@@ -117,11 +120,37 @@ class _RawTouchGestureDetectorRegionState
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
+  bool _shouldUseMacTouchSurface() {
+    if (!isMobile || widget.isCamera || ffiModel.isPeerMobile) {
+      return false;
+    }
+    if (isSpecialHoldDragActive || inputModel.relativeMouseMode.value) {
+      return false;
+    }
+    return MacGestureConfigStore.instance.config
+        .isEffectiveForPeer(ffiModel.pi.platform);
+  }
+
   @override
   Widget build(BuildContext context) {
-    return RawGestureDetector(
-      child: widget.child,
-      gestures: makeGestures(context),
+    return ListenableBuilder(
+      listenable: Listenable.merge([MacGestureConfigStore.instance, ffiModel]),
+      builder: (context, _) {
+        return Obx(() {
+          // Subscribe to peer-info readiness and relative mouse mode changes.
+          final _ = ffiModel.pi.isSet.value;
+          if (_shouldUseMacTouchSurface()) {
+            return MacTouchGestureSurface(
+              ffi: ffi,
+              child: widget.child,
+            );
+          }
+          return RawGestureDetector(
+            child: widget.child,
+            gestures: makeGestures(context),
+          );
+        });
+      },
     );
   }
 

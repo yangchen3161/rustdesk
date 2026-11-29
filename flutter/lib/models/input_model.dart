@@ -1422,6 +1422,42 @@ class InputModel {
             .encode(modify({'id': id, 'type': 'wheel', 'y': y.toString()})));
   }
 
+  /// Send trackpad pixel-level bidirectional scroll delta ([dx], [dy]).
+  void sendTrackpadScroll(int dx, int dy) {
+    if (!keyboardPerm) return;
+    if (isViewCamera) return;
+    if (dx == 0 && dy == 0) return;
+    bind.sessionSendMouse(
+        sessionId: sessionId,
+        msg: json.encode(modify({
+          'type': 'trackpad',
+          'x': '$dx',
+          'y': '$dy',
+        })));
+  }
+
+  /// Send a single key press with explicit modifiers without mutating local modifier state.
+  Future<void> sendKeyCombo(
+    String name, {
+    bool alt = false,
+    bool ctrl = false,
+    bool shift = false,
+    bool command = false,
+  }) async {
+    if (!keyboardPerm) return;
+    if (isViewCamera) return;
+    await bind.sessionInputKey(
+      sessionId: sessionId,
+      name: name,
+      down: false,
+      press: true,
+      alt: alt,
+      ctrl: ctrl,
+      shift: shift,
+      command: command,
+    );
+  }
+
   /// Reset key modifiers to false, including [shift], [ctrl], [alt] and [command].
   void resetModifiers() {
     shift = ctrl = alt = command = false;

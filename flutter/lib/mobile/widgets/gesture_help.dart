@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:get/get.dart';
@@ -42,12 +45,14 @@ class GestureHelp extends StatefulWidget {
       required this.touchMode,
       required this.onTouchModeChange,
       required this.virtualMouseMode,
-      this.inputModel})
+      this.inputModel,
+      this.peerPlatform = ''})
       : super(key: key);
   final bool touchMode;
   final OnTouchModeChange onTouchModeChange;
   final VirtualMouseMode virtualMouseMode;
   final InputModel? inputModel;
+  final String peerPlatform;
 
   @override
   State<StatefulWidget> createState() =>
@@ -63,6 +68,176 @@ class _GestureHelpState extends State<GestureHelp> {
       : _virtualMouseMode = virtualMouseMode {
     _touchMode = touchMode;
     _selectedIndex = _touchMode ? 1 : 0;
+  }
+
+  MacGestureConfigStore get _macStore => MacGestureConfigStore.instance;
+
+  @override
+  void initState() {
+    super.initState();
+    _macStore.addListener(_onMacConfigChanged);
+  }
+
+  @override
+  void dispose() {
+    _macStore.removeListener(_onMacConfigChanged);
+    super.dispose();
+  }
+
+  void _onMacConfigChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Widget _buildMacGestureControls(MacGestureConfig cfg, bool macEnabled) {
+    return Container(
+      width: 310,
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surface.withOpacity(0.55),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: macEnabled
+              ? MyTheme.accent.withOpacity(0.6)
+              : Theme.of(context).dividerColor,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Expanded(
+                child: Text(
+                  'Mac 触屏滑动增强',
+                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+                ),
+              ),
+              Switch(
+                value: macEnabled,
+                onChanged: (v) {
+                  unawaited(_macStore.update(cfg.copyWith(enabledOverride: v)));
+                },
+              ),
+            ],
+          ),
+          if (macEnabled) ...[
+            const SizedBox(height: 6),
+            Center(
+              child: ToggleSwitch(
+                initialLabelIndex:
+                    cfg.preset == MacGesturePreset.directTouchScroll ? 0 : 1,
+                activeFgColor: Colors.white,
+                inactiveFgColor: Colors.white60,
+                activeBgColor: [MyTheme.accent],
+                inactiveBgColor: Theme.of(context).hintColor,
+                totalSwitches: 2,
+                minWidth: 132,
+                fontSize: 13,
+                iconSize: 16,
+                labels: const ['直觉触屏滑', '增强妙控板'],
+                icons: const [Icons.swipe_vertical, Icons.touch_app],
+                onToggle: (index) {
+                  final next = index == 0
+                      ? MacGesturePreset.directTouchScroll
+                      : MacGesturePreset.enhancedTrackpad;
+                  unawaited(_macStore.update(cfg.copyWith(preset: next)));
+                },
+              ),
+            ),
+            const SizedBox(height: 6),
+            _macSwitchRow(
+              '自然滚动方向',
+              cfg.naturalScroll,
+              (v) => unawaited(_macStore.update(cfg.copyWith(naturalScroll: v))),
+            ),
+            _macSwitchRow(
+              '悬浮灵动手势条（单手切桌面）',
+              cfg.showFloatingCapsule,
+              (v) => unawaited(
+                  _macStore.update(cfg.copyWith(showFloatingCapsule: v))),
+            ),
+            _macSwitchRow(
+              '系统返回手势 → Mac 后退',
+              cfg.backGestureToMacBack,
+              (v) => unawaited(
+                  _macStore.update(cfg.copyWith(backGestureToMacBack: v))),
+            ),
+            _macSwitchRow(
+              '三指下滑 App Exposé（可能触发截屏）',
+              cfg.enableThreeFingerSwipeDown,
+              (v) => unawaited(
+                  _macStore.update(cfg.copyWith(enableThreeFingerSwipeDown: v))),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _macSwitchRow(String label, bool value, ValueChanged<bool> onChanged) {
+    return SizedBox(
+      height: 34,
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              style: const TextStyle(fontSize: 12),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          Switch(
+            value: value,
+            onChanged: onChanged,
+          ),
+        ],
+      ),
+    );
+  }
+
+  List<Widget> _buildMacGestureLegend(double width, MacGestureConfig cfg) {
+    final isDirect = cfg.preset == MacGesturePreset.directTouchScroll;
+    return [
+      GestureInfo(
+        width,
+        GestureIcons.iconGestureFSwipeRight,
+        isDirect ? '单指滑动' : '单指滑动',
+        isDirect ? '双向惯性滚动' : '加速度移光标',
+      ),
+      GestureInfo(
+        width,
+        GestureIcons.iconGestureFDrag,
+        isDirect ? '轻点后按住拖' : '双指同向滑',
+        isDirect ? '框选 / 拖拽' : '双向惯性滚动',
+      ),
+      GestureInfo(
+        width,
+        GestureIcons.iconGesturePressHold,
+        '长按抬手 / 移动',
+        '右键 / 精准微调',
+      ),
+      GestureInfo(
+        width,
+        GestureIcons.iconGesturePinch,
+        '双指捏合',
+        '画布 / 锁后缩放Mac',
+      ),
+      GestureInfo(
+        width,
+        GestureIcons.iconGestureFThreeFingers,
+        '胶囊 / 三指滑',
+        '切桌面 / 调度中心',
+      ),
+      GestureInfo(
+        width,
+        GestureIcons.iconMobileTouch,
+        '双指轻点 / 侧滑返回',
+        '右键 / Mac后退',
+      ),
+    ];
   }
 
   /// Helper to exit relative mouse mode when certain conditions are met.
@@ -83,6 +258,8 @@ class _GestureHelpState extends State<GestureHelp> {
       final n = (size.width / (minWidth + 2 * space)).floor();
       width = size.width / n - 2 * space;
     }
+    final macCfg = _macStore.config;
+    final macEnabled = macCfg.isEffectiveForPeer(widget.peerPlatform);
     return Center(
         child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 12.0),
@@ -94,6 +271,8 @@ class _GestureHelpState extends State<GestureHelp> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      _buildMacGestureControls(macCfg, macEnabled),
+                      if (!macEnabled) ...[
                       ToggleSwitch(
                         initialLabelIndex: _selectedIndex,
                         activeFgColor: Colors.white,
@@ -272,6 +451,7 @@ class _GestureHelpState extends State<GestureHelp> {
                                     ],
                                   )),
                             )),
+                      ],
                     ],
                   ),
                 ),
@@ -279,7 +459,9 @@ class _GestureHelpState extends State<GestureHelp> {
                     child: Wrap(
                   spacing: space,
                   runSpacing: 2 * space,
-                  children: _touchMode
+                  children: macEnabled
+                      ? _buildMacGestureLegend(width, macCfg)
+                      : (_touchMode
                       ? [
                           GestureInfo(
                               width,
@@ -343,7 +525,7 @@ class _GestureHelpState extends State<GestureHelp> {
                               GestureIcons.iconGesturePinch,
                               translate("Pinch to Zoom"),
                               translate("Canvas Zoom")),
-                        ],
+                        ]),
                 )),
               ],
             )));

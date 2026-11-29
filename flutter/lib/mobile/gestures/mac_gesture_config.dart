@@ -1,0 +1,289 @@
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+
+enum MacGesturePreset {
+  /// Finger tap = click, single-finger drag = smooth inertial content scroll,
+  /// tap-and-drag = left-button drag, long-press = right-click / precision cursor.
+  directTouchScroll,
+
+  /// Single-finger drag = accelerated cursor move, two-finger drag = smooth
+  /// inertial scroll, two-finger pinch = zoom, tap-and-drag = left-button drag.
+  enhancedTrackpad,
+}
+
+class MacGestureConfig {
+  final bool? enabledOverride;
+  final MacGesturePreset preset;
+  final bool naturalScroll;
+  final double scrollSensitivity;
+  final double trackpadSensitivity;
+  final double precisionCursorFactor;
+  final bool backGestureToMacBack;
+  final bool useCmdBracketForNav;
+  final bool showFloatingCapsule;
+  final bool enableThreeFingerHorizontal;
+  final bool enableThreeFingerSwipeUp;
+  // Disabled by default on Android to avoid colliding with OEM 3-finger screenshot gestures.
+  final bool enableThreeFingerSwipeDown;
+
+  const MacGestureConfig({
+    this.enabledOverride,
+    this.preset = MacGesturePreset.directTouchScroll,
+    this.naturalScroll = true,
+    this.scrollSensitivity = 1.0,
+    this.trackpadSensitivity = 1.2,
+    this.precisionCursorFactor = 0.35,
+    this.backGestureToMacBack = true,
+    this.useCmdBracketForNav = true,
+    this.showFloatingCapsule = true,
+    this.enableThreeFingerHorizontal = true,
+    this.enableThreeFingerSwipeUp = true,
+    this.enableThreeFingerSwipeDown = false,
+  });
+
+  /// Resolves whether enhanced gestures are active for a remote peer platform.
+  /// When not explicitly overridden, activates automatically for macOS peers.
+  bool isEffectiveForPeer(String peerPlatform) {
+    if (enabledOverride != null) {
+      return enabledOverride!;
+    }
+    return peerPlatform == kPeerPlatformMacOS;
+  }
+
+  MacGestureConfig copyWith({
+    bool? enabledOverride,
+    bool clearEnabledOverride = false,
+    MacGesturePreset? preset,
+    bool? naturalScroll,
+    double? scrollSensitivity,
+    double? trackpadSensitivity,
+    double? precisionCursorFactor,
+    bool? backGestureToMacBack,
+    bool? useCmdBracketForNav,
+    bool? showFloatingCapsule,
+    bool? enableThreeFingerHorizontal,
+    bool? enableThreeFingerSwipeUp,
+    bool? enableThreeFingerSwipeDown,
+  }) {
+    return MacGestureConfig(
+      enabledOverride: clearEnabledOverride
+          ? null
+          : (enabledOverride ?? this.enabledOverride),
+      preset: preset ?? this.preset,
+      naturalScroll: naturalScroll ?? this.naturalScroll,
+      scrollSensitivity: (scrollSensitivity ?? this.scrollSensitivity)
+          .clamp(0.4, 3.0)
+          .toDouble(),
+      trackpadSensitivity: (trackpadSensitivity ?? this.trackpadSensitivity)
+          .clamp(0.4, 3.0)
+          .toDouble(),
+      precisionCursorFactor:
+          (precisionCursorFactor ?? this.precisionCursorFactor)
+              .clamp(0.15, 0.8)
+              .toDouble(),
+      backGestureToMacBack: backGestureToMacBack ?? this.backGestureToMacBack,
+      useCmdBracketForNav: useCmdBracketForNav ?? this.useCmdBracketForNav,
+      showFloatingCapsule: showFloatingCapsule ?? this.showFloatingCapsule,
+      enableThreeFingerHorizontal:
+          enableThreeFingerHorizontal ?? this.enableThreeFingerHorizontal,
+      enableThreeFingerSwipeUp:
+          enableThreeFingerSwipeUp ?? this.enableThreeFingerSwipeUp,
+      enableThreeFingerSwipeDown:
+          enableThreeFingerSwipeDown ?? this.enableThreeFingerSwipeDown,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        if (enabledOverride != null) 'enabledOverride': enabledOverride,
+        'preset': preset.name,
+        'naturalScroll': naturalScroll,
+        'scrollSensitivity': scrollSensitivity,
+        'trackpadSensitivity': trackpadSensitivity,
+        'precisionCursorFactor': precisionCursorFactor,
+        'backGestureToMacBack': backGestureToMacBack,
+        'useCmdBracketForNav': useCmdBracketForNav,
+        'showFloatingCapsule': showFloatingCapsule,
+        'enableThreeFingerHorizontal': enableThreeFingerHorizontal,
+        'enableThreeFingerSwipeUp': enableThreeFingerSwipeUp,
+        'enableThreeFingerSwipeDown': enableThreeFingerSwipeDown,
+      };
+
+  static MacGestureConfig fromJson(Map<String, dynamic> json) {
+    final presetName = json['preset'];
+    final preset = MacGesturePreset.values.firstWhere(
+      (e) => e.name == presetName,
+      orElse: () => MacGesturePreset.directTouchScroll,
+    );
+    return MacGestureConfig(
+      enabledOverride: json['enabledOverride'] is bool
+          ? json['enabledOverride'] as bool
+          : null,
+      preset: preset,
+      naturalScroll: json['naturalScroll'] is bool
+          ? json['naturalScroll'] as bool
+          : true,
+      scrollSensitivity: _toDouble(json['scrollSensitivity'], 1.0, 0.4, 3.0),
+      trackpadSensitivity:
+          _toDouble(json['trackpadSensitivity'], 1.2, 0.4, 3.0),
+      precisionCursorFactor:
+          _toDouble(json['precisionCursorFactor'], 0.35, 0.15, 0.8),
+      backGestureToMacBack: json['backGestureToMacBack'] is bool
+          ? json['backGestureToMacBack'] as bool
+          : true,
+      useCmdBracketForNav: json['useCmdBracketForNav'] is bool
+          ? json['useCmdBracketForNav'] as bool
+          : true,
+      showFloatingCapsule: json['showFloatingCapsule'] is bool
+          ? json['showFloatingCapsule'] as bool
+          : true,
+      enableThreeFingerHorizontal: json['enableThreeFingerHorizontal'] is bool
+          ? json['enableThreeFingerHorizontal'] as bool
+          : true,
+      enableThreeFingerSwipeUp: json['enableThreeFingerSwipeUp'] is bool
+          ? json['enableThreeFingerSwipeUp'] as bool
+          : true,
+      enableThreeFingerSwipeDown: json['enableThreeFingerSwipeDown'] is bool
+          ? json['enableThreeFingerSwipeDown'] as bool
+          : false,
+    );
+  }
+
+  static MacGestureConfig fromJsonString(String raw) {
+    if (raw.trim().isEmpty) return const MacGestureConfig();
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return fromJson(decoded);
+      }
+    } catch (_) {
+      // Fall back to defaults on malformed config.
+    }
+    return const MacGestureConfig();
+  }
+
+  static double _toDouble(
+      dynamic value, double fallback, double minVal, double maxVal) {
+    if (value is num && value.isFinite) {
+      return value.toDouble().clamp(minVal, maxVal).toDouble();
+    }
+    return fallback;
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is MacGestureConfig &&
+            other.enabledOverride == enabledOverride &&
+            other.preset == preset &&
+            other.naturalScroll == naturalScroll &&
+            other.scrollSensitivity == scrollSensitivity &&
+            other.trackpadSensitivity == trackpadSensitivity &&
+            other.precisionCursorFactor == precisionCursorFactor &&
+            other.backGestureToMacBack == backGestureToMacBack &&
+            other.useCmdBracketForNav == useCmdBracketForNav &&
+            other.showFloatingCapsule == showFloatingCapsule &&
+            other.enableThreeFingerHorizontal == enableThreeFingerHorizontal &&
+            other.enableThreeFingerSwipeUp == enableThreeFingerSwipeUp &&
+            other.enableThreeFingerSwipeDown == enableThreeFingerSwipeDown);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        enabledOverride,
+        preset,
+        naturalScroll,
+        scrollSensitivity,
+        trackpadSensitivity,
+        precisionCursorFactor,
+        backGestureToMacBack,
+        useCmdBracketForNav,
+        showFloatingCapsule,
+        enableThreeFingerHorizontal,
+        enableThreeFingerSwipeUp,
+        enableThreeFingerSwipeDown,
+      );
+}
+
+class MacGestureConfigStore extends ChangeNotifier {
+  static final MacGestureConfigStore instance = MacGestureConfigStore._();
+
+  MacGestureConfigStore._();
+
+  MacGestureConfig _config = const MacGestureConfig();
+  bool _loaded = false;
+
+  MacGestureConfig get config {
+    if (!_loaded) {
+      load();
+    }
+    return _config;
+  }
+
+  void load() {
+    _loaded = true;
+    try {
+      final raw = bind.mainGetLocalOption(key: kOptionMacGestureConfig);
+      _config = MacGestureConfig.fromJsonString(raw);
+    } catch (_) {
+      _config = const MacGestureConfig();
+    }
+  }
+
+  Future<void> update(MacGestureConfig next) async {
+    _loaded = true;
+    if (_config == next) return;
+    _config = next;
+    notifyListeners();
+    try {
+      await bind.mainSetLocalOption(
+        key: kOptionMacGestureConfig,
+        value: jsonEncode(next.toJson()),
+      );
+    } catch (_) {
+      // Ignore persistence failures when running without native bridge (e.g. unit tests).
+    }
+  }
+
+  Future<void> togglePreset() {
+    final nextPreset = config.preset == MacGesturePreset.directTouchScroll
+        ? MacGesturePreset.enhancedTrackpad
+        : MacGesturePreset.directTouchScroll;
+    return update(config.copyWith(preset: nextPreset));
+  }
+}
+
+enum MacBackDecision {
+  /// Single back press was consumed and mapped to macOS Navigate Back.
+  navigateMacBack,
+
+  /// Second back press within [exitConfirmWindow] allows closing the session.
+  allowSessionClose,
+}
+
+/// Converts Android edge-back gestures into macOS Back navigation on first swipe,
+/// while letting a rapid double-back close the remote session as usual.
+class MacBackNavigationGuard {
+  final Duration exitConfirmWindow;
+  DateTime? _lastBackAt;
+
+  MacBackNavigationGuard({
+    this.exitConfirmWindow = const Duration(milliseconds: 1800),
+  });
+
+  MacBackDecision onSystemBack({DateTime? now}) {
+    final ts = now ?? DateTime.now();
+    if (_lastBackAt != null && ts.difference(_lastBackAt!) <= exitConfirmWindow) {
+      _lastBackAt = null;
+      return MacBackDecision.allowSessionClose;
+    }
+    _lastBackAt = ts;
+    return MacBackDecision.navigateMacBack;
+  }
+
+  void reset() {
+    _lastBackAt = null;
+  }
+}

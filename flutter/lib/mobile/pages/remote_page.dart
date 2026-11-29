@@ -5,6 +5,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_capsule.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
 import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
@@ -106,6 +109,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
+  final MacBackNavigationGuard _macBackGuard = MacBackNavigationGuard();
 
   InputModel get inputModel => gFFI.inputModel;
   SessionID get sessionId => gFFI.sessionId;
@@ -168,6 +172,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       }
     });
     WidgetsBinding.instance.addObserver(this);
+    MacGestureConfigStore.instance.addListener(_onMacGestureConfigChanged);
 
     inputModel.keyboardInputAllowed = true;
 
@@ -188,6 +193,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Future<void> dispose() async {
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
+    MacGestureConfigStore.instance.removeListener(_onMacGestureConfigChanged);
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
     // after several awaits (canvas save, image update, the `enable_soft_keyboard`
     // platform call), so if the app is backgrounded while this page is disposing,
@@ -482,6 +488,31 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
+  void _onMacGestureConfigChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  bool _isMacGestureActive() {
+    if (!isMobile ||
+        gFFI.ffiModel.isPeerAndroid ||
+        gFFI.ffiModel.viewOnly ||
+        !gFFI.ffiModel.keyboard) {
+      return false;
+    }
+    return MacGestureConfigStore.instance.config
+        .isEffectiveForPeer(gFFI.ffiModel.pi.platform);
+  }
+
+  bool _shouldShowMacGestureCapsule() {
+    return _isMacGestureActive() &&
+        MacGestureConfigStore.instance.config.showFloatingCapsule &&
+        gFFI.ffiModel.pi.isSet.isTrue &&
+        gFFI.ffiModel.waitForFirstImage.isFalse &&
+        !inputModel.isPhysicalMouse.value;
+  }
+
   Widget _bottomWidget() => _showGestureHelp
       ? getGestureHelp()
       : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
@@ -496,6 +527,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
     return WillPopScope(
       onWillPop: () async {
+        final cfg = MacGestureConfigStore.instance.config;
+        if (_isMacGestureActive() && cfg.backGestureToMacBack) {
+          final decision = _macBackGuard.onSystemBack();
+          if (decision == MacBackDecision.navigateMacBack) {
+            final dispatcher =
+                MacShortcutDispatcher(FfiMacGestureActionSink(gFFI));
+            unawaited(dispatcher.navigateBack(
+                useCmdBracket: cfg.useCmdBracketForNav));
+            showToast('← Mac 后退（再滑一次断开连接）');
+            return false;
+          }
+        }
         clientClose(sessionId, gFFI);
         return false;
       },
@@ -566,12 +609,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               }
                               return Container(
                                 color: MyTheme.canvasColor,
-                                child: inputModel.isPhysicalMouse.value
-                                    ? getBodyForMobile()
-                                    : RawTouchGestureDetectorRegion(
-                                        child: getBodyForMobile(),
-                                        ffi: gFFI,
-                                      ),
+                                child: Stack(
+                                  children: [
+                                    inputModel.isPhysicalMouse.value
+                                        ? getBodyForMobile()
+                                        : RawTouchGestureDetectorRegion(
+                                            child: getBodyForMobile(),
+                                            ffi: gFFI,
+                                          ),
+                                    if (_shouldShowMacGestureCapsule())
+                                      MacGestureCapsuleOverlay(ffi: gFFI),
+                                  ],
+                                ),
                               );
                             }),
                           ),
@@ -957,6 +1006,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               },
               virtualMouseMode: gFFI.ffiModel.virtualMouseMode,
               inputModel: gFFI.inputModel,
+              peerPlatform: gFFI.ffiModel.pi.platform,
             )));
   }
 
