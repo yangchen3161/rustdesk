@@ -132,6 +132,8 @@ PointerCancelEvent _cancel(int pointer, Offset pos, int ms) => PointerCancelEven
     );
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   group('MacGestureConfig & MacBackNavigationGuard', () {
     test('activates by default only for macOS peers and disables 3-finger down',
         () {
