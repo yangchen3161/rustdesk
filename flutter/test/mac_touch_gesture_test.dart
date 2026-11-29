@@ -543,18 +543,18 @@ void main() {
         // Long press -> move reveals upward-offset reticle (-36px) & auto-clicks on lift.
         sink.cursorMovesTo.clear();
         sink.mouseEvents.clear();
-        controller.handlePointerDown(_down(2, const Offset(200, 300), 200));
+        controller.handlePointerDown(_down(2, const Offset(200, 300), 600));
         await tester.pump(const Duration(milliseconds: 450));
         expect(bus.holdArmed, isTrue);
 
-        controller.handlePointerMove(_move(2, const Offset(215, 300), 670));
+        controller.handlePointerMove(_move(2, const Offset(215, 300), 1070));
         expect(bus.reticleVisible, isTrue);
         expect(
           sink.cursorMovesTo.last,
           computePrecisionOffsetOrigin(const Offset(200, 300)),
         );
 
-        controller.handlePointerUp(_up(2, const Offset(215, 300), 700));
+        controller.handlePointerUp(_up(2, const Offset(215, 300), 1100));
         await tester.pump();
         expect(sink.mouseEvents, [('tap', MouseButtons.left)]);
 
