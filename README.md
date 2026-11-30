@@ -1,182 +1,58 @@
-<p align="center">
-  <img src="res/logo-header.svg" alt="RustDesk - Your remote desktop"><br>
-  <a href="#raw-steps-to-build">Build</a> •
-  <a href="#how-to-build-with-docker">Docker</a> •
-  <a href="#file-structure">Structure</a> •
-  <a href="#screenshots">Screenshots</a><br>
-  [<a href="docs/README-UA.md">Українська</a>] | [<a href="docs/README-CS.md">česky</a>] | [<a href="docs/README-ZH.md">中文</a>] | [<a href="docs/README-HU.md">Magyar</a>] | [<a href="docs/README-ES.md">Español</a>] | [<a href="docs/README-FA.md">فارسی</a>] | [<a href="docs/README-FR.md">Français</a>] | [<a href="docs/README-DE.md">Deutsch</a>] | [<a href="docs/README-PL.md">Polski</a>] | [<a href="docs/README-ID.md">Indonesian</a>] | [<a href="docs/README-FI.md">Suomi</a>] | [<a href="docs/README-ML.md">മലയാളം</a>] | [<a href="docs/README-JP.md">日本語</a>] | [<a href="docs/README-NL.md">Nederlands</a>] | [<a href="docs/README-IT.md">Italiano</a>] | [<a href="docs/README-RU.md">Русский</a>] | [<a href="docs/README-PTPT.md">Português (Portugal)</a>] | [<a href="docs/README-PTBR.md">Português (Brasil)</a>] | [<a href="docs/README-EO.md">Esperanto</a>] | [<a href="docs/README-KR.md">한국어</a>] | [<a href="docs/README-AR.md">العربي</a>] | [<a href="docs/README-VN.md">Tiếng Việt</a>] | [<a href="docs/README-DA.md">Dansk</a>] | [<a href="docs/README-GR.md">Ελληνικά</a>] | [<a href="docs/README-TR.md">Türkçe</a>] | [<a href="docs/README-NO.md">Norsk</a>] | [<a href="docs/README-RO.md">Română</a>]<br>
-  <b>We need your help to translate this README, <a href="https://github.com/rustdesk/rustdesk/tree/master/src/lang">RustDesk UI</a> and <a href="https://github.com/rustdesk/doc.rustdesk.com">RustDesk Doc</a> to your native language</b>
-</p>
+# RustDesk Touch（Android 远控 macOS 触屏手势增强版）
 
-> [!Caution]
-> **Misuse Disclaimer:** <br>
-> The developers of RustDesk do not condone or support any unethical or illegal use of this software. Misuse, such as unauthorized access, control or invasion of privacy, is strictly against our guidelines. The authors are not responsible for any misuse of the application.
+本仓库基于上游 [RustDesk](https://github.com/rustdesk/rustdesk)（基线版本 [`1.5.3`](https://github.com/rustdesk/rustdesk/tree/1.5.3)，分支 `feat/android-mac-touch-gestures`）进行客户端定制，专注于优化 **Android 手机远控 macOS** 的触屏交互体验。所有改动均位于 Flutter 移动端，**无需修改 macOS 被控端**，直接兼容官方 RustDesk macOS 服务端。
 
+- **共存安装**：Android 应用名为 **RustDesk Touch**，包名为 `com.carriez.flutter_hbb.mactouch`，可与官方 RustDesk 客户端同机共存。
+- **自动启用**：连接 macOS 被控端时自动生效（也可在远控界面的手势帮助面板中随时开关或调整参数）；连接非 macOS 设备、物理鼠标或相对鼠标模式下保持原版行为。
 
-Chat with us: [Discord](https://discord.gg/nDceKgxnkV) | [Twitter](https://twitter.com/rustdesk) | [Reddit](https://www.reddit.com/r/rustdesk) | [YouTube](https://www.youtube.com/@rustdesk)
+## 核心改动
 
-[![RustDesk Server Pro](https://img.shields.io/badge/RustDesk%20Server%20Pro-Advanced%20Features-blue)](https://rustdesk.com/pricing.html)
+### 1. 零延迟 Mac 触屏手势引擎
+- 移除原版 200ms 触控防抖延迟，采用底层 `Listener` 状态机直接处理多点触控。
+- **双向像素级平滑滚动与惯性甩动**：通过 `trackpad` 事件发送像素级滚动增量，支持主轴锁定滤波、自然滚动方向开关与惯性衰减（任意落指立即刹停）。
+- **高可靠点击链路**：采用 16px 拇指防抖容差、落指即预悬停（pre-hover）与 25ms 左键脉冲，避免 macOS / Electron / 网页应用丢点击或只聚焦不触发。
+- **防误触机制**：多指手势抬手不同步时不会误触单指点击或拖拽；三指下滑（App Exposé）默认关闭，避免与 Android OEM 三指截屏冲突。
 
-Yet another remote desktop solution, written in Rust. Works out of the box with no configuration required. You have full control of your data, with no concerns about security. You can use our rendezvous/relay server, [set up your own](https://rustdesk.com/server), or [write your own rendezvous/relay server](https://github.com/rustdesk/rustdesk-server-demo).
+### 2. 两套交互预设与手势对照
 
-![image](https://user-images.githubusercontent.com/71636191/171661982-430285f0-2e12-4b1d-9957-4a58e375304d.png)
+可在悬浮胶囊或手势帮助面板中一键切换：
 
-RustDesk welcomes contribution from everyone. See [CONTRIBUTING.md](docs/CONTRIBUTING.md) for help getting started.
+| 手势操作 | 直觉触屏滑（默认） | 增强妙控板 |
+| --- | --- | --- |
+| 单指轻点 | 左键点击（落指处） | 左键点击（当前光标处） |
+| 单指滑动 | 双向像素级惯性滚动 | 非线性加速移动光标 |
+| 轻点后按住拖动 | 左键拖拽 / 框选 | 左键拖拽 / 框选 |
+| 长按后抬手 | 右键点击 | 右键点击 |
+| 长按后移动 | 精准微调光标（上偏 36px 防遮挡） | 精准微调光标 |
+| 双指轻点 | 右键点击 | 右键点击 |
+| 双指滑动 / 捏合 | 平移与缩放画布；锁画布后触发远程 `⌘+`/`⌘-` | 同向滑＝双向惯性滚动；捏合＝画布/远程缩放 |
+| 三指左右滑 | 切换 macOS 桌面空间（`Ctrl + ← / →`） | 同左 |
+| 三指上滑 | Mission Control（`Ctrl + ↑`） | 同左 |
+| 三指下滑（默认关） | App Exposé（`Ctrl + ↓`） | 同左 |
+| Android 侧滑返回 | 单次＝macOS 后退（`⌘[`）；1.8 秒内连滑两次＝断开连接 | 同左 |
 
-[**FAQ**](https://github.com/rustdesk/rustdesk/wiki/FAQ)
+### 3. 无光标原生触控视觉反馈
+- 提供三种光标显示模式：**智能隐身（默认）**、**纯隐身**、**经典箭头**。
+- 智能隐身模式下隐藏传统 PC 箭头，点击时呈现左/右键触控涟漪，长按呈现蓄力环，拖拽呈现光环；仅在精准微调、单手胶囊触控板或妙控板模式下按需浮现 iPadOS 风格磨砂圆点光标并自动淡出。
+- 长按精准微调支持可选开关「松手自动点击」，便于单手点选 macOS 小控件。
 
-[**BINARY DOWNLOAD**](https://github.com/rustdesk/rustdesk/releases)
+### 4. 单手悬浮灵动手势胶囊
+- **四向轻扫**：左/右滑切桌面，上滑 Mission Control，下滑 App Exposé（单手即可完成多指动作，规避系统手势冲突）。
+- **长按拖动**：临时进入单手精准触控板移动光标。
+- **点击展开快捷托盘**：切换直觉滑/妙控板、切换隐形光标/经典箭头、呼出键盘、隐藏/显示底栏（全屏视野）、锁定画布、复位视野、后退/前进、Spotlight、切应用、复制/粘贴/撤销，以及左下/中下/右下停靠换位。
 
-[**NIGHTLY BUILD**](https://github.com/rustdesk/rustdesk/releases/tag/nightly)
+## 核心改动代码结构
 
-[<img src="https://f-droid.org/badge/get-it-on.png"
-    alt="Get it on F-Droid"
-    height="80">](https://f-droid.org/en/packages/com.carriez.flutter_hbb)
-[<img src="https://flathub.org/api/badge?svg&locale=en"
-    alt="Get it on Flathub"
-    height="80">](https://flathub.org/apps/com.rustdesk.RustDesk)
+- `flutter/lib/mobile/gestures/mac_touch_gesture_controller.dart`：零延迟多点触控状态机、惯性滚动、非线性加速与点击脉冲逻辑
+- `flutter/lib/mobile/gestures/mac_touch_gesture_surface.dart`：手势识别层、视觉反馈叠加层与顶部瞬态状态提示
+- `flutter/lib/mobile/gestures/mac_touch_feedback.dart`：触控涟漪、长按蓄力环、拖拽光环与 iPadOS 风格圆点光标渲染
+- `flutter/lib/mobile/gestures/mac_gesture_capsule.dart`：单手悬浮胶囊、单手触控板与快捷操作托盘
+- `flutter/lib/mobile/gestures/mac_gesture_config.dart`：手势配置持久化模型与 Android 返回键防误退守卫
+- `flutter/lib/mobile/gestures/mac_gesture_actions.dart`：macOS 快捷语义分发与可测试输入抽象
+- `flutter/lib/models/input_model.dart` / `flutter/lib/common/widgets/remote_input.dart` / `flutter/lib/mobile/pages/remote_page.dart` / `flutter/lib/mobile/widgets/gesture_help.dart`：协议扩展、页面接入与手势配置面板
+- `flutter/test/mac_touch_gesture_test.dart`：手势引擎、胶囊分类、布局与视觉反馈单元测试
 
-## Dependencies
+## 上游项目与维护
 
-Desktop versions use Flutter or Sciter (deprecated) for GUI. This tutorial is for Sciter only, since it is easier and more friendly to start. Check out our [CI](https://github.com/rustdesk/rustdesk/blob/master/.github/workflows/flutter-build.yml) for building the Flutter version.
-
-Please download Sciter dynamic library yourself.
-
-[Windows](https://raw.githubusercontent.com/c-smile/sciter-sdk/master/bin.win/x64/sciter.dll) |
-[Linux](https://raw.githubusercontent.com/c-smile/sciter-sdk/master/bin.lnx/x64/libsciter-gtk.so) |
-[macOS](https://raw.githubusercontent.com/c-smile/sciter-sdk/master/bin.osx/libsciter.dylib)
-
-## Raw Steps to build
-
-- Prepare your Rust development env and C++ build env
-
-- Install [vcpkg](https://github.com/microsoft/vcpkg), and set `VCPKG_ROOT` env variable correctly
-
-  - Windows: vcpkg install libvpx:x64-windows-static libyuv:x64-windows-static opus:x64-windows-static aom:x64-windows-static
-  - Linux/macOS: vcpkg install libvpx libyuv opus aom
-
-- run `cargo run`
-
-## [Build](https://rustdesk.com/docs/en/dev/build/)
-
-## How to Build on Linux
-
-### Ubuntu 18 (Debian 10)
-
-```sh
-sudo apt install -y zip g++ gcc git curl wget nasm yasm libgtk-3-dev clang libxcb-randr0-dev libxdo-dev \
-        libxfixes-dev libxcb-shape0-dev libxcb-xfixes0-dev libasound2-dev libpulse-dev cmake make \
-        libclang-dev ninja-build libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
-```
-
-### openSUSE Tumbleweed
-
-```sh
-sudo zypper install gcc-c++ git curl wget nasm yasm gcc gtk3-devel clang libxcb-devel libXfixes-devel cmake alsa-lib-devel gstreamer-devel gstreamer-plugins-base-devel xdotool-devel
-```
-
-### Fedora 28 (CentOS 8)
-
-```sh
-sudo yum -y install gcc-c++ git curl wget nasm yasm gcc gtk3-devel clang libxcb-devel libxdo-devel libXfixes-devel pulseaudio-libs-devel cmake alsa-lib-devel gstreamer1-devel gstreamer1-plugins-base-devel
-```
-
-### Arch (Manjaro)
-
-```sh
-sudo pacman -Syu --needed unzip git cmake gcc curl wget yasm nasm zip make pkg-config clang gtk3 xdotool libxcb libxfixes alsa-lib pipewire
-```
-
-### Install vcpkg
-
-```sh
-git clone https://github.com/microsoft/vcpkg
-cd vcpkg
-git checkout 2023.04.15
-cd ..
-vcpkg/bootstrap-vcpkg.sh
-export VCPKG_ROOT=$HOME/vcpkg
-vcpkg/vcpkg install libvpx libyuv opus aom
-```
-
-### Fix libvpx (For Fedora)
-
-```sh
-cd vcpkg/buildtrees/libvpx/src
-cd *
-./configure
-sed -i 's/CFLAGS+=-I/CFLAGS+=-fPIC -I/g' Makefile
-sed -i 's/CXXFLAGS+=-I/CXXFLAGS+=-fPIC -I/g' Makefile
-make
-cp libvpx.a $HOME/vcpkg/installed/x64-linux/lib/
-cd
-```
-
-### Build
-
-```sh
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source $HOME/.cargo/env
-git clone --recurse-submodules https://github.com/rustdesk/rustdesk
-cd rustdesk
-mkdir -p target/debug
-wget https://raw.githubusercontent.com/c-smile/sciter-sdk/master/bin.lnx/x64/libsciter-gtk.so
-mv libsciter-gtk.so target/debug
-VCPKG_ROOT=$HOME/vcpkg cargo run
-```
-
-## How to build with Docker
-
-Begin by cloning the repository and building the Docker container:
-
-```sh
-git clone https://github.com/rustdesk/rustdesk
-cd rustdesk
-git submodule update --init --recursive
-docker build -t "rustdesk-builder" .
-```
-
-Then, each time you need to build the application, run the following command:
-
-```sh
-docker run --rm -it -v $PWD:/home/user/rustdesk -v rustdesk-git-cache:/home/user/.cargo/git -v rustdesk-registry-cache:/home/user/.cargo/registry -e PUID="$(id -u)" -e PGID="$(id -g)" rustdesk-builder
-```
-
-Note that the first build may take longer before dependencies are cached, subsequent builds will be faster. Additionally, if you need to specify different arguments to the build command, you may do so at the end of the command in the `<OPTIONAL-ARGS>` position. For instance, if you wanted to build an optimized release version, you would run the command above followed by `--release`. The resulting executable will be available in the target folder on your system, and can be run with:
-
-```sh
-target/debug/rustdesk
-```
-
-Or, if you're running a release executable:
-
-```sh
-target/release/rustdesk
-```
-
-Please ensure that you run these commands from the root of the RustDesk repository, or the application may not find the required resources. Also note that other cargo subcommands such as `install` or `run` are not currently supported via this method as they would install or run the program inside the container instead of the host.
-
-## File Structure
-
-- **[libs/hbb_common](https://github.com/rustdesk/rustdesk/tree/master/libs/hbb_common)**: video codec, config, tcp/udp wrapper, and some other utility functions shared with the server
-- **[libs/base](https://github.com/rustdesk/rustdesk/tree/master/libs/base)**: protobuf, fs functions for file transfer, keyboard and platform code used only by this app
-- **[libs/scrap](https://github.com/rustdesk/rustdesk/tree/master/libs/scrap)**: screen capture
-- **[libs/enigo](https://github.com/rustdesk/rustdesk/tree/master/libs/enigo)**: platform specific keyboard/mouse control
-- **[libs/clipboard](https://github.com/rustdesk/rustdesk/tree/master/libs/clipboard)**: file copy and paste implementation for Windows, Linux, macOS.
-- **[src/ui](https://github.com/rustdesk/rustdesk/tree/master/src/ui)**: obsolete Sciter UI (deprecated)
-- **[src/server](https://github.com/rustdesk/rustdesk/tree/master/src/server)**: audio/clipboard/input/video services, and network connections
-- **[src/client.rs](https://github.com/rustdesk/rustdesk/tree/master/src/client.rs)**: start a peer connection
-- **[src/rendezvous_mediator.rs](https://github.com/rustdesk/rustdesk/tree/master/src/rendezvous_mediator.rs)**: Communicate with [rustdesk-server](https://github.com/rustdesk/rustdesk-server), wait for remote direct (TCP hole punching) or relayed connection
-- **[src/platform](https://github.com/rustdesk/rustdesk/tree/master/src/platform)**: platform specific code
-- **[flutter](https://github.com/rustdesk/rustdesk/tree/master/flutter)**: Flutter code for desktop and mobile
-
-## Screenshots
-
-![Connection Manager](https://github.com/rustdesk/rustdesk/assets/28412477/db82d4e7-c4bc-4823-8e6f-6af7eadf7651)
-
-![Connected to a Windows PC](https://github.com/rustdesk/rustdesk/assets/28412477/9baa91e9-3362-4d06-aa1a-7518edcbd7ea)
-
-![File Transfer](https://github.com/rustdesk/rustdesk/assets/28412477/39511ad3-aa9a-4f8c-8947-1cce286a46ad)
-
-![TCP Tunneling](https://github.com/rustdesk/rustdesk/assets/28412477/78e8708f-e87e-4570-8373-1360033ea6c5)
-
+- 本项目的其余基础能力、协议说明与使用许可请参考原版上游仓库：[rustdesk/rustdesk](https://github.com/rustdesk/rustdesk)。
+- 长期跟随上游 Release Tag 的同步与维护规范见 [docs/MACTOUCH_UPSTREAM_SYNC.md](docs/MACTOUCH_UPSTREAM_SYNC.md)。
