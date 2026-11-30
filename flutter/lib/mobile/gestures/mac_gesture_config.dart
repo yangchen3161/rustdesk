@@ -333,8 +333,12 @@ class MacBackNavigationGuard {
 /// mobile soft keyboard opens, preserving horizontal offset and scale so the
 /// user's carefully positioned viewport does not jump sideways.
 ///
-/// Only shifts vertically when the cursor's position inside the cleared
-/// viewport `[0, visibleHeight]` falls outside `[topMargin, visibleHeight - bottomMargin]`.
+/// - When the entire scaled remote screen fits above the keyboard
+///   (`displayHeight * scale <= visibleHeight`, e.g. unzoomed portrait),
+///   lifts the whole frame so its bottom edge clears the keyboard/tab bar
+///   instead of wasting empty black letterbox space above it.
+/// - When zoomed in (`displayHeight * scale > visibleHeight`), only shifts
+///   vertically if the cursor falls outside `[topMargin, visibleHeight - bottomMargin]`.
 double computeKeyboardAvoidanceOffsetY({
   required double currentCanvasY,
   required double cursorY,
@@ -346,6 +350,21 @@ double computeKeyboardAvoidanceOffsetY({
 }) {
   if (visibleHeight <= 0 || scale <= 0 || displayHeight <= 0) {
     return currentCanvasY;
+  }
+
+  final scaledDisplayHeight = displayHeight * scale;
+  final boundA = 0.0;
+  final boundB = visibleHeight - scaledDisplayHeight;
+  final lowerBound = math.min(boundA, boundB);
+  final upperBound = math.max(boundA, boundB);
+
+  // Unzoomed remote screen fits completely above the keyboard: ensure the whole
+  // frame (including bottom input boxes) stays visible above the keyboard bar.
+  if (scaledDisplayHeight <= visibleHeight) {
+    if (currentCanvasY >= lowerBound && currentCanvasY <= upperBound) {
+      return currentCanvasY;
+    }
+    return currentCanvasY.clamp(lowerBound, upperBound).toDouble();
   }
 
   final effectiveTop = math.min(topMargin, visibleHeight * 0.25);
@@ -363,10 +382,22 @@ double computeKeyboardAvoidanceOffsetY({
       cursorScreenY > maxVisibleY ? maxVisibleY : minVisibleY;
   final desiredCanvasY = targetCursorY - cursorY * scale;
 
-  final scaledDisplayHeight = displayHeight * scale;
-  final boundA = 0.0;
-  final boundB = visibleHeight - scaledDisplayHeight;
-  final lowerBound = math.min(boundA, boundB);
-  final upperBound = math.max(boundA, boundB);
   return desiredCanvasY.clamp(lowerBound, upperBound).toDouble();
+}
+
+/// Formats connection route and transport protocol for the QualityMonitor HUD,
+/// e.g. `P2P (UDP)`, `P2P (TCP)`, `Relay (TCP)`, `P2P (WebRTC)`.
+({String label, bool isDirect})? formatConnectionRoute({
+  required bool? direct,
+  required String streamType,
+}) {
+  final raw = streamType.trim();
+  if (direct == null && raw.isEmpty) {
+    return null;
+  }
+  final isDirect = direct == true;
+  final mode = isDirect ? 'P2P' : 'Relay';
+  final proto = raw == 'Relay' ? 'TCP' : raw;
+  final label = proto.isEmpty ? mode : '$mode ($proto)';
+  return (label: label, isDirect: isDirect);
 }

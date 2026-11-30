@@ -650,16 +650,17 @@ void main() {
       );
 
       // 5. Unzoomed remote screen shorter than visibleHeight (900 * 0.27 = 243 <= 360):
-      // centered at y=260 before keyboard, cursor at y=800 (screenY=476 > 312) shifts to 96.
+      // centered at y=260 before keyboard -> bottom is 503 > 360. Even if cursor is near top,
+      // lifts entire frame to 360 - 243 = 117 so the whole remote screen clears the keyboard bar.
       expect(
         computeKeyboardAvoidanceOffsetY(
           currentCanvasY: 260,
-          cursorY: 800,
+          cursorY: 100,
           scale: 0.27,
           visibleHeight: 360,
           displayHeight: 900,
         ),
-        closeTo(96, 0.001),
+        closeTo(117, 0.001),
       );
 
       // 6. Tight landscape viewport above keyboard shrinks margins gracefully.
@@ -672,6 +673,37 @@ void main() {
           displayHeight: 900,
         ),
         0,
+      );
+    });
+
+    test('formatConnectionRoute maps direct/relay and protocols cleanly', () {
+      expect(
+        formatConnectionRoute(direct: null, streamType: ''),
+        isNull,
+      );
+      expect(
+        formatConnectionRoute(direct: true, streamType: 'UDP'),
+        (label: 'P2P (UDP)', isDirect: true),
+      );
+      expect(
+        formatConnectionRoute(direct: true, streamType: 'TCP'),
+        (label: 'P2P (TCP)', isDirect: true),
+      );
+      expect(
+        formatConnectionRoute(direct: false, streamType: 'Relay'),
+        (label: 'Relay (TCP)', isDirect: false),
+      );
+      expect(
+        formatConnectionRoute(direct: true, streamType: 'WebRTC'),
+        (label: 'P2P (WebRTC)', isDirect: true),
+      );
+      expect(
+        formatConnectionRoute(direct: true, streamType: ''),
+        (label: 'P2P', isDirect: true),
+      );
+      expect(
+        formatConnectionRoute(direct: false, streamType: ''),
+        (label: 'Relay', isDirect: false),
       );
     });
 
@@ -933,6 +965,47 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('mac-keyboard-close-btn')));
       await tester.pump();
       expect(closeCount, 1);
+    });
+
+    testWidgets(
+        'MacKeyboardPanel inside Scaffold body rises directly above soft keyboard inset',
+        (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final sink = _RecordingSink();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(390, 844),
+              viewInsets: EdgeInsets.only(bottom: 340),
+            ),
+            child: Scaffold(
+              body: Column(
+                children: [
+                  const Expanded(child: SizedBox.expand()),
+                  MacKeyboardPanel(
+                    activeTab: MacKeyboardTab.ime,
+                    sink: sink,
+                    onSelectTab: (_) {},
+                    onClose: () {},
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final panelRect = tester.getRect(find.byType(MacKeyboardPanel));
+      // Panel bottom must align flush with the top edge of the 340px IME (844 - 340 = 504).
+      expect(panelRect.bottom, closeTo(504, 0.5));
+      expect(panelRect.height, closeTo(MacKeyboardPanel.kHeaderHeight, 0.5));
     });
   });
 }

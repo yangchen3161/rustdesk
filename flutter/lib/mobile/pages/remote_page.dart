@@ -246,6 +246,29 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
   }
 
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    if (!mounted || !_useMacUnifiedChrome() || !_macKeyboardPanelOpen) {
+      return;
+    }
+    if (_macKeyboardTab != MacKeyboardTab.ime ||
+        gFFI.canvasModel.isMobileCanvasChanged) {
+      return;
+    }
+    final view = View.maybeOf(context);
+    if (view == null) return;
+    final bottomInset = MediaQueryData.fromView(view).viewInsets.bottom;
+    if (bottomInset > 0) {
+      // Re-run vertical avoidance once Android's IME animation expands
+      // viewInsets.bottom to its final height.
+      gFFI.canvasModel.mobileFocusCanvasCursor(
+        extraBottomInset: MacKeyboardPanel.kHeaderHeight,
+        delay: const Duration(milliseconds: 35),
+      );
+    }
+  }
+
   // For client side
   // When swithing from other app to this app, try to sync clipboard.
   void trySyncClipboard() {
@@ -645,13 +668,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Widget _bottomWidget(Orientation orientation, bool useMacUnified) {
     if (useMacUnified) {
+      // When the keyboard panel is open it is hosted inside Scaffold.body so it
+      // rises directly above the system IME instead of sitting behind it.
       if (_macKeyboardPanelOpen) {
-        return MacKeyboardPanel(
-          activeTab: _macKeyboardTab,
-          sink: _macDockSink,
-          onSelectTab: (tab) => _openMacKeyboardPanel(tab: tab),
-          onClose: _closeMacKeyboardPanel,
-        );
+        return const Offstage();
       }
       if (shouldUsePortraitDock(orientation)) {
         return MacPortraitBottomDock(
@@ -748,63 +768,94 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               ],
             );
           }),
-          body: Obx(
-            () => getRawPointerAndKeyBody(Overlay(
-              initialEntries: [
-                OverlayEntry(builder: (context) {
-                  return Container(
-                    color: kColorCanvas,
-                    child: isWebDesktop
-                        ? getBodyForDesktopWithListener()
-                        : SafeArea(
-                            child: Builder(builder: (ctx) {
-                              // Use MediaQuery.orientationOf instead of OrientationBuilder so
-                              // opening the soft keyboard in portrait does not make the shrunk
-                              // body height trigger a false landscape transition and reset zoom/pan.
-                              final currentOri = MediaQuery.orientationOf(ctx);
-                              if (_currentOrientation != currentOri) {
-                                _currentOrientation = currentOri;
-                                Timer(const Duration(milliseconds: 200), () {
-                                  if (!mounted) return;
-                                  gFFI.dialogManager
-                                      .resetMobileActionsOverlay(ffi: gFFI);
-                                  gFFI.canvasModel.updateViewStyle();
-                                });
-                              }
-                              final unifiedNow = _useMacUnifiedChrome();
-                              final showLandscapeHandle = unifiedNow &&
-                                  !shouldUsePortraitDock(currentOri) &&
-                                  !_macKeyboardPanelOpen;
+          body: Obx(() {
+            final unifiedNow = _useMacUnifiedChrome();
+            final showLandscapeHandle = unifiedNow &&
+                !shouldUsePortraitDock(orientation) &&
+                !_macKeyboardPanelOpen;
+            return Column(
+              children: [
+                Expanded(
+                  child: ClipRect(
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        getRawPointerAndKeyBody(Overlay(
+                          initialEntries: [
+                            OverlayEntry(builder: (context) {
                               return Container(
-                                color: MyTheme.canvasColor,
-                                child: Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    inputModel.isPhysicalMouse.value
-                                        ? getBodyForMobile()
-                                        : RawTouchGestureDetectorRegion(
-                                            child: getBodyForMobile(),
-                                            ffi: gFFI,
-                                          ),
-                                    if (showLandscapeHandle)
-                                      MacLandscapeEdgeHandle(
-                                        sink: _macDockSink,
-                                        dockOnLeft: _landscapeHandleOnLeft,
-                                        onToggleKeyboard:
-                                            _toggleMacKeyboardPanel,
-                                        onOpenActions: _openMacActionDrawer,
-                                        onToggleRotation: _toggleForcedRotation,
+                                color: kColorCanvas,
+                                child: isWebDesktop
+                                    ? getBodyForDesktopWithListener()
+                                    : SafeArea(
+                                        child: Builder(builder: (ctx) {
+                                          // Use MediaQuery.orientationOf instead of OrientationBuilder so
+                                          // opening the soft keyboard in portrait does not make the shrunk
+                                          // body height trigger a false landscape transition and reset zoom/pan.
+                                          final currentOri =
+                                              MediaQuery.orientationOf(ctx);
+                                          if (_currentOrientation !=
+                                              currentOri) {
+                                            _currentOrientation = currentOri;
+                                            Timer(
+                                                const Duration(
+                                                    milliseconds: 200), () {
+                                              if (!mounted) return;
+                                              gFFI.dialogManager
+                                                  .resetMobileActionsOverlay(
+                                                      ffi: gFFI);
+                                              gFFI.canvasModel
+                                                  .updateViewStyle();
+                                            });
+                                          }
+                                          return Container(
+                                            color: MyTheme.canvasColor,
+                                            child: inputModel
+                                                    .isPhysicalMouse.value
+                                                ? getBodyForMobile()
+                                                : RawTouchGestureDetectorRegion(
+                                                    child: getBodyForMobile(),
+                                                    ffi: gFFI,
+                                                  ),
+                                          );
+                                        }),
                                       ),
-                                  ],
-                                ),
                               );
-                            }),
+                            })
+                          ],
+                        )),
+                        if (showLandscapeHandle)
+                          SafeArea(
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                MacLandscapeEdgeHandle(
+                                  sink: _macDockSink,
+                                  dockOnLeft: _landscapeHandleOnLeft,
+                                  onToggleKeyboard: _toggleMacKeyboardPanel,
+                                  onOpenActions: _openMacActionDrawer,
+                                  onToggleRotation: _toggleForcedRotation,
+                                ),
+                              ],
+                            ),
                           ),
-                  );
-                })
+                      ],
+                    ),
+                  ),
+                ),
+                if (unifiedNow && _macKeyboardPanelOpen)
+                  SafeArea(
+                    top: false,
+                    child: MacKeyboardPanel(
+                      activeTab: _macKeyboardTab,
+                      sink: _macDockSink,
+                      onSelectTab: (tab) => _openMacKeyboardPanel(tab: tab),
+                      onClose: _closeMacKeyboardPanel,
+                    ),
+                  ),
               ],
-            )),
-          )),
+            );
+          })),
     );
   }
 

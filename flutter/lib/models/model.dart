@@ -280,6 +280,7 @@ class FfiModel with ChangeNotifier {
     } catch (e) {
       //
     }
+    parent.target?.qualityMonitorModel.notifyConnectionRouteChanged();
   }
 
   Widget? getConnectionImageText() {
@@ -2804,10 +2805,12 @@ class CanvasModel with ChangeNotifier {
         .isEffectiveForPeer(ffiModel.pi.platform);
   }
 
-  void mobileFocusCanvasCursor({double extraBottomInset = 0}) {
+  void mobileFocusCanvasCursor({
+    double extraBottomInset = 0,
+    Duration delay = const Duration(milliseconds: 100),
+  }) {
     _timerMobileFocusCanvasCursor?.cancel();
-    _timerMobileFocusCanvasCursor =
-        Timer(Duration(milliseconds: 100), () async {
+    _timerMobileFocusCanvasCursor = Timer(delay, () async {
       updateSize();
       if (_isMacTouchGestureActive()) {
         final cursor = parent.target?.cursorModel;
@@ -3953,6 +3956,22 @@ class QualityMonitorModel with ChangeNotifier {
     final streamType = ffiModel.cachedPeerData.streamType;
     if (!streamType.startsWith('WebRTC')) return null;
     return ffiModel.direct == false ? '$streamType (TURN)' : streamType;
+  }
+
+  ({String label, bool isDirect})? get connectionRoute {
+    if (isWeb) return null;
+    final ffiModel = parent.target?.ffiModel;
+    if (ffiModel == null) return null;
+    return formatConnectionRoute(
+      direct: ffiModel.direct,
+      streamType: ffiModel.cachedPeerData.streamType,
+    );
+  }
+
+  void notifyConnectionRouteChanged() {
+    if (_show) {
+      notifyListeners();
+    }
   }
 
   checkShowQualityMonitor(SessionID sessionId) async {
