@@ -257,13 +257,12 @@ class FfiMacGestureActionSink implements MacGestureActionSink {
 
   @override
   void panCanvas(Offset delta) {
-    ffi.canvasModel.panX(delta.dx);
-    ffi.canvasModel.panY(delta.dy);
+    ffi.canvasModel.panClamped(delta);
   }
 
   @override
   void scaleCanvas(double scaleFactor, Offset focalPoint) =>
-      ffi.canvasModel.updateScale(scaleFactor, focalPoint);
+      ffi.canvasModel.scaleClamped(scaleFactor, focalPoint);
 
   @override
   void resetCanvas() => ffi.canvasModel.reset();

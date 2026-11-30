@@ -21,6 +21,7 @@ class _RecordingSink implements MacGestureActionSink {
   final List<(int, int)> trackpadScrolls = [];
   final List<Offset> canvasPans = [];
   final List<double> canvasScales = [];
+  final List<Offset> canvasScaleFocals = [];
   final List<String> combos = [];
   final List<MacHapticType> haptics = [];
   final List<String?> hints = [];
@@ -75,6 +76,7 @@ class _RecordingSink implements MacGestureActionSink {
   @override
   void scaleCanvas(double scaleFactor, Offset focalPoint) {
     canvasScales.add(scaleFactor);
+    canvasScaleFocals.add(focalPoint);
   }
 
   @override
@@ -219,7 +221,7 @@ void main() {
     });
 
     testWidgets(
-        'single-finger swipe scrolls smoothly with inertia and stops on touch',
+        'single-finger swipe pans canvas smoothly without scrolling remote content',
         (tester) async {
       final sink = _RecordingSink();
       final controller = MacTouchGestureController(
@@ -231,13 +233,51 @@ void main() {
       try {
         controller.handlePointerDown(_down(1, const Offset(200, 400), 0));
         controller.handlePointerMove(_move(1, const Offset(200, 380), 16));
-        controller.handlePointerMove(_move(1, const Offset(200, 340), 32));
-        controller.handlePointerMove(_move(1, const Offset(200, 290), 48));
-        controller.handlePointerUp(_up(1, const Offset(200, 290), 52));
+        controller.handlePointerMove(_move(1, const Offset(220, 350), 32));
+        controller.handlePointerUp(_up(1, const Offset(220, 350), 48));
 
-        expect(sink.cursorMovesTo, [const Offset(200, 400)]);
+        expect(sink.canvasPans, isNotEmpty);
+        expect(sink.trackpadScrolls, isEmpty);
+        expect(sink.mouseEvents, isEmpty);
+
+        // Locked canvas ignores single-finger panning.
+        sink.isCanvasLocked = true;
+        sink.canvasPans.clear();
+        controller.handlePointerDown(_down(2, const Offset(200, 400), 100));
+        controller.handlePointerMove(_move(2, const Offset(230, 360), 120));
+        controller.handlePointerUp(_up(2, const Offset(230, 360), 140));
+        expect(sink.canvasPans, isEmpty);
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'two-finger parallel swipe scrolls smoothly with inertia, stops on touch, and never pans or zooms',
+        (tester) async {
+      final sink = _RecordingSink();
+      final controller = MacTouchGestureController(
+        sink: sink,
+        configProvider: () => const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+        ),
+      );
+      try {
+        controller.handlePointerDown(_down(1, const Offset(160, 400), 0));
+        controller.handlePointerDown(_down(2, const Offset(240, 400), 8));
+        controller.handlePointerMove(_move(1, const Offset(160, 375), 24));
+        controller.handlePointerMove(_move(2, const Offset(240, 375), 24));
+        controller.handlePointerMove(_move(1, const Offset(160, 330), 40));
+        controller.handlePointerMove(_move(2, const Offset(240, 330), 40));
+        controller.handlePointerMove(_move(1, const Offset(160, 280), 56));
+        controller.handlePointerMove(_move(2, const Offset(240, 280), 56));
+        controller.handlePointerUp(_up(1, const Offset(160, 280), 60));
+        controller.handlePointerUp(_up(2, const Offset(240, 280), 64));
+
         expect(sink.trackpadScrolls, isNotEmpty);
         expect(sink.trackpadScrolls.every((e) => e.$2 < 0), isTrue);
+        expect(sink.canvasPans, isEmpty);
+        expect(sink.canvasScales, isEmpty);
         expect(controller.isFlingActive, isTrue);
 
         final countBeforeFling = sink.trackpadScrolls.length;
@@ -245,9 +285,9 @@ void main() {
         expect(sink.trackpadScrolls.length, greaterThan(countBeforeFling));
 
         // Touching again halts fling immediately.
-        controller.handlePointerDown(_down(2, const Offset(200, 300), 150));
+        controller.handlePointerDown(_down(3, const Offset(200, 300), 150));
         expect(controller.isFlingActive, isFalse);
-        controller.handlePointerCancel(_cancel(2, const Offset(200, 300), 160));
+        controller.handlePointerCancel(_cancel(3, const Offset(200, 300), 160));
       } finally {
         controller.dispose();
       }
@@ -336,15 +376,23 @@ void main() {
         ),
       );
       try {
-        // Unlocked: scales local canvas
+        // Unlocked: pure zoom around initial midpoint without panning canvas.
         controller.handlePointerDown(_down(1, const Offset(100, 200), 0));
         controller.handlePointerDown(_down(2, const Offset(200, 200), 10));
-        controller.handlePointerMove(_move(1, const Offset(70, 200), 30));
-        controller.handlePointerMove(_move(2, const Offset(230, 200), 30));
-        controller.handlePointerUp(_up(1, const Offset(70, 200), 60));
-        controller.handlePointerUp(_up(2, const Offset(230, 200), 75));
+        // Slight asymmetric spread (midpoint shifts by +5,+4) must still never pan.
+        controller.handlePointerMove(_move(1, const Offset(75, 204), 30));
+        controller.handlePointerMove(_move(2, const Offset(235, 204), 30));
+        controller.handlePointerUp(_up(1, const Offset(75, 204), 60));
+        controller.handlePointerUp(_up(2, const Offset(235, 204), 75));
 
         expect(sink.canvasScales, isNotEmpty);
+        expect(sink.canvasPans, isEmpty);
+        expect(sink.trackpadScrolls, isEmpty);
+        // Scale anchor stays locked to initial midpoint (150, 200).
+        expect(
+          sink.canvasScaleFocals.every((pt) => pt == const Offset(150, 200)),
+          isTrue,
+        );
         expect(sink.combos, isEmpty);
         // Async finger lift must not emit a stray left tap.
         await tester.pump();
@@ -1109,7 +1157,7 @@ void main() {
     testWidgets(
         'scroll scaling adapts to Windows high-precision units and Linux notch accumulation',
         (tester) async {
-      // Windows: ~3.2x pixel delta.
+      // Windows: ~3.2x pixel delta via two-finger parallel scroll.
       final winSink = _RecordingSink();
       final winCtrl = MacTouchGestureController(
         sink: winSink,
@@ -1118,8 +1166,11 @@ void main() {
       );
       try {
         winCtrl.handlePointerDown(_down(1, const Offset(100, 300), 0));
+        winCtrl.handlePointerDown(_down(2, const Offset(180, 300), 10));
         winCtrl.handlePointerMove(_move(1, const Offset(100, 260), 400));
+        winCtrl.handlePointerMove(_move(2, const Offset(180, 260), 400));
         winCtrl.handlePointerUp(_up(1, const Offset(100, 260), 420));
+        winCtrl.handlePointerUp(_up(2, const Offset(180, 260), 430));
         final totalWinY =
             winSink.trackpadScrolls.fold<int>(0, (sum, e) => sum + e.$2);
         // -40px * 3.2 = -128
@@ -1128,7 +1179,7 @@ void main() {
         winCtrl.dispose();
       }
 
-      // Linux: 1 notch per ~22px (no runaway 40-notch jump on a 40px drag).
+      // Linux: 1 notch per ~22px (no runaway 40-notch jump on a 44px drag).
       final linuxSink = _RecordingSink();
       final linuxCtrl = MacTouchGestureController(
         sink: linuxSink,
@@ -1136,9 +1187,12 @@ void main() {
         peerPlatformProvider: () => kPeerPlatformLinux,
       );
       try {
-        linuxCtrl.handlePointerDown(_down(2, const Offset(100, 300), 500));
-        linuxCtrl.handlePointerMove(_move(2, const Offset(100, 256), 900));
-        linuxCtrl.handlePointerUp(_up(2, const Offset(100, 256), 920));
+        linuxCtrl.handlePointerDown(_down(3, const Offset(100, 300), 500));
+        linuxCtrl.handlePointerDown(_down(4, const Offset(180, 300), 510));
+        linuxCtrl.handlePointerMove(_move(3, const Offset(100, 256), 900));
+        linuxCtrl.handlePointerMove(_move(4, const Offset(180, 256), 900));
+        linuxCtrl.handlePointerUp(_up(3, const Offset(100, 256), 920));
+        linuxCtrl.handlePointerUp(_up(4, const Offset(180, 256), 930));
         final totalLinuxY =
             linuxSink.trackpadScrolls.fold<int>(0, (sum, e) => sum + e.$2);
         // -44px / 22 = -2 notches
@@ -1146,6 +1200,42 @@ void main() {
       } finally {
         linuxCtrl.dispose();
       }
+    });
+
+    test(
+        'clampCanvasPanOffset locks unzoomed axes and clamps zoomed panning within bounds',
+        () {
+      // Unzoomed portrait (390x244 inside 390x760): both X and Y stay locked.
+      expect(
+        clampCanvasPanOffset(
+          currentOffset: const Offset(0, 258),
+          delta: const Offset(-40, -60),
+          viewportSize: const Size(390, 760),
+          scaledDisplaySize: const Size(390, 244),
+        ),
+        const Offset(0, 258),
+      );
+
+      // Zoomed horizontally & vertically (780x900 inside 390x760): clamps to [-390, 0] x [-140, 0].
+      expect(
+        clampCanvasPanOffset(
+          currentOffset: const Offset(-350, -100),
+          delta: const Offset(-80, -80),
+          viewportSize: const Size(390, 760),
+          scaledDisplaySize: const Size(780, 900),
+        ),
+        const Offset(-390, -140),
+      );
+
+      // After zooming back out to fit inside viewport, clampCanvasAfterScale recenters cleanly.
+      expect(
+        clampCanvasAfterScale(
+          currentOffset: const Offset(-120, -40),
+          viewportSize: const Size(390, 760),
+          scaledDisplaySize: const Size(390, 244),
+        ),
+        const Offset(0, 258),
+      );
     });
 
     testWidgets(

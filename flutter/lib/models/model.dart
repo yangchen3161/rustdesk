@@ -2735,6 +2735,52 @@ class CanvasModel with ChangeNotifier {
     notifyListeners();
   }
 
+  /// Mobile-only: pans zoomed axes within viewport bounds while keeping
+  /// unzoomed axes locked in place.
+  void panClamped(Offset delta) {
+    if (parent.target?.imageModel.image == null) return;
+    updateSize();
+    final scaled = Size(
+      getDisplayWidth() * _scale,
+      getDisplayHeight() * _scale,
+    );
+    final next = clampCanvasPanOffset(
+      currentOffset: Offset(_x, _y),
+      delta: delta,
+      viewportSize: _size,
+      scaledDisplaySize: scaled,
+    );
+    if (next.dx == _x && next.dy == _y) return;
+    _x = next.dx;
+    _y = next.dy;
+    if (isMobile) {
+      isMobileCanvasChanged = true;
+    }
+    notifyListeners();
+  }
+
+  /// Mobile-only: pure pinch zoom around [focalPoint] with clean boundary clamp
+  /// (and auto-recenter when shrinking back inside the viewport).
+  void scaleClamped(double factor, Offset focalPoint) {
+    if (parent.target?.imageModel.image == null) return;
+    updateScale(factor, focalPoint);
+    updateSize();
+    final scaled = Size(
+      getDisplayWidth() * _scale,
+      getDisplayHeight() * _scale,
+    );
+    final bounded = clampCanvasAfterScale(
+      currentOffset: Offset(_x, _y),
+      viewportSize: _size,
+      scaledDisplaySize: scaled,
+    );
+    if (bounded.dx != _x || bounded.dy != _y) {
+      _x = bounded.dx;
+      _y = bounded.dy;
+      notifyListeners();
+    }
+  }
+
   // mobile only
   updateScale(double v, Offset focalPoint) {
     if (parent.target?.imageModel.image == null) return;

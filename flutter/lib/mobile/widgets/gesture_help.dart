@@ -136,7 +136,7 @@ class _GestureHelpState extends State<GestureHelp> {
                 minWidth: 132,
                 fontSize: 13,
                 iconSize: 16,
-                labels: const ['直觉触屏滑', '增强妙控板'],
+                labels: const ['直觉触屏', '增强妙控板'],
                 icons: const [Icons.swipe_vertical, Icons.touch_app],
                 onToggle: (index) {
                   final next = index == 0
@@ -234,14 +234,14 @@ class _GestureHelpState extends State<GestureHelp> {
       GestureInfo(
         width,
         GestureIcons.iconGestureFSwipeRight,
-        isDirect ? '单指滑动' : '单指滑动',
-        isDirect ? '双向惯性滚动' : '加速度移光标',
+        '单指滑动',
+        isDirect ? '移动屏幕画布' : '加速度移光标',
       ),
       GestureInfo(
         width,
         GestureIcons.iconGestureFDrag,
-        isDirect ? '轻点后按住拖' : '双指同向滑',
-        isDirect ? '框选 / 拖拽' : '双向惯性滚动',
+        '双指同向滑',
+        '双向惯性滚动',
       ),
       GestureInfo(
         width,
@@ -253,7 +253,7 @@ class _GestureHelpState extends State<GestureHelp> {
         width,
         GestureIcons.iconGesturePinch,
         '双指捏合',
-        '画布 / 锁后缩放Mac',
+        '原地缩放画布',
       ),
       GestureInfo(
         width,

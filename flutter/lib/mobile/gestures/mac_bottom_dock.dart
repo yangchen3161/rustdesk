@@ -917,7 +917,7 @@ Future<void> showMacActionDrawer({
                             child: Row(
                               children: [
                                 _segmentTab(
-                                  label: '直觉触屏滑',
+                                  label: '直觉触屏',
                                   selected: isDirect,
                                   onTap: () {
                                     unawaited(store.update(cfg.copyWith(

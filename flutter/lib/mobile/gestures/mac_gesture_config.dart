@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -441,4 +442,55 @@ double computeKeyboardAvoidanceOffsetY({
   final proto = raw == 'Relay' ? 'TCP' : raw;
   final label = proto.isEmpty ? mode : '$mode ($proto)';
   return (label: label, isDirect: isDirect);
+}
+
+/// Computes the clamped canvas offset after single-finger panning by [delta].
+///
+/// - Zoomed axes (`scaledDisplay > viewport`) pan freely within
+///   `[viewport - scaledDisplay, 0]` so the remote screen never drifts into empty space.
+/// - Unzoomed axes (`scaledDisplay <= viewport`) stay locked in place.
+Offset clampCanvasPanOffset({
+  required Offset currentOffset,
+  required Offset delta,
+  required Size viewportSize,
+  required Size scaledDisplaySize,
+}) {
+  var nextX = currentOffset.dx;
+  if (scaledDisplaySize.width > viewportSize.width + 0.5) {
+    final minX = viewportSize.width - scaledDisplaySize.width;
+    nextX = (currentOffset.dx + delta.dx).clamp(minX, 0.0).toDouble();
+  }
+  var nextY = currentOffset.dy;
+  if (scaledDisplaySize.height > viewportSize.height + 0.5) {
+    final minY = viewportSize.height - scaledDisplaySize.height;
+    nextY = (currentOffset.dy + delta.dy).clamp(minY, 0.0).toDouble();
+  }
+  return Offset(nextX, nextY);
+}
+
+/// Keeps the remote frame cleanly bounded after a pure pinch-to-zoom step:
+/// zoomed axes clamp to `[viewport - scaledDisplay, 0]`, while axes that shrink
+/// back within the viewport gently recenter so the frame never strands off-center.
+Offset clampCanvasAfterScale({
+  required Offset currentOffset,
+  required Size viewportSize,
+  required Size scaledDisplaySize,
+}) {
+  final double nextX;
+  if (scaledDisplaySize.width > viewportSize.width + 0.5) {
+    final minX = viewportSize.width - scaledDisplaySize.width;
+    nextX = currentOffset.dx.clamp(minX, 0.0).toDouble();
+  } else {
+    nextX = (viewportSize.width - scaledDisplaySize.width) / 2.0;
+  }
+
+  final double nextY;
+  if (scaledDisplaySize.height > viewportSize.height + 0.5) {
+    final minY = viewportSize.height - scaledDisplaySize.height;
+    nextY = currentOffset.dy.clamp(minY, 0.0).toDouble();
+  } else {
+    nextY = (viewportSize.height - scaledDisplaySize.height) / 2.0;
+  }
+
+  return Offset(nextX, nextY);
 }
