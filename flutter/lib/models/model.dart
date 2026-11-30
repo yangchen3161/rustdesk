@@ -2338,7 +2338,7 @@ class CanvasModel with ChangeNotifier {
   static double get bottomToEdge =>
       isDesktop ? windowBorderWidth + kDragToResizeAreaPadding.bottom : 0;
 
-  Size getSize() {
+  Size getSize({bool ignoreBottomInset = false}) {
     final mediaData = MediaQueryData.fromView(ui.window);
     final size = mediaData.size;
     // If minimized, w or h may be negative here.
@@ -2350,7 +2350,7 @@ class CanvasModel with ChangeNotifier {
       // Vertically, subtract the bottom keyboard inset (viewInsets.bottom) and any
       // bottom overlay (e.g. key-help tools) so the canvas is not covered.
       h = h -
-          mediaData.viewInsets.bottom -
+          (ignoreBottomInset ? 0.0 : mediaData.viewInsets.bottom) -
           (parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ??
               0);
       // Orientation-specific handling:
@@ -2807,6 +2807,7 @@ class CanvasModel with ChangeNotifier {
 
   void mobileFocusCanvasCursor({
     double extraBottomInset = 0,
+    bool ignoreSystemBottomInset = false,
     Duration delay = const Duration(milliseconds: 100),
   }) {
     _timerMobileFocusCanvasCursor?.cancel();
@@ -2815,9 +2816,16 @@ class CanvasModel with ChangeNotifier {
       if (_isMacTouchGestureActive()) {
         final cursor = parent.target?.cursorModel;
         if (cursor != null) {
-          final visibleHeight = max(0.0, _size.height - extraBottomInset);
+          final effectiveSize =
+              ignoreSystemBottomInset ? getSize(ignoreBottomInset: true) : _size;
+          final visibleHeight =
+              max(0.0, effectiveSize.height - extraBottomInset);
+          final baseY = (!isMobileCanvasChanged &&
+                  _offsetBeforeMobileSoftKeyboard != null)
+              ? _offsetBeforeMobileSoftKeyboard!.dy
+              : _y;
           final nextY = computeKeyboardAvoidanceOffsetY(
-            currentCanvasY: _y,
+            currentCanvasY: baseY,
             cursorY: cursor.y,
             scale: _scale,
             visibleHeight: visibleHeight,

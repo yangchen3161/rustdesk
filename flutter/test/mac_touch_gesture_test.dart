@@ -1007,6 +1007,54 @@ void main() {
       expect(panelRect.bottom, closeTo(504, 0.5));
       expect(panelRect.height, closeTo(MacKeyboardPanel.kHeaderHeight, 0.5));
     });
+
+    testWidgets(
+        'MacKeyboardPanel in PC tab stays anchored to screen bottom while IME inset is still dismissing',
+        (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final sink = _RecordingSink();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(390, 844),
+              // Residual IME inset during dismissal animation.
+              viewInsets: EdgeInsets.only(bottom: 340),
+            ),
+            child: Scaffold(
+              resizeToAvoidBottomInset: false,
+              body: Column(
+                children: [
+                  const Expanded(child: SizedBox.expand()),
+                  MacKeyboardPanel(
+                    activeTab: MacKeyboardTab.pcKeyboard,
+                    sink: sink,
+                    onSelectTab: (_) {},
+                    onClose: () {},
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final panelRect = tester.getRect(find.byType(MacKeyboardPanel));
+      expect(panelRect.bottom, closeTo(844, 0.5));
+      expect(
+        panelRect.height,
+        closeTo(
+          MacKeyboardPanel.estimatedPcKeyboardHeight(Orientation.portrait),
+          1.0,
+        ),
+      );
+    });
   });
 }
 

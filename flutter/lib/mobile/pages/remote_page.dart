@@ -583,6 +583,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _showEdit = false;
     gFFI.invokeMethod("enable_soft_keyboard", false);
     _mobileFocusNode.unfocus();
+    FocusManager.instance.primaryFocus?.unfocus();
+    unawaited(SystemChannels.textInput.invokeMethod('TextInput.hide'));
     _physicalFocusNode.requestFocus();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
   }
@@ -594,6 +596,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       gFFI.canvasModel.saveMobileOffsetBeforeSoftKeyboard();
       gFFI.canvasModel.isMobileCanvasChanged = false;
     }
+    if (targetTab == MacKeyboardTab.pcKeyboard) {
+      _hideSystemImeOnly();
+    }
     setState(() {
       _macKeyboardPanelOpen = true;
       _macKeyboardTab = targetTab;
@@ -604,11 +609,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       gFFI.canvasModel.mobileFocusCanvasCursor(
           extraBottomInset: MacKeyboardPanel.kHeaderHeight);
     } else {
-      _hideSystemImeOnly();
       final orientation = MediaQuery.orientationOf(context);
+      final bottomSafe = MediaQuery.paddingOf(context).bottom;
       gFFI.canvasModel.mobileFocusCanvasCursor(
-          extraBottomInset:
-              MacKeyboardPanel.estimatedPcKeyboardHeight(orientation));
+        extraBottomInset:
+            MacKeyboardPanel.estimatedPcKeyboardHeight(orientation) +
+                bottomSafe,
+        ignoreSystemBottomInset: true,
+        delay: const Duration(milliseconds: 35),
+      );
     }
   }
 
@@ -720,6 +729,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         return false;
       },
       child: Scaffold(
+          // In virtual PC keyboard mode the panel occupies the lower screen
+          // directly; disabling inset resizing avoids stacking the panel on top
+          // of the dismissing Android IME during tab transitions.
+          resizeToAvoidBottomInset: !(useMacUnified &&
+              _macKeyboardPanelOpen &&
+              _macKeyboardTab == MacKeyboardTab.pcKeyboard),
           // workaround for https://github.com/rustdesk/rustdesk/issues/3131
           floatingActionButtonLocation: keyboardIsVisible
               ? FABLocation(FloatingActionButtonLocation.endFloat, 0, -35)

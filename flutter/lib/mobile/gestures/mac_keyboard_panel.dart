@@ -116,7 +116,7 @@ class MacKeyboardPanel extends StatefulWidget {
   /// Estimated total height occupied by the panel when in [MacKeyboardTab.pcKeyboard]
   /// mode, used to compute vertical cursor avoidance above the keyboard.
   static double estimatedPcKeyboardHeight(Orientation orientation) {
-    return orientation == Orientation.landscape ? 228.0 : 320.0;
+    return orientation == Orientation.landscape ? 234.0 : 326.0;
   }
 
   /// Header bar height when using the system IME tab.
