@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -326,4 +327,46 @@ class MacBackNavigationGuard {
   void reset() {
     _lastBackAt = null;
   }
+}
+
+/// Computes the updated canvas vertical offset ([currentCanvasY]) when the
+/// mobile soft keyboard opens, preserving horizontal offset and scale so the
+/// user's carefully positioned viewport does not jump sideways.
+///
+/// Only shifts vertically when the cursor's position inside the cleared
+/// viewport `[0, visibleHeight]` falls outside `[topMargin, visibleHeight - bottomMargin]`.
+double computeKeyboardAvoidanceOffsetY({
+  required double currentCanvasY,
+  required double cursorY,
+  required double scale,
+  required double visibleHeight,
+  required double displayHeight,
+  double topMargin = 28.0,
+  double bottomMargin = 48.0,
+}) {
+  if (visibleHeight <= 0 || scale <= 0 || displayHeight <= 0) {
+    return currentCanvasY;
+  }
+
+  final effectiveTop = math.min(topMargin, visibleHeight * 0.25);
+  final effectiveBottom = math.min(bottomMargin, visibleHeight * 0.35);
+
+  final cursorScreenY = cursorY * scale + currentCanvasY;
+  final minVisibleY = effectiveTop;
+  final maxVisibleY = math.max(minVisibleY, visibleHeight - effectiveBottom);
+
+  if (cursorScreenY >= minVisibleY && cursorScreenY <= maxVisibleY) {
+    return currentCanvasY;
+  }
+
+  final targetCursorY =
+      cursorScreenY > maxVisibleY ? maxVisibleY : minVisibleY;
+  final desiredCanvasY = targetCursorY - cursorY * scale;
+
+  final scaledDisplayHeight = displayHeight * scale;
+  final boundA = 0.0;
+  final boundB = visibleHeight - scaledDisplayHeight;
+  final lowerBound = math.min(boundA, boundB);
+  final upperBound = math.max(boundA, boundB);
+  return desiredCanvasY.clamp(lowerBound, upperBound).toDouble();
 }

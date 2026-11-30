@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
@@ -2795,11 +2796,37 @@ class CanvasModel with ChangeNotifier {
     setScrollPercent(percentX, percentY);
   }
 
-  void mobileFocusCanvasCursor() {
+  bool _isMacTouchGestureActive() {
+    if (!isMobile) return false;
+    final ffiModel = parent.target?.ffiModel;
+    if (ffiModel == null || ffiModel.isPeerAndroid) return false;
+    return MacGestureConfigStore.instance.config
+        .isEffectiveForPeer(ffiModel.pi.platform);
+  }
+
+  void mobileFocusCanvasCursor({double extraBottomInset = 0}) {
     _timerMobileFocusCanvasCursor?.cancel();
     _timerMobileFocusCanvasCursor =
         Timer(Duration(milliseconds: 100), () async {
       updateSize();
+      if (_isMacTouchGestureActive()) {
+        final cursor = parent.target?.cursorModel;
+        if (cursor != null) {
+          final visibleHeight = max(0.0, _size.height - extraBottomInset);
+          final nextY = computeKeyboardAvoidanceOffsetY(
+            currentCanvasY: _y,
+            cursorY: cursor.y,
+            scale: _scale,
+            visibleHeight: visibleHeight,
+            displayHeight: getDisplayHeight().toDouble(),
+          );
+          if (nextY != _y) {
+            _y = nextY;
+            notifyListeners();
+          }
+        }
+        return;
+      }
       _resetCanvasOffset(getDisplayWidth(), getDisplayHeight());
       notifyListeners();
     });
@@ -2821,9 +2848,16 @@ class CanvasModel with ChangeNotifier {
     }
     _timerMobileRestoreCanvasOffset = Timer(Duration(milliseconds: 100), () {
       updateSize();
-      _x = targetOffset.dx;
-      _y = targetOffset.dy;
-      _scale = targetScale;
+      final macActive = _isMacTouchGestureActive();
+      if (!(macActive && isMobileCanvasChanged)) {
+        if (macActive) {
+          _y = targetOffset.dy;
+        } else {
+          _x = targetOffset.dx;
+          _y = targetOffset.dy;
+          _scale = targetScale;
+        }
+      }
       _offsetBeforeMobileSoftKeyboard = null;
       _scaleBeforeMobileSoftKeyboard = null;
       notifyListeners();

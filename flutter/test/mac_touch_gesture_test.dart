@@ -1,9 +1,11 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_bottom_dock.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_capsule.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_keyboard_panel.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_controller.dart';
 import 'package:flutter_hbb/models/input_model.dart';
@@ -591,6 +593,346 @@ void main() {
         controller.dispose();
         bus.resetAll();
       }
+    });
+
+    test(
+        'computeKeyboardAvoidanceOffsetY preserves viewport when visible and shifts vertically only when covered',
+        () {
+      // 1. Cursor already inside visible band [28, 360 - 48 = 312]: untouched.
+      expect(
+        computeKeyboardAvoidanceOffsetY(
+          currentCanvasY: 50,
+          cursorY: 200,
+          scale: 0.6,
+          visibleHeight: 360,
+          displayHeight: 900,
+        ),
+        50,
+      );
+
+      // 2. Cursor covered by soft keyboard (650 * 0.6 + 50 = 440 > 312):
+      // lift cursor to 312 => desiredY = 312 - 390 = -78.
+      expect(
+        computeKeyboardAvoidanceOffsetY(
+          currentCanvasY: 50,
+          cursorY: 650,
+          scale: 0.6,
+          visibleHeight: 360,
+          displayHeight: 900,
+        ),
+        closeTo(-78, 0.001),
+      );
+
+      // 3. Cursor at very bottom (890 * 0.6 = 534): clamped to visibleHeight - scaledDisplayHeight (-180)
+      // so the bottom edge never leaves empty black space above the keyboard.
+      expect(
+        computeKeyboardAvoidanceOffsetY(
+          currentCanvasY: 0,
+          cursorY: 890,
+          scale: 0.6,
+          visibleHeight: 360,
+          displayHeight: 900,
+        ),
+        closeTo(-180, 0.001),
+      );
+
+      // 4. Cursor tucked under top toolbar (20 * 0.6 - 50 = -38 < 28):
+      // nudge down, clamped at 0 so top edge doesn't detach from top bar.
+      expect(
+        computeKeyboardAvoidanceOffsetY(
+          currentCanvasY: -50,
+          cursorY: 20,
+          scale: 0.6,
+          visibleHeight: 360,
+          displayHeight: 900,
+        ),
+        closeTo(0, 0.001),
+      );
+
+      // 5. Unzoomed remote screen shorter than visibleHeight (900 * 0.27 = 243 <= 360):
+      // centered at y=260 before keyboard, cursor at y=800 (screenY=476 > 312) shifts to 96.
+      expect(
+        computeKeyboardAvoidanceOffsetY(
+          currentCanvasY: 260,
+          cursorY: 800,
+          scale: 0.27,
+          visibleHeight: 360,
+          displayHeight: 900,
+        ),
+        closeTo(96, 0.001),
+      );
+
+      // 6. Tight landscape viewport above keyboard shrinks margins gracefully.
+      expect(
+        computeKeyboardAvoidanceOffsetY(
+          currentCanvasY: 0,
+          cursorY: 100,
+          scale: 0.5,
+          visibleHeight: 100,
+          displayHeight: 900,
+        ),
+        0,
+      );
+    });
+
+    testWidgets(
+        'MediaQuery.orientationOf stays portrait when soft keyboard shrinks Scaffold body height below width',
+        (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      Orientation? observedMediaOrientation;
+      Orientation? observedLayoutOrientation;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(390, 844),
+              viewInsets: EdgeInsets.only(bottom: 480),
+            ),
+            child: Scaffold(
+              body: SafeArea(
+                child: Builder(
+                  builder: (ctx) {
+                    observedMediaOrientation = MediaQuery.orientationOf(ctx);
+                    return OrientationBuilder(
+                      builder: (_, layoutOrientation) {
+                        observedLayoutOrientation = layoutOrientation;
+                        return const SizedBox.expand();
+                      },
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Layout-based OrientationBuilder falsely flips to landscape (390 > 364),
+      // while MediaQuery.orientationOf stays portrait and avoids resetting zoom/pan.
+      expect(observedLayoutOrientation, Orientation.landscape);
+      expect(observedMediaOrientation, Orientation.portrait);
+    });
+  });
+
+  group('Orientation-adaptive dock & landscape edge handle', () {
+    test('shouldUsePortraitDock & nextForcedOrientationLock map orientations',
+        () {
+      expect(shouldUsePortraitDock(Orientation.portrait), isTrue);
+      expect(shouldUsePortraitDock(Orientation.landscape), isFalse);
+      expect(
+        nextForcedOrientationLock(Orientation.portrait),
+        MacOrientationLock.landscape,
+      );
+      expect(
+        nextForcedOrientationLock(Orientation.landscape),
+        MacOrientationLock.portrait,
+      );
+    });
+
+    testWidgets(
+        'MacPortraitBottomDock triggers Mission Control, Show Desktop, Keyboard, Actions, and swipe Space switch',
+        (tester) async {
+      final sink = _RecordingSink();
+      var keyboardTapped = 0;
+      var actionsTapped = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            bottomNavigationBar: MacPortraitBottomDock(
+              sink: sink,
+              isKeyboardOpen: false,
+              onToggleKeyboard: () => keyboardTapped++,
+              onOpenActions: () => actionsTapped++,
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('展示所有窗口'));
+      await tester.pump();
+      expect(sink.combos, ['Ctrl+VK_UP']);
+
+      await tester.tap(find.text('显示桌面'));
+      await tester.pump();
+      expect(sink.combos, ['Ctrl+VK_UP', 'VK_F11']);
+
+      await tester.tap(find.text('键盘'));
+      await tester.pump();
+      expect(keyboardTapped, 1);
+
+      await tester.tap(find.text('操作'));
+      await tester.pump();
+      expect(actionsTapped, 1);
+
+      // Swipe right on the top gesture strip switches to the previous Space.
+      final dockRect = tester.getRect(find.byType(MacPortraitBottomDock));
+      final stripY = dockRect.top + 8;
+      final gesture = await tester.startGesture(Offset(dockRect.center.dx - 50, stripY));
+      await gesture.moveTo(Offset(dockRect.center.dx + 30, stripY));
+      await gesture.up();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(sink.combos.last, 'Ctrl+VK_LEFT');
+      await tester.pump(const Duration(seconds: 1));
+    });
+
+    testWidgets(
+        'MacLandscapeEdgeHandle expands quick rail on tap and invokes keyboard/actions/rotation',
+        (tester) async {
+      final sink = _RecordingSink();
+      var kbCount = 0;
+      var actionCount = 0;
+      var rotateCount = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Stack(
+              fit: StackFit.expand,
+              children: [
+                MacLandscapeEdgeHandle(
+                  sink: sink,
+                  onToggleKeyboard: () => kbCount++,
+                  onOpenActions: () => actionCount++,
+                  onToggleRotation: () => rotateCount++,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      // Tap edge handle to open quick rail.
+      await tester.tap(find.byIcon(Icons.chevron_left));
+      await tester.pump();
+      expect(find.text('键盘'), findsOneWidget);
+      expect(find.text('操作'), findsOneWidget);
+      expect(find.text('旋转'), findsOneWidget);
+
+      await tester.tap(find.text('旋转'));
+      await tester.pump();
+      expect(rotateCount, 1);
+
+      // Re-open rail and trigger keyboard.
+      await tester.tap(find.byIcon(Icons.chevron_left));
+      await tester.pump();
+      await tester.tap(find.text('键盘'));
+      await tester.pump();
+      expect(kbCount, 1);
+
+      // Re-open rail and trigger actions.
+      await tester.tap(find.byIcon(Icons.chevron_left));
+      await tester.pump();
+      await tester.tap(find.text('操作'));
+      await tester.pump();
+      expect(actionCount, 1);
+
+      // Advance past 3s idle dim timer cleanly before teardown.
+      await tester.pump(const Duration(seconds: 4));
+    });
+  });
+
+  group('Unified dual-tab Mac keyboard panel', () {
+    test('MacVirtualKeyboardController handles one-shot vs sticky combo mode',
+        () async {
+      final sink = _RecordingSink();
+      final ctrl = MacVirtualKeyboardController();
+
+      // One-shot modifier: Cmd + C sends combo and auto-clears Cmd.
+      ctrl.toggleCommand();
+      await ctrl.dispatchKey(sink, 'VK_C');
+      expect(sink.combos, ['Cmd+VK_C']);
+      expect(ctrl.command, isFalse);
+
+      // Sticky combo mode: Cmd + Shift persists across multiple keys.
+      ctrl.toggleComboMode();
+      ctrl.toggleCommand();
+      ctrl.toggleShift();
+      await ctrl.dispatchKey(sink, 'VK_Z');
+      await ctrl.dispatchKey(sink, 'VK_P');
+      expect(sink.combos, ['Cmd+VK_C', 'Shift+Cmd+VK_Z', 'Shift+Cmd+VK_P']);
+      expect(ctrl.command, isTrue);
+      expect(ctrl.shift, isTrue);
+
+      // Disabling combo mode clears latched modifiers.
+      ctrl.toggleComboMode();
+      expect(ctrl.hasAnyModifier, isFalse);
+    });
+
+    testWidgets(
+        'MacKeyboardPanel switches tabs, closes via X, and dispatches Page 1 & Page 2 Mac keys',
+        (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final sink = _RecordingSink();
+      var activeTab = MacKeyboardTab.ime;
+      var closeCount = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StatefulBuilder(
+            builder: (ctx, setHostState) {
+              return Scaffold(
+                bottomNavigationBar: MacKeyboardPanel(
+                  activeTab: activeTab,
+                  sink: sink,
+                  onSelectTab: (tab) => setHostState(() => activeTab = tab),
+                  onClose: () => closeCount++,
+                ),
+              );
+            },
+          ),
+        ),
+      );
+
+      // In IME tab, only the header bar shows (no PC key grid yet).
+      expect(find.text('输入法'), findsOneWidget);
+      expect(find.text('电脑键盘'), findsOneWidget);
+      expect(find.text('组合键模式'), findsNothing);
+
+      // Switch to PC keyboard tab.
+      await tester.tap(find.text('电脑键盘'));
+      await tester.pumpAndSettle();
+      expect(find.text('组合键模式'), findsOneWidget);
+      expect(find.text('⌘'), findsOneWidget);
+      expect(find.text('Q'), findsOneWidget);
+
+      // Tap Cmd then C -> Cmd+VK_C.
+      await tester.tap(find.text('⌘'));
+      await tester.pump();
+      await tester.tap(find.text('C'));
+      await tester.pump();
+      expect(sink.combos, ['Cmd+VK_C']);
+
+      // Swipe left on PageView to Page 2 (Esc / F1-F12 / inverted-T arrows).
+      await tester.drag(find.byType(PageView), const Offset(-320, 0));
+      await tester.pumpAndSettle();
+      expect(find.text('Esc'), findsOneWidget);
+      expect(find.text('F11'), findsOneWidget);
+      expect(find.text('▲'), findsOneWidget);
+
+      await tester.tap(find.text('Esc'));
+      await tester.pump();
+      await tester.tap(find.text('▲'));
+      await tester.pump();
+      expect(sink.combos, ['Cmd+VK_C', 'VK_ESCAPE', 'VK_UP']);
+
+      // Close via header X button.
+      await tester.tap(find.byKey(const ValueKey('mac-keyboard-close-btn')));
+      await tester.pump();
+      expect(closeCount, 1);
     });
   });
 }

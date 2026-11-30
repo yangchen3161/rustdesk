@@ -36,21 +36,28 @@
 - 智能隐身模式下隐藏传统 PC 箭头，点击时呈现左/右键触控涟漪，长按呈现蓄力环，拖拽呈现光环；仅在精准微调、单手胶囊触控板或妙控板模式下按需浮现 iPadOS 风格磨砂圆点光标并自动淡出。
 - 长按精准微调支持可选开关「松手自动点击」，便于单手点选 macOS 小控件。
 
-### 4. 单手悬浮灵动手势胶囊
-- **四向轻扫**：左/右滑切桌面，上滑 Mission Control，下滑 App Exposé（单手即可完成多指动作，规避系统手势冲突）。
-- **长按拖动**：临时进入单手精准触控板移动光标。
-- **点击展开快捷托盘**：切换直觉滑/妙控板、切换隐形光标/经典箭头、呼出键盘、隐藏/显示底栏（全屏视野）、锁定画布、复位视野、后退/前进、Spotlight、切应用、复制/粘贴/撤销，以及左下/中下/右下停靠换位。
+### 4. 横竖屏差异化操作栏与统一「操作」抽屉
+- **竖屏纯黑 4 键极简底栏**：融入竖屏底部黑边区，对画面零遮挡，一级提供「展示所有窗口」「显示桌面」「键盘」「操作」；底栏顶部无缝融合单手手势灵动条（左右轻扫切桌面、上滑 Mission Control、下滑 App Exposé、长按拖动临时进入单手精准触控板）。
+- **横屏贴边半透明迷你拉手**：横屏时自动隐藏常驻底栏，释放 100% 底部高度给 Mac Dock；仅在屏幕侧边保留闲置自动淡化的半透明拉手（支持贴左/右侧切换、四向轻扫、长按单手触控板与轻点呼出快捷条）。
+- **统一深色「操作」抽屉**：将「退出远控」（防误触收口）、「旋转屏幕」（一键强制横/竖屏切换）、「声音」、「锁画布」、「复位视野」、「显示画质」、「更多菜单」、模式与光标切换、常用 Mac 快捷键及手势设置统一收口到底部抽屉，展开不重排画布。
+
+### 5. 底部双 Tab 键盘与无偏视野避让
+- **底部统一键盘栏（`输入法` | `电脑键盘` | `✕`）**：移除原版遮挡画面顶部的辅助键条与多余悬浮收起球。
+  - **输入法 Tab**：呼出系统原生中文/语音输入法，顶部零遮挡。
+  - **电脑键盘 Tab**：同区域展开 2 页式 Mac 定制键盘，顶部常驻「组合键模式」粘滞开关与 `Control / Shift / Option / ⌘`；第 1 页含符号、数字与 QWERTY 键区，第 2 页含 `Esc / Tab / ~`、`F1~F12`、编辑导航键与独立倒 T 方向键。
+- **弹键盘视野锁定**：修复竖屏弹键盘误判横屏重置缩放的问题；键盘弹起时保持用户已调好的水平位置与缩放不变，仅在光标被键盘遮挡时按需垂直轻推。
 
 ## 核心改动代码结构
 
 - `flutter/lib/mobile/gestures/mac_touch_gesture_controller.dart`：零延迟多点触控状态机、惯性滚动、非线性加速与点击脉冲逻辑
 - `flutter/lib/mobile/gestures/mac_touch_gesture_surface.dart`：手势识别层、视觉反馈叠加层与顶部瞬态状态提示
 - `flutter/lib/mobile/gestures/mac_touch_feedback.dart`：触控涟漪、长按蓄力环、拖拽光环与 iPadOS 风格圆点光标渲染
-- `flutter/lib/mobile/gestures/mac_gesture_capsule.dart`：单手悬浮胶囊、单手触控板与快捷操作托盘
-- `flutter/lib/mobile/gestures/mac_gesture_config.dart`：手势配置持久化模型与 Android 返回键防误退守卫
+- `flutter/lib/mobile/gestures/mac_bottom_dock.dart`：竖屏 4 键手势底栏、横屏贴边半透明拉手、强制旋转与统一「操作」抽屉
+- `flutter/lib/mobile/gestures/mac_keyboard_panel.dart`：底部双 Tab 键盘栏（输入法 / 2 页式 Mac 电脑键盘）与粘滞组合键控制器
+- `flutter/lib/mobile/gestures/mac_gesture_config.dart`：手势配置持久化模型、返回键防误退守卫与键盘垂直避让算法
 - `flutter/lib/mobile/gestures/mac_gesture_actions.dart`：macOS 快捷语义分发与可测试输入抽象
-- `flutter/lib/models/input_model.dart` / `flutter/lib/common/widgets/remote_input.dart` / `flutter/lib/mobile/pages/remote_page.dart` / `flutter/lib/mobile/widgets/gesture_help.dart`：协议扩展、页面接入与手势配置面板
-- `flutter/test/mac_touch_gesture_test.dart`：手势引擎、胶囊分类、布局与视觉反馈单元测试
+- `flutter/lib/models/model.dart` / `flutter/lib/models/input_model.dart` / `flutter/lib/common/widgets/remote_input.dart` / `flutter/lib/mobile/pages/remote_page.dart` / `flutter/lib/mobile/widgets/gesture_help.dart`：协议扩展、画布避让、页面接入与手势配置面板
+- `flutter/test/mac_touch_gesture_test.dart`：手势引擎、底栏/拉手、双 Tab 键盘、视野避让与视觉反馈单元测试
 
 ## 上游项目与维护
 

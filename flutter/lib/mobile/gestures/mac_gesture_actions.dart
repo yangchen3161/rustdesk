@@ -62,6 +62,12 @@ class MacShortcutDispatcher {
     return sink.sendMacCombo('VK_DOWN', ctrl: true);
   }
 
+  Future<void> showDesktop() {
+    sink.triggerHaptic(MacHapticType.light);
+    sink.showStatusHint('显示桌面');
+    return sink.sendMacCombo('VK_F11');
+  }
+
   Future<void> switchSpaceLeft() {
     sink.triggerHaptic(MacHapticType.light);
     sink.showStatusHint('← 上一桌面');
