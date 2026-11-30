@@ -137,12 +137,14 @@ PointerCancelEvent _cancel(int pointer, Offset pos, int ms) => PointerCancelEven
 
 void main() {
   group('MacGestureConfig & MacBackNavigationGuard', () {
-    test('activates by default only for macOS peers and disables 3-finger down',
+    test('activates by default for all desktop peers (Mac/Win/Linux) and skips Android',
         () {
       const cfg = MacGestureConfig();
       expect(cfg.isEffectiveForPeer(kPeerPlatformMacOS), isTrue);
-      expect(cfg.isEffectiveForPeer(kPeerPlatformWindows), isFalse);
-      expect(cfg.isEffectiveForPeer(kPeerPlatformLinux), isFalse);
+      expect(cfg.isEffectiveForPeer(kPeerPlatformWindows), isTrue);
+      expect(cfg.isEffectiveForPeer(kPeerPlatformLinux), isTrue);
+      expect(cfg.isEffectiveForPeer(kPeerPlatformAndroid), isFalse);
+      expect(cfg.isEffectiveForPeer(''), isFalse);
       expect(cfg.enableThreeFingerSwipeDown, isFalse);
 
       final roundTripped = MacGestureConfig.fromJson(cfg
@@ -154,6 +156,7 @@ void main() {
           )
           .toJson());
       expect(roundTripped.isEffectiveForPeer(kPeerPlatformMacOS), isFalse);
+      expect(roundTripped.isEffectiveForPeer(kPeerPlatformWindows), isFalse);
       expect(roundTripped.preset, MacGesturePreset.enhancedTrackpad);
       expect(roundTripped.naturalScroll, isFalse);
       expect(roundTripped.enableThreeFingerSwipeDown, isTrue);
@@ -1054,6 +1057,135 @@ void main() {
           1.0,
         ),
       );
+    });
+  });
+
+  group('Cross-platform desktop adaptation (Windows & Linux)', () {
+    test('MacShortcutDispatcher adapts desktop shortcuts for Windows and Linux',
+        () async {
+      final winSink = _RecordingSink();
+      final win = MacShortcutDispatcher(
+        winSink,
+        peerPlatform: kPeerPlatformWindows,
+      );
+      await win.missionControl();
+      await win.showDesktop();
+      await win.switchSpaceLeft();
+      await win.switchSpaceRight();
+      await win.navigateBack();
+      await win.copy();
+      await win.spotlight();
+      expect(winSink.combos, [
+        'Cmd+VK_TAB',
+        'Cmd+VK_D',
+        'Ctrl+Cmd+VK_LEFT',
+        'Ctrl+Cmd+VK_RIGHT',
+        'Alt+VK_LEFT',
+        'Ctrl+VK_C',
+        'Cmd+VK_S',
+      ]);
+
+      final linuxSink = _RecordingSink();
+      final linux = MacShortcutDispatcher(
+        linuxSink,
+        peerPlatform: kPeerPlatformLinux,
+      );
+      await linux.missionControl();
+      await linux.showDesktop();
+      await linux.switchSpaceLeft();
+      await linux.navigateForward();
+      await linux.paste();
+      await linux.zoomIn();
+      expect(linuxSink.combos, [
+        'Meta',
+        'Ctrl+Alt+VK_D',
+        'Ctrl+Alt+VK_LEFT',
+        'Alt+VK_RIGHT',
+        'Ctrl+VK_V',
+        'Ctrl+VK_PLUS',
+      ]);
+    });
+
+    testWidgets(
+        'scroll scaling adapts to Windows high-precision units and Linux notch accumulation',
+        (tester) async {
+      // Windows: ~3.2x pixel delta.
+      final winSink = _RecordingSink();
+      final winCtrl = MacTouchGestureController(
+        sink: winSink,
+        configProvider: () => const MacGestureConfig(),
+        peerPlatformProvider: () => kPeerPlatformWindows,
+      );
+      try {
+        winCtrl.handlePointerDown(_down(1, const Offset(100, 300), 0));
+        winCtrl.handlePointerMove(_move(1, const Offset(100, 260), 400));
+        winCtrl.handlePointerUp(_up(1, const Offset(100, 260), 420));
+        final totalWinY =
+            winSink.trackpadScrolls.fold<int>(0, (sum, e) => sum + e.$2);
+        // -40px * 3.2 = -128
+        expect(totalWinY, -128);
+      } finally {
+        winCtrl.dispose();
+      }
+
+      // Linux: 1 notch per ~22px (no runaway 40-notch jump on a 40px drag).
+      final linuxSink = _RecordingSink();
+      final linuxCtrl = MacTouchGestureController(
+        sink: linuxSink,
+        configProvider: () => const MacGestureConfig(),
+        peerPlatformProvider: () => kPeerPlatformLinux,
+      );
+      try {
+        linuxCtrl.handlePointerDown(_down(2, const Offset(100, 300), 500));
+        linuxCtrl.handlePointerMove(_move(2, const Offset(100, 256), 900));
+        linuxCtrl.handlePointerUp(_up(2, const Offset(100, 256), 920));
+        final totalLinuxY =
+            linuxSink.trackpadScrolls.fold<int>(0, (sum, e) => sum + e.$2);
+        // -44px / 22 = -2 notches
+        expect(totalLinuxY, -2);
+      } finally {
+        linuxCtrl.dispose();
+      }
+    });
+
+    testWidgets(
+        'MacKeyboardPanel renders OS-specific modifier key labels for Windows and Linux',
+        (tester) async {
+      final sink = _RecordingSink();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: MacKeyboardPanel(
+              activeTab: MacKeyboardTab.pcKeyboard,
+              sink: sink,
+              peerPlatform: kPeerPlatformWindows,
+              onSelectTab: (_) {},
+              onClose: () {},
+            ),
+          ),
+        ),
+      );
+      expect(find.text('Ctrl'), findsOneWidget);
+      expect(find.text('Alt'), findsOneWidget);
+      expect(find.text('Win'), findsOneWidget);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: MacKeyboardPanel(
+              activeTab: MacKeyboardTab.pcKeyboard,
+              sink: sink,
+              peerPlatform: kPeerPlatformLinux,
+              onSelectTab: (_) {},
+              onClose: () {},
+            ),
+          ),
+        ),
+      );
+      expect(find.text('Ctrl'), findsOneWidget);
+      expect(find.text('Alt'), findsOneWidget);
+      expect(find.text('Super'), findsOneWidget);
     });
   });
 }

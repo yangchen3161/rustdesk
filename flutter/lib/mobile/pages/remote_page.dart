@@ -652,6 +652,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     unawaited(showMacActionDrawer(
       context: context,
       sink: _macDockSink,
+      peerPlatform: gFFI.ffiModel.pi.platform,
       orientationLock: _orientationLock,
       landscapeHandleOnLeft: _landscapeHandleOnLeft,
       isMuted: muted,
@@ -685,6 +686,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (shouldUsePortraitDock(orientation)) {
         return MacPortraitBottomDock(
           sink: _macDockSink,
+          peerPlatform: gFFI.ffiModel.pi.platform,
           isKeyboardOpen: _macKeyboardPanelOpen,
           onToggleKeyboard: _toggleMacKeyboardPanel,
           onOpenActions: _openMacActionDrawer,
@@ -718,10 +720,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         if (_isMacGestureActive() && cfg.backGestureToMacBack) {
           final decision = _macBackGuard.onSystemBack();
           if (decision == MacBackDecision.navigateMacBack) {
-            final dispatcher = MacShortcutDispatcher(_macDockSink);
+            final dispatcher = MacShortcutDispatcher(
+              _macDockSink,
+              peerPlatform: gFFI.ffiModel.pi.platform,
+            );
             unawaited(dispatcher.navigateBack(
                 useCmdBracket: cfg.useCmdBracketForNav));
-            showToast('← Mac 后退（再滑一次断开连接）');
+            showToast('← 后退（再滑一次断开连接）');
             return false;
           }
         }
@@ -846,6 +851,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               children: [
                                 MacLandscapeEdgeHandle(
                                   sink: _macDockSink,
+                                  peerPlatform: gFFI.ffiModel.pi.platform,
                                   dockOnLeft: _landscapeHandleOnLeft,
                                   onToggleKeyboard: _toggleMacKeyboardPanel,
                                   onOpenActions: _openMacActionDrawer,
@@ -864,6 +870,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     child: MacKeyboardPanel(
                       activeTab: _macKeyboardTab,
                       sink: _macDockSink,
+                      peerPlatform: gFFI.ffiModel.pi.platform,
                       onSelectTab: (tab) => _openMacKeyboardPanel(tab: tab),
                       onClose: _closeMacKeyboardPanel,
                     ),

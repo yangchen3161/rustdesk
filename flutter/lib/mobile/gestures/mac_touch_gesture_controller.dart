@@ -70,10 +70,16 @@ class MacTouchGestureController {
   static const Duration kFlingFrameDuration = Duration(milliseconds: 16);
 
   final MacGestureActionSink sink;
-  final MacShortcutDispatcher shortcuts;
   final MacGestureConfig Function() configProvider;
+  final String Function()? peerPlatformProvider;
   final MacTouchFeedbackBus? feedback;
   final Duration clickPulseDuration;
+
+  MacShortcutDispatcher get shortcuts =>
+      MacShortcutDispatcher(sink, peerPlatform: _peerPlatform);
+
+  String get _peerPlatform =>
+      peerPlatformProvider?.call() ?? kPeerPlatformMacOS;
 
   final Map<int, _ActivePointer> _pointers = {};
   MacGesturePhase _phase = MacGesturePhase.idle;
@@ -109,9 +115,10 @@ class MacTouchGestureController {
   MacTouchGestureController({
     required this.sink,
     required this.configProvider,
+    this.peerPlatformProvider,
     this.feedback,
     this.clickPulseDuration = kDefaultClickPulse,
-  }) : shortcuts = MacShortcutDispatcher(sink);
+  });
 
   MacGesturePhase get phase => _phase;
   bool get isFlingActive => _flingTimer != null;
@@ -685,7 +692,8 @@ class MacTouchGestureController {
     if (rawDelta == Offset.zero) return;
     final filtered = _filterScrollAxis(rawDelta);
     final sign = _config.naturalScroll ? 1.0 : -1.0;
-    final scale = _config.scrollSensitivity * sign;
+    final platformScale = scrollScaleForPlatform(_peerPlatform);
+    final scale = _config.scrollSensitivity * sign * platformScale;
 
     _scrollRemX += filtered.dx * scale;
     _scrollRemY += filtered.dy * scale;
@@ -707,10 +715,12 @@ class MacTouchGestureController {
 
     final filteredV = _filterScrollAxis(v);
     final sign = _config.naturalScroll ? 1.0 : -1.0;
-    final scale = _config.scrollSensitivity * sign;
-    // Convert px/sec into per-frame (16ms) pixel delta.
-    _flingStepX = (filteredV.dx / 62.5) * scale;
-    _flingStepY = (filteredV.dy / 62.5) * scale;
+    final baseScale = _config.scrollSensitivity * sign;
+    final platformScale = scrollScaleForPlatform(_peerPlatform);
+    // Keep fling decay in screen-pixel units so Linux/Windows/macOS share
+    // identical fling duration and feel, applying platform unit scaling on emit.
+    _flingStepX = (filteredV.dx / 62.5) * baseScale;
+    _flingStepY = (filteredV.dy / 62.5) * baseScale;
 
     _flingTimer?.cancel();
     _flingTimer = Timer.periodic(kFlingFrameDuration, (timer) {
@@ -723,8 +733,8 @@ class MacTouchGestureController {
         return;
       }
 
-      _scrollRemX += _flingStepX;
-      _scrollRemY += _flingStepY;
+      _scrollRemX += _flingStepX * platformScale;
+      _scrollRemY += _flingStepY * platformScale;
       final dx = _scrollRemX.truncate();
       final dy = _scrollRemY.truncate();
       _scrollRemX -= dx;

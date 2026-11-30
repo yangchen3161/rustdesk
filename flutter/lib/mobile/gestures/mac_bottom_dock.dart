@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_capsule.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
@@ -54,6 +55,7 @@ bool shouldUsePortraitDock(Orientation orientation) =>
 class MacPortraitBottomDock extends StatefulWidget {
   final MacGestureActionSink sink;
   final MacGestureConfigStore? configStore;
+  final String peerPlatform;
   final bool isKeyboardOpen;
   final VoidCallback onToggleKeyboard;
   final VoidCallback onOpenActions;
@@ -62,6 +64,7 @@ class MacPortraitBottomDock extends StatefulWidget {
     super.key,
     required this.sink,
     this.configStore,
+    this.peerPlatform = kPeerPlatformMacOS,
     required this.isKeyboardOpen,
     required this.onToggleKeyboard,
     required this.onOpenActions,
@@ -75,7 +78,6 @@ class _MacPortraitBottomDockState extends State<MacPortraitBottomDock> {
   static const Duration _kLongPressTrackpadDelay = Duration(milliseconds: 340);
   static const double _kSwipeThreshold = 34.0;
 
-  late final MacShortcutDispatcher _shortcuts;
   Timer? _longPressTimer;
   Timer? _badgeTimer;
   Offset? _dragStart;
@@ -88,11 +90,8 @@ class _MacPortraitBottomDockState extends State<MacPortraitBottomDock> {
   MacGestureConfigStore get _store =>
       widget.configStore ?? MacGestureConfigStore.instance;
 
-  @override
-  void initState() {
-    super.initState();
-    _shortcuts = MacShortcutDispatcher(widget.sink);
-  }
+  MacShortcutDispatcher get _shortcuts =>
+      MacShortcutDispatcher(widget.sink, peerPlatform: widget.peerPlatform);
 
   @override
   void dispose() {
@@ -180,11 +179,11 @@ class _MacPortraitBottomDockState extends State<MacPortraitBottomDock> {
         break;
       case CapsuleSwipeDirection.up:
         unawaited(_shortcuts.missionControl());
-        _showBadge('↑ Mission Control');
+        _showBadge(_previewLabel(CapsuleSwipeDirection.up));
         break;
       case CapsuleSwipeDirection.down:
         unawaited(_shortcuts.appExpose());
-        _showBadge('↓ App Exposé');
+        _showBadge(_previewLabel(CapsuleSwipeDirection.down));
         break;
       case CapsuleSwipeDirection.none:
         break;
@@ -211,15 +210,22 @@ class _MacPortraitBottomDockState extends State<MacPortraitBottomDock> {
   }
 
   String _previewLabel(CapsuleSwipeDirection dir) {
+    final platform = resolveDesktopPlatform(widget.peerPlatform);
     switch (dir) {
       case CapsuleSwipeDirection.right:
         return '← 上一桌面';
       case CapsuleSwipeDirection.left:
         return '下一桌面 →';
       case CapsuleSwipeDirection.up:
-        return '↑ Mission Control';
+        return platform == RemoteDesktopPlatform.macos
+            ? '↑ Mission Control'
+            : (platform == RemoteDesktopPlatform.windows
+                ? '↑ 任务视图'
+                : '↑ 窗口概览');
       case CapsuleSwipeDirection.down:
-        return '↓ App Exposé';
+        return platform == RemoteDesktopPlatform.macos
+            ? '↓ App Exposé'
+            : '↓ 切换窗口';
       case CapsuleSwipeDirection.none:
         return '';
     }
@@ -371,6 +377,7 @@ class _MacPortraitBottomDockState extends State<MacPortraitBottomDock> {
 class MacLandscapeEdgeHandle extends StatefulWidget {
   final MacGestureActionSink sink;
   final MacGestureConfigStore? configStore;
+  final String peerPlatform;
   final bool dockOnLeft;
   final VoidCallback onToggleKeyboard;
   final VoidCallback onOpenActions;
@@ -380,6 +387,7 @@ class MacLandscapeEdgeHandle extends StatefulWidget {
     super.key,
     required this.sink,
     this.configStore,
+    this.peerPlatform = kPeerPlatformMacOS,
     this.dockOnLeft = false,
     required this.onToggleKeyboard,
     required this.onOpenActions,
@@ -395,7 +403,6 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
   static const Duration _kIdleDimDelay = Duration(seconds: 3);
   static const double _kSwipeThreshold = 32.0;
 
-  late final MacShortcutDispatcher _shortcuts;
   bool _expanded = false;
   bool _trackpadMode = false;
   bool _idleDimmed = false;
@@ -412,10 +419,12 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
   MacGestureConfigStore get _store =>
       widget.configStore ?? MacGestureConfigStore.instance;
 
+  MacShortcutDispatcher get _shortcuts =>
+      MacShortcutDispatcher(widget.sink, peerPlatform: widget.peerPlatform);
+
   @override
   void initState() {
     super.initState();
-    _shortcuts = MacShortcutDispatcher(widget.sink);
     _scheduleIdleDim();
   }
 
@@ -765,10 +774,19 @@ Future<void> showMacActionDrawer({
   required VoidCallback onToggleLandscapeHandleSide,
   required VoidCallback onOpenDisplayOptions,
   required VoidCallback onOpenMoreActions,
+  String peerPlatform = kPeerPlatformMacOS,
   MacGestureConfigStore? configStore,
 }) {
   final store = configStore ?? MacGestureConfigStore.instance;
-  final shortcuts = MacShortcutDispatcher(sink);
+  final shortcuts = MacShortcutDispatcher(sink, peerPlatform: peerPlatform);
+  final platform = resolveDesktopPlatform(peerPlatform);
+  final isMac = platform == RemoteDesktopPlatform.macos;
+  final searchLabel = isMac
+      ? 'Spotlight'
+      : (platform == RemoteDesktopPlatform.windows ? '搜索' : '概览');
+  final copyLabel = isMac ? '复制 ⌘C' : '复制 Ctrl+C';
+  final pasteLabel = isMac ? '粘贴 ⌘V' : '粘贴 Ctrl+V';
+  final undoLabel = isMac ? '撤销 ⌘Z' : '撤销 Ctrl+Z';
 
   return showModalBottomSheet<void>(
     context: context,
@@ -972,7 +990,7 @@ Future<void> showMacActionDrawer({
                             ),
                           ),
                           const SizedBox(height: 14),
-                          _sectionTitle('Mac 常用快捷动作'),
+                          _sectionTitle('常用快捷动作'),
                           const SizedBox(height: 8),
                           Wrap(
                             spacing: 8,
@@ -994,7 +1012,7 @@ Future<void> showMacActionDrawer({
                               ),
                               _quickChip(
                                 icon: Icons.search_rounded,
-                                label: 'Spotlight',
+                                label: searchLabel,
                                 onTap: () {
                                   Navigator.of(sheetCtx).pop();
                                   unawaited(shortcuts.spotlight());
@@ -1010,17 +1028,17 @@ Future<void> showMacActionDrawer({
                               ),
                               _quickChip(
                                 icon: Icons.content_copy_rounded,
-                                label: '复制 ⌘C',
+                                label: copyLabel,
                                 onTap: () => unawaited(shortcuts.copy()),
                               ),
                               _quickChip(
                                 icon: Icons.content_paste_rounded,
-                                label: '粘贴 ⌘V',
+                                label: pasteLabel,
                                 onTap: () => unawaited(shortcuts.paste()),
                               ),
                               _quickChip(
                                 icon: Icons.undo_rounded,
-                                label: '撤销 ⌘Z',
+                                label: undoLabel,
                                 onTap: () => unawaited(shortcuts.undo()),
                               ),
                             ],
@@ -1056,7 +1074,7 @@ Future<void> showMacActionDrawer({
                                 ),
                                 _divider(),
                                 _switchTile(
-                                  title: '系统侧滑返回 → Mac 后退',
+                                  title: '系统侧滑返回 → 远端后退',
                                   value: cfg.backGestureToMacBack,
                                   onChanged: (v) {
                                     unawaited(store.update(
@@ -1066,7 +1084,7 @@ Future<void> showMacActionDrawer({
                                 ),
                                 _divider(),
                                 _switchTile(
-                                  title: '三指下滑 App Exposé（可能触发截屏）',
+                                  title: '三指下滑切换窗口（可能触发截屏）',
                                   value: cfg.enableThreeFingerSwipeDown,
                                   onChanged: (v) {
                                     unawaited(store.update(cfg.copyWith(
@@ -1085,7 +1103,7 @@ Future<void> showMacActionDrawer({
                                 ),
                                 _divider(),
                                 _switchTile(
-                                  title: 'Mac 触屏增强模式（关闭切回原版）',
+                                  title: '统一触屏增强模式（关闭切回原版）',
                                   value: cfg.enabledOverride ?? true,
                                   onChanged: (v) {
                                     unawaited(store.update(

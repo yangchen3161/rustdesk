@@ -1,7 +1,9 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 
 /// Active tab of the unified bottom keyboard panel.
 enum MacKeyboardTab {
@@ -103,6 +105,7 @@ class MacKeyboardPanel extends StatefulWidget {
   final ValueChanged<MacKeyboardTab> onSelectTab;
   final VoidCallback onClose;
   final MacVirtualKeyboardController? controller;
+  final String peerPlatform;
 
   const MacKeyboardPanel({
     super.key,
@@ -111,6 +114,7 @@ class MacKeyboardPanel extends StatefulWidget {
     required this.onSelectTab,
     required this.onClose,
     this.controller,
+    this.peerPlatform = kPeerPlatformMacOS,
   });
 
   /// Estimated total height occupied by the panel when in [MacKeyboardTab.pcKeyboard]
@@ -395,26 +399,38 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
             ),
           ),
           const SizedBox(width: 4),
-          _modifierKey(
-            label: 'Control',
-            active: _ctrl.ctrl,
-            onTap: () => setState(_ctrl.toggleCtrl),
-          ),
-          _modifierKey(
-            label: 'Shift',
-            active: _ctrl.shift,
-            onTap: () => setState(_ctrl.toggleShift),
-          ),
-          _modifierKey(
-            label: 'Option',
-            active: _ctrl.option,
-            onTap: () => setState(_ctrl.toggleOption),
-          ),
-          _modifierKey(
-            label: '⌘',
-            active: _ctrl.command,
-            onTap: () => setState(_ctrl.toggleCommand),
-          ),
+          ...() {
+            final platform = resolveDesktopPlatform(widget.peerPlatform);
+            final ctrlLabel =
+                platform == RemoteDesktopPlatform.macos ? 'Control' : 'Ctrl';
+            final altLabel =
+                platform == RemoteDesktopPlatform.macos ? 'Option' : 'Alt';
+            final metaLabel = platform == RemoteDesktopPlatform.macos
+                ? '⌘'
+                : (platform == RemoteDesktopPlatform.windows ? 'Win' : 'Super');
+            return [
+              _modifierKey(
+                label: ctrlLabel,
+                active: _ctrl.ctrl,
+                onTap: () => setState(_ctrl.toggleCtrl),
+              ),
+              _modifierKey(
+                label: 'Shift',
+                active: _ctrl.shift,
+                onTap: () => setState(_ctrl.toggleShift),
+              ),
+              _modifierKey(
+                label: altLabel,
+                active: _ctrl.option,
+                onTap: () => setState(_ctrl.toggleOption),
+              ),
+              _modifierKey(
+                label: metaLabel,
+                active: _ctrl.command,
+                onTap: () => setState(_ctrl.toggleCommand),
+              ),
+            ];
+          }(),
         ],
       ),
     );

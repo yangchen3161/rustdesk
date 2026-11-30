@@ -110,7 +110,7 @@ class _GestureHelpState extends State<GestureHelp> {
             children: [
               const Expanded(
                 child: Text(
-                  'Mac 触屏滑动增强',
+                  '桌面触屏滑动增强（Mac/Win/Linux）',
                   style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
                 ),
               ),

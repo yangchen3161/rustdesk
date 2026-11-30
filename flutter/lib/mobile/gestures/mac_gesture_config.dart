@@ -5,6 +5,46 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 
+enum RemoteDesktopPlatform {
+  macos,
+  windows,
+  linux,
+}
+
+/// Resolves a RustDesk peer platform string into a desktop platform category.
+RemoteDesktopPlatform resolveDesktopPlatform(String peerPlatform) {
+  if (peerPlatform == kPeerPlatformWindows) {
+    return RemoteDesktopPlatform.windows;
+  }
+  if (peerPlatform == kPeerPlatformLinux) {
+    return RemoteDesktopPlatform.linux;
+  }
+  return RemoteDesktopPlatform.macos;
+}
+
+/// Returns whether [peerPlatform] is a supported desktop target (macOS/Win/Linux).
+bool isDesktopPeerPlatform(String peerPlatform) {
+  return peerPlatform == kPeerPlatformMacOS ||
+      peerPlatform == kPeerPlatformWindows ||
+      peerPlatform == kPeerPlatformLinux;
+}
+
+/// Converts screen-pixel scroll deltas into the server's expected `trackpad`
+/// scroll unit per desktop OS (see `src/server/input_service.rs`):
+/// - macOS: 1 unit = 1 pixel (smooth trackpad scrolling).
+/// - Windows: passed directly to `MOUSEEVENTF_WHEEL` (120 = 1 notch ≈ 38px).
+/// - Linux: 1 unit = 1 wheel notch (accumulate ~22px per notch).
+double scrollScaleForPlatform(String peerPlatform) {
+  switch (resolveDesktopPlatform(peerPlatform)) {
+    case RemoteDesktopPlatform.macos:
+      return 1.0;
+    case RemoteDesktopPlatform.windows:
+      return 3.2;
+    case RemoteDesktopPlatform.linux:
+      return 1.0 / 22.0;
+  }
+}
+
 enum MacGesturePreset {
   /// Finger tap = click, single-finger drag = smooth inertial content scroll,
   /// tap-and-drag = left-button drag, long-press = right-click / precision cursor.
@@ -61,13 +101,14 @@ class MacGestureConfig {
     this.enableThreeFingerSwipeDown = false,
   });
 
-  /// Resolves whether enhanced gestures are active for a remote peer platform.
-  /// When not explicitly overridden, activates automatically for macOS peers.
+  /// Resolves whether enhanced gestures & unified mobile UI are active for a
+  /// remote peer platform. Activates automatically for all desktop peers
+  /// (macOS, Windows, Linux) unless explicitly overridden.
   bool isEffectiveForPeer(String peerPlatform) {
     if (enabledOverride != null) {
       return enabledOverride!;
     }
-    return peerPlatform == kPeerPlatformMacOS;
+    return isDesktopPeerPlatform(peerPlatform);
   }
 
   /// Whether the legacy PC mouse arrow [CursorPaint] should be hidden.

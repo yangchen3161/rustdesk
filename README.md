@@ -1,9 +1,9 @@
-# RustDesk Touch（Android 远控 macOS 触屏手势增强版）
+# RustDesk Touch（Android 远控桌面触屏手势增强版）
 
-本仓库基于上游 [RustDesk](https://github.com/rustdesk/rustdesk)（基线版本 [`1.5.3`](https://github.com/rustdesk/rustdesk/tree/1.5.3)，分支 `feat/android-mac-touch-gestures`）进行客户端定制，专注于优化 **Android 手机远控 macOS** 的触屏交互体验。所有改动均位于 Flutter 移动端，**无需修改 macOS 被控端**，直接兼容官方 RustDesk macOS 服务端。
+本仓库基于上游 [RustDesk](https://github.com/rustdesk/rustdesk)（基线版本 [`1.5.3`](https://github.com/rustdesk/rustdesk/tree/1.5.3)，分支 `feat/android-mac-touch-gestures`）进行客户端定制，专注于优化 **Android 手机远控 macOS / Windows / Linux 桌面** 的触屏交互体验。所有改动均位于 Flutter 移动端，**无需修改桌面被控端**，直接兼容官方 RustDesk 服务端。
 
 - **共存安装**：Android 应用名为 **RustDesk Touch**，包名为 `com.carriez.flutter_hbb.mactouch`，可与官方 RustDesk 客户端同机共存。
-- **自动启用**：连接 macOS 被控端时自动生效（也可在远控界面的手势帮助面板中随时开关或调整参数）；连接非 macOS 设备、物理鼠标或相对鼠标模式下保持原版行为。
+- **全桌面自动适配**：连接 **macOS / Windows / Linux** 被控端时默认统一启用新 UI、双 Tab 键盘与增强手势引擎，并自动按被控端系统切换对应的快捷键、修饰键名称与滚动步进；连接 Android 手机或使用物理/相对鼠标时保持原版行为。
 
 ## 核心改动
 
@@ -41,11 +41,12 @@
 - **横屏贴边半透明迷你拉手**：横屏时自动隐藏常驻底栏，释放 100% 底部高度给 Mac Dock；仅在屏幕侧边保留闲置自动淡化的半透明拉手（支持贴左/右侧切换、四向轻扫、长按单手触控板与轻点呼出快捷条）。
 - **统一深色「操作」抽屉**：将「退出远控」（防误触收口）、「旋转屏幕」（一键强制横/竖屏切换）、「声音」、「锁画布」、「复位视野」、「显示画质」、「更多菜单」、模式与光标切换、常用 Mac 快捷键及手势设置统一收口到底部抽屉，展开不重排画布。
 
-### 5. 底部双 Tab 键盘与无偏视野避让
-- **底部统一键盘栏（`输入法` | `电脑键盘` | `✕`）**：移除原版遮挡画面顶部的辅助键条与多余悬浮收起球。
+### 5. 底部双 Tab 键盘、无偏视野避让与连接质量增强
+- **底部统一键盘栏（`输入法` | `电脑键盘` | `✕`）**：移除原版遮挡画面顶部的辅助键条与多余悬浮收起球，直接贴合系统软键盘正上方。
   - **输入法 Tab**：呼出系统原生中文/语音输入法，顶部零遮挡。
-  - **电脑键盘 Tab**：同区域展开 2 页式 Mac 定制键盘，顶部常驻「组合键模式」粘滞开关与 `Control / Shift / Option / ⌘`；第 1 页含符号、数字与 QWERTY 键区，第 2 页含 `Esc / Tab / ~`、`F1~F12`、编辑导航键与独立倒 T 方向键。
-- **弹键盘视野锁定**：修复竖屏弹键盘误判横屏重置缩放的问题；键盘弹起时保持用户已调好的水平位置与缩放不变，仅在光标被键盘遮挡时按需垂直轻推。
+  - **电脑键盘 Tab**：同区域原地展开 2 页式定制键盘，顶部常驻「组合键模式」粘滞开关与按平台自适应的修饰键（macOS：`Control/Shift/Option/⌘`；Windows：`Ctrl/Shift/Alt/Win`；Linux：`Ctrl/Shift/Alt/Super`）；第 1 页含符号、数字与 QWERTY 键区，第 2 页含 `Esc / Tab / ~`、`F1~F12`、编辑导航键与独立倒 T 方向键。
+- **弹键盘视野稳定避让**：修复竖屏弹键盘误判横屏重置缩放的问题；未放大时自动整屏上推贴合键盘切换条上方，已放大时锁定水平位置与缩放、仅在光标被遮挡时垂直轻推。
+- **连接质量监控增强**：在 `QualityMonitor` 新增单行 `Conn` 指标，直接显示直连/中转及底层传输协议（如绿色 `P2P (UDP)` / `P2P (TCP)`，橙色 `Relay (TCP)`）。
 
 ## 核心改动代码结构
 
