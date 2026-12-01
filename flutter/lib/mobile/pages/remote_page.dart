@@ -688,6 +688,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           sink: _macDockSink,
           peerPlatform: gFFI.ffiModel.pi.platform,
           isKeyboardOpen: _macKeyboardPanelOpen,
+          onDisconnect: () => clientClose(sessionId, gFFI),
+          onToggleRotation: _toggleForcedRotation,
           onToggleKeyboard: _toggleMacKeyboardPanel,
           onOpenActions: _openMacActionDrawer,
         );

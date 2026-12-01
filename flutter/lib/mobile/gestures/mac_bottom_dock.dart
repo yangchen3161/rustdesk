@@ -57,6 +57,8 @@ class MacPortraitBottomDock extends StatefulWidget {
   final MacGestureConfigStore? configStore;
   final String peerPlatform;
   final bool isKeyboardOpen;
+  final VoidCallback onDisconnect;
+  final VoidCallback onToggleRotation;
   final VoidCallback onToggleKeyboard;
   final VoidCallback onOpenActions;
 
@@ -66,6 +68,8 @@ class MacPortraitBottomDock extends StatefulWidget {
     this.configStore,
     this.peerPlatform = kPeerPlatformMacOS,
     required this.isKeyboardOpen,
+    required this.onDisconnect,
+    required this.onToggleRotation,
     required this.onToggleKeyboard,
     required this.onOpenActions,
   });
@@ -302,14 +306,14 @@ class _MacPortraitBottomDockState extends State<MacPortraitBottomDock> {
             child: Row(
               children: [
                 _dockButton(
-                  icon: Icons.grid_view_rounded,
-                  label: '展示所有窗口',
-                  onTap: () => unawaited(_shortcuts.missionControl()),
+                  icon: Icons.exit_to_app_rounded,
+                  label: '退出远控',
+                  onTap: widget.onDisconnect,
                 ),
                 _dockButton(
-                  icon: Icons.desktop_mac_outlined,
-                  label: '显示桌面',
-                  onTap: () => unawaited(_shortcuts.showDesktop()),
+                  icon: Icons.screen_rotation_rounded,
+                  label: '旋转屏幕',
+                  onTap: widget.onToggleRotation,
                 ),
                 _dockButton(
                   icon: Icons.keyboard_outlined,
@@ -1058,6 +1062,22 @@ Future<void> showMacActionDrawer({
                             spacing: 8,
                             runSpacing: 8,
                             children: [
+                              _quickChip(
+                                icon: Icons.grid_view_rounded,
+                                label: '所有窗口',
+                                onTap: () {
+                                  Navigator.of(sheetCtx).pop();
+                                  unawaited(shortcuts.missionControl());
+                                },
+                              ),
+                              _quickChip(
+                                icon: Icons.desktop_mac_outlined,
+                                label: '显示桌面',
+                                onTap: () {
+                                  Navigator.of(sheetCtx).pop();
+                                  unawaited(shortcuts.showDesktop());
+                                },
+                              ),
                               _quickChip(
                                 icon: Icons.arrow_back_rounded,
                                 label: '后退',

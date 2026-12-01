@@ -826,9 +826,11 @@ void main() {
     });
 
     testWidgets(
-        'MacPortraitBottomDock triggers Mission Control, Show Desktop, Keyboard, Actions, and swipe Space switch',
+        'MacPortraitBottomDock triggers Disconnect, Rotate, Keyboard, Actions, and swipe Space switch',
         (tester) async {
       final sink = _RecordingSink();
+      var disconnectTapped = 0;
+      var rotateTapped = 0;
       var keyboardTapped = 0;
       var actionsTapped = 0;
 
@@ -838,6 +840,8 @@ void main() {
             bottomNavigationBar: MacPortraitBottomDock(
               sink: sink,
               isKeyboardOpen: false,
+              onDisconnect: () => disconnectTapped++,
+              onToggleRotation: () => rotateTapped++,
               onToggleKeyboard: () => keyboardTapped++,
               onOpenActions: () => actionsTapped++,
             ),
@@ -845,13 +849,13 @@ void main() {
         ),
       );
 
-      await tester.tap(find.text('展示所有窗口'));
+      await tester.tap(find.text('退出远控'));
       await tester.pump();
-      expect(sink.combos, ['Ctrl+VK_UP']);
+      expect(disconnectTapped, 1);
 
-      await tester.tap(find.text('显示桌面'));
+      await tester.tap(find.text('旋转屏幕'));
       await tester.pump();
-      expect(sink.combos, ['Ctrl+VK_UP', 'VK_F11']);
+      expect(rotateTapped, 1);
 
       await tester.tap(find.text('键盘'));
       await tester.pump();
