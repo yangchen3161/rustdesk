@@ -5,6 +5,8 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_bottom_dock.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:settings_ui/settings_ui.dart';
@@ -766,6 +768,17 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
             ],
           ),
         SettingsSection(title: Text(translate("Settings")), tiles: [
+          SettingsTile(
+            title: const Text('触控手势'),
+            description: Text(MacGestureConfigStore.instance.config.modeSummaryLabel),
+            leading: const Icon(Icons.touch_app_outlined),
+            onPressed: (context) async {
+              await showTouchGestureModeSheet(context);
+              if (mounted) {
+                setState(() {});
+              }
+            },
+          ),
           if (!disabledSettings && !_hideNetwork && !_hideServer)
             SettingsTile(
                 title: Text(translate('ID/Relay Server')),

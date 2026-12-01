@@ -146,6 +146,40 @@ class _GestureHelpState extends State<GestureHelp> {
                 },
               ),
             ),
+            if (cfg.preset == MacGesturePreset.directTouchScroll) ...[
+              const SizedBox(height: 8),
+              const Text(
+                '触屏滑动方式',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+              ),
+              const SizedBox(height: 4),
+              Center(
+                child: ToggleSwitch(
+                  initialLabelIndex: cfg.directTouchLayout ==
+                          DirectTouchScrollLayout
+                              .singleFingerPanTwoFingerScroll
+                      ? 0
+                      : 1,
+                  activeFgColor: Colors.white,
+                  inactiveFgColor: Colors.white60,
+                  activeBgColor: [MyTheme.accent],
+                  inactiveBgColor: Theme.of(context).hintColor,
+                  totalSwitches: 2,
+                  minWidth: 132,
+                  fontSize: 11.5,
+                  labels: const ['单指移屏·双指滚动', '单指滚动·双指移屏'],
+                  onToggle: (index) {
+                    final next = index == 0
+                        ? DirectTouchScrollLayout
+                            .singleFingerPanTwoFingerScroll
+                        : DirectTouchScrollLayout
+                            .singleFingerScrollTwoFingerPan;
+                    unawaited(_macStore
+                        .update(cfg.copyWith(directTouchLayout: next)));
+                  },
+                ),
+              ),
+            ],
             const SizedBox(height: 8),
             const Text(
               '光标显示方式',
@@ -230,18 +264,21 @@ class _GestureHelpState extends State<GestureHelp> {
 
   List<Widget> _buildMacGestureLegend(double width, MacGestureConfig cfg) {
     final isDirect = cfg.preset == MacGesturePreset.directTouchScroll;
+    final isScroll1 = isDirect &&
+        cfg.directTouchLayout ==
+            DirectTouchScrollLayout.singleFingerScrollTwoFingerPan;
     return [
       GestureInfo(
         width,
         GestureIcons.iconGestureFSwipeRight,
         '单指滑动',
-        isDirect ? '移动屏幕画布' : '加速度移光标',
+        !isDirect ? '加速度移光标' : (isScroll1 ? '双向惯性滚动' : '移动屏幕画布'),
       ),
       GestureInfo(
         width,
         GestureIcons.iconGestureFDrag,
         '双指同向滑',
-        '双向惯性滚动',
+        isScroll1 ? '纯移动画布' : '双向惯性滚动',
       ),
       GestureInfo(
         width,

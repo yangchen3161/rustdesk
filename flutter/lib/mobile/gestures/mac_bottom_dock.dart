@@ -939,6 +939,68 @@ Future<void> showMacActionDrawer({
                               ],
                             ),
                           ),
+                          if (isDirect) ...[
+                            const SizedBox(height: 10),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                _sectionTitle('触屏滑动方式'),
+                                const Text(
+                                  '双指捏合始终为纯缩放',
+                                  style: TextStyle(
+                                    color: Color(0xFF60A5FA),
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Container(
+                              key: const ValueKey('direct-touch-layout-row'),
+                              padding: const EdgeInsets.all(3),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF2A2D36),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: const Color(0xFF3378FF)
+                                      .withOpacity(0.45),
+                                  width: 0.9,
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  _segmentTab(
+                                    label: '单指移屏 · 双指滚动',
+                                    selected: cfg.directTouchLayout ==
+                                        DirectTouchScrollLayout
+                                            .singleFingerPanTwoFingerScroll,
+                                    onTap: () {
+                                      unawaited(store.update(cfg.copyWith(
+                                        directTouchLayout:
+                                            DirectTouchScrollLayout
+                                                .singleFingerPanTwoFingerScroll,
+                                      )));
+                                      setSheetState(() {});
+                                    },
+                                  ),
+                                  _segmentTab(
+                                    label: '单指滚动 · 双指移屏',
+                                    selected: cfg.directTouchLayout ==
+                                        DirectTouchScrollLayout
+                                            .singleFingerScrollTwoFingerPan,
+                                    onTap: () {
+                                      unawaited(store.update(cfg.copyWith(
+                                        directTouchLayout:
+                                            DirectTouchScrollLayout
+                                                .singleFingerScrollTwoFingerPan,
+                                      )));
+                                      setSheetState(() {});
+                                    },
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
                           const SizedBox(height: 12),
                           _sectionTitle('光标显示'),
                           const SizedBox(height: 8),
@@ -1278,3 +1340,176 @@ Widget _divider() => Divider(
       endIndent: 12,
       color: Colors.white.withOpacity(0.08),
     );
+
+/// Compact bottom sheet for the Home Settings page so users can pre-select
+/// their preferred control mode before connecting to a remote desktop.
+Future<void> showTouchGestureModeSheet(
+  BuildContext context, {
+  MacGestureConfigStore? configStore,
+}) {
+  final store = configStore ?? MacGestureConfigStore.instance;
+  return showModalBottomSheet<void>(
+    context: context,
+    backgroundColor: Colors.transparent,
+    builder: (sheetCtx) {
+      return StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final cfg = store.config;
+          final isDirect = cfg.preset == MacGesturePreset.directTouchScroll;
+          final isPan1 = isDirect &&
+              cfg.directTouchLayout ==
+                  DirectTouchScrollLayout.singleFingerPanTwoFingerScroll;
+          final isScroll1 = isDirect &&
+              cfg.directTouchLayout ==
+                  DirectTouchScrollLayout.singleFingerScrollTwoFingerPan;
+
+          Widget optionTile({
+            required String title,
+            required String subtitle,
+            required bool selected,
+            required VoidCallback onTap,
+          }) {
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Material(
+                color: selected
+                    ? const Color(0xFF3378FF).withOpacity(0.22)
+                    : const Color(0xFF262933),
+                borderRadius: BorderRadius.circular(12),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: onTap,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 10),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: selected
+                            ? const Color(0xFF3378FF)
+                            : Colors.transparent,
+                        width: 1.0,
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                title,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                subtitle,
+                                style: TextStyle(
+                                  color: Colors.white.withOpacity(0.68),
+                                  fontSize: 11.5,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Icon(
+                          selected
+                              ? Icons.radio_button_checked_rounded
+                              : Icons.radio_button_unchecked_rounded,
+                          color: selected
+                              ? const Color(0xFF4C8DFF)
+                              : Colors.white.withOpacity(0.38),
+                          size: 20,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }
+
+          return Container(
+            decoration: const BoxDecoration(
+              color: Color(0xFF181A20),
+              borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+            ),
+            child: SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Center(
+                      child: Container(
+                        width: 36,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: Colors.white.withOpacity(0.24),
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    const Text(
+                      '默认触控操控模式',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    optionTile(
+                      title: '单指移屏 · 双指滚动（默认）',
+                      subtitle: '单指移动画面（未放大锁定），双指同向惯性滚动，双指捏合纯缩放',
+                      selected: isPan1,
+                      onTap: () {
+                        unawaited(store.update(cfg.copyWith(
+                          preset: MacGesturePreset.directTouchScroll,
+                          directTouchLayout: DirectTouchScrollLayout
+                              .singleFingerPanTwoFingerScroll,
+                        )));
+                        setSheetState(() {});
+                      },
+                    ),
+                    optionTile(
+                      title: '单指滚动 · 双指移屏',
+                      subtitle: '单指惯性滚网页/文档，双指同向纯移动画面，双指捏合纯缩放',
+                      selected: isScroll1,
+                      onTap: () {
+                        unawaited(store.update(cfg.copyWith(
+                          preset: MacGesturePreset.directTouchScroll,
+                          directTouchLayout: DirectTouchScrollLayout
+                              .singleFingerScrollTwoFingerPan,
+                        )));
+                        setSheetState(() {});
+                      },
+                    ),
+                    optionTile(
+                      title: '增强妙控板',
+                      subtitle: '单指移光标（贴边自动推视野），双指同向滚动，双指捏合纯缩放',
+                      selected: !isDirect,
+                      onTap: () {
+                        unawaited(store.update(cfg.copyWith(
+                          preset: MacGesturePreset.enhancedTrackpad,
+                        )));
+                        setSheetState(() {});
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      );
+    },
+  );
+}

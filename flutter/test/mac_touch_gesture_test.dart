@@ -153,6 +153,8 @@ void main() {
           .copyWith(
             enabledOverride: false,
             preset: MacGesturePreset.enhancedTrackpad,
+            directTouchLayout:
+                DirectTouchScrollLayout.singleFingerScrollTwoFingerPan,
             naturalScroll: false,
             enableThreeFingerSwipeDown: true,
           )
@@ -160,6 +162,10 @@ void main() {
       expect(roundTripped.isEffectiveForPeer(kPeerPlatformMacOS), isFalse);
       expect(roundTripped.isEffectiveForPeer(kPeerPlatformWindows), isFalse);
       expect(roundTripped.preset, MacGesturePreset.enhancedTrackpad);
+      expect(
+        roundTripped.directTouchLayout,
+        DirectTouchScrollLayout.singleFingerScrollTwoFingerPan,
+      );
       expect(roundTripped.naturalScroll, isFalse);
       expect(roundTripped.enableThreeFingerSwipeDown, isTrue);
     });
@@ -1276,6 +1282,178 @@ void main() {
       expect(find.text('Ctrl'), findsOneWidget);
       expect(find.text('Alt'), findsOneWidget);
       expect(find.text('Super'), findsOneWidget);
+    });
+  });
+
+  group('Strict two-finger intent separation & dual direct-touch modes', () {
+    test(
+        'classifyTwoFingerIntent rejects one-finger head start and slight spread during parallel drag',
+        () {
+      // 1. One-finger head start (finger 2 hasn't moved yet): stay undecided instead of false pinch.
+      expect(
+        classifyTwoFingerIntent(
+          d1: const Offset(0, -18),
+          d2: Offset.zero,
+          initialSpan: 100,
+          currentSpan: 112,
+          totalFocalDist: 9,
+        ),
+        TwoFingerIntent.undecided,
+      );
+
+      // 2. Parallel drag with natural 14px finger spread: lock cleanly to parallelDrag (never pinch).
+      expect(
+        classifyTwoFingerIntent(
+          d1: const Offset(-7, -30),
+          d2: const Offset(7, -30),
+          initialSpan: 100,
+          currentSpan: 114,
+          totalFocalDist: 30,
+        ),
+        TwoFingerIntent.parallelDrag,
+      );
+
+      // 3. Regular diverging pinch: lock cleanly to pinch.
+      expect(
+        classifyTwoFingerIntent(
+          d1: const Offset(-16, -4),
+          d2: const Offset(16, 4),
+          initialSpan: 100,
+          currentSpan: 133,
+          totalFocalDist: 2,
+        ),
+        TwoFingerIntent.pinch,
+      );
+
+      // 4. Anchored-finger wide spread (one finger still, other pulls 36px away): lock to pinch.
+      expect(
+        classifyTwoFingerIntent(
+          d1: Offset.zero,
+          d2: const Offset(36, 0),
+          initialSpan: 100,
+          currentSpan: 136,
+          totalFocalDist: 18,
+        ),
+        TwoFingerIntent.pinch,
+      );
+    });
+
+    testWidgets(
+        'singleFingerScrollTwoFingerPan mode separates 1F scroll, 2F pure pan, and 2F pure zoom',
+        (tester) async {
+      final sink = _RecordingSink();
+      final controller = MacTouchGestureController(
+        sink: sink,
+        configProvider: () => const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+          directTouchLayout:
+              DirectTouchScrollLayout.singleFingerScrollTwoFingerPan,
+        ),
+      );
+      try {
+        // 1-finger swipe scrolls remote content with inertia and never pans canvas.
+        controller.handlePointerDown(_down(1, const Offset(200, 400), 0));
+        controller.handlePointerMove(_move(1, const Offset(200, 360), 16));
+        controller.handlePointerMove(_move(1, const Offset(200, 300), 32));
+        controller.handlePointerUp(_up(1, const Offset(200, 300), 40));
+        expect(sink.trackpadScrolls, isNotEmpty);
+        expect(sink.canvasPans, isEmpty);
+        expect(controller.isFlingActive, isTrue);
+        controller.stopFling();
+
+        // 2-finger parallel swipe (with slight natural 10px spread) pans canvas ONLY (zero zoom, zero scroll).
+        sink.trackpadScrolls.clear();
+        sink.canvasPans.clear();
+        sink.canvasScales.clear();
+        controller.handlePointerDown(_down(2, const Offset(150, 300), 100));
+        controller.handlePointerDown(_down(3, const Offset(250, 300), 108));
+        controller.handlePointerMove(_move(2, const Offset(145, 270), 124));
+        controller.handlePointerMove(_move(3, const Offset(255, 270), 124));
+        controller.handlePointerMove(_move(2, const Offset(144, 230), 140));
+        controller.handlePointerMove(_move(3, const Offset(256, 230), 140));
+        controller.handlePointerUp(_up(2, const Offset(144, 230), 156));
+        controller.handlePointerUp(_up(3, const Offset(256, 230), 162));
+        expect(sink.canvasPans, isNotEmpty);
+        expect(sink.canvasScales, isEmpty);
+        expect(sink.trackpadScrolls, isEmpty);
+
+        // 2-finger pinch zooms in place ONLY (zero pan, zero scroll).
+        sink.canvasPans.clear();
+        sink.canvasScales.clear();
+        controller.handlePointerDown(_down(4, const Offset(120, 300), 200));
+        controller.handlePointerDown(_down(5, const Offset(220, 300), 208));
+        controller.handlePointerMove(_move(4, const Offset(95, 300), 224));
+        controller.handlePointerMove(_move(5, const Offset(245, 300), 224));
+        controller.handlePointerUp(_up(4, const Offset(95, 300), 240));
+        controller.handlePointerUp(_up(5, const Offset(245, 300), 246));
+        expect(sink.canvasScales, isNotEmpty);
+        expect(sink.canvasPans, isEmpty);
+        expect(sink.trackpadScrolls, isEmpty);
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'action drawer shows two-tier touch scroll layout selector and hides it in trackpad mode',
+        (tester) async {
+      final sink = _RecordingSink();
+      final store = MacGestureConfigStore.instance;
+      await store.update(const MacGestureConfig(
+        preset: MacGesturePreset.directTouchScroll,
+        directTouchLayout:
+            DirectTouchScrollLayout.singleFingerPanTwoFingerScroll,
+      ));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => TextButton(
+                onPressed: () => showMacActionDrawer(
+                  context: ctx,
+                  sink: sink,
+                  orientationLock: MacOrientationLock.system,
+                  landscapeHandleOnLeft: false,
+                  isMuted: false,
+                  onDisconnect: () {},
+                  onToggleRotation: () {},
+                  onToggleMute: () {},
+                  onToggleLandscapeHandleSide: () {},
+                  onOpenDisplayOptions: () {},
+                  onOpenMoreActions: () {},
+                  configStore: store,
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+
+      // In direct touch mode, second-tier sub-row is visible.
+      expect(find.byKey(const ValueKey('direct-touch-layout-row')), findsOneWidget);
+      expect(find.text('单指移屏 · 双指滚动'), findsOneWidget);
+      expect(find.text('单指滚动 · 双指移屏'), findsOneWidget);
+
+      // Tap second sub-mode and verify config updates.
+      await tester.tap(find.text('单指滚动 · 双指移屏'));
+      await tester.pump();
+      expect(
+        store.config.directTouchLayout,
+        DirectTouchScrollLayout.singleFingerScrollTwoFingerPan,
+      );
+
+      // Switching to enhanced trackpad hides the direct-touch sub-row.
+      await tester.tap(find.text('增强妙控板'));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('direct-touch-layout-row')), findsNothing);
+
+      // Reset store to defaults so other tests are unaffected.
+      await store.update(const MacGestureConfig());
     });
   });
 }

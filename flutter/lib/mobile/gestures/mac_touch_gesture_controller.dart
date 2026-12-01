@@ -19,6 +19,7 @@ enum MacGesturePhase {
   cursorMoving,
   twoFingerUndecided,
   twoFingerCanvas,
+  twoFingerPan,
   twoFingerScroll,
   twoFingerRemoteZoom,
   threeFingerTracking,
@@ -61,10 +62,6 @@ class MacTouchGestureController {
   static const Duration kDefaultClickPulse = Duration(milliseconds: 25);
   static const double kThreeFingerTriggerDistance = 48.0;
   static const double kRemoteZoomStepRatio = 0.14;
-  static const double kTwoFingerPinchRatioThreshold = 0.10;
-  static const double kTwoFingerPinchPixelThreshold = 16.0;
-  static const double kTwoFingerOppositePinchPixelThreshold = 14.0;
-  static const double kTwoFingerOppositeDotThreshold = -40.0;
   static const double kAxisLockRatio = 2.0;
   static const double kAxisNoiseThreshold = 1.5;
   static const double kMinFlingSpeedPxPerSec = 140.0;
@@ -290,7 +287,13 @@ class MacTouchGestureController {
       }
 
       if (_config.preset == MacGesturePreset.directTouchScroll) {
-        if (sink.isCanvasLocked) {
+        if (_config.directTouchLayout ==
+            DirectTouchScrollLayout.singleFingerScrollTwoFingerPan) {
+          _phase = MacGesturePhase.scrolling;
+          _scrollRemX = 0.0;
+          _scrollRemY = 0.0;
+          _emitTrackpadScroll(track.position - track.downPosition);
+        } else if (sink.isCanvasLocked) {
           _phase = MacGesturePhase.settled;
         } else {
           _phase = MacGesturePhase.panningCanvas;
@@ -521,8 +524,8 @@ class MacTouchGestureController {
       ..addPosition(event.timeStamp, _twoFingerInitialFocal);
   }
 
-  double _computeTwoFingerDirectionDot() {
-    if (_pointers.length < 2) return 0.0;
+  (Offset, Offset) _computeTwoFingerDisplacements() {
+    if (_pointers.length < 2) return (Offset.zero, Offset.zero);
     final it = _pointers.values.iterator;
     it.moveNext();
     final p1 = it.current;
@@ -530,9 +533,7 @@ class MacTouchGestureController {
     final p2 = it.current;
     final s1 = _twoFingerStartPos[p1.pointer] ?? p1.downPosition;
     final s2 = _twoFingerStartPos[p2.pointer] ?? p2.downPosition;
-    final d1 = p1.position - s1;
-    final d2 = p2.position - s2;
-    return d1.dx * d2.dx + d1.dy * d2.dy;
+    return (p1.position - s1, p2.position - s2);
   }
 
   void _onTwoFingerMove(Duration timeStamp) {
@@ -543,30 +544,33 @@ class MacTouchGestureController {
 
     if (_phase == MacGesturePhase.twoFingerUndecided) {
       final totalFocalDist = (focal - _twoFingerInitialFocal).distance;
-      final spanDiff = (span - _twoFingerInitialSpan).abs();
-      final spanRatioDiff = _twoFingerInitialSpan > 1.0
-          ? ((span / _twoFingerInitialSpan) - 1.0).abs()
-          : 0.0;
-      final directionDot = _computeTwoFingerDirectionDot();
+      final (d1, d2) = _computeTwoFingerDisplacements();
+      final intent = classifyTwoFingerIntent(
+        d1: d1,
+        d2: d2,
+        initialSpan: _twoFingerInitialSpan,
+        currentSpan: span,
+        totalFocalDist: totalFocalDist,
+      );
 
-      final isPinchIntent = (spanRatioDiff >= kTwoFingerPinchRatioThreshold &&
-              spanDiff >= kTwoFingerPinchPixelThreshold &&
-              spanDiff >= totalFocalDist * 0.85) ||
-          (directionDot <= kTwoFingerOppositeDotThreshold &&
-              spanDiff >= kTwoFingerOppositePinchPixelThreshold);
-      final isMoveIntent = totalFocalDist >= kTwoFingerTapSlop;
-
-      if (!isPinchIntent && !isMoveIntent) {
+      if (intent == TwoFingerIntent.undecided) {
         return;
       }
 
-      // One-shot intent lock shared by both presets:
-      // pinch = pure zoom around initial midpoint (no pan),
-      // parallel drag = bidirectional inertial remote scroll.
-      if (isPinchIntent) {
+      // One-shot intent lock shared by all modes:
+      // - pinch: strictly in-place zoom (never pans or scrolls)
+      // - parallelDrag: pure 2-finger pan in singleFingerScrollTwoFingerPan,
+      //   or pure 2-finger inertial scroll in the other modes (never zooms).
+      if (intent == TwoFingerIntent.pinch) {
         _phase = sink.isCanvasLocked
             ? MacGesturePhase.twoFingerRemoteZoom
             : MacGesturePhase.twoFingerCanvas;
+      } else if (_config.preset == MacGesturePreset.directTouchScroll &&
+          _config.directTouchLayout ==
+              DirectTouchScrollLayout.singleFingerScrollTwoFingerPan) {
+        _phase = sink.isCanvasLocked
+            ? MacGesturePhase.settled
+            : MacGesturePhase.twoFingerPan;
       } else {
         _phase = MacGesturePhase.twoFingerScroll;
       }
@@ -583,6 +587,11 @@ class MacTouchGestureController {
               sink.scaleCanvas(factor, _twoFingerInitialFocal);
             }
           }
+        }
+        break;
+      case MacGesturePhase.twoFingerPan:
+        if (!sink.isCanvasLocked && focalDelta != Offset.zero) {
+          sink.panCanvas(focalDelta);
         }
         break;
       case MacGesturePhase.twoFingerRemoteZoom:

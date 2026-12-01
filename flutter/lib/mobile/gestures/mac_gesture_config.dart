@@ -47,13 +47,97 @@ double scrollScaleForPlatform(String peerPlatform) {
 }
 
 enum MacGesturePreset {
-  /// Finger tap = click, single-finger drag = smooth inertial content scroll,
-  /// tap-and-drag = left-button drag, long-press = right-click / precision cursor.
+  /// Direct touch mode (tap = click at touch point). Single-finger / two-finger
+  /// pan vs scroll division is configured via [DirectTouchScrollLayout].
   directTouchScroll,
 
-  /// Single-finger drag = accelerated cursor move, two-finger drag = smooth
-  /// inertial scroll, two-finger pinch = zoom, tap-and-drag = left-button drag.
+  /// Single-finger drag = accelerated cursor move (with cursor-edge auto-pan),
+  /// two-finger drag = smooth inertial scroll, two-finger pinch = pure zoom.
   enhancedTrackpad,
+}
+
+/// Division of single-finger drag vs two-finger parallel drag in direct touch mode.
+/// Two-finger pinch is always dedicated to pure in-place zoom in both modes.
+enum DirectTouchScrollLayout {
+  /// Single-finger drag = pan canvas (locked when unzoomed);
+  /// two-finger parallel drag = bidirectional inertial remote scroll.
+  singleFingerPanTwoFingerScroll,
+
+  /// Single-finger drag = bidirectional inertial remote scroll;
+  /// two-finger parallel drag = pure canvas pan (locked when unzoomed, never zooms).
+  singleFingerScrollTwoFingerPan,
+}
+
+enum TwoFingerIntent {
+  undecided,
+  pinch,
+  parallelDrag,
+}
+
+/// Strict vector-angle two-finger intent classifier shared by all modes.
+///
+/// Prevents two common real-device false pinches during parallel scrolling or panning:
+/// 1. Single-finger head start (one finger starts moving 15-20ms before the other).
+/// 2. Natural slight finger spread/convergence while dragging two fingers together.
+TwoFingerIntent classifyTwoFingerIntent({
+  required Offset d1,
+  required Offset d2,
+  required double initialSpan,
+  required double currentSpan,
+  required double totalFocalDist,
+}) {
+  final len1 = d1.distance;
+  final len2 = d2.distance;
+  final minLen = math.min(len1, len2);
+  final spanDiff = (currentSpan - initialSpan).abs();
+  final spanRatio =
+      initialSpan > 1.0 ? ((currentSpan / initialSpan) - 1.0).abs() : 0.0;
+
+  // Guard against one-finger head start: wait for the second finger unless
+  // this is an unmistakable anchored-finger wide pinch or large drag.
+  if (minLen < 6.0) {
+    if (spanDiff >= 28.0 &&
+        spanRatio >= 0.20 &&
+        spanDiff >= totalFocalDist * 1.45) {
+      return TwoFingerIntent.pinch;
+    }
+    if (totalFocalDist >= 22.0 && spanDiff < totalFocalDist * 0.60) {
+      return TwoFingerIntent.parallelDrag;
+    }
+    return TwoFingerIntent.undecided;
+  }
+
+  final cosTheta = (d1.dx * d2.dx + d1.dy * d2.dy) / (len1 * len2);
+
+  // Strongly parallel same-direction drag (angle <= 60 deg): lock to scroll/pan
+  // even when fingers naturally drift apart slightly while dragging.
+  if (cosTheta >= 0.50 &&
+      totalFocalDist >= 14.0 &&
+      spanDiff < totalFocalDist * 0.65) {
+    return TwoFingerIntent.parallelDrag;
+  }
+
+  // Clear opposing/divergent two-finger pinch (angle >= ~75 deg).
+  if (minLen >= 8.0 &&
+      cosTheta <= 0.25 &&
+      spanDiff >= 18.0 &&
+      spanRatio >= 0.12) {
+    return TwoFingerIntent.pinch;
+  }
+
+  // Fallback for large sustained gestures in the intermediate angle zone.
+  if (totalFocalDist >= 24.0 &&
+      cosTheta >= 0.35 &&
+      spanDiff < totalFocalDist * 0.75) {
+    return TwoFingerIntent.parallelDrag;
+  }
+  if (spanDiff >= 24.0 &&
+      spanRatio >= 0.16 &&
+      spanDiff >= totalFocalDist * 1.15) {
+    return TwoFingerIntent.pinch;
+  }
+
+  return TwoFingerIntent.undecided;
 }
 
 enum MacCursorVisibilityMode {
@@ -71,6 +155,7 @@ enum MacCursorVisibilityMode {
 class MacGestureConfig {
   final bool? enabledOverride;
   final MacGesturePreset preset;
+  final DirectTouchScrollLayout directTouchLayout;
   final MacCursorVisibilityMode cursorVisibility;
   final bool precisionAutoClickOnRelease;
   final bool naturalScroll;
@@ -88,6 +173,8 @@ class MacGestureConfig {
   const MacGestureConfig({
     this.enabledOverride,
     this.preset = MacGesturePreset.directTouchScroll,
+    this.directTouchLayout =
+        DirectTouchScrollLayout.singleFingerPanTwoFingerScroll,
     this.cursorVisibility = MacCursorVisibilityMode.smartAuto,
     this.precisionAutoClickOnRelease = false,
     this.naturalScroll = true,
@@ -101,6 +188,17 @@ class MacGestureConfig {
     this.enableThreeFingerSwipeUp = true,
     this.enableThreeFingerSwipeDown = false,
   });
+
+  /// Human-readable summary of the active control mode for Settings/Drawer UI.
+  String get modeSummaryLabel {
+    if (preset == MacGesturePreset.enhancedTrackpad) {
+      return '增强妙控板';
+    }
+    return directTouchLayout ==
+            DirectTouchScrollLayout.singleFingerPanTwoFingerScroll
+        ? '直觉触屏（单指移屏 · 双指滚动）'
+        : '直觉触屏（单指滚动 · 双指移屏）';
+  }
 
   /// Resolves whether enhanced gestures & unified mobile UI are active for a
   /// remote peer platform. Activates automatically for all desktop peers
@@ -120,6 +218,7 @@ class MacGestureConfig {
     bool? enabledOverride,
     bool clearEnabledOverride = false,
     MacGesturePreset? preset,
+    DirectTouchScrollLayout? directTouchLayout,
     MacCursorVisibilityMode? cursorVisibility,
     bool? precisionAutoClickOnRelease,
     bool? naturalScroll,
@@ -138,6 +237,7 @@ class MacGestureConfig {
           ? null
           : (enabledOverride ?? this.enabledOverride),
       preset: preset ?? this.preset,
+      directTouchLayout: directTouchLayout ?? this.directTouchLayout,
       cursorVisibility: cursorVisibility ?? this.cursorVisibility,
       precisionAutoClickOnRelease:
           precisionAutoClickOnRelease ?? this.precisionAutoClickOnRelease,
@@ -167,6 +267,7 @@ class MacGestureConfig {
   Map<String, dynamic> toJson() => {
         if (enabledOverride != null) 'enabledOverride': enabledOverride,
         'preset': preset.name,
+        'directTouchLayout': directTouchLayout.name,
         'cursorVisibility': cursorVisibility.name,
         'precisionAutoClickOnRelease': precisionAutoClickOnRelease,
         'naturalScroll': naturalScroll,
@@ -187,6 +288,11 @@ class MacGestureConfig {
       (e) => e.name == presetName,
       orElse: () => MacGesturePreset.directTouchScroll,
     );
+    final layoutName = json['directTouchLayout'];
+    final directTouchLayout = DirectTouchScrollLayout.values.firstWhere(
+      (e) => e.name == layoutName,
+      orElse: () => DirectTouchScrollLayout.singleFingerPanTwoFingerScroll,
+    );
     final visName = json['cursorVisibility'];
     final cursorVisibility = MacCursorVisibilityMode.values.firstWhere(
       (e) => e.name == visName,
@@ -197,6 +303,7 @@ class MacGestureConfig {
           ? json['enabledOverride'] as bool
           : null,
       preset: preset,
+      directTouchLayout: directTouchLayout,
       cursorVisibility: cursorVisibility,
       precisionAutoClickOnRelease: json['precisionAutoClickOnRelease'] is bool
           ? json['precisionAutoClickOnRelease'] as bool
@@ -257,6 +364,7 @@ class MacGestureConfig {
         (other is MacGestureConfig &&
             other.enabledOverride == enabledOverride &&
             other.preset == preset &&
+            other.directTouchLayout == directTouchLayout &&
             other.cursorVisibility == cursorVisibility &&
             other.precisionAutoClickOnRelease == precisionAutoClickOnRelease &&
             other.naturalScroll == naturalScroll &&
@@ -275,6 +383,7 @@ class MacGestureConfig {
   int get hashCode => Object.hash(
         enabledOverride,
         preset,
+        directTouchLayout,
         cursorVisibility,
         precisionAutoClickOnRelease,
         naturalScroll,
