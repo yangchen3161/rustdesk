@@ -120,11 +120,12 @@ class MacKeyboardPanel extends StatefulWidget {
   /// Estimated total height occupied by the panel when in [MacKeyboardTab.pcKeyboard]
   /// mode, used to compute vertical cursor avoidance above the keyboard.
   static double estimatedPcKeyboardHeight(Orientation orientation) {
-    return orientation == Orientation.landscape ? 234.0 : 326.0;
+    return kHeaderHeight +
+        (orientation == Orientation.landscape ? 192.0 : 284.0);
   }
 
-  /// Header bar height when using the system IME tab.
-  static const double kHeaderHeight = 42.0;
+  /// Slim header bar height when using the system IME tab.
+  static const double kHeaderHeight = 28.0;
 
   @override
   State<MacKeyboardPanel> createState() => _MacKeyboardPanelState();
@@ -269,10 +270,10 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
           top: BorderSide(color: Colors.white.withOpacity(0.1), width: 0.6),
         ),
       ),
-      padding: const EdgeInsets.symmetric(horizontal: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 8),
       child: Row(
         children: [
-          const SizedBox(width: 28),
+          const SizedBox(width: 24),
           Expanded(
             child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
@@ -282,7 +283,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
                   selected: widget.activeTab == MacKeyboardTab.ime,
                   onTap: () => widget.onSelectTab(MacKeyboardTab.ime),
                 ),
-                const SizedBox(width: 28),
+                const SizedBox(width: 24),
                 _tabHeaderButton(
                   label: '电脑键盘',
                   selected: widget.activeTab == MacKeyboardTab.pcKeyboard,
@@ -297,18 +298,24 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
               widget.sink.triggerHaptic(MacHapticType.selection);
               widget.onClose();
             },
-            borderRadius: BorderRadius.circular(14),
-            child: Container(
-              width: 26,
-              height: 26,
-              decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.86),
-                shape: BoxShape.circle,
-              ),
-              child: const Icon(
-                Icons.close_rounded,
-                color: Color(0xFF1F222B),
-                size: 18,
+            borderRadius: BorderRadius.circular(12),
+            child: SizedBox(
+              width: 24,
+              height: MacKeyboardPanel.kHeaderHeight,
+              child: Center(
+                child: Container(
+                  width: 18,
+                  height: 18,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withOpacity(0.86),
+                    shape: BoxShape.circle,
+                  ),
+                  child: const Icon(
+                    Icons.close_rounded,
+                    color: Color(0xFF1F222B),
+                    size: 13,
+                  ),
+                ),
               ),
             ),
           ),
@@ -329,27 +336,35 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
       },
       child: SizedBox(
         height: MacKeyboardPanel.kHeaderHeight,
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
+        child: Stack(
+          alignment: Alignment.center,
           children: [
-            const Spacer(),
-            Text(
-              label,
-              style: TextStyle(
-                color: selected
-                    ? const Color(0xFF4C8DFF)
-                    : Colors.white.withOpacity(0.84),
-                fontSize: 13.5,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              child: Text(
+                label,
+                maxLines: 1,
+                style: TextStyle(
+                  color: selected
+                      ? const Color(0xFF4C8DFF)
+                      : Colors.white.withOpacity(0.84),
+                  fontSize: 12.0,
+                  height: 1.1,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                ),
               ),
             ),
-            const Spacer(),
-            Container(
-              height: 2.5,
-              width: 44,
-              decoration: BoxDecoration(
-                color: selected ? const Color(0xFF4C8DFF) : Colors.transparent,
-                borderRadius: BorderRadius.circular(2),
+            Positioned(
+              left: 4,
+              right: 4,
+              bottom: 0,
+              child: Container(
+                height: 2.0,
+                decoration: BoxDecoration(
+                  color:
+                      selected ? const Color(0xFF4C8DFF) : Colors.transparent,
+                  borderRadius: BorderRadius.circular(1.5),
+                ),
               ),
             ),
           ],

@@ -763,17 +763,14 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
   }
 }
 
-/// Unified dark action drawer (bottom sheet) consolidating disconnect,
-/// screen rotation, audio mute, touch/trackpad mode, cursor visibility,
-/// quick Mac shortcuts, and advanced display/action menus without shifting canvas.
+/// Unified dark action drawer (bottom sheet) consolidating audio mute,
+/// canvas lock, viewport reset, touch/trackpad mode, cursor visibility,
+/// quick desktop shortcuts, and advanced display/action menus without shifting canvas.
 Future<void> showMacActionDrawer({
   required BuildContext context,
   required MacGestureActionSink sink,
-  required MacOrientationLock orientationLock,
   required bool landscapeHandleOnLeft,
   required bool isMuted,
-  required VoidCallback onDisconnect,
-  required VoidCallback onToggleRotation,
   required VoidCallback onToggleMute,
   required VoidCallback onToggleLandscapeHandleSide,
   required VoidCallback onOpenDisplayOptions,
@@ -839,25 +836,6 @@ Future<void> showMacActionDrawer({
                             child: ListView(
                               scrollDirection: Axis.horizontal,
                               children: [
-                                _actionCard(
-                                  icon: Icons.exit_to_app_rounded,
-                                  label: '退出远控',
-                                  danger: true,
-                                  onTap: () {
-                                    Navigator.of(sheetCtx).pop();
-                                    onDisconnect();
-                                  },
-                                ),
-                                _actionCard(
-                                  icon: Icons.screen_rotation_rounded,
-                                  label: '旋转屏幕',
-                                  active: orientationLock !=
-                                      MacOrientationLock.system,
-                                  onTap: () {
-                                    Navigator.of(sheetCtx).pop();
-                                    onToggleRotation();
-                                  },
-                                ),
                                 _actionCard(
                                   icon: localMuted
                                       ? Icons.volume_off_rounded
@@ -1228,14 +1206,9 @@ Widget _actionCard({
   required String label,
   required VoidCallback onTap,
   bool active = false,
-  bool danger = false,
 }) {
-  final bg = active
-      ? const Color(0xFF3378FF)
-      : (danger
-          ? const Color(0xFF3A2327)
-          : const Color(0xFF2B2E38));
-  final fg = danger ? const Color(0xFFFF7A85) : Colors.white;
+  final bg = active ? const Color(0xFF3378FF) : const Color(0xFF2B2E38);
+  const fg = Colors.white;
   return Container(
     width: 78,
     margin: const EdgeInsets.only(right: 10),

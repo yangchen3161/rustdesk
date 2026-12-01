@@ -603,3 +603,105 @@ Offset clampCanvasAfterScale({
 
   return Offset(nextX, nextY);
 }
+
+/// Returns whether the mobile app should initialize the global user-default
+/// `disable_audio` option to muted (`'Y'`) on first launch of this build.
+bool shouldInitializeDefaultMute({
+  required String initFlag,
+  required String currentUserDefault,
+}) {
+  return initFlag != 'Y' && currentUserDefault.isEmpty;
+}
+
+/// Parses a comma-separated list of peer IDs that have already gone through the
+/// one-time default-mute migration.
+Set<String> parseMigratedAudioPeerIds(String csv) {
+  if (csv.trim().isEmpty) return <String>{};
+  return csv
+      .split(',')
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toSet();
+}
+
+/// Returns an updated comma-separated peer ID list containing [peerId].
+String addMigratedAudioPeerId(String csv, String peerId) {
+  final id = peerId.trim();
+  if (id.isEmpty) return csv;
+  final ids = parseMigratedAudioPeerIds(csv)..add(id);
+  return ids.join(',');
+}
+
+/// Returns whether an existing peer session should be muted once so upgraded
+/// saved peers also default to muted while respecting later manual unmutes.
+bool shouldMigratePeerToDefaultMute({
+  required String peerId,
+  required String migratedPeersCsv,
+  required String currentUserDefault,
+  required bool currentlyMuted,
+}) {
+  final id = peerId.trim();
+  if (id.isEmpty) return false;
+  return currentUserDefault == 'Y' &&
+      !currentlyMuted &&
+      !parseMigratedAudioPeerIds(migratedPeersCsv).contains(id);
+}
+
+/// Ensures mobile builds default to muted audio (`disable_audio = 'Y'`) on
+/// first launch without overriding an explicit later user preference.
+Future<void> ensureMobileDefaultAudioMuted() async {
+  try {
+    final initFlag = bind.mainGetLocalOption(key: kOptionMacDefaultMuteInit);
+    if (initFlag == 'Y') return;
+    final currentDefault =
+        bind.mainGetUserDefaultOption(key: kOptionDisableAudio);
+    if (shouldInitializeDefaultMute(
+      initFlag: initFlag,
+      currentUserDefault: currentDefault,
+    )) {
+      await bind.mainSetUserDefaultOption(
+        key: kOptionDisableAudio,
+        value: 'Y',
+      );
+    }
+    await bind.mainSetLocalOption(
+      key: kOptionMacDefaultMuteInit,
+      value: 'Y',
+    );
+  } catch (_) {
+    // Ignore when native FFI bridge is unavailable (e.g. unit tests).
+  }
+}
+
+/// Applies the one-time default mute to a peer session on first connection
+/// after upgrading, while allowing the user to manually unmute afterwards.
+Future<void> ensureSessionPeerDefaultAudioMuted({
+  required String peerId,
+  required bool currentlyMuted,
+  required Future<void> Function() toggleDisableAudio,
+}) async {
+  final id = peerId.trim();
+  if (id.isEmpty) return;
+  try {
+    await ensureMobileDefaultAudioMuted();
+    final migratedCsv =
+        bind.mainGetLocalOption(key: kOptionMacAudioMigratedPeers);
+    if (parseMigratedAudioPeerIds(migratedCsv).contains(id)) return;
+    final currentDefault =
+        bind.mainGetUserDefaultOption(key: kOptionDisableAudio);
+    await bind.mainSetLocalOption(
+      key: kOptionMacAudioMigratedPeers,
+      value: addMigratedAudioPeerId(migratedCsv, id),
+    );
+    if (shouldMigratePeerToDefaultMute(
+      peerId: id,
+      migratedPeersCsv: migratedCsv,
+      currentUserDefault: currentDefault,
+      currentlyMuted: currentlyMuted,
+    )) {
+      await toggleDisableAudio();
+    }
+  } catch (_) {
+    // Ignore when native FFI bridge is unavailable.
+  }
+}

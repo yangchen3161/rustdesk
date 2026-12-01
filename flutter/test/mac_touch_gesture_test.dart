@@ -1067,6 +1067,11 @@ void main() {
       // Panel bottom must align flush with the top edge of the 340px IME (844 - 340 = 504).
       expect(panelRect.bottom, closeTo(504, 0.5));
       expect(panelRect.height, closeTo(MacKeyboardPanel.kHeaderHeight, 0.5));
+      expect(MacKeyboardPanel.kHeaderHeight, lessThanOrEqualTo(30.0));
+      final closeRect =
+          tester.getRect(find.byKey(const ValueKey('mac-keyboard-close-btn')));
+      expect(closeRect.height, lessThanOrEqualTo(30.0));
+      expect(closeRect.width, lessThanOrEqualTo(24.0));
     });
 
     testWidgets(
@@ -1417,11 +1422,8 @@ void main() {
                 onPressed: () => showMacActionDrawer(
                   context: ctx,
                   sink: sink,
-                  orientationLock: MacOrientationLock.system,
                   landscapeHandleOnLeft: false,
-                  isMuted: false,
-                  onDisconnect: () {},
-                  onToggleRotation: () {},
+                  isMuted: true,
                   onToggleMute: () {},
                   onToggleLandscapeHandleSide: () {},
                   onOpenDisplayOptions: () {},
@@ -1437,6 +1439,12 @@ void main() {
 
       await tester.tap(find.text('open'));
       await tester.pumpAndSettle();
+
+      // Disconnect & rotate are on the outer dock, so they are omitted from the drawer;
+      // audio card starts in muted state ("已静音").
+      expect(find.text('退出远控'), findsNothing);
+      expect(find.text('旋转屏幕'), findsNothing);
+      expect(find.text('已静音'), findsOneWidget);
 
       // In direct touch mode, second-tier sub-row is visible.
       expect(find.byKey(const ValueKey('direct-touch-layout-row')), findsOneWidget);
@@ -1458,6 +1466,60 @@ void main() {
 
       // Reset store to defaults so other tests are unaffected.
       await store.update(const MacGestureConfig());
+    });
+
+    test('default-mute helpers initialize once and migrate existing peers once',
+        () {
+      expect(
+        shouldInitializeDefaultMute(initFlag: '', currentUserDefault: ''),
+        isTrue,
+      );
+      expect(
+        shouldInitializeDefaultMute(initFlag: 'Y', currentUserDefault: ''),
+        isFalse,
+      );
+      expect(
+        shouldInitializeDefaultMute(initFlag: '', currentUserDefault: 'N'),
+        isFalse,
+      );
+
+      expect(
+        shouldMigratePeerToDefaultMute(
+          peerId: '123456',
+          migratedPeersCsv: '',
+          currentUserDefault: 'Y',
+          currentlyMuted: false,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldMigratePeerToDefaultMute(
+          peerId: '123456',
+          migratedPeersCsv: '',
+          currentUserDefault: 'Y',
+          currentlyMuted: true,
+        ),
+        isFalse,
+      );
+      final updated = addMigratedAudioPeerId('', '123456');
+      expect(
+        shouldMigratePeerToDefaultMute(
+          peerId: '123456',
+          migratedPeersCsv: updated,
+          currentUserDefault: 'Y',
+          currentlyMuted: false,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldMigratePeerToDefaultMute(
+          peerId: '789012',
+          migratedPeersCsv: updated,
+          currentUserDefault: '',
+          currentlyMuted: false,
+        ),
+        isFalse,
+      );
     });
   });
 }

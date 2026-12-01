@@ -163,6 +163,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       }
       _disableAndroidSoftKeyboard(
           isKeyboardVisible: keyboardVisibilityController.isVisible);
+      unawaited(ensureSessionPeerDefaultAudioMuted(
+        peerId: widget.id,
+        currentlyMuted: bind.sessionGetToggleOptionSync(
+            sessionId: sessionId, arg: 'disable-audio'),
+        toggleDisableAudio: () => bind.sessionToggleOption(
+            sessionId: sessionId, value: 'disable-audio'),
+      ));
       // Seed shortcut action callbacks once the session is ready, so that
       // global keyboard shortcuts work even if the user never opens the
       // toolbar menu. The returned list is intentionally discarded — the
@@ -653,11 +660,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       context: context,
       sink: _macDockSink,
       peerPlatform: gFFI.ffiModel.pi.platform,
-      orientationLock: _orientationLock,
       landscapeHandleOnLeft: _landscapeHandleOnLeft,
       isMuted: muted,
-      onDisconnect: () => clientClose(sessionId, gFFI),
-      onToggleRotation: _toggleForcedRotation,
       onToggleMute: () {
         unawaited(
             bind.sessionToggleOption(sessionId: sessionId, value: 'disable-audio'));
