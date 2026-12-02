@@ -843,7 +843,7 @@ Future<void> showMacActionDrawer({
   VoidCallback? onToggleFollowRemoteCursor,
   ValueChanged<bool>? onSetAutoUnlock,
   ValueChanged<String>? onSaveOsPassword,
-  VoidCallback? onToggleAutoLock,
+  ValueChanged<bool>? onSetAutoLock,
   ValueChanged<String>? onUnlockNow,
   VoidCallback? onLockNow,
   VoidCallback? onTogglePrivacyMode,
@@ -854,6 +854,7 @@ Future<void> showMacActionDrawer({
   VoidCallback? onOpenChat,
   VoidCallback? onToggleRecording,
   VoidCallback? onToggleDisableClipboard,
+  ValueChanged<bool>? onLocalTextInputActiveChanged,
   MacGestureConfigStore? configStore,
 }) {
   final store = configStore ?? MacGestureConfigStore.instance;
@@ -951,6 +952,7 @@ Future<void> showMacActionDrawer({
             final res = await _showOsPasswordModal(
               ctx,
               initialPassword: localOsPassword,
+              onLocalTextInputActiveChanged: onLocalTextInputActiveChanged,
             );
             if (res == null || !ctx.mounted) return;
             if (res.cleared) {
@@ -1434,7 +1436,7 @@ Future<void> showMacActionDrawer({
                         value: localAutoLock,
                         onChanged: (v) {
                           setSheetState(() => localAutoLock = v);
-                          onToggleAutoLock?.call();
+                          onSetAutoLock?.call(v);
                         },
                       ),
                     ],
@@ -1909,11 +1911,17 @@ Future<void> showMacActionDrawer({
 Future<_OsPasswordModalResult?> _showOsPasswordModal(
   BuildContext context, {
   required String initialPassword,
-}) {
-  return showDialog<_OsPasswordModalResult>(
-    context: context,
-    builder: (_) => _OsPasswordDialog(initialPassword: initialPassword),
-  );
+  ValueChanged<bool>? onLocalTextInputActiveChanged,
+}) async {
+  onLocalTextInputActiveChanged?.call(true);
+  try {
+    return await showDialog<_OsPasswordModalResult>(
+      context: context,
+      builder: (_) => _OsPasswordDialog(initialPassword: initialPassword),
+    );
+  } finally {
+    onLocalTextInputActiveChanged?.call(false);
+  }
 }
 
 class _OsPasswordDialog extends StatefulWidget {
@@ -1927,136 +1935,160 @@ class _OsPasswordDialog extends StatefulWidget {
 
 class _OsPasswordDialogState extends State<_OsPasswordDialog> {
   late final TextEditingController _controller;
+  late final FocusNode _focusNode;
+  Timer? _focusTimer;
   bool _obscure = true;
 
   @override
   void initState() {
     super.initState();
     _controller = TextEditingController(text: widget.initialPassword);
+    _focusNode = FocusNode();
+    // Request focus shortly after the route opens so Android's
+    // `enable_soft_keyboard(true)` platform call has already cleared
+    // `FLAG_ALT_FOCUSABLE_IM` before the IME attaches to this TextField.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _focusTimer = Timer(const Duration(milliseconds: 80), () {
+        if (!mounted) return;
+        _focusNode.requestFocus();
+        unawaited(SystemChannels.textInput.invokeMethod('TextInput.show'));
+      });
+    });
   }
 
   @override
   void dispose() {
+    _focusTimer?.cancel();
+    _focusNode.dispose();
     _controller.dispose();
     super.dispose();
   }
 
+  void _submit() {
+    final pwd = _controller.text.trim();
+    if (pwd.isEmpty) return;
+    Navigator.of(context).pop(
+      _OsPasswordModalResult(cleared: false, password: pwd),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      backgroundColor: const Color(0xFF1E212B),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-      ),
-      titlePadding: const EdgeInsets.fromLTRB(18, 16, 12, 8),
-      contentPadding: const EdgeInsets.fromLTRB(18, 4, 18, 12),
-      actionsPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-      title: const Text(
-        '设置操作系统密码',
-        style: TextStyle(
-          color: Colors.white,
-          fontSize: 15,
-          fontWeight: FontWeight.w600,
+    return FocusScope(
+      autofocus: true,
+      child: AlertDialog(
+        backgroundColor: const Color(0xFF1E212B),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
         ),
-      ),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            '密码仅保存于本机，用于「远程开始，自动解锁」和「立即解锁」。',
-            style: TextStyle(
-              color: Colors.white.withOpacity(0.62),
-              fontSize: 11.5,
-              height: 1.35,
+        titlePadding: const EdgeInsets.fromLTRB(18, 16, 12, 8),
+        contentPadding: const EdgeInsets.fromLTRB(18, 4, 18, 12),
+        actionsPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+        title: const Text(
+          '设置操作系统密码',
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 15,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '密码仅保存于本机，用于「远程开始，自动解锁」和「立即解锁」。',
+              style: TextStyle(
+                color: Colors.white.withOpacity(0.62),
+                fontSize: 11.5,
+                height: 1.35,
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const ValueKey('os-password-field'),
+              controller: _controller,
+              focusNode: _focusNode,
+              obscureText: _obscure,
+              autocorrect: false,
+              textInputAction: TextInputAction.done,
+              onSubmitted: (_) => _submit(),
+              style: const TextStyle(color: Colors.white, fontSize: 13.5),
+              decoration: InputDecoration(
+                hintText: '输入电脑锁屏密码',
+                hintStyle: TextStyle(
+                  color: Colors.white.withOpacity(0.35),
+                  fontSize: 13,
+                ),
+                filled: true,
+                fillColor: const Color(0xFF12141A),
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(color: Colors.white.withOpacity(0.16)),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(color: Colors.white.withOpacity(0.16)),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: const BorderSide(color: Color(0xFF3378FF)),
+                ),
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscure
+                        ? Icons.visibility_off_outlined
+                        : Icons.visibility_outlined,
+                    color: Colors.white.withOpacity(0.6),
+                    size: 18,
+                  ),
+                  onPressed: () => setState(() => _obscure = !_obscure),
+                ),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          if (widget.initialPassword.isNotEmpty)
+            TextButton(
+              key: const ValueKey('os-password-clear-btn'),
+              onPressed: () => Navigator.of(context).pop(
+                const _OsPasswordModalResult(cleared: true, password: ''),
+              ),
+              child: const Text(
+                '清除密码',
+                style: TextStyle(color: Color(0xFFFF7A85), fontSize: 12.5),
+              ),
+            ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(
+              '取消',
+              style: TextStyle(
+                color: Colors.white.withOpacity(0.72),
+                fontSize: 12.5,
+              ),
             ),
           ),
-          const SizedBox(height: 12),
-          TextField(
-            key: const ValueKey('os-password-field'),
-            controller: _controller,
-            obscureText: _obscure,
-            autofocus: true,
-            style: const TextStyle(color: Colors.white, fontSize: 13.5),
-            decoration: InputDecoration(
-              hintText: '输入电脑锁屏密码',
-              hintStyle: TextStyle(
-                color: Colors.white.withOpacity(0.35),
-                fontSize: 13,
+          ElevatedButton(
+            key: const ValueKey('os-password-save-btn'),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF3378FF),
+              foregroundColor: Colors.white,
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(9),
               ),
-              filled: true,
-              fillColor: const Color(0xFF12141A),
-              contentPadding:
-                  const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(10),
-                borderSide: BorderSide(color: Colors.white.withOpacity(0.16)),
-              ),
-              enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(10),
-                borderSide: BorderSide(color: Colors.white.withOpacity(0.16)),
-              ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(10),
-                borderSide: const BorderSide(color: Color(0xFF3378FF)),
-              ),
-              suffixIcon: IconButton(
-                icon: Icon(
-                  _obscure
-                      ? Icons.visibility_off_outlined
-                      : Icons.visibility_outlined,
-                  color: Colors.white.withOpacity(0.6),
-                  size: 18,
-                ),
-                onPressed: () => setState(() => _obscure = !_obscure),
-              ),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
             ),
+            onPressed: _submit,
+            child: const Text('保存', style: TextStyle(fontSize: 12.5)),
           ),
         ],
       ),
-      actions: [
-        if (widget.initialPassword.isNotEmpty)
-          TextButton(
-            key: const ValueKey('os-password-clear-btn'),
-            onPressed: () => Navigator.of(context).pop(
-              const _OsPasswordModalResult(cleared: true, password: ''),
-            ),
-            child: const Text(
-              '清除密码',
-              style: TextStyle(color: Color(0xFFFF7A85), fontSize: 12.5),
-            ),
-          ),
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: Text(
-            '取消',
-            style: TextStyle(
-              color: Colors.white.withOpacity(0.72),
-              fontSize: 12.5,
-            ),
-          ),
-        ),
-        ElevatedButton(
-          key: const ValueKey('os-password-save-btn'),
-          style: ElevatedButton.styleFrom(
-            backgroundColor: const Color(0xFF3378FF),
-            foregroundColor: Colors.white,
-            elevation: 0,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(9),
-            ),
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-          ),
-          onPressed: () {
-            final pwd = _controller.text.trim();
-            if (pwd.isEmpty) return;
-            Navigator.of(context).pop(
-              _OsPasswordModalResult(cleared: false, password: pwd),
-            );
-          },
-          child: const Text('保存', style: TextStyle(fontSize: 12.5)),
-        ),
-      ],
     );
   }
 }

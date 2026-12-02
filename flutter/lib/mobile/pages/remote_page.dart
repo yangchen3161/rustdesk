@@ -116,6 +116,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   MacKeyboardTab _macKeyboardTab = MacKeyboardTab.ime;
   MacOrientationLock _orientationLock = MacOrientationLock.system;
   bool _landscapeHandleOnLeft = false;
+  bool _macLocalDialogInputActive = false;
 
   InputModel get inputModel => gFFI.inputModel;
   SessionID get sessionId => gFFI.sessionId;
@@ -182,6 +183,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         registerSessionShortcutActions(gFFI);
         _registerMobileChatShortcut();
         registerToolbarShortcuts(context, widget.id, gFFI);
+        setState(() {});
       }
     });
     WidgetsBinding.instance.addObserver(this);
@@ -218,7 +220,28 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // down. The reconnect then re-attaches to the leaked session and is stuck on
     // "Connecting...". Dispatching it here makes teardown happen synchronously on
     // pop; the `sessionClose` in `gFFI.close()` becomes a no-op once removed.
-    unawaited(bind.sessionClose(sessionId: sessionId));
+    final sid = sessionId;
+    final shouldAutoLockOnClose = gFFI.ffiModel.pi.isSet.isTrue &&
+        gFFI.ffiModel.waitForFirstImage.isFalse &&
+        gFFI.ffiModel.keyboard &&
+        !gFFI.ffiModel.viewOnly &&
+        !gFFI.ffiModel.isPeerAndroid &&
+        bind.sessionGetToggleOptionSync(
+            sessionId: sid, arg: 'lock-after-session-end');
+    if (shouldAutoLockOnClose) {
+      unawaited(() async {
+        try {
+          await bind.sessionLockScreen(sessionId: sid);
+          // Give the outgoing lock-screen key event a short window to flush
+          // before closing the transport; otherwise the remote server's active
+          // video stream can hit a write error and call `on_close(..., false)`.
+          await Future<void>.delayed(const Duration(milliseconds: 180));
+        } catch (_) {}
+        await bind.sessionClose(sessionId: sid);
+      }());
+    } else {
+      unawaited(bind.sessionClose(sessionId: sid));
+    }
     // https://github.com/flutter/flutter/issues/64935
     super.dispose();
     gFFI.dialogManager.hideMobileActionsOverlay(store: false);
@@ -231,7 +254,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
     _waylandKeyboardGateWorker?.dispose();
     inputModel.keyboardInputAllowed = true;
-    await gFFI.close();
+    await gFFI.close(closeSession: !shouldAutoLockOnClose);
     _timer?.cancel();
     _iosKeyboardWorkaroundTimer?.cancel();
     gFFI.dialogManager.dismissAll();
@@ -330,6 +353,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       );
 
   void onSoftKeyboardChanged(bool visible) {
+    // While a local Flutter modal dialog (e.g. OS password input) owns the IME,
+    // do not toggle Android's FLAG_ALT_FOCUSABLE_IM or steal focus back to
+    // `_mobileFocusNode`.
+    if (_macLocalDialogInputActive) {
+      return;
+    }
     final useUnified = _useMacUnifiedChrome();
     if (!visible) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
@@ -366,7 +395,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _iosKeyboardWorkaroundTimer = null;
       _timer?.cancel();
       _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
-        if (!mounted) return;
+        if (!mounted || _macLocalDialogInputActive || !_showEdit) return;
         // Keep system bars hidden in landscape Mac mode so SafeArea horizontal
         // insets do not jump sideways when opening the IME.
         final isLandscape =
@@ -571,11 +600,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   bool _useMacUnifiedChrome() {
-    return _isMacGestureActive() &&
-        MacGestureConfigStore.instance.config.showFloatingCapsule &&
-        gFFI.ffiModel.pi.isSet.isTrue &&
-        gFFI.ffiModel.waitForFirstImage.isFalse &&
-        !inputModel.isPhysicalMouse.value;
+    if (!isMobile ||
+        gFFI.ffiModel.isPeerAndroid ||
+        inputModel.isPhysicalMouse.value ||
+        gFFI.ffiModel.pi.isSet.isFalse ||
+        gFFI.ffiModel.waitForFirstImage.isTrue) {
+      return false;
+    }
+    final cfg = MacGestureConfigStore.instance.config;
+    return cfg.showFloatingCapsule &&
+        cfg.isEffectiveForPeer(gFFI.ffiModel.pi.platform);
   }
 
   bool _shouldHideLegacyCursorPaint() {
@@ -773,9 +807,45 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           value: pwd,
         ));
       },
-      onToggleAutoLock: () {
-        unawaited(bind.sessionToggleOption(
-            sessionId: sessionId, value: 'lock-after-session-end'));
+      onSetAutoLock: (enabled) {
+        final current = bind.sessionGetToggleOptionSync(
+            sessionId: sessionId, arg: 'lock-after-session-end');
+        if (current != enabled) {
+          unawaited(bind.sessionToggleOption(
+              sessionId: sessionId, value: 'lock-after-session-end'));
+        }
+      },
+      onLocalTextInputActiveChanged: (active) {
+        _macLocalDialogInputActive = active;
+        if (active) {
+          _timer?.cancel();
+          if (mounted) {
+            _mobileFocusNode.unfocus();
+            _physicalFocusNode.unfocus();
+            _mobileFocusNode.canRequestFocus = false;
+            _physicalFocusNode.canRequestFocus = false;
+          }
+          if (isAndroid) {
+            unawaited(gFFI.invokeMethod("enable_soft_keyboard", true));
+          }
+        } else {
+          if (mounted) {
+            _mobileFocusNode.canRequestFocus = true;
+            _physicalFocusNode.canRequestFocus = true;
+          }
+          unawaited(SystemChannels.textInput.invokeMethod('TextInput.hide'));
+          SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+              overlays: []);
+          if (isAndroid &&
+              !_showEdit &&
+              gFFI.chatModel.chatWindowOverlayEntry == null &&
+              gFFI.ffiModel.pi.version.isNotEmpty) {
+            unawaited(gFFI.invokeMethod("enable_soft_keyboard", false));
+          }
+          if (mounted) {
+            _physicalFocusNode.requestFocus();
+          }
+        }
       },
       onUnlockNow: (pwd) {
         unawaited(bind.sessionInputOsPassword(sessionId: sessionId, value: pwd));
@@ -824,6 +894,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   Widget _bottomWidget(Orientation orientation, bool useMacUnified) {
+    // Never mount either the unified dock or the legacy blue BottomAppBar
+    // while connecting or waiting for the first video frame; otherwise
+    // BottomAppBar stretches to the full height of the `emptyOverlay` Stack
+    // and paints a solid blue screen with centered legacy icons.
+    if (gFFI.ffiModel.pi.isSet.isFalse ||
+        gFFI.ffiModel.waitForFirstImage.isTrue) {
+      return const Offstage();
+    }
     if (useMacUnified) {
       // When the keyboard panel is open it is hosted inside Scaffold.body so it
       // rises directly above the system IME instead of sitting behind it.
@@ -856,8 +934,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final useMacUnified = _useMacUnifiedChrome();
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
-    final showActionButton = !useMacUnified &&
-        (!_showBar || keyboardIsVisible || _showGestureHelp);
 
     return WillPopScope(
       onWillPop: () async {
@@ -893,31 +969,39 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           floatingActionButtonLocation: keyboardIsVisible
               ? FABLocation(FloatingActionButtonLocation.endFloat, 0, -35)
               : null,
-          floatingActionButton: !showActionButton
-              ? null
-              : FloatingActionButton(
-                  mini: !keyboardIsVisible,
-                  child: Icon(
-                    (keyboardIsVisible || _showGestureHelp)
-                        ? Icons.expand_more
-                        : Icons.expand_less,
-                    color: Colors.white,
-                  ),
-                  backgroundColor: MyTheme.accent,
-                  onPressed: () {
-                    setState(() {
-                      if (keyboardIsVisible) {
-                        _showEdit = false;
-                        gFFI.invokeMethod("enable_soft_keyboard", false);
-                        _mobileFocusNode.unfocus();
-                        _physicalFocusNode.requestFocus();
-                      } else if (_showGestureHelp) {
-                        _showGestureHelp = false;
-                      } else {
-                        _showBar = !_showBar;
-                      }
-                    });
-                  }),
+          floatingActionButton: Obx(() {
+            final unified = _useMacUnifiedChrome();
+            final visible = gFFI.ffiModel.pi.isSet.isTrue &&
+                gFFI.ffiModel.waitForFirstImage.isFalse &&
+                !unified &&
+                (!_showBar || keyboardIsVisible || _showGestureHelp);
+            if (!visible) {
+              return const SizedBox.shrink();
+            }
+            return FloatingActionButton(
+                mini: !keyboardIsVisible,
+                child: Icon(
+                  (keyboardIsVisible || _showGestureHelp)
+                      ? Icons.expand_more
+                      : Icons.expand_less,
+                  color: Colors.white,
+                ),
+                backgroundColor: MyTheme.accent,
+                onPressed: () {
+                  setState(() {
+                    if (keyboardIsVisible) {
+                      _showEdit = false;
+                      gFFI.invokeMethod("enable_soft_keyboard", false);
+                      _mobileFocusNode.unfocus();
+                      _physicalFocusNode.requestFocus();
+                    } else if (_showGestureHelp) {
+                      _showGestureHelp = false;
+                    } else {
+                      _showBar = !_showBar;
+                    }
+                  });
+                });
+          }),
           bottomNavigationBar: Obx(() {
             final unified = _useMacUnifiedChrome();
             return Stack(

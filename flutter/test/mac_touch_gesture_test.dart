@@ -1423,7 +1423,8 @@ void main() {
 
       var savedPwd = '';
       var autoUnlockState = false;
-      var autoLockToggles = 0;
+      final autoLockValues = <bool>[];
+      final localInputStates = <bool>[];
 
       await tester.pumpWidget(
         MaterialApp(
@@ -1444,7 +1445,8 @@ void main() {
                   onOpenMoreActions: () {},
                   onSaveOsPassword: (p) => savedPwd = p,
                   onSetAutoUnlock: (v) => autoUnlockState = v,
-                  onToggleAutoLock: () => autoLockToggles++,
+                  onSetAutoLock: (v) => autoLockValues.add(v),
+                  onLocalTextInputActiveChanged: (v) => localInputStates.add(v),
                   configStore: store,
                 ),
                 child: const Text('open'),
@@ -1492,22 +1494,26 @@ void main() {
       expect(find.text('远程开始，自动解锁'), findsOneWidget);
       expect(find.text('远程结束，自动锁屏'), findsOneWidget);
 
-      // Turning on auto-unlock with no saved password prompts the dark password dialog.
+      // Turning on auto-unlock with no saved password prompts the dark password dialog
+      // and notifies the host page so Android IME can open without focus theft.
       await tester.tap(find.byKey(const ValueKey('switch-auto-unlock')));
       await tester.pumpAndSettle();
+      expect(localInputStates, [true]);
       expect(find.byKey(const ValueKey('os-password-field')), findsOneWidget);
       await tester.enterText(
           find.byKey(const ValueKey('os-password-field')), 'secret123');
       await tester.tap(find.byKey(const ValueKey('os-password-save-btn')));
       await tester.pumpAndSettle();
+      expect(localInputStates, [true, false]);
       expect(savedPwd, 'secret123');
       expect(autoUnlockState, isTrue);
-      expect(autoLockToggles, 0);
+      expect(autoLockValues, isEmpty);
 
-      // Toggling auto-lock works completely independently of auto-unlock.
+      // Toggling auto-lock works completely independently of auto-unlock and
+      // passes the explicit boolean state.
       await tester.tap(find.byKey(const ValueKey('switch-auto-lock')));
       await tester.pump();
-      expect(autoLockToggles, 1);
+      expect(autoLockValues, [true]);
       expect(autoUnlockState, isTrue);
 
       // Dragging slightly or triggering a route rebuild must NOT reset the
