@@ -1510,6 +1510,18 @@ void main() {
       expect(autoLockToggles, 1);
       expect(autoUnlockState, isTrue);
 
+      // Dragging slightly or triggering a route rebuild must NOT reset the
+      // drawer back to Level-1 root or wipe local toggle state.
+      await tester.drag(
+        find.byKey(const ValueKey('drawer-page-security')),
+        const Offset(0, -24),
+      );
+      await tester.pumpAndSettle();
+      tester.view.physicalSize = const Size(400, 840);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('drawer-page-security')), findsOneWidget);
+      expect(find.byKey(const ValueKey('drawer-page-root')), findsNothing);
+
       // Returning to Level-1 shows live summary on "安全" row.
       await tester.tap(find.byKey(const ValueKey('drawer-back-btn')));
       await tester.pumpAndSettle();

@@ -870,29 +870,33 @@ Future<void> showMacActionDrawer({
   final safeOsLogin =
       isSafeOsLoginPeer(peerPlatform, sessionState.peerVersion);
 
+  // Hoist drawer UI state outside `showModalBottomSheet.builder` so route
+  // rebuilds (drag gestures, MediaQuery changes, or sub-dialogs) never reset
+  // `activePage` back to root or wipe unsaved local toggle states.
+  var activePage = MacActionDrawerPage.root;
+  var localMuted = sessionState.isMuted;
+  var localHandleLeft = sessionState.landscapeHandleOnLeft;
+  var localQuality = sessionState.imageQuality.isEmpty
+      ? kRemoteImageQualityBalanced
+      : sessionState.imageQuality;
+  var localViewStyle = sessionState.viewStyle.isEmpty
+      ? kRemoteViewStyleAdaptive
+      : sessionState.viewStyle;
+  var localQualityMonitor = sessionState.showQualityMonitor;
+  var localFollowCursor = sessionState.followRemoteCursor;
+  var localAutoUnlock = sessionState.autoUnlockOnConnect;
+  var localAutoLock = sessionState.autoLockOnDisconnect;
+  var localOsPassword = sessionState.osPassword;
+  var localPrivacyMode = sessionState.isPrivacyModeOn;
+  var localViewOnly = sessionState.isViewOnly;
+  var localDisableClipboard = sessionState.isClipboardDisabled;
+  var localRecording = sessionState.isRecording;
+
   return showModalBottomSheet<void>(
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
     builder: (sheetCtx) {
-      var activePage = MacActionDrawerPage.root;
-      var localMuted = sessionState.isMuted;
-      var localHandleLeft = sessionState.landscapeHandleOnLeft;
-      var localQuality = sessionState.imageQuality.isEmpty
-          ? kRemoteImageQualityBalanced
-          : sessionState.imageQuality;
-      var localViewStyle = sessionState.viewStyle.isEmpty
-          ? kRemoteViewStyleAdaptive
-          : sessionState.viewStyle;
-      var localQualityMonitor = sessionState.showQualityMonitor;
-      var localFollowCursor = sessionState.followRemoteCursor;
-      var localAutoUnlock = sessionState.autoUnlockOnConnect;
-      var localAutoLock = sessionState.autoLockOnDisconnect;
-      var localOsPassword = sessionState.osPassword;
-      var localPrivacyMode = sessionState.isPrivacyModeOn;
-      var localViewOnly = sessionState.isViewOnly;
-      var localDisableClipboard = sessionState.isClipboardDisabled;
-      var localRecording = sessionState.isRecording;
 
       String qualityLabel(String q) {
         switch (q) {
