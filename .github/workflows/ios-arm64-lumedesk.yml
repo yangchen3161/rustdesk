@@ -1,0 +1,294 @@
+name: Build LumeDesk iOS ARM64 IPA (TestFlight)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_to_testflight:
+        description: "Upload signed IPA to TestFlight via App Store Connect API"
+        required: false
+        default: true
+        type: boolean
+      build_number:
+        description: "Optional CFBundleVersion override (default: 100 + github.run_number)"
+        required: false
+        default: ""
+        type: string
+
+env:
+  RUST_VERSION: "1.75"
+  FLUTTER_VERSION: "3.24.5"
+  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VERSION: "1.5.3"
+  BUNDLE_ID: "com.orbilume.lumedesk"
+  DEFAULT_TEAM_ID: "C7M5GNCTCA"
+
+jobs:
+  generate-bridge:
+    uses: ./.github/workflows/bridge.yml
+
+  build-ios-arm64:
+    name: Build LumeDesk iOS arm64 IPA
+    needs: [generate-bridge]
+    runs-on: macos-latest
+    steps:
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Cache compiled liblibrustdesk.a (aarch64-apple-ios)
+        id: cache-ios-lib
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v4
+        with:
+          path: target/aarch64-apple-ios/release/liblibrustdesk.a
+          key: liblibrustdesk-a-ios-arm64-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'src/**', 'libs/**') }}
+
+      - name: Install native build dependencies
+        if: steps.cache-ios-lib.outputs.cache-hit != 'true'
+        run: |
+          brew install nasm yasm
+
+      - name: Setup vcpkg with GitHub Actions binary cache
+        if: steps.cache-ios-lib.outputs.cache-hit != 'true'
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Install vcpkg dependencies (arm64-ios)
+        if: steps.cache-ios-lib.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          if ! "$VCPKG_ROOT/vcpkg" \
+            install \
+            --triplet arm64-ios \
+            --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+              echo "$_1:"
+              echo "======"
+              cat "$_1"
+              echo "======"
+              echo ""
+            done
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.cache-ios-lib.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-apple-ios
+          components: "rustfmt"
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        if: steps.cache-ios-lib.outputs.cache-hit != 'true'
+        with:
+          prefix-key: rustdesk-lib-cache-ios
+          key: aarch64-apple-ios
+
+      - name: Build Rust static library (aarch64-apple-ios)
+        if: steps.cache-ios-lib.outputs.cache-hit != 'true'
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo build --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+
+      - name: Patch Flutter
+        run: |
+          cd "$(dirname "$(dirname "$(which flutter)")")"
+          if [[ "3.24.5" == "${{ env.FLUTTER_VERSION }}" ]]; then
+            git apply "${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          fi
+
+      - name: Cache CocoaPods
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v4
+        with:
+          path: |
+            flutter/ios/Pods
+            ~/Library/Caches/CocoaPods
+          key: pods-ios-${{ hashFiles('flutter/pubspec.lock', 'flutter/ios/Podfile.lock') }}
+          restore-keys: |
+            pods-ios-
+
+      - name: Compute iOS build number
+        id: meta
+        shell: bash
+        run: |
+          if [[ -n "${{ inputs.build_number }}" ]]; then
+            BN="${{ inputs.build_number }}"
+          else
+            BN=$((100 + ${{ github.run_number }}))
+          fi
+          echo "build_number=${BN}" >> "$GITHUB_OUTPUT"
+          echo "Using CFBundleVersion=${BN}"
+
+      - name: Prepare Flutter iOS project & CocoaPods
+        working-directory: flutter
+        run: |
+          flutter pub get
+          flutter build ios --release --config-only --no-codesign \
+            --build-name="${{ env.VERSION }}" \
+            --build-number="${{ steps.meta.outputs.build_number }}"
+
+      - name: Archive & export signed IPA (or unsigned archive if signing secrets are not set)
+        id: package
+        shell: bash
+        env:
+          APPLE_DIST_CERT_P12_B64: ${{ secrets.APPLE_DIST_CERT_P12_B64 }}
+          APPLE_DIST_CERT_PASSWORD: ${{ secrets.APPLE_DIST_CERT_PASSWORD }}
+          APPLE_PROVISIONING_PROFILE_B64: ${{ secrets.APPLE_PROVISIONING_PROFILE_B64 }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${APPLE_DIST_CERT_P12_B64}" && -n "${APPLE_DIST_CERT_PASSWORD}" && -n "${APPLE_PROVISIONING_PROFILE_B64}" ]]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            KEYCHAIN_PATH="${RUNNER_TEMP}/lumedesk-signing.keychain-db"
+            KEYCHAIN_PASSWORD="$(uuidgen)"
+            CERT_PATH="${RUNNER_TEMP}/dist-cert.p12"
+            PROFILE_PATH="${RUNNER_TEMP}/appstore.mobileprovision"
+            PROFILE_PLIST="${RUNNER_TEMP}/profile.plist"
+
+            printf '%s' "${APPLE_DIST_CERT_P12_B64}" | base64 --decode > "${CERT_PATH}"
+            printf '%s' "${APPLE_PROVISIONING_PROFILE_B64}" | base64 --decode > "${PROFILE_PATH}"
+
+            security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+            security import "${CERT_PATH}" -P "${APPLE_DIST_CERT_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+            security list-keychain -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+            security default-keychain -s "${KEYCHAIN_PATH}"
+
+            security cms -D -i "${PROFILE_PATH}" > "${PROFILE_PLIST}"
+            PROFILE_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "${PROFILE_PLIST}")"
+            PROFILE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' "${PROFILE_PLIST}")"
+            TEAM_ID="$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "${PROFILE_PLIST}" 2>/dev/null || echo "${DEFAULT_TEAM_ID}")"
+
+            mkdir -p "${HOME}/Library/MobileDevice/Provisioning Profiles"
+            cp "${PROFILE_PATH}" "${HOME}/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+
+            # Reconcile Runner.entitlements with the provisioning profile so
+            # App Store / TestFlight distribution never fails on aps-environment
+            # or optional capabilities.
+            ENTITLEMENTS_FILE="${GITHUB_WORKSPACE}/flutter/ios/Runner/Runner.entitlements"
+            PROFILE_APS="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:aps-environment' "${PROFILE_PLIST}" 2>/dev/null || true)"
+            if [[ -n "${PROFILE_APS}" ]]; then
+              /usr/libexec/PlistBuddy -c "Set :aps-environment ${PROFILE_APS}" "${ENTITLEMENTS_FILE}" || \
+                /usr/libexec/PlistBuddy -c "Add :aps-environment string ${PROFILE_APS}" "${ENTITLEMENTS_FILE}"
+            else
+              /usr/libexec/PlistBuddy -c "Delete :aps-environment" "${ENTITLEMENTS_FILE}" 2>/dev/null || true
+            fi
+            if ! /usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.networking.wifi-info' "${PROFILE_PLIST}" >/dev/null 2>&1; then
+              /usr/libexec/PlistBuddy -c "Delete :com.apple.developer.networking.wifi-info" "${ENTITLEMENTS_FILE}" 2>/dev/null || true
+            fi
+
+            EXPORT_PLIST="${RUNNER_TEMP}/exportOptions.ci.plist"
+            python3 -c 'import plistlib, sys; out, tid, bid, pname = sys.argv[1:5]; plistlib.dump({"method": "app-store-connect", "teamID": tid, "signingStyle": "manual", "provisioningProfiles": {bid: pname}}, open(out, "wb"))' \
+              "${EXPORT_PLIST}" "${TEAM_ID}" "${BUNDLE_ID}" "${PROFILE_NAME}"
+
+            pushd flutter/ios
+            xcodebuild \
+              -workspace Runner.xcworkspace \
+              -scheme Runner \
+              -configuration Release \
+              -sdk iphoneos \
+              -archivePath "${GITHUB_WORKSPACE}/flutter/build/ios/archive/Runner.xcarchive" \
+              archive \
+              CODE_SIGN_STYLE=Manual \
+              DEVELOPMENT_TEAM="${TEAM_ID}" \
+              CODE_SIGN_IDENTITY="Apple Distribution" \
+              PROVISIONING_PROFILE_SPECIFIER="${PROFILE_UUID}" \
+              PRODUCT_BUNDLE_IDENTIFIER="${BUNDLE_ID}"
+
+            xcodebuild \
+              -exportArchive \
+              -archivePath "${GITHUB_WORKSPACE}/flutter/build/ios/archive/Runner.xcarchive" \
+              -exportOptionsPlist "${EXPORT_PLIST}" \
+              -exportPath "${GITHUB_WORKSPACE}/flutter/build/ios/ipa"
+            popd
+
+            EXPORTED_IPA="$(find "${GITHUB_WORKSPACE}/flutter/build/ios/ipa" -maxdepth 1 -name '*.ipa' | head -n 1)"
+            if [[ -z "${EXPORTED_IPA}" ]]; then
+              echo "Error: no IPA produced by xcodebuild -exportArchive"
+              exit 1
+            fi
+            FINAL_IPA="${GITHUB_WORKSPACE}/lumedesk-${VERSION}-b${BUILD_NUMBER}-ios-arm64.ipa"
+            cp "${EXPORTED_IPA}" "${FINAL_IPA}"
+            echo "artifact_path=${FINAL_IPA}" >> "$GITHUB_OUTPUT"
+            echo "artifact_name=lumedesk-${VERSION}-b${BUILD_NUMBER}-ios-arm64.ipa" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Apple signing secrets not configured yet; building unsigned xcarchive for verification."
+            pushd flutter
+            flutter build ipa --release --no-codesign \
+              --build-name="${VERSION}" \
+              --build-number="${BUILD_NUMBER}"
+            popd
+            FINAL_ZIP="${GITHUB_WORKSPACE}/lumedesk-${VERSION}-b${BUILD_NUMBER}-ios-unsigned.xcarchive.zip"
+            ditto -c -k --sequesterRsrc --keepParent \
+              "${GITHUB_WORKSPACE}/flutter/build/ios/archive/Runner.xcarchive" \
+              "${FINAL_ZIP}"
+            echo "artifact_path=${FINAL_ZIP}" >> "$GITHUB_OUTPUT"
+            echo "artifact_name=lumedesk-${VERSION}-b${BUILD_NUMBER}-ios-unsigned.xcarchive.zip" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: ${{ steps.package.outputs.artifact_path }}
+
+      - name: Upload signed IPA to TestFlight
+        if: inputs.upload_to_testflight && steps.package.outputs.signed == 'true'
+        shell: bash
+        env:
+          APPLE_ASC_KEY_ID: ${{ secrets.APPLE_ASC_KEY_ID }}
+          APPLE_ASC_ISSUER_ID: ${{ secrets.APPLE_ASC_ISSUER_ID }}
+          APPLE_ASC_KEY_P8_B64: ${{ secrets.APPLE_ASC_KEY_P8_B64 }}
+          IPA_PATH: ${{ steps.package.outputs.artifact_path }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_ASC_KEY_ID}" || -z "${APPLE_ASC_ISSUER_ID}" || -z "${APPLE_ASC_KEY_P8_B64}" ]]; then
+            echo "::warning::TestFlight upload skipped because APPLE_ASC_KEY_ID / APPLE_ASC_ISSUER_ID / APPLE_ASC_KEY_P8_B64 secrets are not all set."
+            exit 0
+          fi
+          mkdir -p "${HOME}/.appstoreconnect/private_keys"
+          KEY_FILE="${HOME}/.appstoreconnect/private_keys/AuthKey_${APPLE_ASC_KEY_ID}.p8"
+          printf '%s' "${APPLE_ASC_KEY_P8_B64}" | base64 --decode > "${KEY_FILE}"
+          chmod 600 "${KEY_FILE}"
+          xcrun altool --upload-app \
+            --type ios \
+            -f "${IPA_PATH}" \
+            --apiKey "${APPLE_ASC_KEY_ID}" \
+            --apiIssuer "${APPLE_ASC_ISSUER_ID}"
+
+      - name: Clean up signing keychain & temporary keys
+        if: always()
+        shell: bash
+        run: |
+          security delete-keychain "${RUNNER_TEMP}/lumedesk-signing.keychain-db" 2>/dev/null || true
+          rm -rf "${HOME}/.appstoreconnect/private_keys" \
+            "${RUNNER_TEMP}/dist-cert.p12" \
+            "${RUNNER_TEMP}/appstore.mobileprovision" \
+            "${RUNNER_TEMP}/profile.plist" \
+            "${RUNNER_TEMP}/exportOptions.ci.plist"
