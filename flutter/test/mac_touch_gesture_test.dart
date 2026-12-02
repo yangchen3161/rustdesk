@@ -1404,8 +1404,15 @@ void main() {
     });
 
     testWidgets(
-        'action drawer shows two-tier touch scroll layout selector and hides it in trackpad mode',
+        'action drawer shows two-tier touch scroll layout selector and 4 single-row submenu entries',
         (tester) async {
+      tester.view.physicalSize = const Size(400, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
       final sink = _RecordingSink();
       final store = MacGestureConfigStore.instance;
       await store.update(const MacGestureConfig(
@@ -1413,6 +1420,10 @@ void main() {
         directTouchLayout:
             DirectTouchScrollLayout.singleFingerPanTwoFingerScroll,
       ));
+
+      var savedPwd = '';
+      var autoUnlockState = false;
+      var autoLockToggles = 0;
 
       await tester.pumpWidget(
         MaterialApp(
@@ -1422,12 +1433,18 @@ void main() {
                 onPressed: () => showMacActionDrawer(
                   context: ctx,
                   sink: sink,
-                  landscapeHandleOnLeft: false,
-                  isMuted: true,
+                  sessionState: const MacActionDrawerSessionState(
+                    peerPlatform: kPeerPlatformMacOS,
+                    peerVersion: '1.5.3',
+                    isMuted: true,
+                  ),
                   onToggleMute: () {},
                   onToggleLandscapeHandleSide: () {},
                   onOpenDisplayOptions: () {},
                   onOpenMoreActions: () {},
+                  onSaveOsPassword: (p) => savedPwd = p,
+                  onSetAutoUnlock: (v) => autoUnlockState = v,
+                  onToggleAutoLock: () => autoLockToggles++,
                   configStore: store,
                 ),
                 child: const Text('open'),
@@ -1441,10 +1458,15 @@ void main() {
       await tester.pumpAndSettle();
 
       // Disconnect & rotate are on the outer dock, so they are omitted from the drawer;
-      // audio card starts in muted state ("已静音").
+      // audio card starts in muted state ("已静音") and all 4 Level-2 menu entries show.
       expect(find.text('退出远控'), findsNothing);
       expect(find.text('旋转屏幕'), findsNothing);
       expect(find.text('已静音'), findsOneWidget);
+      expect(find.byKey(const ValueKey('drawer-entry-display')), findsOneWidget);
+      expect(find.byKey(const ValueKey('drawer-entry-security')), findsOneWidget);
+      expect(
+          find.byKey(const ValueKey('drawer-entry-shortcuts')), findsOneWidget);
+      expect(find.byKey(const ValueKey('drawer-entry-more')), findsOneWidget);
 
       // In direct touch mode, second-tier sub-row is visible.
       expect(find.byKey(const ValueKey('direct-touch-layout-row')), findsOneWidget);
@@ -1464,8 +1486,61 @@ void main() {
       await tester.pump();
       expect(find.byKey(const ValueKey('direct-touch-layout-row')), findsNothing);
 
+      // Navigate into "安全" Level-2 subpage and verify decoupled auto-unlock & auto-lock.
+      await tester.tap(find.byKey(const ValueKey('drawer-entry-security')));
+      await tester.pumpAndSettle();
+      expect(find.text('远程开始，自动解锁'), findsOneWidget);
+      expect(find.text('远程结束，自动锁屏'), findsOneWidget);
+
+      // Turning on auto-unlock with no saved password prompts the dark password dialog.
+      await tester.tap(find.byKey(const ValueKey('switch-auto-unlock')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('os-password-field')), findsOneWidget);
+      await tester.enterText(
+          find.byKey(const ValueKey('os-password-field')), 'secret123');
+      await tester.tap(find.byKey(const ValueKey('os-password-save-btn')));
+      await tester.pumpAndSettle();
+      expect(savedPwd, 'secret123');
+      expect(autoUnlockState, isTrue);
+      expect(autoLockToggles, 0);
+
+      // Toggling auto-lock works completely independently of auto-unlock.
+      await tester.tap(find.byKey(const ValueKey('switch-auto-lock')));
+      await tester.pump();
+      expect(autoLockToggles, 1);
+      expect(autoUnlockState, isTrue);
+
+      // Returning to Level-1 shows live summary on "安全" row.
+      await tester.tap(find.byKey(const ValueKey('drawer-back-btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('自动解锁 · 自动锁屏'), findsOneWidget);
+
       // Reset store to defaults so other tests are unaffected.
       await store.update(const MacGestureConfig());
+    });
+
+    test('security helper detects safe OSLogin peers and formats summaries',
+        () {
+      expect(isSafeOsLoginPeer(kPeerPlatformMacOS, '1.5.3'), isTrue);
+      expect(isSafeOsLoginPeer(kPeerPlatformWindows, '1.5.1'), isTrue);
+      expect(isSafeOsLoginPeer(kPeerPlatformMacOS, '1.5.0'), isFalse);
+      expect(isSafeOsLoginPeer(kPeerPlatformLinux, '1.5.3'), isFalse);
+      expect(
+        formatSecurityDrawerSummary(autoUnlock: false, autoLock: false),
+        '未开启',
+      );
+      expect(
+        formatSecurityDrawerSummary(autoUnlock: true, autoLock: false),
+        '已开自动解锁',
+      );
+      expect(
+        formatSecurityDrawerSummary(autoUnlock: false, autoLock: true),
+        '已开自动锁屏',
+      );
+      expect(
+        formatSecurityDrawerSummary(autoUnlock: true, autoLock: true),
+        '自动解锁 · 自动锁屏',
+      );
     });
 
     test('default-mute helpers initialize once and migrate existing peers once',

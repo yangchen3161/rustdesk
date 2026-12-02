@@ -654,17 +654,76 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (_macKeyboardPanelOpen) {
       _closeMacKeyboardPanel();
     }
+    unawaited(_openMacActionDrawerAsync());
+  }
+
+  Future<void> _openMacActionDrawerAsync() async {
+    final imageQuality =
+        await bind.sessionGetImageQuality(sessionId: sessionId) ??
+            kRemoteImageQualityBalanced;
+    final viewStyle = await bind.sessionGetViewStyle(sessionId: sessionId) ??
+        kRemoteViewStyleAdaptive;
+    final osPassword =
+        await bind.sessionGetOption(sessionId: sessionId, arg: 'os-password') ??
+            '';
+    final autoUnlock = (await bind.sessionGetOption(
+                sessionId: sessionId, arg: 'auto-login') ??
+            '')
+        .isNotEmpty;
+    if (!mounted) return;
+
+    final pi = gFFI.ffiModel.pi;
+    final perms = gFFI.ffiModel.permissions;
     final muted = bind.sessionGetToggleOptionSync(
         sessionId: sessionId, arg: 'disable-audio');
-    unawaited(showMacActionDrawer(
+    final showQM = bind.sessionGetToggleOptionSync(
+        sessionId: sessionId, arg: 'show-quality-monitor');
+    final followCursor = bind.sessionGetToggleOptionSync(
+        sessionId: sessionId, arg: 'follow-remote-cursor');
+    final autoLock = bind.sessionGetToggleOptionSync(
+        sessionId: sessionId, arg: 'lock-after-session-end');
+    final disableClipboard = bind.sessionGetToggleOptionSync(
+        sessionId: sessionId, arg: 'disable-clipboard');
+    final privacyModeState = PrivacyModeState.find(widget.id);
+    final privacyMenus =
+        (pi.features.privacyMode && gFFI.ffiModel.keyboard) ||
+                privacyModeState.isNotEmpty
+            ? toolbarPrivacyMode(privacyModeState, context, widget.id, gFFI)
+            : const <TToggleMenu>[];
+    final canRestart = perms['restart'] != false &&
+        (pi.platform == kPeerPlatformLinux ||
+            pi.platform == kPeerPlatformWindows ||
+            pi.platform == kPeerPlatformMacOS);
+    final canRecord =
+        bind.mainGetLocalOption(key: kOptionHideRecordingButton) != 'Y' &&
+            (gFFI.recordingModel.start || perms['recording'] != false);
+
+    await showMacActionDrawer(
       context: context,
       sink: _macDockSink,
-      peerPlatform: gFFI.ffiModel.pi.platform,
-      landscapeHandleOnLeft: _landscapeHandleOnLeft,
-      isMuted: muted,
+      sessionState: MacActionDrawerSessionState(
+        peerPlatform: pi.platform,
+        peerVersion: pi.version,
+        isMuted: muted,
+        landscapeHandleOnLeft: _landscapeHandleOnLeft,
+        imageQuality: imageQuality,
+        viewStyle: viewStyle,
+        showQualityMonitor: showQM,
+        followRemoteCursor: followCursor,
+        autoUnlockOnConnect: autoUnlock,
+        autoLockOnDisconnect: autoLock,
+        osPassword: osPassword,
+        supportsPrivacyMode: privacyMenus.isNotEmpty,
+        isPrivacyModeOn: privacyModeState.isNotEmpty,
+        isViewOnly: gFFI.ffiModel.viewOnly,
+        isClipboardDisabled: disableClipboard,
+        isRecording: gFFI.recordingModel.start,
+        canRestartRemote: canRestart,
+        canToggleRecording: canRecord,
+      ),
       onToggleMute: () {
-        unawaited(
-            bind.sessionToggleOption(sessionId: sessionId, value: 'disable-audio'));
+        unawaited(bind.sessionToggleOption(
+            sessionId: sessionId, value: 'disable-audio'));
       },
       onToggleLandscapeHandleSide: () {
         setState(() => _landscapeHandleOnLeft = !_landscapeHandleOnLeft);
@@ -677,7 +736,91 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         setState(() => _showEdit = false);
         showActions(widget.id);
       },
-    ));
+      onSetImageQuality: (value) {
+        unawaited(
+            bind.sessionSetImageQuality(sessionId: sessionId, value: value));
+        if (value == kRemoteImageQualityCustom) {
+          customImageQualityDialog(sessionId, widget.id, gFFI);
+        }
+      },
+      onSetViewStyle: (value) {
+        unawaited(bind
+            .sessionSetViewStyle(sessionId: sessionId, value: value)
+            .then((_) => gFFI.canvasModel.updateViewStyle()));
+      },
+      onToggleQualityMonitor: () {
+        unawaited(() async {
+          await bind.sessionToggleOption(
+              sessionId: sessionId, value: 'show-quality-monitor');
+          gFFI.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+        }());
+      },
+      onToggleFollowRemoteCursor: () {
+        unawaited(bind.sessionToggleOption(
+            sessionId: sessionId, value: 'follow-remote-cursor'));
+      },
+      onSetAutoUnlock: (enabled) {
+        unawaited(bind.sessionPeerOption(
+          sessionId: sessionId,
+          name: 'auto-login',
+          value: enabled ? 'Y' : '',
+        ));
+      },
+      onSaveOsPassword: (pwd) {
+        unawaited(bind.sessionPeerOption(
+          sessionId: sessionId,
+          name: 'os-password',
+          value: pwd,
+        ));
+      },
+      onToggleAutoLock: () {
+        unawaited(bind.sessionToggleOption(
+            sessionId: sessionId, value: 'lock-after-session-end'));
+      },
+      onUnlockNow: (pwd) {
+        unawaited(bind.sessionInputOsPassword(sessionId: sessionId, value: pwd));
+      },
+      onLockNow: () {
+        unawaited(bind.sessionLockScreen(sessionId: sessionId));
+      },
+      onTogglePrivacyMode: () {
+        if (privacyMenus.isNotEmpty) {
+          privacyMenus.first.onChanged?.call(privacyModeState.isEmpty);
+        }
+      },
+      onSetViewOnly: (v) {
+        unawaited(() async {
+          await bind.sessionToggleOption(
+              sessionId: sessionId, value: kOptionToggleViewOnly);
+          gFFI.ffiModel.setViewOnly(widget.id, v);
+        }());
+      },
+      onSendClipboardKeystrokes: () {
+        unawaited(() async {
+          final data = await Clipboard.getData(Clipboard.kTextPlain);
+          final text = data?.text;
+          if (text != null && text.isNotEmpty) {
+            await bind.sessionInputString(sessionId: sessionId, value: text);
+          }
+        }());
+      },
+      onRefreshVideo: () {
+        sessionRefreshVideo(sessionId, pi);
+      },
+      onRestartRemote: () {
+        showRestartRemoteDevice(pi, widget.id, sessionId, gFFI.dialogManager);
+      },
+      onOpenChat: () {
+        onPressedTextChat(widget.id);
+      },
+      onToggleRecording: () {
+        gFFI.recordingModel.toggle();
+      },
+      onToggleDisableClipboard: () {
+        unawaited(bind.sessionToggleOption(
+            sessionId: sessionId, value: 'disable-clipboard'));
+      },
+    );
   }
 
   Widget _bottomWidget(Orientation orientation, bool useMacUnified) {

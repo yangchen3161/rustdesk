@@ -763,22 +763,101 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
   }
 }
 
-/// Unified dark action drawer (bottom sheet) consolidating audio mute,
-/// canvas lock, viewport reset, touch/trackpad mode, cursor visibility,
-/// quick desktop shortcuts, and advanced display/action menus without shifting canvas.
+/// Active page inside the two-level dark action drawer.
+enum MacActionDrawerPage {
+  root,
+  display,
+  security,
+  shortcuts,
+  more,
+}
+
+/// Snapshot of per-session options passed into [showMacActionDrawer].
+class MacActionDrawerSessionState {
+  final String peerPlatform;
+  final String peerVersion;
+  final bool isMuted;
+  final bool landscapeHandleOnLeft;
+  final String imageQuality;
+  final String viewStyle;
+  final bool showQualityMonitor;
+  final bool followRemoteCursor;
+  final bool autoUnlockOnConnect;
+  final bool autoLockOnDisconnect;
+  final String osPassword;
+  final bool supportsPrivacyMode;
+  final bool isPrivacyModeOn;
+  final bool isViewOnly;
+  final bool isClipboardDisabled;
+  final bool isRecording;
+  final bool canRestartRemote;
+  final bool canToggleRecording;
+
+  const MacActionDrawerSessionState({
+    this.peerPlatform = kPeerPlatformMacOS,
+    this.peerVersion = '',
+    this.isMuted = true,
+    this.landscapeHandleOnLeft = false,
+    this.imageQuality = kRemoteImageQualityBalanced,
+    this.viewStyle = kRemoteViewStyleAdaptive,
+    this.showQualityMonitor = false,
+    this.followRemoteCursor = false,
+    this.autoUnlockOnConnect = false,
+    this.autoLockOnDisconnect = false,
+    this.osPassword = '',
+    this.supportsPrivacyMode = false,
+    this.isPrivacyModeOn = false,
+    this.isViewOnly = false,
+    this.isClipboardDisabled = false,
+    this.isRecording = false,
+    this.canRestartRemote = true,
+    this.canToggleRecording = true,
+  });
+}
+
+class _OsPasswordModalResult {
+  final bool cleared;
+  final String password;
+
+  const _OsPasswordModalResult({
+    required this.cleared,
+    required this.password,
+  });
+}
+
+/// Unified two-level dark action drawer (bottom sheet) with a streamlined
+/// Level-1 panel (quick cards, control mode, and 4 single-row submenu entries:
+/// 显示 / 安全 / 系统快捷操作 / 更多) and animated Level-2 subpages.
 Future<void> showMacActionDrawer({
   required BuildContext context,
   required MacGestureActionSink sink,
-  required bool landscapeHandleOnLeft,
-  required bool isMuted,
   required VoidCallback onToggleMute,
   required VoidCallback onToggleLandscapeHandleSide,
   required VoidCallback onOpenDisplayOptions,
   required VoidCallback onOpenMoreActions,
-  String peerPlatform = kPeerPlatformMacOS,
+  MacActionDrawerSessionState sessionState =
+      const MacActionDrawerSessionState(),
+  ValueChanged<String>? onSetImageQuality,
+  ValueChanged<String>? onSetViewStyle,
+  VoidCallback? onToggleQualityMonitor,
+  VoidCallback? onToggleFollowRemoteCursor,
+  ValueChanged<bool>? onSetAutoUnlock,
+  ValueChanged<String>? onSaveOsPassword,
+  VoidCallback? onToggleAutoLock,
+  ValueChanged<String>? onUnlockNow,
+  VoidCallback? onLockNow,
+  VoidCallback? onTogglePrivacyMode,
+  ValueChanged<bool>? onSetViewOnly,
+  VoidCallback? onSendClipboardKeystrokes,
+  VoidCallback? onRefreshVideo,
+  VoidCallback? onRestartRemote,
+  VoidCallback? onOpenChat,
+  VoidCallback? onToggleRecording,
+  VoidCallback? onToggleDisableClipboard,
   MacGestureConfigStore? configStore,
 }) {
   final store = configStore ?? MacGestureConfigStore.instance;
+  final peerPlatform = sessionState.peerPlatform;
   final shortcuts = MacShortcutDispatcher(sink, peerPlatform: peerPlatform);
   final platform = resolveDesktopPlatform(peerPlatform);
   final isMac = platform == RemoteDesktopPlatform.macos;
@@ -788,14 +867,71 @@ Future<void> showMacActionDrawer({
   final copyLabel = isMac ? '复制 ⌘C' : '复制 Ctrl+C';
   final pasteLabel = isMac ? '粘贴 ⌘V' : '粘贴 Ctrl+V';
   final undoLabel = isMac ? '撤销 ⌘Z' : '撤销 Ctrl+Z';
+  final safeOsLogin =
+      isSafeOsLoginPeer(peerPlatform, sessionState.peerVersion);
 
   return showModalBottomSheet<void>(
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
     builder: (sheetCtx) {
-      var localMuted = isMuted;
-      var localHandleLeft = landscapeHandleOnLeft;
+      var activePage = MacActionDrawerPage.root;
+      var localMuted = sessionState.isMuted;
+      var localHandleLeft = sessionState.landscapeHandleOnLeft;
+      var localQuality = sessionState.imageQuality.isEmpty
+          ? kRemoteImageQualityBalanced
+          : sessionState.imageQuality;
+      var localViewStyle = sessionState.viewStyle.isEmpty
+          ? kRemoteViewStyleAdaptive
+          : sessionState.viewStyle;
+      var localQualityMonitor = sessionState.showQualityMonitor;
+      var localFollowCursor = sessionState.followRemoteCursor;
+      var localAutoUnlock = sessionState.autoUnlockOnConnect;
+      var localAutoLock = sessionState.autoLockOnDisconnect;
+      var localOsPassword = sessionState.osPassword;
+      var localPrivacyMode = sessionState.isPrivacyModeOn;
+      var localViewOnly = sessionState.isViewOnly;
+      var localDisableClipboard = sessionState.isClipboardDisabled;
+      var localRecording = sessionState.isRecording;
+
+      String qualityLabel(String q) {
+        switch (q) {
+          case kRemoteImageQualityBest:
+            return '最佳画质';
+          case kRemoteImageQualityLow:
+            return '流畅优先';
+          case kRemoteImageQualityCustom:
+            return '自定义';
+          default:
+            return '平衡';
+        }
+      }
+
+      String cursorLabel(MacCursorVisibilityMode mode) {
+        switch (mode) {
+          case MacCursorVisibilityMode.alwaysHidden:
+            return '纯隐身';
+          case MacCursorVisibilityMode.alwaysVisible:
+            return '经典箭头';
+          case MacCursorVisibilityMode.smartAuto:
+            return '智能隐身';
+        }
+      }
+
+      String pageTitle(MacActionDrawerPage page) {
+        switch (page) {
+          case MacActionDrawerPage.display:
+            return '显示';
+          case MacActionDrawerPage.security:
+            return '安全';
+          case MacActionDrawerPage.shortcuts:
+            return '系统快捷操作';
+          case MacActionDrawerPage.more:
+            return '更多';
+          case MacActionDrawerPage.root:
+            return '操作';
+        }
+      }
 
       return StatefulBuilder(
         builder: (ctx, setSheetState) {
@@ -803,6 +939,865 @@ Future<void> showMacActionDrawer({
           final isDirect = cfg.preset == MacGesturePreset.directTouchScroll;
           final isLocked = sink.isCanvasLocked;
           final maxHeight = MediaQuery.sizeOf(ctx).height * 0.72;
+
+          Future<void> editOsPassword({
+            bool enableAutoUnlockAfterSave = false,
+            bool unlockImmediatelyAfterSave = false,
+          }) async {
+            final res = await _showOsPasswordModal(
+              ctx,
+              initialPassword: localOsPassword,
+            );
+            if (res == null || !ctx.mounted) return;
+            if (res.cleared) {
+              localOsPassword = '';
+              localAutoUnlock = false;
+              onSaveOsPassword?.call('');
+              onSetAutoUnlock?.call(false);
+              setSheetState(() {});
+              return;
+            }
+            if (res.password.isEmpty) return;
+            localOsPassword = res.password;
+            onSaveOsPassword?.call(res.password);
+            if (enableAutoUnlockAfterSave) {
+              localAutoUnlock = true;
+              onSetAutoUnlock?.call(true);
+            }
+            if (unlockImmediatelyAfterSave) {
+              if (sheetCtx.mounted) {
+                Navigator.of(sheetCtx).pop();
+              }
+              onUnlockNow?.call(res.password);
+              return;
+            }
+            setSheetState(() {});
+          }
+
+          Widget buildRootContent() {
+            final securitySummary = formatSecurityDrawerSummary(
+              autoUnlock: localAutoUnlock,
+              autoLock: localAutoLock,
+            );
+            final securityActive = localAutoUnlock || localAutoLock;
+            final displaySummary =
+                '${qualityLabel(localQuality)} · ${cursorLabel(cfg.cursorVisibility)}';
+
+            return Column(
+              key: const ValueKey('drawer-page-root'),
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // Row 1: 5 compact instant action cards (fit cleanly in one row).
+                Row(
+                  children: [
+                    _compactActionCard(
+                      icon: localMuted
+                          ? Icons.volume_off_rounded
+                          : Icons.volume_up_rounded,
+                      label: localMuted ? '已静音' : '声音',
+                      active: !localMuted,
+                      onTap: () {
+                        onToggleMute();
+                        setSheetState(() => localMuted = !localMuted);
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    _compactActionCard(
+                      icon: isLocked
+                          ? Icons.lock_rounded
+                          : Icons.lock_open_rounded,
+                      label: isLocked ? '已锁画布' : '锁画布',
+                      active: isLocked,
+                      onTap: () {
+                        sink.setCanvasLocked(!isLocked);
+                        setSheetState(() {});
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    _compactActionCard(
+                      icon: Icons.center_focus_strong_rounded,
+                      label: '复位视野',
+                      onTap: () {
+                        sink.resetCanvas();
+                        Navigator.of(sheetCtx).pop();
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    _compactActionCard(
+                      icon: Icons.grid_view_rounded,
+                      label: '所有窗口',
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        unawaited(shortcuts.missionControl());
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    _compactActionCard(
+                      icon: Icons.desktop_mac_outlined,
+                      label: '显示桌面',
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        unawaited(shortcuts.showDesktop());
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                _sectionTitle('操控模式'),
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF2A2D36),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    children: [
+                      _segmentTab(
+                        label: '直觉触屏',
+                        selected: isDirect,
+                        onTap: () {
+                          unawaited(store.update(cfg.copyWith(
+                              preset: MacGesturePreset.directTouchScroll)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _segmentTab(
+                        label: '增强妙控板',
+                        selected: !isDirect,
+                        onTap: () {
+                          unawaited(store.update(cfg.copyWith(
+                              preset: MacGesturePreset.enhancedTrackpad)));
+                          setSheetState(() {});
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                if (isDirect) ...[
+                  const SizedBox(height: 10),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      _sectionTitle('触屏滑动方式'),
+                      const Text(
+                        '双指捏合始终为纯缩放',
+                        style: TextStyle(
+                          color: Color(0xFF60A5FA),
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Container(
+                    key: const ValueKey('direct-touch-layout-row'),
+                    padding: const EdgeInsets.all(3),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF2A2D36),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: const Color(0xFF3378FF).withOpacity(0.45),
+                        width: 0.9,
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        _segmentTab(
+                          label: '单指移屏 · 双指滚动',
+                          selected: cfg.directTouchLayout ==
+                              DirectTouchScrollLayout
+                                  .singleFingerPanTwoFingerScroll,
+                          onTap: () {
+                            unawaited(store.update(cfg.copyWith(
+                              directTouchLayout: DirectTouchScrollLayout
+                                  .singleFingerPanTwoFingerScroll,
+                            )));
+                            setSheetState(() {});
+                          },
+                        ),
+                        _segmentTab(
+                          label: '单指滚动 · 双指移屏',
+                          selected: cfg.directTouchLayout ==
+                              DirectTouchScrollLayout
+                                  .singleFingerScrollTwoFingerPan,
+                          onTap: () {
+                            unawaited(store.update(cfg.copyWith(
+                              directTouchLayout: DirectTouchScrollLayout
+                                  .singleFingerScrollTwoFingerPan,
+                            )));
+                            setSheetState(() {});
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 14),
+                // 4 clean single-row Level-2 menu entries.
+                Container(
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF23262F),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    children: [
+                      _submenuRow(
+                        key: const ValueKey('drawer-entry-display'),
+                        icon: Icons.tv_rounded,
+                        title: '显示',
+                        trailingText: displaySummary,
+                        onTap: () => setSheetState(
+                            () => activePage = MacActionDrawerPage.display),
+                      ),
+                      _divider(),
+                      _submenuRow(
+                        key: const ValueKey('drawer-entry-security'),
+                        icon: Icons.shield_outlined,
+                        title: '安全',
+                        trailingText: securitySummary,
+                        highlightTrailing: securityActive,
+                        onTap: () => setSheetState(
+                            () => activePage = MacActionDrawerPage.security),
+                      ),
+                      _divider(),
+                      _submenuRow(
+                        key: const ValueKey('drawer-entry-shortcuts'),
+                        icon: Icons.bolt_rounded,
+                        title: '系统快捷操作',
+                        trailingText: '窗口 · 剪贴板 · 重启',
+                        onTap: () => setSheetState(
+                            () => activePage = MacActionDrawerPage.shortcuts),
+                      ),
+                      _divider(),
+                      _submenuRow(
+                        key: const ValueKey('drawer-entry-more'),
+                        icon: Icons.tune_rounded,
+                        title: '更多',
+                        trailingText: '触控手势 · 聊天 · 录像',
+                        onTap: () => setSheetState(
+                            () => activePage = MacActionDrawerPage.more),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            );
+          }
+
+          Widget buildDisplaySubpage() {
+            return Column(
+              key: const ValueKey('drawer-page-display'),
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _sectionTitle('光标显示'),
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF2A2D36),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    children: [
+                      _segmentTab(
+                        label: '智能隐身',
+                        selected: cfg.cursorVisibility ==
+                            MacCursorVisibilityMode.smartAuto,
+                        onTap: () {
+                          unawaited(store.update(cfg.copyWith(
+                              cursorVisibility:
+                                  MacCursorVisibilityMode.smartAuto)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _segmentTab(
+                        label: '纯隐身',
+                        selected: cfg.cursorVisibility ==
+                            MacCursorVisibilityMode.alwaysHidden,
+                        onTap: () {
+                          unawaited(store.update(cfg.copyWith(
+                              cursorVisibility:
+                                  MacCursorVisibilityMode.alwaysHidden)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _segmentTab(
+                        label: '经典箭头',
+                        selected: cfg.cursorVisibility ==
+                            MacCursorVisibilityMode.alwaysVisible,
+                        onTap: () {
+                          unawaited(store.update(cfg.copyWith(
+                              cursorVisibility:
+                                  MacCursorVisibilityMode.alwaysVisible)));
+                          setSheetState(() {});
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+                _sectionTitle('画质清晰度'),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    _choicePill(
+                      label: '最佳画质',
+                      selected: localQuality == kRemoteImageQualityBest,
+                      onTap: () {
+                        setSheetState(
+                            () => localQuality = kRemoteImageQualityBest);
+                        onSetImageQuality?.call(kRemoteImageQualityBest);
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    _choicePill(
+                      label: '平衡',
+                      selected: localQuality == kRemoteImageQualityBalanced,
+                      onTap: () {
+                        setSheetState(
+                            () => localQuality = kRemoteImageQualityBalanced);
+                        onSetImageQuality?.call(kRemoteImageQualityBalanced);
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    _choicePill(
+                      label: '流畅优先',
+                      selected: localQuality == kRemoteImageQualityLow,
+                      onTap: () {
+                        setSheetState(
+                            () => localQuality = kRemoteImageQualityLow);
+                        onSetImageQuality?.call(kRemoteImageQualityLow);
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    _choicePill(
+                      label: '自定义',
+                      selected: localQuality == kRemoteImageQualityCustom,
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        onSetImageQuality?.call(kRemoteImageQualityCustom);
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                _sectionTitle('画面适配'),
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF2A2D36),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    children: [
+                      _segmentTab(
+                        label: '自适应屏幕',
+                        selected: localViewStyle != kRemoteViewStyleOriginal,
+                        onTap: () {
+                          setSheetState(
+                              () => localViewStyle = kRemoteViewStyleAdaptive);
+                          onSetViewStyle?.call(kRemoteViewStyleAdaptive);
+                        },
+                      ),
+                      _segmentTab(
+                        label: '原始比例',
+                        selected: localViewStyle == kRemoteViewStyleOriginal,
+                        onTap: () {
+                          setSheetState(
+                              () => localViewStyle = kRemoteViewStyleOriginal);
+                          onSetViewStyle?.call(kRemoteViewStyleOriginal);
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Container(
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF23262F),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    children: [
+                      _switchTile(
+                        title: '连接质量监控浮窗（P2P/Relay）',
+                        value: localQualityMonitor,
+                        onChanged: (v) {
+                          setSheetState(() => localQualityMonitor = v);
+                          onToggleQualityMonitor?.call();
+                        },
+                      ),
+                      _divider(),
+                      _switchTile(
+                        title: '远端光标跟随',
+                        value: localFollowCursor,
+                        onChanged: (v) {
+                          setSheetState(() => localFollowCursor = v);
+                          onToggleFollowRemoteCursor?.call();
+                        },
+                      ),
+                      _divider(),
+                      _submenuRow(
+                        icon: Icons.monitor_rounded,
+                        title: '多显示器与编码设置',
+                        trailingText: '高级选项',
+                        onTap: () {
+                          Navigator.of(sheetCtx).pop();
+                          onOpenDisplayOptions();
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            );
+          }
+
+          Widget buildSecuritySubpage() {
+            return Column(
+              key: const ValueKey('drawer-page-security'),
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    _sectionTitle('锁屏与解锁（两项独立生效）'),
+                    if (sessionState.peerVersion.isNotEmpty)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 7, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: safeOsLogin
+                              ? const Color(0xFF10B981).withOpacity(0.16)
+                              : const Color(0xFFF59E0B).withOpacity(0.16),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          safeOsLogin
+                              ? '✓ ${sessionState.peerVersion} 锁屏安全检测'
+                              : '⚠ ${sessionState.peerVersion} 旧版',
+                          style: TextStyle(
+                            color: safeOsLogin
+                                ? const Color(0xFF34D399)
+                                : const Color(0xFFFBBF24),
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Container(
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF23262F),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    children: [
+                      _switchTile(
+                        switchKey: const ValueKey('switch-auto-unlock'),
+                        title: '远程开始，自动解锁',
+                        subtitle: '连上电脑且处于锁屏时自动输入密码',
+                        value: localAutoUnlock,
+                        onChanged: (v) {
+                          if (v && localOsPassword.isEmpty) {
+                            unawaited(editOsPassword(
+                                enableAutoUnlockAfterSave: true));
+                            return;
+                          }
+                          setSheetState(() => localAutoUnlock = v);
+                          onSetAutoUnlock?.call(v);
+                        },
+                      ),
+                      _divider(),
+                      _submenuRow(
+                        key: const ValueKey('row-os-password'),
+                        icon: Icons.key_rounded,
+                        title: '操作系统密码',
+                        trailingText:
+                            localOsPassword.isNotEmpty ? '已保存 ••••••' : '未设置',
+                        highlightTrailing: localOsPassword.isNotEmpty,
+                        onTap: () => unawaited(editOsPassword()),
+                      ),
+                      _divider(),
+                      _switchTile(
+                        switchKey: const ValueKey('switch-auto-lock'),
+                        title: '远程结束，自动锁屏',
+                        subtitle: '退出远控连接时自动锁定电脑',
+                        value: localAutoLock,
+                        onChanged: (v) {
+                          setSheetState(() => localAutoLock = v);
+                          onToggleAutoLock?.call();
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                if (localAutoUnlock && !safeOsLogin) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    key: const ValueKey('security-legacy-peer-warning'),
+                    width: double.infinity,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF59E0B).withOpacity(0.12),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: const Color(0xFFF59E0B).withOpacity(0.32),
+                        width: 0.8,
+                      ),
+                    ),
+                    child: const Text(
+                      '提示：当前被控端不支持锁屏界面检测（需 macOS/Windows ≥ 1.5.1），未锁屏时连上可能将密码输入到当前焦点窗口，建议升级电脑端或同时开启「远程结束，自动锁屏」。',
+                      style: TextStyle(
+                        color: Color(0xFFFDE68A),
+                        fontSize: 11,
+                        height: 1.35,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _pillButton(
+                        key: const ValueKey('btn-unlock-now'),
+                        icon: Icons.lock_open_rounded,
+                        label: '立即解锁',
+                        onTap: () {
+                          if (localOsPassword.isEmpty) {
+                            unawaited(editOsPassword(
+                                unlockImmediatelyAfterSave: true));
+                            return;
+                          }
+                          Navigator.of(sheetCtx).pop();
+                          onUnlockNow?.call(localOsPassword);
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: _pillButton(
+                        key: const ValueKey('btn-lock-now'),
+                        icon: Icons.lock_outline_rounded,
+                        label: '立即锁屏',
+                        onTap: () {
+                          Navigator.of(sheetCtx).pop();
+                          onLockNow?.call();
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                _sectionTitle('防窥与只读保护'),
+                const SizedBox(height: 8),
+                Container(
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF23262F),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    children: [
+                      if (sessionState.supportsPrivacyMode ||
+                          localPrivacyMode) ...[
+                        _switchTile(
+                          title: '隐私模式',
+                          subtitle: '被控端黑屏防旁人偷窥',
+                          value: localPrivacyMode,
+                          onChanged: (v) {
+                            setSheetState(() => localPrivacyMode = v);
+                            onTogglePrivacyMode?.call();
+                          },
+                        ),
+                        _divider(),
+                      ],
+                      _switchTile(
+                        title: '仅观看模式',
+                        subtitle: '禁用远程键鼠输入防误触',
+                        value: localViewOnly,
+                        onChanged: (v) {
+                          setSheetState(() => localViewOnly = v);
+                          onSetViewOnly?.call(v);
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            );
+          }
+
+          Widget buildShortcutsSubpage() {
+            return Column(
+              key: const ValueKey('drawer-page-shortcuts'),
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _sectionTitle('窗口与多桌面'),
+                const SizedBox(height: 8),
+                _gridButtons([
+                  _GridBtnSpec(
+                    icon: Icons.grid_view_rounded,
+                    label: '所有窗口',
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      unawaited(shortcuts.missionControl());
+                    },
+                  ),
+                  _GridBtnSpec(
+                    icon: Icons.desktop_mac_outlined,
+                    label: '显示桌面',
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      unawaited(shortcuts.showDesktop());
+                    },
+                  ),
+                  _GridBtnSpec(
+                    icon: Icons.swap_horiz_rounded,
+                    label: '切应用',
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      unawaited(shortcuts.switchApp());
+                    },
+                  ),
+                  _GridBtnSpec(
+                    icon: Icons.chevron_left_rounded,
+                    label: '上一桌面',
+                    onTap: () => unawaited(shortcuts.switchSpaceLeft()),
+                  ),
+                  _GridBtnSpec(
+                    icon: Icons.chevron_right_rounded,
+                    label: '下一桌面',
+                    onTap: () => unawaited(shortcuts.switchSpaceRight()),
+                  ),
+                  _GridBtnSpec(
+                    icon: Icons.search_rounded,
+                    label: searchLabel,
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      unawaited(shortcuts.spotlight());
+                    },
+                  ),
+                ]),
+                const SizedBox(height: 14),
+                _sectionTitle('编辑与导航'),
+                const SizedBox(height: 8),
+                _gridButtons([
+                  _GridBtnSpec(
+                    icon: Icons.arrow_back_rounded,
+                    label: '后退',
+                    onTap: () => unawaited(shortcuts.navigateBack(
+                        useCmdBracket: cfg.useCmdBracketForNav)),
+                  ),
+                  _GridBtnSpec(
+                    icon: Icons.arrow_forward_rounded,
+                    label: '前进',
+                    onTap: () => unawaited(shortcuts.navigateForward(
+                        useCmdBracket: cfg.useCmdBracketForNav)),
+                  ),
+                  _GridBtnSpec(
+                    icon: Icons.undo_rounded,
+                    label: undoLabel,
+                    onTap: () => unawaited(shortcuts.undo()),
+                  ),
+                  _GridBtnSpec(
+                    icon: Icons.content_copy_rounded,
+                    label: copyLabel,
+                    onTap: () => unawaited(shortcuts.copy()),
+                  ),
+                  _GridBtnSpec(
+                    icon: Icons.content_paste_rounded,
+                    label: pasteLabel,
+                    onTap: () => unawaited(shortcuts.paste()),
+                  ),
+                  _GridBtnSpec(
+                    icon: Icons.keyboard_alt_outlined,
+                    label: '键入剪贴板',
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      onSendClipboardKeystrokes?.call();
+                    },
+                  ),
+                ]),
+                const SizedBox(height: 14),
+                _sectionTitle('系统与运维'),
+                const SizedBox(height: 8),
+                _gridButtons([
+                  _GridBtnSpec(
+                    icon: Icons.refresh_rounded,
+                    label: '刷新画面',
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      onRefreshVideo?.call();
+                    },
+                  ),
+                  if (sessionState.canRestartRemote)
+                    _GridBtnSpec(
+                      icon: Icons.restart_alt_rounded,
+                      label: '重启设备',
+                      danger: true,
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        onRestartRemote?.call();
+                      },
+                    ),
+                  _GridBtnSpec(
+                    icon: Icons.more_horiz_rounded,
+                    label: '更多系统命令',
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      onOpenMoreActions();
+                    },
+                  ),
+                ]),
+              ],
+            );
+          }
+
+          Widget buildMoreSubpage() {
+            return Column(
+              key: const ValueKey('drawer-page-more'),
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _sectionTitle('远控工具'),
+                const SizedBox(height: 8),
+                _gridButtons([
+                  _GridBtnSpec(
+                    icon: Icons.chat_bubble_outline_rounded,
+                    label: '文字聊天',
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      onOpenChat?.call();
+                    },
+                  ),
+                  if (sessionState.canToggleRecording)
+                    _GridBtnSpec(
+                      icon: localRecording
+                          ? Icons.stop_circle_outlined
+                          : Icons.fiber_manual_record_outlined,
+                      label: localRecording ? '停止录像' : '开始录像',
+                      active: localRecording,
+                      onTap: () {
+                        setSheetState(() => localRecording = !localRecording);
+                        onToggleRecording?.call();
+                      },
+                    ),
+                  _GridBtnSpec(
+                    icon: Icons.more_horiz_rounded,
+                    label: '原生菜单',
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      onOpenMoreActions();
+                    },
+                  ),
+                ]),
+                const SizedBox(height: 14),
+                _sectionTitle('触控与手势设置'),
+                const SizedBox(height: 8),
+                Container(
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF23262F),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    children: [
+                      _switchTile(
+                        title: '长按精准微调松手自动点击',
+                        value: cfg.precisionAutoClickOnRelease,
+                        onChanged: (v) {
+                          unawaited(store.update(
+                              cfg.copyWith(precisionAutoClickOnRelease: v)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _divider(),
+                      _switchTile(
+                        title: '自然滚动方向',
+                        value: cfg.naturalScroll,
+                        onChanged: (v) {
+                          unawaited(
+                              store.update(cfg.copyWith(naturalScroll: v)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _divider(),
+                      _switchTile(
+                        title: '系统侧滑返回 → 远端后退',
+                        value: cfg.backGestureToMacBack,
+                        onChanged: (v) {
+                          unawaited(store
+                              .update(cfg.copyWith(backGestureToMacBack: v)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _divider(),
+                      _switchTile(
+                        title: '三指下滑切换窗口（可能触发截屏）',
+                        value: cfg.enableThreeFingerSwipeDown,
+                        onChanged: (v) {
+                          unawaited(store.update(
+                              cfg.copyWith(enableThreeFingerSwipeDown: v)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _divider(),
+                      _switchTile(
+                        title: '横屏侧边拉手停靠左侧',
+                        value: localHandleLeft,
+                        onChanged: (v) {
+                          onToggleLandscapeHandleSide();
+                          setSheetState(() => localHandleLeft = v);
+                        },
+                      ),
+                      _divider(),
+                      _switchTile(
+                        title: '禁用剪贴板同步',
+                        value: localDisableClipboard,
+                        onChanged: (v) {
+                          setSheetState(() => localDisableClipboard = v);
+                          onToggleDisableClipboard?.call();
+                        },
+                      ),
+                      _divider(),
+                      _switchTile(
+                        title: '统一触屏增强模式（关闭切回原版）',
+                        value: cfg.enabledOverride ?? true,
+                        onChanged: (v) {
+                          unawaited(
+                              store.update(cfg.copyWith(enabledOverride: v)));
+                          if (!v) {
+                            Navigator.of(sheetCtx).pop();
+                          } else {
+                            setSheetState(() {});
+                          }
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            );
+          }
+
+          Widget buildActiveBody() {
+            switch (activePage) {
+              case MacActionDrawerPage.root:
+                return buildRootContent();
+              case MacActionDrawerPage.display:
+                return buildDisplaySubpage();
+              case MacActionDrawerPage.security:
+                return buildSecuritySubpage();
+              case MacActionDrawerPage.shortcuts:
+                return buildShortcutsSubpage();
+              case MacActionDrawerPage.more:
+                return buildMoreSubpage();
+            }
+          }
 
           return Container(
             constraints: BoxConstraints(maxHeight: maxHeight),
@@ -824,361 +1819,76 @@ Future<void> showMacActionDrawer({
                       borderRadius: BorderRadius.circular(2),
                     ),
                   ),
-                  Flexible(
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                  if (activePage != MacActionDrawerPage.root)
+                    Container(
+                      padding: const EdgeInsets.fromLTRB(6, 4, 14, 6),
+                      decoration: BoxDecoration(
+                        border: Border(
+                          bottom: BorderSide(
+                            color: Colors.white.withOpacity(0.08),
+                            width: 0.6,
+                          ),
+                        ),
+                      ),
+                      child: Row(
                         children: [
-                          // Row 1: Horizontal quick action cards (UU Remote style).
-                          SizedBox(
-                            height: 78,
-                            child: ListView(
-                              scrollDirection: Axis.horizontal,
-                              children: [
-                                _actionCard(
-                                  icon: localMuted
-                                      ? Icons.volume_off_rounded
-                                      : Icons.volume_up_rounded,
-                                  label: localMuted ? '已静音' : '声音',
-                                  active: !localMuted,
-                                  onTap: () {
-                                    onToggleMute();
-                                    setSheetState(
-                                        () => localMuted = !localMuted);
-                                  },
-                                ),
-                                _actionCard(
-                                  icon: isLocked
-                                      ? Icons.lock_rounded
-                                      : Icons.lock_open_rounded,
-                                  label: isLocked ? '已锁画布' : '锁画布',
-                                  active: isLocked,
-                                  onTap: () {
-                                    sink.setCanvasLocked(!isLocked);
-                                    setSheetState(() {});
-                                  },
-                                ),
-                                _actionCard(
-                                  icon: Icons.center_focus_strong_rounded,
-                                  label: '复位视野',
-                                  onTap: () {
-                                    sink.resetCanvas();
-                                    Navigator.of(sheetCtx).pop();
-                                  },
-                                ),
-                                _actionCard(
-                                  icon: Icons.tv_rounded,
-                                  label: '显示画质',
-                                  onTap: () {
-                                    Navigator.of(sheetCtx).pop();
-                                    onOpenDisplayOptions();
-                                  },
-                                ),
-                                _actionCard(
-                                  icon: Icons.more_horiz_rounded,
-                                  label: '更多菜单',
-                                  onTap: () {
-                                    Navigator.of(sheetCtx).pop();
-                                    onOpenMoreActions();
-                                  },
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(height: 14),
-                          _sectionTitle('操控模式'),
-                          const SizedBox(height: 8),
-                          // Segmented preset switch (directTouchScroll vs enhancedTrackpad).
-                          Container(
-                            padding: const EdgeInsets.all(3),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF2A2D36),
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Row(
-                              children: [
-                                _segmentTab(
-                                  label: '直觉触屏',
-                                  selected: isDirect,
-                                  onTap: () {
-                                    unawaited(store.update(cfg.copyWith(
-                                        preset: MacGesturePreset
-                                            .directTouchScroll)));
-                                    setSheetState(() {});
-                                  },
-                                ),
-                                _segmentTab(
-                                  label: '增强妙控板',
-                                  selected: !isDirect,
-                                  onTap: () {
-                                    unawaited(store.update(cfg.copyWith(
-                                        preset: MacGesturePreset
-                                            .enhancedTrackpad)));
-                                    setSheetState(() {});
-                                  },
-                                ),
-                              ],
-                            ),
-                          ),
-                          if (isDirect) ...[
-                            const SizedBox(height: 10),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                _sectionTitle('触屏滑动方式'),
-                                const Text(
-                                  '双指捏合始终为纯缩放',
-                                  style: TextStyle(
-                                    color: Color(0xFF60A5FA),
-                                    fontSize: 11,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 6),
-                            Container(
-                              key: const ValueKey('direct-touch-layout-row'),
-                              padding: const EdgeInsets.all(3),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF2A2D36),
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(
-                                  color: const Color(0xFF3378FF)
-                                      .withOpacity(0.45),
-                                  width: 0.9,
-                                ),
-                              ),
+                          InkWell(
+                            key: const ValueKey('drawer-back-btn'),
+                            borderRadius: BorderRadius.circular(8),
+                            onTap: () => setSheetState(
+                                () => activePage = MacActionDrawerPage.root),
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 5),
                               child: Row(
+                                mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  _segmentTab(
-                                    label: '单指移屏 · 双指滚动',
-                                    selected: cfg.directTouchLayout ==
-                                        DirectTouchScrollLayout
-                                            .singleFingerPanTwoFingerScroll,
-                                    onTap: () {
-                                      unawaited(store.update(cfg.copyWith(
-                                        directTouchLayout:
-                                            DirectTouchScrollLayout
-                                                .singleFingerPanTwoFingerScroll,
-                                      )));
-                                      setSheetState(() {});
-                                    },
+                                  Icon(
+                                    Icons.chevron_left_rounded,
+                                    color: Color(0xFF60A5FA),
+                                    size: 20,
                                   ),
-                                  _segmentTab(
-                                    label: '单指滚动 · 双指移屏',
-                                    selected: cfg.directTouchLayout ==
-                                        DirectTouchScrollLayout
-                                            .singleFingerScrollTwoFingerPan,
-                                    onTap: () {
-                                      unawaited(store.update(cfg.copyWith(
-                                        directTouchLayout:
-                                            DirectTouchScrollLayout
-                                                .singleFingerScrollTwoFingerPan,
-                                      )));
-                                      setSheetState(() {});
-                                    },
+                                  Text(
+                                    '返回',
+                                    style: TextStyle(
+                                      color: Color(0xFF60A5FA),
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w500,
+                                    ),
                                   ),
                                 ],
                               ),
                             ),
-                          ],
-                          const SizedBox(height: 12),
-                          _sectionTitle('光标显示'),
-                          const SizedBox(height: 8),
-                          Container(
-                            padding: const EdgeInsets.all(3),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF2A2D36),
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Row(
-                              children: [
-                                _segmentTab(
-                                  label: '智能隐身',
-                                  selected: cfg.cursorVisibility ==
-                                      MacCursorVisibilityMode.smartAuto,
-                                  onTap: () {
-                                    unawaited(store.update(cfg.copyWith(
-                                        cursorVisibility:
-                                            MacCursorVisibilityMode
-                                                .smartAuto)));
-                                    setSheetState(() {});
-                                  },
-                                ),
-                                _segmentTab(
-                                  label: '纯隐身',
-                                  selected: cfg.cursorVisibility ==
-                                      MacCursorVisibilityMode.alwaysHidden,
-                                  onTap: () {
-                                    unawaited(store.update(cfg.copyWith(
-                                        cursorVisibility:
-                                            MacCursorVisibilityMode
-                                                .alwaysHidden)));
-                                    setSheetState(() {});
-                                  },
-                                ),
-                                _segmentTab(
-                                  label: '经典箭头',
-                                  selected: cfg.cursorVisibility ==
-                                      MacCursorVisibilityMode.alwaysVisible,
-                                  onTap: () {
-                                    unawaited(store.update(cfg.copyWith(
-                                        cursorVisibility:
-                                            MacCursorVisibilityMode
-                                                .alwaysVisible)));
-                                    setSheetState(() {});
-                                  },
-                                ),
-                              ],
+                          ),
+                          Expanded(
+                            child: Text(
+                              pageTitle(activePage),
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
-                          const SizedBox(height: 14),
-                          _sectionTitle('常用快捷动作'),
-                          const SizedBox(height: 8),
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
-                            children: [
-                              _quickChip(
-                                icon: Icons.grid_view_rounded,
-                                label: '所有窗口',
-                                onTap: () {
-                                  Navigator.of(sheetCtx).pop();
-                                  unawaited(shortcuts.missionControl());
-                                },
-                              ),
-                              _quickChip(
-                                icon: Icons.desktop_mac_outlined,
-                                label: '显示桌面',
-                                onTap: () {
-                                  Navigator.of(sheetCtx).pop();
-                                  unawaited(shortcuts.showDesktop());
-                                },
-                              ),
-                              _quickChip(
-                                icon: Icons.arrow_back_rounded,
-                                label: '后退',
-                                onTap: () => unawaited(shortcuts.navigateBack(
-                                    useCmdBracket: cfg.useCmdBracketForNav)),
-                              ),
-                              _quickChip(
-                                icon: Icons.arrow_forward_rounded,
-                                label: '前进',
-                                onTap: () => unawaited(
-                                    shortcuts.navigateForward(
-                                        useCmdBracket:
-                                            cfg.useCmdBracketForNav)),
-                              ),
-                              _quickChip(
-                                icon: Icons.search_rounded,
-                                label: searchLabel,
-                                onTap: () {
-                                  Navigator.of(sheetCtx).pop();
-                                  unawaited(shortcuts.spotlight());
-                                },
-                              ),
-                              _quickChip(
-                                icon: Icons.swap_horiz_rounded,
-                                label: '切应用',
-                                onTap: () {
-                                  Navigator.of(sheetCtx).pop();
-                                  unawaited(shortcuts.switchApp());
-                                },
-                              ),
-                              _quickChip(
-                                icon: Icons.content_copy_rounded,
-                                label: copyLabel,
-                                onTap: () => unawaited(shortcuts.copy()),
-                              ),
-                              _quickChip(
-                                icon: Icons.content_paste_rounded,
-                                label: pasteLabel,
-                                onTap: () => unawaited(shortcuts.paste()),
-                              ),
-                              _quickChip(
-                                icon: Icons.undo_rounded,
-                                label: undoLabel,
-                                onTap: () => unawaited(shortcuts.undo()),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 14),
-                          _sectionTitle('触控与布局设置'),
-                          const SizedBox(height: 6),
-                          Container(
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF23262F),
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Column(
-                              children: [
-                                _switchTile(
-                                  title: '长按精准微调松手自动点击',
-                                  value: cfg.precisionAutoClickOnRelease,
-                                  onChanged: (v) {
-                                    unawaited(store.update(cfg.copyWith(
-                                        precisionAutoClickOnRelease: v)));
-                                    setSheetState(() {});
-                                  },
-                                ),
-                                _divider(),
-                                _switchTile(
-                                  title: '自然滚动方向',
-                                  value: cfg.naturalScroll,
-                                  onChanged: (v) {
-                                    unawaited(store.update(
-                                        cfg.copyWith(naturalScroll: v)));
-                                    setSheetState(() {});
-                                  },
-                                ),
-                                _divider(),
-                                _switchTile(
-                                  title: '系统侧滑返回 → 远端后退',
-                                  value: cfg.backGestureToMacBack,
-                                  onChanged: (v) {
-                                    unawaited(store.update(
-                                        cfg.copyWith(backGestureToMacBack: v)));
-                                    setSheetState(() {});
-                                  },
-                                ),
-                                _divider(),
-                                _switchTile(
-                                  title: '三指下滑切换窗口（可能触发截屏）',
-                                  value: cfg.enableThreeFingerSwipeDown,
-                                  onChanged: (v) {
-                                    unawaited(store.update(cfg.copyWith(
-                                        enableThreeFingerSwipeDown: v)));
-                                    setSheetState(() {});
-                                  },
-                                ),
-                                _divider(),
-                                _switchTile(
-                                  title: '横屏侧边拉手停靠左侧',
-                                  value: localHandleLeft,
-                                  onChanged: (v) {
-                                    onToggleLandscapeHandleSide();
-                                    setSheetState(() => localHandleLeft = v);
-                                  },
-                                ),
-                                _divider(),
-                                _switchTile(
-                                  title: '统一触屏增强模式（关闭切回原版）',
-                                  value: cfg.enabledOverride ?? true,
-                                  onChanged: (v) {
-                                    unawaited(store.update(
-                                        cfg.copyWith(enabledOverride: v)));
-                                    if (!v) {
-                                      Navigator.of(sheetCtx).pop();
-                                    } else {
-                                      setSheetState(() {});
-                                    }
-                                  },
-                                ),
-                              ],
-                            ),
-                          ),
+                          const SizedBox(width: 52),
                         ],
+                      ),
+                    ),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 180),
+                        switchInCurve: Curves.easeOutCubic,
+                        switchOutCurve: Curves.easeInCubic,
+                        transitionBuilder: (child, anim) {
+                          return FadeTransition(
+                            opacity: anim,
+                            child: child,
+                          );
+                        },
+                        child: buildActiveBody(),
                       ),
                     ),
                   ),
@@ -1192,6 +1902,339 @@ Future<void> showMacActionDrawer({
   );
 }
 
+Future<_OsPasswordModalResult?> _showOsPasswordModal(
+  BuildContext context, {
+  required String initialPassword,
+}) {
+  return showDialog<_OsPasswordModalResult>(
+    context: context,
+    builder: (_) => _OsPasswordDialog(initialPassword: initialPassword),
+  );
+}
+
+class _OsPasswordDialog extends StatefulWidget {
+  final String initialPassword;
+
+  const _OsPasswordDialog({required this.initialPassword});
+
+  @override
+  State<_OsPasswordDialog> createState() => _OsPasswordDialogState();
+}
+
+class _OsPasswordDialogState extends State<_OsPasswordDialog> {
+  late final TextEditingController _controller;
+  bool _obscure = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialPassword);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: const Color(0xFF1E212B),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+      ),
+      titlePadding: const EdgeInsets.fromLTRB(18, 16, 12, 8),
+      contentPadding: const EdgeInsets.fromLTRB(18, 4, 18, 12),
+      actionsPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+      title: const Text(
+        '设置操作系统密码',
+        style: TextStyle(
+          color: Colors.white,
+          fontSize: 15,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '密码仅保存于本机，用于「远程开始，自动解锁」和「立即解锁」。',
+            style: TextStyle(
+              color: Colors.white.withOpacity(0.62),
+              fontSize: 11.5,
+              height: 1.35,
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            key: const ValueKey('os-password-field'),
+            controller: _controller,
+            obscureText: _obscure,
+            autofocus: true,
+            style: const TextStyle(color: Colors.white, fontSize: 13.5),
+            decoration: InputDecoration(
+              hintText: '输入电脑锁屏密码',
+              hintStyle: TextStyle(
+                color: Colors.white.withOpacity(0.35),
+                fontSize: 13,
+              ),
+              filled: true,
+              fillColor: const Color(0xFF12141A),
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+                borderSide: BorderSide(color: Colors.white.withOpacity(0.16)),
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+                borderSide: BorderSide(color: Colors.white.withOpacity(0.16)),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+                borderSide: const BorderSide(color: Color(0xFF3378FF)),
+              ),
+              suffixIcon: IconButton(
+                icon: Icon(
+                  _obscure
+                      ? Icons.visibility_off_outlined
+                      : Icons.visibility_outlined,
+                  color: Colors.white.withOpacity(0.6),
+                  size: 18,
+                ),
+                onPressed: () => setState(() => _obscure = !_obscure),
+              ),
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        if (widget.initialPassword.isNotEmpty)
+          TextButton(
+            key: const ValueKey('os-password-clear-btn'),
+            onPressed: () => Navigator.of(context).pop(
+              const _OsPasswordModalResult(cleared: true, password: ''),
+            ),
+            child: const Text(
+              '清除密码',
+              style: TextStyle(color: Color(0xFFFF7A85), fontSize: 12.5),
+            ),
+          ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text(
+            '取消',
+            style: TextStyle(
+              color: Colors.white.withOpacity(0.72),
+              fontSize: 12.5,
+            ),
+          ),
+        ),
+        ElevatedButton(
+          key: const ValueKey('os-password-save-btn'),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFF3378FF),
+            foregroundColor: Colors.white,
+            elevation: 0,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(9),
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          ),
+          onPressed: () {
+            final pwd = _controller.text.trim();
+            if (pwd.isEmpty) return;
+            Navigator.of(context).pop(
+              _OsPasswordModalResult(cleared: false, password: pwd),
+            );
+          },
+          child: const Text('保存', style: TextStyle(fontSize: 12.5)),
+        ),
+      ],
+    );
+  }
+}
+
+class _GridBtnSpec {
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final bool active;
+  final bool danger;
+
+  const _GridBtnSpec({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.active = false,
+    this.danger = false,
+  });
+}
+
+Widget _gridButtons(List<_GridBtnSpec> items) {
+  final rows = <Widget>[];
+  for (var i = 0; i < items.length; i += 3) {
+    final slice = items.sublist(i, i + 3 > items.length ? items.length : i + 3);
+    rows.add(
+      Padding(
+        padding: EdgeInsets.only(bottom: i + 3 < items.length ? 8 : 0),
+        child: Row(
+          children: [
+            for (var j = 0; j < 3; j++) ...[
+              if (j > 0) const SizedBox(width: 8),
+              Expanded(
+                child: j < slice.length
+                    ? _pillButton(
+                        icon: slice[j].icon,
+                        label: slice[j].label,
+                        active: slice[j].active,
+                        danger: slice[j].danger,
+                        onTap: slice[j].onTap,
+                      )
+                    : const SizedBox.shrink(),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+  return Column(children: rows);
+}
+
+Widget _pillButton({
+  Key? key,
+  required IconData icon,
+  required String label,
+  required VoidCallback onTap,
+  bool active = false,
+  bool danger = false,
+}) {
+  final bg = active
+      ? const Color(0xFF3378FF)
+      : (danger ? const Color(0xFF3A2327) : const Color(0xFF2B2E38));
+  final fg = danger ? const Color(0xFFFF7A85) : Colors.white;
+  return Material(
+    key: key,
+    color: bg,
+    borderRadius: BorderRadius.circular(11),
+    child: InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(11),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, color: fg.withOpacity(0.92), size: 15),
+            const SizedBox(width: 4),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: fg,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+Widget _choicePill({
+  required String label,
+  required bool selected,
+  required VoidCallback onTap,
+}) {
+  return Expanded(
+    child: GestureDetector(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        decoration: BoxDecoration(
+          color: selected ? const Color(0xFF3378FF) : const Color(0xFF2A2D36),
+          borderRadius: BorderRadius.circular(9),
+        ),
+        alignment: Alignment.center,
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: selected ? Colors.white : Colors.white.withOpacity(0.76),
+            fontSize: 11.5,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+Widget _submenuRow({
+  Key? key,
+  required IconData icon,
+  required String title,
+  required String trailingText,
+  required VoidCallback onTap,
+  bool highlightTrailing = false,
+}) {
+  return InkWell(
+    key: key,
+    onTap: onTap,
+    borderRadius: BorderRadius.circular(12),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+      child: Row(
+        children: [
+          Icon(icon, color: Colors.white.withOpacity(0.86), size: 18),
+          const SizedBox(width: 10),
+          Text(
+            title,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 13,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              trailingText,
+              textAlign: TextAlign.right,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: highlightTrailing
+                    ? const Color(0xFF60A5FA)
+                    : Colors.white.withOpacity(0.46),
+                fontSize: 11.5,
+                fontWeight:
+                    highlightTrailing ? FontWeight.w500 : FontWeight.w400,
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          Icon(
+            Icons.chevron_right_rounded,
+            color: Colors.white.withOpacity(0.38),
+            size: 18,
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
 Widget _sectionTitle(String text) => Text(
       text,
       style: TextStyle(
@@ -1201,7 +2244,7 @@ Widget _sectionTitle(String text) => Text(
       ),
     );
 
-Widget _actionCard({
+Widget _compactActionCard({
   required IconData icon,
   required String label,
   required VoidCallback onTap,
@@ -1209,29 +2252,27 @@ Widget _actionCard({
 }) {
   final bg = active ? const Color(0xFF3378FF) : const Color(0xFF2B2E38);
   const fg = Colors.white;
-  return Container(
-    width: 78,
-    margin: const EdgeInsets.only(right: 10),
+  return Expanded(
     child: Material(
       color: bg,
-      borderRadius: BorderRadius.circular(14),
+      borderRadius: BorderRadius.circular(12),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 10),
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(icon, color: fg, size: 22),
-              const SizedBox(height: 6),
+              Icon(icon, color: fg, size: 20),
+              const SizedBox(height: 5),
               Text(
                 label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(
+                style: const TextStyle(
                   color: fg,
-                  fontSize: 11,
+                  fontSize: 10.5,
                   fontWeight: FontWeight.w500,
                 ),
               ),
@@ -1272,51 +2313,43 @@ Widget _segmentTab({
   );
 }
 
-Widget _quickChip({
-  required IconData icon,
-  required String label,
-  required VoidCallback onTap,
-}) {
-  return Material(
-    color: const Color(0xFF2B2E38),
-    borderRadius: BorderRadius.circular(10),
-    child: InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(10),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, color: Colors.white.withOpacity(0.9), size: 15),
-            const SizedBox(width: 5),
-            Text(
-              label,
-              style: const TextStyle(color: Colors.white, fontSize: 12),
-            ),
-          ],
-        ),
-      ),
-    ),
-  );
-}
-
 Widget _switchTile({
+  Key? switchKey,
   required String title,
+  String? subtitle,
   required bool value,
   required ValueChanged<bool> onChanged,
 }) {
   return Padding(
-    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+    padding: EdgeInsets.symmetric(
+      horizontal: 12,
+      vertical: subtitle != null ? 6 : 2,
+    ),
     child: Row(
       children: [
         Expanded(
-          child: Text(
-            title,
-            style: const TextStyle(color: Colors.white, fontSize: 12.5),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: const TextStyle(color: Colors.white, fontSize: 12.5),
+              ),
+              if (subtitle != null) ...[
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  style: TextStyle(
+                    color: Colors.white.withOpacity(0.48),
+                    fontSize: 10.5,
+                  ),
+                ),
+              ],
+            ],
           ),
         ),
         Switch(
+          key: switchKey,
           value: value,
           activeColor: const Color(0xFF3378FF),
           onChanged: onChanged,

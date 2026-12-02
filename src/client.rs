@@ -3037,11 +3037,12 @@ impl LoginConfigHandler {
 
     /// Check if the client should auto login.
     /// Return password if the client should auto login, otherwise return empty string.
+    /// Decoupled from `lock_after_session_end` so auto-unlock on connect and
+    /// auto-lock on disconnect can be configured independently.
     pub fn should_auto_login(&self) -> String {
-        let l = self.lock_after_session_end.v;
         let a = !self.get_option("auto-login").is_empty();
         let p = self.get_option("os-password");
-        if !p.is_empty() && l && a {
+        if !p.is_empty() && a {
             p
         } else {
             "".to_owned()

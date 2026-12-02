@@ -705,3 +705,32 @@ Future<void> ensureSessionPeerDefaultAudioMuted({
     // Ignore when native FFI bridge is unavailable.
   }
 }
+
+/// Returns whether the remote desktop peer supports server-side `OSLogin`
+/// lock-screen detection (macOS or Windows running RustDesk >= 1.5.1).
+bool isSafeOsLoginPeer(String peerPlatform, String peerVersion) {
+  if (peerPlatform != kPeerPlatformMacOS &&
+      peerPlatform != kPeerPlatformWindows) {
+    return false;
+  }
+  final clean = peerVersion.trim().split('-').first;
+  if (clean.isEmpty) return false;
+  final parts = clean.split('.');
+  final major = parts.isNotEmpty ? (int.tryParse(parts[0]) ?? 0) : 0;
+  final minor = parts.length > 1 ? (int.tryParse(parts[1]) ?? 0) : 0;
+  final patch = parts.length > 2 ? (int.tryParse(parts[2]) ?? 0) : 0;
+  if (major != 1) return major > 1;
+  if (minor != 5) return minor > 5;
+  return patch >= 1;
+}
+
+/// Formats the compact status summary shown on the Level-1 "安全" menu row.
+String formatSecurityDrawerSummary({
+  required bool autoUnlock,
+  required bool autoLock,
+}) {
+  if (autoUnlock && autoLock) return '自动解锁 · 自动锁屏';
+  if (autoUnlock) return '已开自动解锁';
+  if (autoLock) return '已开自动锁屏';
+  return '未开启';
+}
