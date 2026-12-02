@@ -206,6 +206,19 @@ jobs:
             python3 -c 'import plistlib, sys; out, tid, bid, pname = sys.argv[1:5]; plistlib.dump({"method": "app-store-connect", "teamID": tid, "signingStyle": "manual", "provisioningProfiles": {bid: pname}}, open(out, "wb"))' \
               "${EXPORT_PLIST}" "${TEAM_ID}" "${BUNDLE_ID}" "${PROFILE_NAME}"
 
+            # Scope manual distribution signing exclusively to the Runner target
+            # via Release.xcconfig so CocoaPods framework/bundle targets never
+            # receive a provisioning profile.
+            RELEASE_XCCONFIG="${GITHUB_WORKSPACE}/flutter/ios/Flutter/Release.xcconfig"
+            {
+              printf '\nCODE_SIGN_STYLE = Manual\n'
+              printf 'DEVELOPMENT_TEAM = %s\n' "${TEAM_ID}"
+              printf 'CODE_SIGN_IDENTITY = Apple Distribution\n'
+              printf 'CODE_SIGN_IDENTITY[sdk=iphoneos*] = Apple Distribution\n'
+              printf 'PROVISIONING_PROFILE_SPECIFIER = %s\n' "${PROFILE_UUID}"
+              printf 'PRODUCT_BUNDLE_IDENTIFIER = %s\n' "${BUNDLE_ID}"
+            } >> "${RELEASE_XCCONFIG}"
+
             pushd flutter/ios
             xcodebuild \
               -workspace Runner.xcworkspace \
@@ -213,12 +226,7 @@ jobs:
               -configuration Release \
               -sdk iphoneos \
               -archivePath "${GITHUB_WORKSPACE}/flutter/build/ios/archive/Runner.xcarchive" \
-              archive \
-              CODE_SIGN_STYLE=Manual \
-              DEVELOPMENT_TEAM="${TEAM_ID}" \
-              CODE_SIGN_IDENTITY="Apple Distribution" \
-              PROVISIONING_PROFILE_SPECIFIER="${PROFILE_UUID}" \
-              PRODUCT_BUNDLE_IDENTIFIER="${BUNDLE_ID}"
+              archive
 
             xcodebuild \
               -exportArchive \
