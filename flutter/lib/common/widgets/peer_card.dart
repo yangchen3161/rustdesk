@@ -11,6 +11,7 @@ import 'package:provider/provider.dart';
 
 import '../../common.dart';
 import '../../common/formatter/id_formatter.dart';
+import '../../mobile/peer_transfer.dart';
 import '../../models/peer_model.dart';
 import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
@@ -917,6 +918,7 @@ abstract class BasePeerCard extends StatelessWidget {
           switch (tab) {
             case PeerTabIndex.recent:
               await bind.mainRemovePeer(id: id);
+              await MobileImportedPeersStore.remove(id);
               bind.mainLoadRecentPeers();
               break;
             case PeerTabIndex.fav:
@@ -925,6 +927,7 @@ abstract class BasePeerCard extends StatelessWidget {
                 await bind.mainStoreFav(favs: favs);
                 bind.mainLoadFavPeers();
               }
+              await MobileImportedPeersStore.setFav(id, false);
               break;
             case PeerTabIndex.lan:
               await bind.mainRemoveDiscovered(id: id);

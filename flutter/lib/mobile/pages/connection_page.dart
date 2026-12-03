@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:auto_size_text_field/auto_size_text_field.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/connection_page_title.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -16,6 +18,7 @@ import '../../common/widgets/autocomplete.dart';
 import '../../consts.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
+import '../peer_transfer.dart';
 import '../widgets/mobile_home_peers.dart';
 import 'home_page.dart';
 
@@ -82,12 +85,116 @@ class ConnectionPageState extends State<ConnectionPage> {
     }
   }
 
+  /// Builds a [TransferPeer] describing this device itself so exported lists
+  /// include the current device's ID for controlling it from other devices.
+  Future<TransferPeer?> _buildSelfTransferPeer() async {
+    final myId = normalizePeerId(await bind.mainGetMyId());
+    if (myId.isEmpty) return null;
+    var host = '';
+    try {
+      host = Platform.localHostname.replaceAll(RegExp(r'\.local$'), '').trim();
+    } catch (_) {}
+    if (host.isEmpty || host.toLowerCase() == 'localhost') {
+      host = isIOS ? 'iPhone' : 'Android';
+    }
+    return TransferPeer(
+      id: myId,
+      alias: host,
+      hostname: host,
+      platform: isIOS ? kPeerPlatformMacOS : kPeerPlatformAndroid,
+      fav: false,
+    );
+  }
+
+  Future<PeerExportSummary?> _exportPeersToClipboard(
+      BuildContext sheetContext) async {
+    final isZh = Localizations.maybeLocaleOf(sheetContext)
+            ?.languageCode
+            .toLowerCase()
+            .startsWith('zh') ??
+        (translate('Connect') == '连接');
+    final selfPeer = await _buildSelfTransferPeer();
+    final exportList = buildExportPeerList(
+      favPeers: gFFI.favoritePeersModel.peers,
+      recentPeers: gFFI.recentPeersModel.peers,
+      importedPeers: MobileImportedPeersStore.load(),
+      selfDevice: selfPeer,
+    );
+    if (exportList.isEmpty) {
+      showToast(isZh ? '暂无可导出的设备' : 'No devices to export');
+      return null;
+    }
+    final encoded = encodePeerTransferList(exportList);
+    await Clipboard.setData(ClipboardData(text: encoded));
+    final includedSelfId = (selfPeer != null &&
+            exportList.any((p) => p.id == selfPeer.id))
+        ? selfPeer.id
+        : null;
+    return PeerExportSummary(
+      totalCount: exportList.length,
+      favCount: exportList.where((p) => p.fav).length,
+      includedSelfId: includedSelfId,
+    );
+  }
+
+  Future<PeerImportPlan?> _loadImportFromClipboard(
+      BuildContext sheetContext) async {
+    final isZh = Localizations.maybeLocaleOf(sheetContext)
+            ?.languageCode
+            .toLowerCase()
+            .startsWith('zh') ??
+        (translate('Connect') == '连接');
+    final clipData = await Clipboard.getData(Clipboard.kTextPlain);
+    final raw = clipData?.text ?? '';
+    if (raw.trim().isEmpty) {
+      showToast(isZh ? '剪贴板为空，请先复制导出字符串' : 'Clipboard is empty');
+      return null;
+    }
+    final parsed = decodePeerTransferList(raw);
+    if (parsed == null || parsed.isEmpty) {
+      showToast(isZh
+          ? '剪贴板中未识别到有效的 LumeDesk 设备列表'
+          : 'No valid LumeDesk device list in clipboard');
+      return null;
+    }
+    final selfId = normalizePeerId(await bind.mainGetMyId());
+    final existingFavIds = (await bind.mainGetFav()).toSet();
+    final imported = MobileImportedPeersStore.load();
+    for (final p in imported) {
+      if (p.fav) existingFavIds.add(p.id);
+    }
+    final existingPeers = <Peer>[
+      ...gFFI.favoritePeersModel.peers,
+      ...gFFI.recentPeersModel.peers,
+      for (final p in imported) p.toPeer(),
+    ];
+    final plan = buildPeerImportPlan(
+      incoming: parsed,
+      existingPeers: existingPeers,
+      existingFavIds: existingFavIds,
+      selfId: selfId,
+    );
+    if (plan.isEmpty) {
+      showToast(
+        plan.skippedSelfCount > 0
+            ? (isZh ? '列表中仅有本机 ID，已自动跳过' : 'Only this device ID found; skipped')
+            : (isZh ? '没有可导入的设备' : 'No devices to import'),
+      );
+      return null;
+    }
+    return plan;
+  }
+
+  Future<void> _confirmImportPlan(PeerImportPlan plan) async {
+    await MobileImportedPeersStore.applyImportPlan(plan);
+  }
+
   /// Opens the mobile "New Remote Connection" bottom sheet with the last
   /// manually-entered remote ID preserved until explicitly cleared.
   Future<void> showNewConnectionSheet(BuildContext sheetContext) async {
     final savedDraft =
         bind.getLocalFlutterOption(k: kOptionMobileManualRemoteIdDraft);
-    await showModalBottomSheet<void>(
+    final result = await showModalBottomSheet<MobileConnectionSheetResult>(
       context: sheetContext,
       isScrollControlled: true,
       useSafeArea: true,
@@ -110,9 +217,27 @@ class ConnectionPageState extends State<ConnectionPage> {
               connect(context, rawId);
             }
           },
+          onExportPeers: () => _exportPeersToClipboard(sheetContext),
+          onLoadImportFromClipboard: () =>
+              _loadImportFromClipboard(sheetContext),
+          onConfirmImport: _confirmImportPlan,
         );
       },
     );
+    if (!mounted || result == null) return;
+    if (result.exportSummary != null) {
+      await showDialog<void>(
+        context: context,
+        builder: (_) =>
+            MobilePeerExportResultDialog(summary: result.exportSummary!),
+      );
+    } else if (result.importCompletedPlan != null) {
+      await showDialog<void>(
+        context: context,
+        builder: (_) =>
+            MobilePeerImportResultDialog(plan: result.importCompletedPlan!),
+      );
+    }
   }
 
   @override
