@@ -566,17 +566,21 @@ class QualityMonitor extends StatelessWidget {
     return Row(
       children: [
         Expanded(
-            flex: 8,
+            flex: 7,
             child: AutoSizeText(info,
                 style: TextStyle(color: Color.fromARGB(255, 210, 210, 210)),
                 textAlign: TextAlign.right,
-                maxLines: 1)),
+                minFontSize: 9,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis)),
         Spacer(flex: 1),
         Expanded(
-            flex: 8,
+            flex: 10,
             child: AutoSizeText(value ?? '',
                 style: TextStyle(color: rightColor ?? Colors.white),
-                maxLines: 1)),
+                minFontSize: 9,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis)),
       ],
     );
   }
@@ -588,7 +592,7 @@ class QualityMonitor extends StatelessWidget {
           builder: (context, qualityMonitorModel, child) => qualityMonitorModel
                   .show
               ? Container(
-                  constraints: BoxConstraints(maxWidth: 200),
+                  constraints: BoxConstraints(maxWidth: 240),
                   padding: const EdgeInsets.all(8),
                   color: MyTheme.canvasColor.withAlpha(150),
                   child: Column(

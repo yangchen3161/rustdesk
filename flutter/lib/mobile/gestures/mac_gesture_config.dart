@@ -552,6 +552,7 @@ double computeKeyboardAvoidanceOffsetY({
     'Relay' => 'TCP',
     'IPv6' => 'IPv6+UDP',
     'UDP' => 'IPv4+UDP',
+    'WebRTC/IPv6' => 'IPv6+WebRTC',
     _ => raw,
   };
   final label = proto.isEmpty ? mode : '$mode ($proto)';
