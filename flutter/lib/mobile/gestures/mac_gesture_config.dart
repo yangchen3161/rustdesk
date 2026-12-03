@@ -537,7 +537,7 @@ double computeKeyboardAvoidanceOffsetY({
 }
 
 /// Formats connection route and transport protocol for the QualityMonitor HUD,
-/// e.g. `P2P (UDP)`, `P2P (TCP)`, `Relay (TCP)`, `P2P (WebRTC)`.
+/// e.g. `P2P (IPv6+UDP)`, `P2P (IPv4+UDP)`, `P2P (TCP)`, `Relay (TCP)`, `P2P (WebRTC)`.
 ({String label, bool isDirect})? formatConnectionRoute({
   required bool? direct,
   required String streamType,
@@ -548,7 +548,12 @@ double computeKeyboardAvoidanceOffsetY({
   }
   final isDirect = direct == true;
   final mode = isDirect ? 'P2P' : 'Relay';
-  final proto = raw == 'Relay' ? 'TCP' : raw;
+  final proto = switch (raw) {
+    'Relay' => 'TCP',
+    'IPv6' => 'IPv6+UDP',
+    'UDP' => 'IPv4+UDP',
+    _ => raw,
+  };
   final label = proto.isEmpty ? mode : '$mode ($proto)';
   return (label: label, isDirect: isDirect);
 }

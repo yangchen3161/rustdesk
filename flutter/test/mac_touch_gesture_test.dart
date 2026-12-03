@@ -740,8 +740,12 @@ void main() {
         isNull,
       );
       expect(
+        formatConnectionRoute(direct: true, streamType: 'IPv6'),
+        (label: 'P2P (IPv6+UDP)', isDirect: true),
+      );
+      expect(
         formatConnectionRoute(direct: true, streamType: 'UDP'),
-        (label: 'P2P (UDP)', isDirect: true),
+        (label: 'P2P (IPv4+UDP)', isDirect: true),
       );
       expect(
         formatConnectionRoute(direct: true, streamType: 'TCP'),
