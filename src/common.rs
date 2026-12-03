@@ -2865,7 +2865,12 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
 
     Some(tokio::spawn(async {
         use hbb_common::futures::future::{select_ok, FutureExt};
-        let tests = hbb_common::webrtc::WebRTCStream::default_stun_servers()
+        let mut stun_servers = vec![
+            "stun.miwifi.com:3478".to_owned(),
+            "stun.chat.bilibili.com:3478".to_owned(),
+        ];
+        stun_servers.extend(hbb_common::webrtc::WebRTCStream::default_stun_servers());
+        let tests = stun_servers
             .into_iter()
             .map(|stun| stun_ipv6_test(stun).boxed())
             .collect::<Vec<_>>();

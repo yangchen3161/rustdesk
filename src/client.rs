@@ -529,6 +529,12 @@ impl Client {
         // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
         // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
         let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface) {
+            if Config::get_option(keys::OPTION_ICE_SERVERS).trim().is_empty() {
+                Config::set_option(
+                    keys::OPTION_ICE_SERVERS.to_owned(),
+                    "stun:stun.miwifi.com:3478,stun:stun.chat.bilibili.com:3478,stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302".to_owned(),
+                );
+            }
             // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
             // latter is set for the classic paths, but ICE opens its own sockets and may
             // still go direct - that is the only P2P path ws deployments have.
@@ -1062,11 +1068,12 @@ impl Client {
                         );
                         start = Instant::now();
                         let mut connect_futures = Vec::new();
+                        let mut ipv6_fut = None;
                         if let Some(s) = ipv6.0 {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
                             if addr.port() > 0 {
                                 if s.connect(addr).await.is_ok() {
-                                    connect_futures.push(
+                                    ipv6_fut = Some(
                                         async move {
                                             let (conn, kcp, typ) =
                                                 udp_nat_connect(s, "IPv6", CONNECT_TIMEOUT).await?;
@@ -1156,6 +1163,9 @@ impl Client {
                         // disarmed only once WebRTC is confirmed the winning, secured transport.
                         let mut webrtc_guard = None;
                         let race_result = if let Some(webrtc) = webrtc_for_connect {
+                            if let Some(f) = ipv6_fut.take() {
+                                connect_futures.push(f);
+                            }
                             webrtc_guard = Some(OffererGuard::new(webrtc.clone()));
                             let mut raced = webrtc;
                             let webrtc_fut = async move {
@@ -1189,7 +1199,20 @@ impl Client {
                                 )
                                 .await
                             }
+                        } else if let Some(ipv6_direct) = ipv6_fut.take().filter(|_| !interface.is_policy_relay()) {
+                            // Prefer direct IPv6 UDP/KCP punch over a fast TCP relay connect so a
+                            // nearby relay server never cancels an in-flight IPv6 P2P handshake.
+                            race_transports_prefer_webrtc(
+                                ipv6_direct,
+                                connect_futures,
+                                Self::relay_fallback_delay_ms(),
+                                |result| result.3,
+                            )
+                            .await
                         } else {
+                            if let Some(f) = ipv6_fut.take() {
+                                connect_futures.push(f);
+                            }
                             // Run all connection attempts concurrently, take the first success.
                             select_ok(connect_futures).await.map(|r| r.0)
                         };
