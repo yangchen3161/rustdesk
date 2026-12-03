@@ -215,11 +215,28 @@ jobs:
           restore-keys: |
             gradle-android-
 
+      - name: Read app version from pubspec.yaml
+        id: app_ver
+        shell: bash
+        run: |
+          VER_LINE="$(grep -E '^version:' flutter/pubspec.yaml | head -n 1 | awk '{print $2}')"
+          APP_VERSION="${VER_LINE%%+*}"
+          APP_BUILD="${VER_LINE##*+}"
+          if [[ -z "${APP_VERSION}" || -z "${APP_BUILD}" || "${APP_VERSION}" == "${VER_LINE}" ]]; then
+            echo "ERROR: Invalid version line in flutter/pubspec.yaml: ${VER_LINE}" >&2
+            exit 1
+          fi
+          echo "version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${APP_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "Resolved LumeDesk Android version: ${APP_VERSION} (${APP_BUILD})"
+
       - name: Build installable fixed-signed APK (arm64-v8a)
         shell: bash
         env:
           JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          APP_VERSION: ${{ steps.app_ver.outputs.version }}
+          APP_BUILD_NUMBER: ${{ steps.app_ver.outputs.build_number }}
           KEYSTORE_B64: ${{ secrets.LUMEDESK_KEYSTORE_B64 || secrets.MACTOUCH_KEYSTORE_B64 }}
           KEYSTORE_PASSWORD: ${{ secrets.LUMEDESK_KEYSTORE_PASSWORD || secrets.MACTOUCH_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.LUMEDESK_KEY_ALIAS || secrets.MACTOUCH_KEY_ALIAS }}
@@ -243,12 +260,14 @@ jobs:
           cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/
           cp ./target/aarch64-linux-android/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
           pushd flutter
-          flutter build apk --release --target-platform android-arm64 --split-per-abi
-          mv build/app/outputs/flutter-apk/app-arm64-v8a-release.apk ../lumedesk-${{ env.VERSION }}-arm64.apk
+          flutter build apk --release --target-platform android-arm64 --split-per-abi \
+            --build-name="${APP_VERSION}" \
+            --build-number="${APP_BUILD_NUMBER}"
+          mv build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "../lumedesk-${APP_VERSION}-b${APP_BUILD_NUMBER}-arm64.apk"
           popd
 
       - name: Upload Android ARM64 APK
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: lumedesk-${{ env.VERSION }}-arm64.apk
-          path: ./lumedesk-${{ env.VERSION }}-arm64.apk
+          name: lumedesk-${{ steps.app_ver.outputs.version }}-b${{ steps.app_ver.outputs.build_number }}-arm64.apk
+          path: ./lumedesk-${{ steps.app_ver.outputs.version }}-b${{ steps.app_ver.outputs.build_number }}-arm64.apk

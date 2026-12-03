@@ -134,20 +134,31 @@ jobs:
         id: meta
         shell: bash
         run: |
+          VER_LINE="$(grep -E '^version:' flutter/pubspec.yaml | head -n 1 | awk '{print $2}')"
+          PUBSPEC_VER="${VER_LINE%%+*}"
+          PUBSPEC_BN="${VER_LINE##*+}"
+          if [[ -n "${PUBSPEC_VER}" && "${PUBSPEC_VER}" != "${VER_LINE}" ]]; then
+            APP_VER="${PUBSPEC_VER}"
+          else
+            APP_VER="${VERSION}"
+          fi
           if [[ -n "${{ inputs.build_number }}" ]]; then
             BN="${{ inputs.build_number }}"
+          elif [[ -n "${PUBSPEC_BN}" && "${PUBSPEC_BN}" != "${VER_LINE}" ]]; then
+            BN="${PUBSPEC_BN}"
           else
             BN=$((100 + ${{ github.run_number }}))
           fi
+          echo "version=${APP_VER}" >> "$GITHUB_OUTPUT"
           echo "build_number=${BN}" >> "$GITHUB_OUTPUT"
-          echo "Using CFBundleVersion=${BN}"
+          echo "Using CFBundleShortVersionString=${APP_VER}, CFBundleVersion=${BN}"
 
       - name: Prepare Flutter iOS project & CocoaPods
         working-directory: flutter
         run: |
           flutter pub get
           flutter build ios --release --config-only --no-codesign \
-            --build-name="${{ env.VERSION }}" \
+            --build-name="${{ steps.meta.outputs.version }}" \
             --build-number="${{ steps.meta.outputs.build_number }}"
 
       - name: Archive & export signed IPA (or unsigned archive if signing secrets are not set)
@@ -157,6 +168,7 @@ jobs:
           APPLE_DIST_CERT_P12_B64: ${{ secrets.APPLE_DIST_CERT_P12_B64 }}
           APPLE_DIST_CERT_PASSWORD: ${{ secrets.APPLE_DIST_CERT_PASSWORD }}
           APPLE_PROVISIONING_PROFILE_B64: ${{ secrets.APPLE_PROVISIONING_PROFILE_B64 }}
+          VERSION: ${{ steps.meta.outputs.version }}
           BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
         run: |
           set -euo pipefail

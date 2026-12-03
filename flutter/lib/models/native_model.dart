@@ -76,6 +76,9 @@ class PlatformFFI {
 
   static Future<String> getVersion() async {
     PackageInfo packageInfo = await PackageInfo.fromPlatform();
+    if (isMobile && packageInfo.buildNumber.isNotEmpty) {
+      return '${packageInfo.version} (${packageInfo.buildNumber})';
+    }
     return packageInfo.version;
   }
 
