@@ -1964,10 +1964,15 @@ class ImageModel with ChangeNotifier {
   }
 
   onRgba(int display, Uint8List rgba) async {
+    final sw = Stopwatch()..start();
     try {
       await decodeAndUpdate(display, rgba);
     } catch (e) {
       debugPrint('onRgba error: $e');
+    } finally {
+      sw.stop();
+      parent.target?.qualityMonitorModel
+          .recordFrameRenderMs(sw.elapsedMicroseconds / 1000.0);
     }
     platformFFI.nextRgba(sessionId, display);
   }
@@ -2739,7 +2744,9 @@ class CanvasModel with ChangeNotifier {
   /// unzoomed axes locked in place.
   void panClamped(Offset delta) {
     if (parent.target?.imageModel.image == null) return;
-    updateSize();
+    if (_size.isEmpty) {
+      updateSize();
+    }
     final scaled = Size(
       getDisplayWidth() * _scale,
       getDisplayHeight() * _scale,
@@ -2763,8 +2770,10 @@ class CanvasModel with ChangeNotifier {
   /// (and auto-recenter when shrinking back inside the viewport).
   void scaleClamped(double factor, Offset focalPoint) {
     if (parent.target?.imageModel.image == null) return;
-    updateScale(factor, focalPoint);
-    updateSize();
+    if (_size.isEmpty) {
+      updateSize();
+    }
+    updateScale(factor, focalPoint, notify: false);
     final scaled = Size(
       getDisplayWidth() * _scale,
       getDisplayHeight() * _scale,
@@ -2774,15 +2783,13 @@ class CanvasModel with ChangeNotifier {
       viewportSize: _size,
       scaledDisplaySize: scaled,
     );
-    if (bounded.dx != _x || bounded.dy != _y) {
-      _x = bounded.dx;
-      _y = bounded.dy;
-      notifyListeners();
-    }
+    _x = bounded.dx;
+    _y = bounded.dy;
+    notifyListeners();
   }
 
   // mobile only
-  updateScale(double v, Offset focalPoint) {
+  updateScale(double v, Offset focalPoint, {bool notify = true}) {
     if (parent.target?.imageModel.image == null) return;
     final s = _scale;
     _scale *= v;
@@ -2800,7 +2807,9 @@ class CanvasModel with ChangeNotifier {
     if (isMobile) {
       isMobileCanvasChanged = true;
     }
-    notifyListeners();
+    if (notify) {
+      notifyListeners();
+    }
   }
 
   // For reset canvas to the last view style
@@ -3988,6 +3997,9 @@ class QualityMonitorData {
   String? targetBitrate;
   String? codecFormat;
   String? chroma;
+  int? firstFrameConnectMs;
+  double? avgRenderMs;
+  String? inputCoalesceLabel;
 }
 
 class QualityMonitorModel with ChangeNotifier {
@@ -3996,9 +4008,30 @@ class QualityMonitorModel with ChangeNotifier {
   QualityMonitorModel(this.parent);
   var _show = false;
   final _data = QualityMonitorData();
+  int _inputRawWindow = 0;
+  int _inputSentWindow = 0;
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+
+  void recordFirstFrameConnectMs(int elapsedMs) {
+    if (elapsedMs <= 0) return;
+    _data.firstFrameConnectMs = elapsedMs;
+    if (_show) {
+      notifyListeners();
+    }
+  }
+
+  void recordFrameRenderMs(double ms) {
+    if (ms.isNaN || ms < 0) return;
+    final prev = _data.avgRenderMs;
+    _data.avgRenderMs = prev == null ? ms : (prev * 0.8 + ms * 0.2);
+  }
+
+  void recordInputCoalesce(int rawDelta, int sentDelta) {
+    _inputRawWindow += rawDelta;
+    _inputSentWindow += sentDelta;
+  }
 
   // Only a WebRTC session on the web names its transport here: web has no
   // session tab to show it on (the desktop tab's tooltip already does), and
@@ -4040,6 +4073,13 @@ class QualityMonitorModel with ChangeNotifier {
 
   updateQualityStatus(Map<String, dynamic> evt) {
     try {
+      if (_inputRawWindow > 0 || _inputSentWindow > 0) {
+        _data.inputCoalesceLabel = '$_inputRawWindow→$_inputSentWindow/s';
+        _inputRawWindow = 0;
+        _inputSentWindow = 0;
+      } else if (_data.inputCoalesceLabel != null) {
+        _data.inputCoalesceLabel = '0/s';
+      }
       if (evt.containsKey('speed') && (evt['speed'] as String).isNotEmpty) {
         _data.speed = evt['speed'];
       }

@@ -771,11 +771,16 @@ impl Decoder {
         i420: &mut Vec<u8>,
     ) -> ResultType<bool> {
         let mut ret = false;
-        for h264 in frames.frames.iter() {
-            for image in decoder.decode(&h264.data)? {
-                // TODO: just process the last frame
-                if image.to_fmt(rgb, i420).is_ok() {
-                    ret = true;
+        let total = frames.frames.len();
+        for (idx, h264) in frames.frames.iter().enumerate() {
+            let decoded = decoder.decode(&h264.data)?;
+            // Only perform YUV->RGBA conversion on the final packet (or the first
+            // available frame if a trailing packet yields no output yet).
+            if idx + 1 == total || !ret {
+                if let Some(image) = decoded.into_iter().last() {
+                    if image.to_fmt(rgb, i420).is_ok() {
+                        ret = true;
+                    }
                 }
             }
         }

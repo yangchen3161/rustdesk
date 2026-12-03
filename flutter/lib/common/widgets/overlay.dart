@@ -614,6 +614,15 @@ class QualityMonitor extends StatelessWidget {
                               ? Colors.green
                               : Colors.orange,
                         ),
+                      if (qualityMonitorModel.data.firstFrameConnectMs != null)
+                        _row("Connect",
+                            "${qualityMonitorModel.data.firstFrameConnectMs}ms"),
+                      if (qualityMonitorModel.data.avgRenderMs != null)
+                        _row("Render",
+                            "${qualityMonitorModel.data.avgRenderMs!.toStringAsFixed(1)}ms"),
+                      if (qualityMonitorModel.data.inputCoalesceLabel != null)
+                        _row("Input",
+                            qualityMonitorModel.data.inputCoalesceLabel!),
                       if (qualityMonitorModel.webrtcTransport != null)
                         _row("Transport",
                             qualityMonitorModel.webrtcTransport!),

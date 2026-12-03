@@ -112,6 +112,8 @@ class MacTouchGestureController {
   // Three-finger tracking state.
   Offset _threeFingerInitialFocal = Offset.zero;
   bool _threeFingerTriggered = false;
+  bool _directDragStartInFlight = false;
+  Offset? _pendingDirectDragPos;
 
   MacTouchGestureController({
     required this.sink,
@@ -347,7 +349,11 @@ class MacTouchGestureController {
         feedback?.updateDrag(track.position);
         if (_config.preset == MacGesturePreset.directTouchScroll) {
           if (sink.isInRemoteRect(track.position)) {
-            unawaited(sink.moveCursorToLocal(track.position));
+            if (_directDragStartInFlight) {
+              _pendingDirectDragPos = track.position;
+            } else {
+              unawaited(sink.moveCursorToLocal(track.position));
+            }
           }
         } else {
           feedback?.showReticle(sticky: false);
@@ -399,11 +405,22 @@ class MacTouchGestureController {
   }
 
   Future<void> _startDirectDragAsync(Offset startPos, Offset currentPos) async {
-    final moved = await sink.moveCursorToLocal(startPos);
-    if (!moved || !_leftButtonHeld) return;
-    await sink.mouseDown(MouseButtons.left);
-    if (_leftButtonHeld && sink.isInRemoteRect(currentPos)) {
-      await sink.moveCursorToLocal(currentPos);
+    _directDragStartInFlight = true;
+    _pendingDirectDragPos = currentPos;
+    try {
+      final moved = await sink.moveCursorToLocal(startPos);
+      if (!moved || !_leftButtonHeld) return;
+      await sink.mouseDown(MouseButtons.left);
+      final targetPos = _pendingDirectDragPos;
+      _pendingDirectDragPos = null;
+      if (_leftButtonHeld &&
+          targetPos != null &&
+          sink.isInRemoteRect(targetPos)) {
+        await sink.moveCursorToLocal(targetPos);
+      }
+    } finally {
+      _directDragStartInFlight = false;
+      _pendingDirectDragPos = null;
     }
   }
 

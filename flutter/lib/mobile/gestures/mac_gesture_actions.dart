@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
@@ -212,11 +213,112 @@ class MacShortcutDispatcher {
   }
 }
 
+/// Coalesces high-frequency (120–240 Hz) pointer delta moves and trackpad
+/// scroll deltas to at most one FFI dispatch per display frame, while allowing
+/// synchronous [flush] before clicks/keys to guarantee strict event ordering.
+class MacPerFrameInputCoalescer {
+  final void Function(Offset delta, bool isTouchMode) onEmitDeltaMove;
+  final void Function(int dx, int dy) onEmitTrackpadScroll;
+  final void Function(int rawDelta, int sentDelta)? onStats;
+  final void Function(VoidCallback flush)? scheduleFlush;
+
+  Offset _pendingDelta = Offset.zero;
+  bool _hasPendingDelta = false;
+  bool _pendingDeltaTouchMode = false;
+  int _pendingScrollDx = 0;
+  int _pendingScrollDy = 0;
+  bool _flushScheduled = false;
+
+  int rawEventCount = 0;
+  int sentEventCount = 0;
+
+  MacPerFrameInputCoalescer({
+    required this.onEmitDeltaMove,
+    required this.onEmitTrackpadScroll,
+    this.onStats,
+    this.scheduleFlush,
+  });
+
+  void enqueueDeltaMove(Offset delta, {required bool isTouchMode}) {
+    if (delta == Offset.zero) return;
+    rawEventCount++;
+    onStats?.call(1, 0);
+    if (_hasPendingDelta && _pendingDeltaTouchMode != isTouchMode) {
+      flush();
+    }
+    _pendingDelta += delta;
+    _pendingDeltaTouchMode = isTouchMode;
+    _hasPendingDelta = true;
+    _ensureScheduled();
+  }
+
+  void enqueueTrackpadScroll(int dx, int dy) {
+    if (dx == 0 && dy == 0) return;
+    rawEventCount++;
+    onStats?.call(1, 0);
+    _pendingScrollDx += dx;
+    _pendingScrollDy += dy;
+    _ensureScheduled();
+  }
+
+  void _ensureScheduled() {
+    if (_flushScheduled) return;
+    _flushScheduled = true;
+    final scheduler = scheduleFlush;
+    if (scheduler != null) {
+      scheduler(flush);
+      return;
+    }
+    SchedulerBinding.instance.addPostFrameCallback((_) => flush());
+    SchedulerBinding.instance.scheduleFrame();
+  }
+
+  void flush() {
+    _flushScheduled = false;
+    var sent = 0;
+    if (_hasPendingDelta) {
+      final delta = _pendingDelta;
+      final touchMode = _pendingDeltaTouchMode;
+      _pendingDelta = Offset.zero;
+      _hasPendingDelta = false;
+      if (delta != Offset.zero) {
+        onEmitDeltaMove(delta, touchMode);
+        sent++;
+      }
+    }
+    if (_pendingScrollDx != 0 || _pendingScrollDy != 0) {
+      final dx = _pendingScrollDx;
+      final dy = _pendingScrollDy;
+      _pendingScrollDx = 0;
+      _pendingScrollDy = 0;
+      onEmitTrackpadScroll(dx, dy);
+      sent++;
+    }
+    if (sent > 0) {
+      sentEventCount += sent;
+      onStats?.call(0, sent);
+    }
+  }
+}
+
 class FfiMacGestureActionSink implements MacGestureActionSink {
   final FFI ffi;
   final void Function(String? message, {bool transient})? onHint;
+  late final MacPerFrameInputCoalescer _coalescer;
 
-  FfiMacGestureActionSink(this.ffi, {this.onHint});
+  FfiMacGestureActionSink(this.ffi, {this.onHint}) {
+    _coalescer = MacPerFrameInputCoalescer(
+      onEmitDeltaMove: (delta, isTouchMode) {
+        unawaited(ffi.cursorModel.updatePan(delta, Offset.zero, isTouchMode));
+      },
+      onEmitTrackpadScroll: (dx, dy) {
+        ffi.inputModel.sendTrackpadScroll(dx, dy);
+      },
+      onStats: (rawDelta, sentDelta) {
+        ffi.qualityMonitorModel.recordInputCoalesce(rawDelta, sentDelta);
+      },
+    );
+  }
 
   @override
   bool get isCanvasLocked => ffi.canvasModel.locked;
@@ -233,27 +335,38 @@ class FfiMacGestureActionSink implements MacGestureActionSink {
       ffi.cursorModel.isInRemoteRect(localPosition);
 
   @override
-  Future<bool> moveCursorToLocal(Offset localPosition) =>
-      ffi.cursorModel.move(localPosition.dx, localPosition.dy);
+  Future<bool> moveCursorToLocal(Offset localPosition) {
+    _coalescer.flush();
+    return ffi.cursorModel.move(localPosition.dx, localPosition.dy);
+  }
 
   @override
-  Future<void> moveCursorByDelta(Offset delta, {required bool isTouchMode}) =>
-      ffi.cursorModel.updatePan(delta, Offset.zero, isTouchMode);
+  Future<void> moveCursorByDelta(Offset delta, {required bool isTouchMode}) {
+    _coalescer.enqueueDeltaMove(delta, isTouchMode: isTouchMode);
+    return Future<void>.value();
+  }
 
   @override
-  Future<void> tapMouse(MouseButtons button) => ffi.inputModel.tap(button);
+  Future<void> tapMouse(MouseButtons button) {
+    _coalescer.flush();
+    return ffi.inputModel.tap(button);
+  }
 
   @override
-  Future<void> mouseDown(MouseButtons button) =>
-      ffi.inputModel.sendMouse('down', button);
+  Future<void> mouseDown(MouseButtons button) {
+    _coalescer.flush();
+    return ffi.inputModel.sendMouse('down', button);
+  }
 
   @override
-  Future<void> mouseUp(MouseButtons button) =>
-      ffi.inputModel.sendMouse('up', button);
+  Future<void> mouseUp(MouseButtons button) {
+    _coalescer.flush();
+    return ffi.inputModel.sendMouse('up', button);
+  }
 
   @override
   void sendTrackpadScroll(int dx, int dy) =>
-      ffi.inputModel.sendTrackpadScroll(dx, dy);
+      _coalescer.enqueueTrackpadScroll(dx, dy);
 
   @override
   void panCanvas(Offset delta) {
@@ -274,14 +387,16 @@ class FfiMacGestureActionSink implements MacGestureActionSink {
     bool ctrl = false,
     bool shift = false,
     bool command = false,
-  }) =>
-      ffi.inputModel.sendKeyCombo(
-        vkName,
-        alt: alt,
-        ctrl: ctrl,
-        shift: shift,
-        command: command,
-      );
+  }) {
+    _coalescer.flush();
+    return ffi.inputModel.sendKeyCombo(
+      vkName,
+      alt: alt,
+      ctrl: ctrl,
+      shift: shift,
+      command: command,
+    );
+  }
 
   @override
   void triggerHaptic(MacHapticType type) {

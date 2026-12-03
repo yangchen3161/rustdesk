@@ -7,7 +7,10 @@ use crate::{
         self, new_voice_call_request, Client, Data, Interface, MediaData, MediaSender,
         QualityStatus, MILLI1, SEC30,
     },
-    common::get_default_sound_input,
+    common::{
+        get_default_sound_input,
+        input::{MOUSE_TYPE_TRACKPAD, MOUSE_TYPE_WHEEL},
+    },
     ui_session_interface::{InvokeUiSession, Session},
 };
 
@@ -25,6 +28,10 @@ const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(3);
 // KCP gets no such hint, only how long since a packet arrived; its endpoint pings an idle peer
 // about every 2s, so this is several missed pings, and matches the 8s WebRTC arrives at.
 const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
+// On mobile desktop sessions, the server sends TestDelay every 1s; detecting 8s of silence on
+// TCP/Relay/WS cuts Wi-Fi <-> 5G handover stalls from 30-60s down to ~8s.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MOBILE_TCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -285,12 +292,23 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut fps_instant = Instant::now();
 
                 let _keep_it = client::hc_connection(feedback, rendezvous_server, token).await;
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if conn_type == ConnType::DEFAULT_CONN {
+                    peer.set_send_timeout(8_000);
+                }
                 let mut last_recv_time = Instant::now();
                 let mut webrtc_suspect_since: Option<Instant> = None;
                 let mut last_rx_progress = peer.rx_progress();
                 let mut peer_gone = false;
+                let mut pending_ui_data: Option<Data> = None;
 
                 loop {
+                    if let Some(d) = pending_ui_data.take() {
+                        if !self.handle_msg_from_ui(d, &mut peer).await {
+                            break;
+                        }
+                        continue;
+                    }
                     tokio::select! {
                         res = peer.next() => {
                             if let Some(res) = res {
@@ -324,7 +342,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         d = self.receiver.recv() => {
                             if let Some(d) = d {
-                                if !self.handle_msg_from_ui(d, &mut peer).await {
+                                let (coalesced, next_pending) =
+                                    coalesce_queued_ui_data(d, &mut self.receiver);
+                                pending_ui_data = next_pending;
+                                if !self.handle_msg_from_ui(coalesced, &mut peer).await {
                                     break;
                                 }
                             }
@@ -369,14 +390,25 @@ impl<T: InvokeUiSession> Remote<T> {
                             // this loop, so one in progress delays this tick - bounded on WebRTC
                             // by the timeout the stream was built with, not bounded at all on
                             // KCP. The 30s watchdog above shares the loop and the same delay.
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
+                            let mobile_tcp_silent = conn_type == ConnType::DEFAULT_CONN
+                                && self.is_connected
+                                && kcp.is_none()
+                                && last_recv_time.elapsed() >= MOBILE_TCP_PEER_SILENCE_LIMIT;
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            let mobile_tcp_silent = false;
+
                             peer_gone = webrtc_suspect_since
                                 .map_or(false, |since| since.elapsed() >= WEBRTC_SUSPECT_GRACE)
                                 || kcp
                                     .as_ref()
                                     .and_then(|k| k.peer_silent_for())
-                                    .map_or(false, |silent| silent >= KCP_PEER_SILENCE_LIMIT);
+                                    .map_or(false, |silent| silent >= KCP_PEER_SILENCE_LIMIT)
+                                || mobile_tcp_silent;
                             if peer_gone {
                                 log::info!("Peer stopped answering, reconnecting");
+                                #[cfg(any(target_os = "android", target_os = "ios"))]
+                                crate::common::reset_network_caches_and_retest();
                                 #[cfg(feature = "flutter")]
                                 self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
                                 // Sciter knows no `restarting-show` and would show a dialog that
@@ -1641,10 +1673,17 @@ impl<T: InvokeUiSession> Remote<T> {
         for (display, thread) in self.video_threads.iter_mut() {
             let ctl = &mut thread.fps_control;
             let video_queue = thread.video_queue.read().unwrap();
-            let tolerable = std::cmp::min(min_decode_fps, video_queue.capacity() / 2);
+            let mut tolerable = std::cmp::min(min_decode_fps, video_queue.capacity() / 2);
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let refresh_cooldown_secs = {
+                tolerable = std::cmp::min(tolerable, 8);
+                4u64
+            };
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let refresh_cooldown_secs = 10u64;
             if ctl.refresh_times < 20 // enough
                     && (video_queue.len() > tolerable
-                            && (ctl.refresh_times == 0 || ctl.last_refresh_instant.map(|t|t.elapsed().as_secs() > 10).unwrap_or(false)))
+                            && (ctl.refresh_times == 0 || ctl.last_refresh_instant.map(|t|t.elapsed().as_secs() > refresh_cooldown_secs).unwrap_or(false)))
             {
                 // Refresh causes client set_display, left frames cause flickering.
                 drop(video_queue);
@@ -3321,5 +3360,133 @@ mod kept_cursor_tests {
         let mut bomb = compressed(4, 4);
         bomb.colors = hbb_common::compress::compress(&vec![0u8; 1 << 20]).into();
         assert!(kept_cursor_rgba(bomb).is_err(), "more pixels than its size");
+    }
+}
+
+/// Coalesce immediately queued high-frequency pointer moves (keeping latest x/y)
+/// and trackpad/wheel scroll ticks (summing x/y deltas) before `peer.send()`,
+/// preserving strict ordering for any non-coalesceable event.
+fn coalesce_queued_ui_data(
+    mut first: Data,
+    rx: &mut mpsc::UnboundedReceiver<Data>,
+) -> (Data, Option<Data>) {
+    let first_mouse = match &mut first {
+        Data::Message(msg) => match &mut msg.union {
+            Some(message::Union::MouseEvent(me)) => Some(me),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(me) = first_mouse else {
+        return (first, None);
+    };
+    let is_pure_move = me.mask == 0;
+    let is_scroll = me.mask == MOUSE_TYPE_TRACKPAD || me.mask == MOUSE_TYPE_WHEEL;
+    if !is_pure_move && !is_scroll {
+        return (first, None);
+    }
+
+    let mut pending: Option<Data> = None;
+    let mut coalesced_count = 0usize;
+    while coalesced_count < 64 {
+        match rx.try_recv() {
+            Ok(next) => {
+                let merged_coords = match &next {
+                    Data::Message(nmsg) => match &nmsg.union {
+                        Some(message::Union::MouseEvent(nme))
+                            if nme.mask == me.mask && nme.modifiers == me.modifiers =>
+                        {
+                            Some((nme.x, nme.y))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((nx, ny)) = merged_coords {
+                    if is_pure_move {
+                        me.x = nx;
+                        me.y = ny;
+                    } else {
+                        me.x = me.x.saturating_add(nx);
+                        me.y = me.y.saturating_add(ny);
+                    }
+                    coalesced_count += 1;
+                    continue;
+                }
+                pending = Some(next);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    (first, pending)
+}
+
+#[cfg(test)]
+mod input_coalesce_tests {
+    use super::*;
+
+    fn mouse_msg(mask: i32, x: i32, y: i32) -> Data {
+        let mut msg = Message::new();
+        msg.set_mouse_event(MouseEvent {
+            mask,
+            x,
+            y,
+            ..Default::default()
+        });
+        Data::Message(msg)
+    }
+
+    #[test]
+    fn coalesces_pure_moves_and_preserves_following_click() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(mouse_msg(0, 10, 20)).unwrap();
+        tx.send(mouse_msg(0, 30, 40)).unwrap();
+        tx.send(mouse_msg(0, 50, 60)).unwrap();
+        // Mouse down interrupts coalescing and must be preserved in order.
+        tx.send(mouse_msg(1 | (1 << 3), 50, 60)).unwrap();
+
+        let first = rx.try_recv().unwrap();
+        let (merged, pending) = coalesce_queued_ui_data(first, &mut rx);
+        match merged {
+            Data::Message(m) => match m.union {
+                Some(message::Union::MouseEvent(me)) => {
+                    assert_eq!((me.mask, me.x, me.y), (0, 50, 60));
+                }
+                _ => panic!("expected MouseEvent"),
+            },
+            _ => panic!("expected Data::Message"),
+        }
+        assert!(pending.is_some());
+        match pending.unwrap() {
+            Data::Message(m) => match m.union {
+                Some(message::Union::MouseEvent(me)) => {
+                    assert_eq!(me.mask, 1 | (1 << 3));
+                }
+                _ => panic!("expected MouseEvent"),
+            },
+            _ => panic!("expected Data::Message"),
+        }
+    }
+
+    #[test]
+    fn coalesces_trackpad_scroll_deltas_losslessly() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(mouse_msg(MOUSE_TYPE_TRACKPAD, 2, -5)).unwrap();
+        tx.send(mouse_msg(MOUSE_TYPE_TRACKPAD, 3, -7)).unwrap();
+        tx.send(mouse_msg(MOUSE_TYPE_TRACKPAD, -1, -8)).unwrap();
+
+        let first = rx.try_recv().unwrap();
+        let (merged, pending) = coalesce_queued_ui_data(first, &mut rx);
+        assert!(pending.is_none());
+        match merged {
+            Data::Message(m) => match m.union {
+                Some(message::Union::MouseEvent(me)) => {
+                    assert_eq!((me.mask, me.x, me.y), (MOUSE_TYPE_TRACKPAD, 4, -20));
+                }
+                _ => panic!("expected MouseEvent"),
+            },
+            _ => panic!("expected Data::Message"),
+        }
     }
 }

@@ -692,6 +692,15 @@ impl Drop for CheckTestNatType {
     }
 }
 
+pub fn reset_network_caches_and_retest() {
+    *PUBLIC_IPV6_ADDR.lock().unwrap() = (None, None);
+    if Config::get_socks().is_none() && !config::use_ws() {
+        Config::set_nat_type(0);
+    }
+    test_rendezvous_server();
+    test_nat_type();
+}
+
 pub fn test_nat_type() {
     test_ipv6_sync();
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1354,16 +1363,8 @@ pub fn get_webrtc_enabled() -> bool {
 
 pub fn get_local_option(key: &str) -> String {
     let v = LocalConfig::get_option(key);
-    if key == keys::OPTION_ENABLE_UDP_PUNCH
-        || key == keys::OPTION_ENABLE_IPV6_PUNCH
-        || key == keys::OPTION_ENABLE_WEBRTC
-    {
-        if v.is_empty() {
-            if !is_public(&Config::get_rendezvous_server()) {
-                return "N".to_owned();
-            }
-        }
-    }
+    // Allow UDP/KCP, IPv6, and WebRTC P2P punching by default on both public
+    // and self-hosted rendezvous servers unless the user explicitly sets "N".
     if key == "lang" && (v == "pt" || v == "br") {
         return "pt-br".to_owned();
     }

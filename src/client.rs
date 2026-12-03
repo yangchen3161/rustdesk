@@ -49,7 +49,10 @@ use hbb_common::{
         self, use_ws, Config, LocalConfig, PeerConfig, PeerInfoSerde, Resolution,
         CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT, RENDEZVOUS_SERVERS,
     },
-    futures::future::{select_ok, BoxFuture, FutureExt},
+    futures::{
+        future::{select_ok, BoxFuture, FutureExt},
+        stream::{FuturesUnordered, StreamExt},
+    },
     get_version_number, log,
     protobuf::{Message as _, MessageField},
     rand,
@@ -62,7 +65,7 @@ use hbb_common::{
         self,
         net::UdpSocket,
         sync::{
-            mpsc::{error::TryRecvError, unbounded_channel, UnboundedReceiver},
+            mpsc::{unbounded_channel, UnboundedReceiver},
             oneshot,
         },
         time::{interval, Duration, Instant},
@@ -583,20 +586,15 @@ impl Client {
             contained,
         )
         .boxed();
-        if has_webrtc_offerer {
-            return race_transports_prefer_webrtc(
-                preferred_fut,
-                vec![fallback_fut],
-                Self::relay_fallback_delay_ms(),
-                |result| result.0 .1,
-            )
-            .await;
-        }
-        let connect_futures = vec![preferred_fut, fallback_fut];
-        match select_ok(connect_futures).await {
-            Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
-            Err(e) => Err(e),
-        }
+        // Always prefer a direct P2P win over a relay fallback (even when WebRTC is off),
+        // so an instant TCP RST -> Relay never cancels an in-flight UDP/IPv6 punch.
+        race_transports_prefer_webrtc(
+            preferred_fut,
+            vec![fallback_fut],
+            Self::relay_fallback_delay_ms(),
+            |result| result.0 .1,
+        )
+        .await
     }
 
     fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {
@@ -694,48 +692,7 @@ impl Client {
         tokio::spawn(async move {
             let mut pending_resend: Vec<(Instant, RendezvousMessage)> = Vec::new();
             loop {
-                match stop_rx.try_recv() {
-                    Ok(_) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-                }
-
-                if let Some(rx) = local_ice_rx.as_mut() {
-                    loop {
-                        match rx.try_recv() {
-                            Ok(candidate) => {
-                                let mut msg = RendezvousMessage::new();
-                                msg.set_ice_candidate(IceCandidate {
-                                    id: peer.clone(),
-                                    session_key: session_key.clone(),
-                                    candidate,
-                                    ..Default::default()
-                                });
-                                // Bound the send so a stalled rendezvous socket cannot block the
-                                // bridge past its stop signal.
-                                match timeout(3000, socket.send(&msg)).await {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(err)) => {
-                                        log::warn!("failed to send WebRTC ICE candidate: {}", err);
-                                        return;
-                                    }
-                                    Err(_) => {
-                                        log::warn!("WebRTC ICE candidate send timed out");
-                                        return;
-                                    }
-                                }
-                                pending_resend.push((Instant::now(), msg));
-                            }
-                            Err(TryRecvError::Empty) => break,
-                            Err(TryRecvError::Disconnected) => {
-                                local_ice_rx = None;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                // Re-send each candidate once after a short delay: the rendezvous hop to the peer
-                // can be UDP, so the first copy may be lost; the remote ICE agent dedups repeats.
+                // Flush any due resends before waiting.
                 let mut i = 0;
                 while i < pending_resend.len() {
                     if pending_resend[i].0.elapsed() >= Self::WEBRTC_ICE_RESEND_DELAY {
@@ -756,37 +713,84 @@ impl Client {
                     }
                 }
 
-                // Read one incoming message, blocking up to the poll window. Distinguish a real
-                // timeout (keep looping to drain outbound candidates) from stream EOF/error: the
-                // rendezvous server closes the punch connection after the response, and an
-                // unrecognized-message server closes it on the first candidate we send. Without
-                // this, the collapsed None-on-EOF made the loop hot-spin a core until stop.
-                match timeout(100, socket.next()).await {
-                    Err(_) => {}
-                    Ok(None) => break,
-                    Ok(Some(Ok(bytes))) => {
-                        if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
-                            if let Some(rendezvous_message::Union::IceCandidate(ice)) = msg_in.union
-                            {
-                                if Self::is_expected_webrtc_ice_candidate(&ice, &session_key) {
-                                    if let Err(err) =
-                                        webrtc.add_remote_ice_candidate(&ice.candidate).await
+                let next_resend_deadline = pending_resend
+                    .iter()
+                    .map(|(t, _)| *t + Self::WEBRTC_ICE_RESEND_DELAY)
+                    .min();
+
+                let resend_sleep = async {
+                    match next_resend_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let recv_local = async {
+                    match local_ice_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<String>>().await,
+                    }
+                };
+
+                tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    local = recv_local => {
+                        match local {
+                            Some(candidate) => {
+                                let mut msg = RendezvousMessage::new();
+                                msg.set_ice_candidate(IceCandidate {
+                                    id: peer.clone(),
+                                    session_key: session_key.clone(),
+                                    candidate,
+                                    ..Default::default()
+                                });
+                                match timeout(3000, socket.send(&msg)).await {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(err)) => {
+                                        log::warn!("failed to send WebRTC ICE candidate: {}", err);
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        log::warn!("WebRTC ICE candidate send timed out");
+                                        return;
+                                    }
+                                }
+                                pending_resend.push((Instant::now(), msg));
+                            }
+                            None => {
+                                local_ice_rx = None;
+                            }
+                        }
+                    }
+                    _ = resend_sleep => {}
+                    incoming = socket.next() => {
+                        match incoming {
+                            None => break,
+                            Some(Ok(bytes)) => {
+                                if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
+                                    if let Some(rendezvous_message::Union::IceCandidate(ice)) = msg_in.union
                                     {
-                                        if let Some(n) = REJECTED_ICE_LOG.due() {
-                                            log::warn!(
-                                                "failed to add {} WebRTC ICE candidate(s), last: {}",
-                                                n,
-                                                err
-                                            );
+                                        if Self::is_expected_webrtc_ice_candidate(&ice, &session_key) {
+                                            if let Err(err) =
+                                                webrtc.add_remote_ice_candidate(&ice.candidate).await
+                                            {
+                                                if let Some(n) = REJECTED_ICE_LOG.due() {
+                                                    log::warn!(
+                                                        "failed to add {} WebRTC ICE candidate(s), last: {}",
+                                                        n,
+                                                        err
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
+                            Some(Err(err)) => {
+                                log::debug!("WebRTC ICE bridge socket read ended: {}", err);
+                                break;
+                            }
                         }
-                    }
-                    Ok(Some(Err(err))) => {
-                        log::debug!("WebRTC ICE bridge socket read ended: {}", err);
-                        break;
                     }
                 }
             }
@@ -823,7 +827,7 @@ impl Client {
         // into_inner() once the stream is adopted into a connection attempt.
         let mut webrtc_offerer = webrtc_offerer.map(OffererGuard::new);
         let mut start = Instant::now();
-        let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
+        let mut socket = connect_tcp_happy_eyeballs(&*rendezvous_server, CONNECT_TIMEOUT).await;
         debug_assert!(!servers.contains(&rendezvous_server));
         let rtt = start.elapsed();
         log::debug!("TCP connection establishment time used: {:?}", rtt);
@@ -831,7 +835,7 @@ impl Client {
             log::info!("try the other servers: {:?}", servers);
             for server in servers {
                 let server = check_port(server, RENDEZVOUS_PORT);
-                socket = connect_tcp(&*server, CONNECT_TIMEOUT).await;
+                socket = connect_tcp_happy_eyeballs(&*server, CONNECT_TIMEOUT).await;
                 if socket.is_ok() {
                     rendezvous_server = server;
                     break;
@@ -1443,9 +1447,12 @@ impl Client {
                         my_nat_type = crate::get_nat_type(100).await;
                     }
                     if my_nat_type == NatType::ASYMMETRIC as i32 {
-                        connect_timeout = CONNECT_TIMEOUT;
+                        // Cap direct punch wait when a relay server is available so a
+                        // silent-drop firewall falls back in ~4.5s instead of hanging 18s.
+                        const DIRECT_PUNCH_RELAY_CAP_MS: u64 = 4_500;
+                        connect_timeout = CONNECT_TIMEOUT.min(DIRECT_PUNCH_RELAY_CAP_MS);
                         if direct_failures > 0 {
-                            connect_timeout = punch_time_used * 6;
+                            connect_timeout = (punch_time_used * 6).min(DIRECT_PUNCH_RELAY_CAP_MS);
                         }
                     } else if my_nat_type == NatType::SYMMETRIC as i32 {
                         connect_timeout = MIN;
@@ -1803,7 +1810,7 @@ impl Client {
 
         for i in 1..=3 {
             // use different socket due to current hbbs implementation requiring different nat address for each attempt
-            let mut socket = connect_tcp(rendezvous_server, CONNECT_TIMEOUT)
+            let mut socket = connect_tcp_happy_eyeballs(rendezvous_server, CONNECT_TIMEOUT)
                 .await
                 .with_context(|| "Failed to connect to rendezvous server")?;
 
@@ -1864,12 +1871,10 @@ impl Client {
         // The proxy's address family does not constrain the relay target.
         let relay_server = check_port(relay_server, RELAY_PORT);
         let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
-        let mut conn = connect_tcp(
-            ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
-            CONNECT_TIMEOUT,
-        )
-        .await
-        .with_context(|| "Failed to connect to relay server")?;
+        let relay_target = ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy);
+        let mut conn = connect_tcp_happy_eyeballs(&relay_target, CONNECT_TIMEOUT)
+            .await
+            .with_context(|| "Failed to connect to relay server")?;
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_request_relay(RequestRelay {
             licence_key: key.to_owned(),
@@ -5591,6 +5596,145 @@ async fn udp_nat_connect(
     Ok((res.1, Some(res.0), typ))
 }
 
+const HAPPY_EYEBALLS_STAGGER_MS: u64 = 250;
+
+/// RFC 8305 address interleaving: preserves the first family returned by DNS
+/// and alternates IPv6 / IPv4 so an unreachable family never stalls connect.
+fn interleave_happy_eyeballs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if addrs.len() <= 1 {
+        return addrs;
+    }
+    let first_is_v6 = addrs[0].is_ipv6();
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv6() == first_is_v6 {
+            primary.push(addr);
+        } else {
+            secondary.push(addr);
+        }
+    }
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    let mut p = primary.into_iter();
+    let mut s = secondary.into_iter();
+    loop {
+        let mut pushed = false;
+        if let Some(a) = p.next() {
+            out.push(a);
+            pushed = true;
+        }
+        if let Some(b) = s.next() {
+            out.push(b);
+            pushed = true;
+        }
+        if !pushed {
+            break;
+        }
+    }
+    out
+}
+
+async fn connect_tcp_happy_eyeballs_addrs(
+    addrs: Vec<SocketAddr>,
+    ms_timeout: u64,
+    stagger: Duration,
+) -> ResultType<Stream> {
+    if addrs.is_empty() {
+        bail!("No resolved socket addresses");
+    }
+    let deadline = Instant::now() + Duration::from_millis(ms_timeout);
+    let mut iter = addrs.into_iter();
+    let mut inflight: FuturesUnordered<BoxFuture<'static, ResultType<Stream>>> =
+        FuturesUnordered::new();
+
+    let spawn_one = |addr: SocketAddr,
+                     deadline: Instant,
+                     inflight: &mut FuturesUnordered<BoxFuture<'static, ResultType<Stream>>>| {
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .max(1) as u64;
+        inflight.push(async move { connect_tcp(addr, remaining_ms).await }.boxed());
+    };
+
+    if let Some(first) = iter.next() {
+        spawn_one(first, deadline, &mut inflight);
+    }
+
+    let mut last_err: Option<hbb_common::anyhow::Error> = None;
+    let mut next_launch = Instant::now() + stagger;
+    let mut more = true;
+
+    loop {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if !more && inflight.is_empty() {
+            break;
+        }
+        let launch_sleep = async {
+            if more {
+                tokio::time::sleep_until(next_launch).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                break;
+            }
+            _ = launch_sleep => {
+                if let Some(addr) = iter.next() {
+                    spawn_one(addr, deadline, &mut inflight);
+                    next_launch = Instant::now() + stagger;
+                } else {
+                    more = false;
+                }
+            }
+            res = inflight.next(), if !inflight.is_empty() => {
+                match res {
+                    Some(Ok(stream)) => return Ok(stream),
+                    Some(Err(err)) => {
+                        last_err = Some(err);
+                        // Fast-advance to the next candidate on immediate failure (e.g. ECONNREFUSED / ENETUNREACH).
+                        if more {
+                            if let Some(addr) = iter.next() {
+                                spawn_one(addr, deadline, &mut inflight);
+                                next_launch = Instant::now() + stagger;
+                            } else {
+                                more = false;
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("TCP connect timed out")))
+}
+
+async fn connect_tcp_happy_eyeballs(target: &str, ms_timeout: u64) -> ResultType<Stream> {
+    if Config::is_proxy() || use_ws() || is_ws_endpoint(target) {
+        return connect_tcp(target, ms_timeout).await;
+    }
+    let resolved: Vec<SocketAddr> = match timeout(ms_timeout, tokio::net::lookup_host(target)).await
+    {
+        Ok(Ok(addrs)) => addrs.collect(),
+        _ => return connect_tcp(target, ms_timeout).await,
+    };
+    if resolved.len() <= 1 {
+        return connect_tcp(target, ms_timeout).await;
+    }
+    let ordered = interleave_happy_eyeballs(resolved);
+    connect_tcp_happy_eyeballs_addrs(
+        ordered,
+        ms_timeout,
+        Duration::from_millis(HAPPY_EYEBALLS_STAGGER_MS),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod webrtc_race_tests {
     use super::race_transports_prefer_webrtc;
@@ -5936,5 +6080,49 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
+    }
+
+    #[test]
+    fn test_interleave_happy_eyeballs_alternates_families() {
+        let addrs: Vec<SocketAddr> = vec![
+            "[2001:db8::1]:21116".parse().unwrap(),
+            "[2001:db8::2]:21116".parse().unwrap(),
+            "198.51.100.1:21116".parse().unwrap(),
+            "198.51.100.2:21116".parse().unwrap(),
+        ];
+        let ordered = super::interleave_happy_eyeballs(addrs);
+        assert_eq!(ordered[0].to_string(), "[2001:db8::1]:21116");
+        assert_eq!(ordered[1].to_string(), "198.51.100.1:21116");
+        assert_eq!(ordered[2].to_string(), "[2001:db8::2]:21116");
+        assert_eq!(ordered[3].to_string(), "198.51.100.2:21116");
+    }
+
+    #[tokio::test]
+    async fn test_happy_eyeballs_falls_back_fast_past_unreachable_first_addr() {
+        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
+            .await
+            .unwrap();
+        let good_addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        // RFC 5737 TEST-NET-2 non-routable IP simulates a blackholed first candidate.
+        let blackhole: SocketAddr = "198.51.100.1:21116".parse().unwrap();
+        let start = Instant::now();
+        let stream = super::connect_tcp_happy_eyeballs_addrs(
+            vec![blackhole, good_addr],
+            5_000,
+            Duration::from_millis(120),
+        )
+        .await
+        .expect("happy eyeballs should connect via second address");
+        let elapsed = start.elapsed();
+        drop(stream);
+        let _ = accept_task.await;
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "expected fast fallback, took {:?}",
+            elapsed
+        );
     }
 }

@@ -200,7 +200,10 @@ class MacTouchVisualOverlay extends StatefulWidget {
 
 class _MacTouchVisualOverlayState extends State<MacTouchVisualOverlay>
     with SingleTickerProviderStateMixin {
+  static const Duration _kHoldRingDelay = Duration(milliseconds: 110);
+
   late final AnimationController _ticker;
+  Timer? _holdRevealTimer;
 
   MacTouchFeedbackBus get _bus => widget.bus ?? MacTouchFeedbackBus.instance;
   MacGestureConfigStore get _store =>
@@ -215,26 +218,63 @@ class _MacTouchVisualOverlayState extends State<MacTouchVisualOverlay>
     )..addListener(_onTick);
     _bus.addListener(_onBusChanged);
     _store.addListener(_onStateChanged);
-    widget.ffi.cursorModel.addListener(_onStateChanged);
-    widget.ffi.canvasModel.addListener(_onStateChanged);
+    widget.ffi.cursorModel.addListener(_onCursorOrCanvasChanged);
+    widget.ffi.canvasModel.addListener(_onCursorOrCanvasChanged);
   }
 
-  void _onBusChanged() {
-    if (_bus.needsContinuousAnimation) {
+  void _syncTickerState() {
+    final hasRipples = _bus.ripples.isNotEmpty;
+    final hasPendingHold = _bus.holdOrigin != null && !_bus.holdArmed;
+    if (hasRipples) {
+      _holdRevealTimer?.cancel();
+      _holdRevealTimer = null;
       if (!_ticker.isAnimating) {
         _ticker.repeat();
       }
-    } else if (_ticker.isAnimating) {
+      return;
+    }
+    if (hasPendingHold) {
+      final started = _bus.holdStartedAt;
+      final elapsed = started == null
+          ? Duration.zero
+          : DateTime.now().difference(started);
+      if (elapsed >= _kHoldRingDelay) {
+        _holdRevealTimer?.cancel();
+        _holdRevealTimer = null;
+        if (!_ticker.isAnimating) {
+          _ticker.repeat();
+        }
+      } else {
+        // Skip 60/120Hz ticking during the first 110ms so normal quick taps
+        // and drags never trigger continuous overlay rebuilds.
+        _holdRevealTimer ??= Timer(_kHoldRingDelay - elapsed, () {
+          _holdRevealTimer = null;
+          if (!mounted) return;
+          if (_bus.holdOrigin != null && !_bus.holdArmed) {
+            if (!_ticker.isAnimating) {
+              _ticker.repeat();
+            }
+            setState(() {});
+          }
+        });
+      }
+      return;
+    }
+    _holdRevealTimer?.cancel();
+    _holdRevealTimer = null;
+    if (_ticker.isAnimating) {
       _ticker.stop();
     }
+  }
+
+  void _onBusChanged() {
+    _syncTickerState();
     if (mounted) setState(() {});
   }
 
   void _onTick() {
     _bus.pruneExpiredRipples(DateTime.now());
-    if (!_bus.needsContinuousAnimation && _ticker.isAnimating) {
-      _ticker.stop();
-    }
+    _syncTickerState();
     if (mounted) setState(() {});
   }
 
@@ -242,12 +282,21 @@ class _MacTouchVisualOverlayState extends State<MacTouchVisualOverlay>
     if (mounted) setState(() {});
   }
 
+  void _onCursorOrCanvasChanged() {
+    if (!mounted) return;
+    if (!_bus.reticleVisible && _bus.precisionFingerPosition == null) {
+      return;
+    }
+    setState(() {});
+  }
+
   @override
   void dispose() {
+    _holdRevealTimer?.cancel();
     _bus.removeListener(_onBusChanged);
     _store.removeListener(_onStateChanged);
-    widget.ffi.cursorModel.removeListener(_onStateChanged);
-    widget.ffi.canvasModel.removeListener(_onStateChanged);
+    widget.ffi.cursorModel.removeListener(_onCursorOrCanvasChanged);
+    widget.ffi.canvasModel.removeListener(_onCursorOrCanvasChanged);
     _ticker.dispose();
     super.dispose();
   }
@@ -436,7 +485,19 @@ class _MacTouchFeedbackPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _MacTouchFeedbackPainter oldDelegate) => true;
+  bool shouldRepaint(covariant _MacTouchFeedbackPainter oldDelegate) {
+    if (ripples.isNotEmpty || oldDelegate.ripples.isNotEmpty) {
+      return true;
+    }
+    if (holdOrigin != null && !holdArmed) {
+      return true;
+    }
+    return oldDelegate.holdOrigin != holdOrigin ||
+        oldDelegate.holdArmed != holdArmed ||
+        oldDelegate.dragPosition != dragPosition ||
+        oldDelegate.precisionFingerPosition != precisionFingerPosition ||
+        oldDelegate.reticlePosition != reticlePosition;
+  }
 }
 
 class _IpadReticlePainter extends CustomPainter {

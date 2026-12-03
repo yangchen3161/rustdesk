@@ -117,6 +117,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   MacOrientationLock _orientationLock = MacOrientationLock.system;
   bool _landscapeHandleOnLeft = false;
   bool _macLocalDialogInputActive = false;
+  final Stopwatch _connectStopwatch = Stopwatch();
 
   InputModel get inputModel => gFFI.inputModel;
   SessionID get sessionId => gFFI.sessionId;
@@ -133,6 +134,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _connectStopwatch
+      ..reset()
+      ..start();
     gFFI.ffiModel.updateEventListener(sessionId, widget.id);
     gFFI.start(
       widget.id,
@@ -157,6 +161,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         .changeCurrentKey(MessageKey(widget.id, ChatModel.clientModeID));
     _blockableOverlayState.applyFfi(gFFI);
     gFFI.imageModel.addCallbackOnFirstImage((String peerId) {
+      if (_connectStopwatch.isRunning) {
+        _connectStopwatch.stop();
+        gFFI.qualityMonitorModel
+            .recordFirstFrameConnectMs(_connectStopwatch.elapsedMilliseconds);
+      }
       gFFI.recordingModel
           .updateStatus(bind.sessionGetIsRecording(sessionId: gFFI.sessionId));
       if (gFFI.recordingModel.start) {
@@ -273,6 +282,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
+      // Proactively request a fresh video frame on foreground resume: if the
+      // transport survived background suspension we get an immediate keyframe,
+      // and if the OS tore down the socket it accelerates failure detection.
+      if (gFFI.ffiModel.pi.isSet.isTrue &&
+          gFFI.ffiModel.waitForFirstImage.isFalse) {
+        sessionRefreshVideo(sessionId, gFFI.ffiModel.pi);
+      }
     }
   }
 
@@ -1242,11 +1258,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         color: MyTheme.canvasColor,
         child: Stack(children: () {
           final paints = [
-            ImagePaint(ffiModel: gFFI.ffiModel),
+            RepaintBoundary(
+              child: ImagePaint(ffiModel: gFFI.ffiModel),
+            ),
             Positioned(
               top: 10,
               right: 10,
-              child: QualityMonitor(gFFI.qualityMonitorModel),
+              child: RepaintBoundary(
+                child: QualityMonitor(gFFI.qualityMonitorModel),
+              ),
             ),
             Obx(() {
               final chatKeyboardRequested =
@@ -1291,7 +1311,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             ),
           ];
           if (showCursorPaint && !_shouldHideLegacyCursorPaint()) {
-            paints.add(CursorPaint(widget.id));
+            paints.add(RepaintBoundary(child: CursorPaint(widget.id)));
           }
           if (gFFI.ffiModel.touchMode) {
             paints.add(FloatingMouse(
@@ -1755,9 +1775,15 @@ class ImagePaint extends StatelessWidget {
       }
     }
     final adjust = c.getAdjustY();
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     return CustomPaint(
       painter: ImagePainter(
-          image: m.image, x: c.x / s, y: (c.y + adjust) / s, scale: s),
+        image: m.image,
+        x: c.x / s,
+        y: (c.y + adjust) / s,
+        scale: s,
+        devicePixelRatio: dpr,
+      ),
     );
   }
 }

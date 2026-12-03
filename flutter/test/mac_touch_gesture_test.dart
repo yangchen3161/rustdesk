@@ -9,6 +9,7 @@ import 'package:flutter_hbb/mobile/gestures/mac_keyboard_panel.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_controller.dart';
 import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/utils/image.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _RecordingSink implements MacGestureActionSink {
@@ -1613,6 +1614,75 @@ void main() {
         ),
         isFalse,
       );
+    });
+
+    test('resolveRemoteImageFilterQuality uses crisp none at 1:1 physical Retina',
+        () {
+      // iPhone 3x Retina original 1:1 physical mode (scale = 1/3, dpr = 3.0)
+      expect(
+        resolveRemoteImageFilterQuality(
+          scale: 1.0 / 3.0,
+          devicePixelRatio: 3.0,
+          isMobilePlatform: true,
+        ),
+        FilterQuality.none,
+      );
+      // Scaled mobile rendering uses bilinear (low) to avoid per-frame mipmap rebuilds
+      expect(
+        resolveRemoteImageFilterQuality(
+          scale: 0.6,
+          devicePixelRatio: 3.0,
+          isMobilePlatform: true,
+        ),
+        FilterQuality.low,
+      );
+      // Desktop 1:1 stays crisp none; web stays high
+      expect(
+        resolveRemoteImageFilterQuality(
+          scale: 1.0,
+          devicePixelRatio: 1.0,
+          isMobilePlatform: false,
+        ),
+        FilterQuality.none,
+      );
+      expect(
+        resolveRemoteImageFilterQuality(
+          scale: 0.5,
+          devicePixelRatio: 2.0,
+          isWebPlatform: true,
+        ),
+        FilterQuality.high,
+      );
+    });
+
+    test('MacPerFrameInputCoalescer merges high-rate moves & scrolls losslessly',
+        () {
+      final emittedMoves = <(Offset, bool)>[];
+      final emittedScrolls = <(int, int)>[];
+      VoidCallback? pendingFlush;
+
+      final coalescer = MacPerFrameInputCoalescer(
+        onEmitDeltaMove: (d, touch) => emittedMoves.add((d, touch)),
+        onEmitTrackpadScroll: (dx, dy) => emittedScrolls.add((dx, dy)),
+        scheduleFlush: (cb) => pendingFlush = cb,
+      );
+
+      for (var i = 0; i < 10; i++) {
+        coalescer.enqueueDeltaMove(const Offset(2.0, -1.5), isTouchMode: false);
+        coalescer.enqueueTrackpadScroll(1, -3);
+      }
+
+      // Nothing emitted until frame flush; only 1 callback scheduled.
+      expect(emittedMoves, isEmpty);
+      expect(emittedScrolls, isEmpty);
+      expect(pendingFlush, isNotNull);
+
+      pendingFlush!();
+
+      expect(emittedMoves, [(const Offset(20.0, -15.0), false)]);
+      expect(emittedScrolls, [(10, -30)]);
+      expect(coalescer.rawEventCount, 20);
+      expect(coalescer.sentEventCount, 2);
     });
   });
 }

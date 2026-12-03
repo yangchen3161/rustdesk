@@ -83,9 +83,11 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface> {
           onPointerCancel: _controller.handlePointerCancel,
           child: widget.child,
         ),
-        MacTouchVisualOverlay(
-          ffi: widget.ffi,
-          configStore: _store,
+        RepaintBoundary(
+          child: MacTouchVisualOverlay(
+            ffi: widget.ffi,
+            configStore: _store,
+          ),
         ),
         if (_hintMessage != null)
           Positioned(

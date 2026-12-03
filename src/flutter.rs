@@ -274,10 +274,50 @@ impl Default for FlutterHandler {
 
 #[derive(Default, Clone)]
 struct RgbaData {
-    // SAFETY: [rgba] is guarded by [rgba_valid], and it's safe to reach [rgba] with `rgba_valid == true`.
-    // We must check the `rgba_valid` before reading [rgba].
+    // Active buffer currently being read by Flutter when `valid == true`.
+    // SAFETY: `data` is never mutated while `valid == true`.
     data: Vec<u8>,
     valid: bool,
+    // Double-buffered staging slot: while Flutter is busy decoding/uploading
+    // `data`, incoming frames overwrite `staging` instead of being dropped.
+    // On `next_rgba()`, `staging` is immediately promoted to `data`.
+    staging: Vec<u8>,
+    staging_valid: bool,
+}
+
+impl RgbaData {
+    /// Stores `incoming` into either the active slot (if idle) or the staging
+    /// mailbox (if Flutter is still busy reading `data`).
+    /// Returns `true` if the caller should emit `EventToUI::Rgba`.
+    #[inline]
+    fn push_frame(&mut self, incoming: &mut Vec<u8>) -> bool {
+        if self.valid {
+            std::mem::swap(&mut self.staging, incoming);
+            self.staging_valid = true;
+            false
+        } else {
+            std::mem::swap(&mut self.data, incoming);
+            self.valid = true;
+            self.staging_valid = false;
+            true
+        }
+    }
+
+    /// Marks the active slot finished; if a newer frame was staged while
+    /// Flutter was busy, promotes it immediately and returns `true` so the
+    /// caller emits `EventToUI::Rgba` right away.
+    #[inline]
+    fn release_and_promote(&mut self) -> bool {
+        if self.staging_valid {
+            std::mem::swap(&mut self.data, &mut self.staging);
+            self.staging_valid = false;
+            self.valid = true;
+            true
+        } else {
+            self.valid = false;
+            false
+        }
+    }
 }
 
 pub type FlutterRgbaRendererPluginOnRgba = unsafe extern "C" fn(
@@ -1115,9 +1155,14 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     #[inline]
-    fn next_rgba(&self, _display: usize) {
-        if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&_display) {
-            rgba_data.valid = false;
+    fn next_rgba(&self, display: usize) {
+        let promoted = {
+            let mut lock = self.display_rgbas.write().unwrap();
+            lock.get_mut(&display)
+                .map_or(false, |rgba_data| rgba_data.release_and_promote())
+        };
+        if promoted {
+            self.notify_rgba_event(display);
         }
     }
 
@@ -1207,26 +1252,7 @@ impl InvokeUiSession for FlutterHandler {
 
 impl FlutterHandler {
     #[inline]
-    fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
-        // If the current rgba is not fetched by flutter, i.e., is valid.
-        // We give up sending a new event to flutter.
-        let mut rgba_write_lock = self.display_rgbas.write().unwrap();
-        if let Some(rgba_data) = rgba_write_lock.get_mut(&display) {
-            if rgba_data.valid {
-                return;
-            } else {
-                rgba_data.valid = true;
-            }
-            // Return the rgba buffer to the video handler for reusing allocated rgba buffer.
-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
-        } else {
-            let mut rgba_data = RgbaData::default();
-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
-            rgba_data.valid = true;
-            rgba_write_lock.insert(display, rgba_data);
-        }
-        drop(rgba_write_lock);
-
+    fn notify_rgba_event(&self, display: usize) {
         let mut is_sent = false;
         let is_multi_sessions = self.is_multi_ui_session();
         for h in self.session_handlers.read().unwrap().values() {
@@ -1255,7 +1281,22 @@ impl FlutterHandler {
         if !is_sent {
             if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&display) {
                 rgba_data.valid = false;
+                rgba_data.staging_valid = false;
             }
+        }
+    }
+
+    #[inline]
+    fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
+        let should_notify = {
+            let mut rgba_write_lock = self.display_rgbas.write().unwrap();
+            rgba_write_lock
+                .entry(display)
+                .or_default()
+                .push_frame(&mut rgba.raw)
+        };
+        if should_notify {
+            self.notify_rgba_event(display);
         }
     }
 
@@ -2426,5 +2467,40 @@ pub(super) mod async_tasks {
             super::APP_TYPE_MAIN,
             serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
         );
+    }
+}
+
+#[cfg(test)]
+mod rgba_mailbox_tests {
+    use super::RgbaData;
+
+    #[test]
+    fn stages_latest_frame_while_busy_and_promotes_immediately_on_release() {
+        let mut slot = RgbaData::default();
+
+        // Frame 1 arrives while idle -> becomes active, emits UI event.
+        let mut f1 = vec![1u8; 16];
+        assert!(slot.push_frame(&mut f1));
+        assert!(slot.valid);
+        assert_eq!(slot.data, vec![1u8; 16]);
+
+        // Frames 2..=5 arrive while Flutter is busy -> staged (latest wins), no duplicate event.
+        for v in 2u8..=5u8 {
+            let mut f = vec![v; 16];
+            assert!(!slot.push_frame(&mut f));
+            // Active buffer stays untouched while `valid == true`.
+            assert_eq!(slot.data, vec![1u8; 16]);
+            assert!(slot.staging_valid);
+        }
+
+        // Flutter finishes frame 1 -> frame 5 is promoted immediately and triggers next event.
+        assert!(slot.release_and_promote());
+        assert!(slot.valid);
+        assert!(!slot.staging_valid);
+        assert_eq!(slot.data, vec![5u8; 16]);
+
+        // Flutter finishes frame 5 with no newer frame staged -> slot goes idle.
+        assert!(!slot.release_and_promote());
+        assert!(!slot.valid);
     }
 }
