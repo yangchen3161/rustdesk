@@ -235,6 +235,7 @@ const String kOptionKeepAwakeDuringIncomingSessions = "keep-awake-during-incomin
 const String kOptionKeepAwakeDuringOutgoingSessions = "keep-awake-during-outgoing-sessions";
 
 const String kOptionShowMobileAction = "showMobileActions";
+const String kOptionMobileManualRemoteIdDraft = "mobile-manual-remote-id-draft";
 
 const String kUrlActionClose = "close";
 

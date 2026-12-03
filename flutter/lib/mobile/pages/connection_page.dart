@@ -16,6 +16,7 @@ import '../../common/widgets/autocomplete.dart';
 import '../../consts.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
+import '../widgets/mobile_home_peers.dart';
 import 'home_page.dart';
 
 /// Connection page for connecting to a remote peer.
@@ -32,12 +33,12 @@ class ConnectionPage extends StatefulWidget implements PageShape {
   final List<Widget> appBarActions;
 
   @override
-  State<ConnectionPage> createState() => _ConnectionPageState();
+  State<ConnectionPage> createState() => ConnectionPageState();
 }
 
 /// State for the connection page.
-class _ConnectionPageState extends State<ConnectionPage> {
-  /// Controller for the id input bar.
+class ConnectionPageState extends State<ConnectionPage> {
+  /// Controller for the id input bar (Web / non-mobile layout).
   final _idController = IDTextEditingController();
   final RxBool _idEmpty = true.obs;
 
@@ -51,35 +52,85 @@ class _ConnectionPageState extends State<ConnectionPage> {
   // https://github.com/flutter/flutter/issues/157244
   Iterable<Peer> _autocompleteOpts = [];
 
-  _ConnectionPageState() {
+  ConnectionPageState() {
     if (!isWeb) _uniLinksSubscription = listenUniLinks();
-    _idController.addListener(() {
-      _idEmpty.value = _idController.text.isEmpty;
-    });
-    Get.put<IDTextEditingController>(_idController);
+    if (!isMobile) {
+      _idController.addListener(() {
+        _idEmpty.value = _idController.text.isEmpty;
+      });
+      Get.put<IDTextEditingController>(_idController);
+    }
   }
 
   @override
   void initState() {
     super.initState();
-    _allPeersLoader.init(setState);
-    _idFocusNode.addListener(onFocusChanged);
-    if (_idController.text.isEmpty) {
-      WidgetsBinding.instance.addPostFrameCallback((_) async {
-        final lastRemoteId = await bind.mainGetLastRemoteId();
-        if (lastRemoteId != _idController.id) {
-          setState(() {
-            _idController.id = lastRemoteId;
-          });
-        }
-      });
+    if (!isMobile) {
+      _allPeersLoader.init(setState);
+      _idFocusNode.addListener(onFocusChanged);
+      if (_idController.text.isEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) async {
+          final lastRemoteId = await bind.mainGetLastRemoteId();
+          if (lastRemoteId != _idController.id) {
+            setState(() {
+              _idController.id = lastRemoteId;
+            });
+          }
+        });
+      }
+      Get.put<TextEditingController>(_idEditingController);
     }
-    Get.put<TextEditingController>(_idEditingController);
+  }
+
+  /// Opens the mobile "New Remote Connection" bottom sheet with the last
+  /// manually-entered remote ID preserved until explicitly cleared.
+  Future<void> showNewConnectionSheet(BuildContext sheetContext) async {
+    final savedDraft =
+        bind.getLocalFlutterOption(k: kOptionMobileManualRemoteIdDraft);
+    await showModalBottomSheet<void>(
+      context: sheetContext,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) {
+        return MobileNewConnectionSheet(
+          initialDraftId: savedDraft,
+          onDraftChanged: (rawId) {
+            bind.setLocalFlutterOption(
+              k: kOptionMobileManualRemoteIdDraft,
+              v: rawId,
+            );
+          },
+          onConnect: (rawId) {
+            bind.setLocalFlutterOption(
+              k: kOptionMobileManualRemoteIdDraft,
+              v: rawId,
+            );
+            if (mounted) {
+              connect(context, rawId);
+            }
+          },
+        );
+      },
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     Provider.of<FfiModel>(context);
+    if (isMobile) {
+      return Column(
+        children: [
+          if (!bind.isCustomClient() && !isIOS)
+            Obx(() => _buildUpdateUI(stateGlobal.updateUrl.value)),
+          Expanded(
+            child: MobileHomePeersBody(
+              onTapNewConnection: () => showNewConnectionSheet(context),
+            ),
+          ),
+        ],
+      );
+    }
     return CustomScrollView(
       slivers: [
         SliverList(
@@ -363,16 +414,18 @@ class _ConnectionPageState extends State<ConnectionPage> {
   void dispose() {
     _uniLinksSubscription?.cancel();
     _idController.dispose();
-    _idFocusNode.removeListener(onFocusChanged);
-    _allPeersLoader.clear();
+    if (!isMobile) {
+      _idFocusNode.removeListener(onFocusChanged);
+      _allPeersLoader.clear();
+      if (Get.isRegistered<IDTextEditingController>()) {
+        Get.delete<IDTextEditingController>();
+      }
+      if (Get.isRegistered<TextEditingController>()) {
+        Get.delete<TextEditingController>();
+      }
+    }
     _idFocusNode.dispose();
     _idEditingController.dispose();
-    if (Get.isRegistered<IDTextEditingController>()) {
-      Get.delete<IDTextEditingController>();
-    }
-    if (Get.isRegistered<TextEditingController>()) {
-      Get.delete<TextEditingController>();
-    }
     super.dispose();
   }
 }

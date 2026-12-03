@@ -557,6 +557,10 @@ abstract class BasePeerCard extends StatelessWidget {
     );
   }
 
+  Future<List<mod_menu.PopupMenuEntry<String>>> buildPopupMenuEntries(
+          BuildContext context) =>
+      _buildPopupMenuEntry(context);
+
   Future<List<mod_menu.PopupMenuEntry<String>>> _buildPopupMenuEntry(
           BuildContext context) async =>
       (await _buildMenuItems(context))
@@ -994,6 +998,7 @@ abstract class BasePeerCard extends StatelessWidget {
           if (!favs.contains(id)) {
             favs.add(id);
             await bind.mainStoreFav(favs: favs);
+            await bind.mainLoadFavPeers();
           }
           showToast(translate('Successful'));
         }();
@@ -1091,7 +1096,9 @@ class RecentPeerCard extends BasePeerCard {
     if (!favs.contains(peer.id)) {
       menuItems.add(_addFavAction(peer.id));
     } else {
-      menuItems.add(_rmFavAction(peer.id, () async {}));
+      menuItems.add(_rmFavAction(peer.id, () async {
+        await bind.mainLoadFavPeers();
+      }));
     }
 
     if (gFFI.userModel.userName.isNotEmpty) {
@@ -1105,7 +1112,10 @@ class RecentPeerCard extends BasePeerCard {
 
   @protected
   @override
-  void _update() => bind.mainLoadRecentPeers();
+  void _update() {
+    bind.mainLoadRecentPeers();
+    bind.mainLoadFavPeers();
+  }
 }
 
 class FavoritePeerCard extends BasePeerCard {
@@ -1145,7 +1155,10 @@ class FavoritePeerCard extends BasePeerCard {
 
   @protected
   @override
-  void _update() => bind.mainLoadFavPeers();
+  void _update() {
+    bind.mainLoadFavPeers();
+    bind.mainLoadRecentPeers();
+  }
 }
 
 class DiscoveredPeerCard extends BasePeerCard {
@@ -1171,7 +1184,9 @@ class DiscoveredPeerCard extends BasePeerCard {
     if (!favs.contains(peer.id)) {
       menuItems.add(_addFavAction(peer.id));
     } else {
-      menuItems.add(_rmFavAction(peer.id, () async {}));
+      menuItems.add(_rmFavAction(peer.id, () async {
+        await bind.mainLoadFavPeers();
+      }));
     }
 
     if (gFFI.userModel.userName.isNotEmpty) {
@@ -1185,7 +1200,10 @@ class DiscoveredPeerCard extends BasePeerCard {
 
   @protected
   @override
-  void _update() => bind.mainLoadLanPeers();
+  void _update() {
+    bind.mainLoadLanPeers();
+    bind.mainLoadFavPeers();
+  }
 }
 
 class AddressBookPeerCard extends BasePeerCard {

@@ -28,6 +28,8 @@ class HomePageState extends State<HomePage> {
   var _selectedIndex = 0;
   int get selectedIndex => _selectedIndex;
   final List<PageShape> _pages = [];
+  final GlobalKey<ConnectionPageState> _connectionPageKey =
+      GlobalKey<ConnectionPageState>();
   int _chatPageTabIndex = -1;
   bool get isChatPageCurrentTab => isAndroid
       ? _selectedIndex == _chatPageTabIndex
@@ -49,7 +51,23 @@ class HomePageState extends State<HomePage> {
     _pages.clear();
     if (!bind.isIncomingOnly()) {
       _pages.add(ConnectionPage(
-        appBarActions: [],
+        key: _connectionPageKey,
+        appBarActions: isMobile
+            ? [
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: IconButton(
+                    key: const Key('mobile_home_new_connection_btn'),
+                    tooltip: translate('New Connection'),
+                    icon: const Icon(Icons.add_rounded, size: 28),
+                    onPressed: () {
+                      _connectionPageKey.currentState
+                          ?.showNewConnectionSheet(context);
+                    },
+                  ),
+                ),
+              ]
+            : [],
       ));
     }
     if (isAndroid && !bind.isOutgoingOnly()) {
@@ -150,7 +168,8 @@ class HomePageState extends State<HomePage> {
         ],
       );
     }
-    return Text(bind.mainGetAppNameSync());
+    final appName = bind.mainGetAppNameSync();
+    return Text(isMobile && appName == 'RustDesk' ? 'LumeDesk' : appName);
   }
 }
 
