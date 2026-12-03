@@ -52,6 +52,7 @@ private class LumeAndroidVideoSurface(
     private var activeSps: ByteArray? = null
     private var activePps: ByteArray? = null
     private var needsKeyframe = true
+    private var awaitingFirstFrame = true
     private var outputWidth = 1920
     private var outputHeight = 1080
     private var presentationTimeUs = 0L
@@ -72,6 +73,7 @@ private class LumeAndroidVideoSurface(
                 synchronized(lock) {
                     surfaceReady = true
                     needsKeyframe = true
+                    awaitingFirstFrame = true
                 }
             }
 
@@ -80,6 +82,7 @@ private class LumeAndroidVideoSurface(
                     surfaceReady = false
                     releaseCodecLocked()
                     needsKeyframe = true
+                    awaitingFirstFrame = true
                 }
             }
         })
@@ -93,6 +96,7 @@ private class LumeAndroidVideoSurface(
             activePps = null
             activeCodecType = 0
             needsKeyframe = true
+            awaitingFirstFrame = true
         }
     }
 
@@ -200,6 +204,7 @@ private class LumeAndroidVideoSurface(
                         return -1L
                     }
                     needsKeyframe = true
+                    awaitingFirstFrame = true
                 }
             }
 
@@ -209,6 +214,11 @@ private class LumeAndroidVideoSurface(
 
             val activeCodec = codec ?: return packDecodeResult(LUME_DECODE_NEED_KEYFRAME, 0, 0)
             if (needsKeyframe && !hasIdr) {
+                // Drain any already-decoded output frame before requesting a new keyframe.
+                if (drainOutputsLocked(activeCodec, 0L)) {
+                    awaitingFirstFrame = false
+                    return packDecodeResult(LUME_DECODE_RENDERED, outputWidth, outputHeight)
+                }
                 return packDecodeResult(LUME_DECODE_NEED_KEYFRAME, 0, 0)
             }
 
@@ -226,9 +236,18 @@ private class LumeAndroidVideoSurface(
                     queueInputLocked(activeCodec, inputIndex, length, hasIdr)
                 }
 
-                val rendered = drainOutputsLocked(activeCodec, 15_000L)
-                if (rendered) {
+                // Once an IDR is queued into MediaCodec, subsequent P-frames are valid even if
+                // the hardware decoder takes a few extra milliseconds to emit output buffer #0.
+                if (hasIdr) {
                     needsKeyframe = false
+                }
+
+                // Cold-start MediaCodec emits INFO_OUTPUT_FORMAT_CHANGED before the first decoded
+                // frame; give the first frame a larger budget so static desktops never stall.
+                val drainBudgetUs = if (awaitingFirstFrame) 150_000L else 15_000L
+                val rendered = drainOutputsLocked(activeCodec, drainBudgetUs)
+                if (rendered) {
+                    awaitingFirstFrame = false
                     return packDecodeResult(LUME_DECODE_RENDERED, outputWidth, outputHeight)
                 }
                 return packDecodeResult(LUME_DECODE_NEED_MORE, 0, 0)
@@ -236,6 +255,7 @@ private class LumeAndroidVideoSurface(
                 Log.w(logTag, "MediaCodec decode exception: ${e.message}")
                 releaseCodecLocked()
                 needsKeyframe = true
+                awaitingFirstFrame = true
                 return -1L
             }
         }
@@ -259,12 +279,22 @@ private class LumeAndroidVideoSurface(
         activeCodec.queueInputBuffer(inputIndex, 0, length, presentationTimeUs, flags)
     }
 
-    private fun drainOutputsLocked(activeCodec: MediaCodec, initialTimeoutUs: Long): Boolean {
-        var timeoutUs = initialTimeoutUs
+    private fun drainOutputsLocked(activeCodec: MediaCodec, budgetUs: Long): Boolean {
+        val deadlineNs = if (budgetUs > 0L) System.nanoTime() + budgetUs * 1_000L else 0L
         var latestIndex = -1
         while (true) {
-            val outIndex = activeCodec.dequeueOutputBuffer(bufferInfo, timeoutUs)
-            timeoutUs = 0L
+            val pollTimeoutUs = if (latestIndex >= 0 || budgetUs <= 0L) {
+                // Already have a frame ready (or non-blocking poll): drain backlog without waiting.
+                0L
+            } else {
+                val remainingUs = (deadlineNs - System.nanoTime()) / 1_000L
+                if (remainingUs <= 0L) {
+                    0L
+                } else {
+                    minOf(remainingUs, 15_000L)
+                }
+            }
+            val outIndex = activeCodec.dequeueOutputBuffer(bufferInfo, pollTimeoutUs)
             when {
                 outIndex >= 0 -> {
                     if (latestIndex >= 0) {
@@ -274,7 +304,16 @@ private class LumeAndroidVideoSurface(
                     latestIndex = outIndex
                 }
                 outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    // Keep waiting up to deadlineNs for the actual first decoded frame.
                     applyOutputFormatLocked(activeCodec.outputFormat)
+                }
+                outIndex == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> {
+                    // Deprecated status on older APIs; continue polling within budget.
+                }
+                outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                    if (latestIndex >= 0 || budgetUs <= 0L || System.nanoTime() >= deadlineNs) {
+                        break
+                    }
                 }
                 else -> break
             }

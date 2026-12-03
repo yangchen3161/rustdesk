@@ -1207,12 +1207,24 @@ class FfiModel with ChangeNotifier {
     );
     waitForImageDialogShow.value = true;
     waitForImageTimer?.cancel();
-    waitForImageTimer = Timer(Duration(milliseconds: 1500), () {
-      if (waitForFirstImage.isTrue && !isRefreshing) {
-        bind.sessionInputOsPassword(sessionId: sessionId, value: '');
+    var retryCount = 0;
+    waitForImageTimer = Timer.periodic(const Duration(milliseconds: 1500), (t) {
+      if (waitForFirstImage.isFalse || (parent.target?.closed ?? true)) {
+        t.cancel();
+        return;
+      }
+      retryCount++;
+      if (!isRefreshing) {
+        if (retryCount == 1) {
+          bind.sessionInputOsPassword(sessionId: sessionId, value: '');
+        }
         if (_pi.isSet.isTrue) {
           sessionRefreshVideo(sessionId, _pi);
         }
+        bind.sessionOnWaitingForImageDialogShow(sessionId: sessionId);
+      }
+      if (retryCount >= 4) {
+        t.cancel();
       }
     });
     bind.sessionOnWaitingForImageDialogShow(sessionId: sessionId);
