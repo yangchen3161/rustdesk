@@ -2520,7 +2520,11 @@ pub fn main_has_file_clipboard() -> SyncReturn<bool> {
 }
 
 pub fn main_has_gpu_texture_render() -> SyncReturn<bool> {
-    SyncReturn(cfg!(feature = "vram"))
+    SyncReturn(
+        cfg!(feature = "vram")
+            || (cfg!(feature = "flutter")
+                && cfg!(any(target_os = "ios", target_os = "android"))),
+    )
 }
 
 pub fn cm_init() {

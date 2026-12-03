@@ -4004,6 +4004,8 @@ pub fn start_video_thread<F, T>(
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
+    decode_mode: Arc<RwLock<Option<&'static str>>>,
+    decode_ms: Arc<RwLock<Option<f32>>>,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
@@ -4017,10 +4019,18 @@ pub fn start_video_thread<F, T>(
         #[cfg(windows)]
         sync_cpu_usage();
         get_hwcodec_config();
-        let mut video_handler = None;
+        let mut video_handler: Option<VideoHandler> = None;
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
+        #[cfg(all(feature = "flutter", any(target_os = "ios", target_os = "android")))]
+        let mut mobile_hw_fail_count: usize = 0;
+        #[cfg(all(feature = "flutter", any(target_os = "ios", target_os = "android")))]
+        let mut mobile_hw_disabled_format: Option<CodecFormat> = None;
+        #[cfg(all(feature = "flutter", any(target_os = "ios", target_os = "android")))]
+        let mut mobile_hw_last_keyframe_req: Option<std::time::Instant> = None;
+        #[cfg(all(feature = "flutter", any(target_os = "ios", target_os = "android")))]
+        let mut mobile_hw_last_format: CodecFormat = CodecFormat::Unknown;
         loop {
             if let Ok(data) = video_receiver.recv() {
                 match data {
@@ -4058,12 +4068,178 @@ pub fn start_video_thread<F, T>(
                             }
                             video_handler = Some(handler);
                         }
+
+                        #[cfg(all(
+                            feature = "flutter",
+                            any(target_os = "ios", target_os = "android")
+                        ))]
+                        {
+                            let encoded_frames = match &vf.union {
+                                Some(video_frame::Union::H264s(f)) => Some(f),
+                                Some(video_frame::Union::H265s(f)) => Some(f),
+                                _ => None,
+                            };
+                            if let Some(frames) = encoded_frames {
+                                let surface_handle =
+                                    session.ui_handler.get_mobile_gpu_surface_handle(display);
+                                let allow_hw = surface_handle != 0
+                                    && use_texture_render()
+                                    && scrap::codec::enable_hwcodec_option()
+                                    && crate::mobile_video::is_hw_decoder_available()
+                                    && mobile_hw_disabled_format != Some(format);
+                                if allow_hw {
+                                    let format_changed = mobile_hw_last_format != format;
+                                    let mut rendered_dims: Option<(usize, usize)> = None;
+                                    let mut need_keyframe = false;
+                                    let mut had_error = false;
+                                    for pkt in frames.frames.iter() {
+                                        match crate::mobile_video::decode_frame(
+                                            surface_handle,
+                                            format,
+                                            &pkt.data,
+                                        ) {
+                                            crate::mobile_video::MobileDecodeResult::Rendered {
+                                                width,
+                                                height,
+                                            } => {
+                                                rendered_dims = Some((width, height));
+                                            }
+                                            crate::mobile_video::MobileDecodeResult::NeedKeyframe => {
+                                                need_keyframe = true;
+                                            }
+                                            crate::mobile_video::MobileDecodeResult::NeedMore => {}
+                                            crate::mobile_video::MobileDecodeResult::Error => {
+                                                had_error = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+
+                                    if let Some((w, h)) = rendered_dims {
+                                        mobile_hw_fail_count = 0;
+                                        mobile_hw_last_format = format;
+                                        let elapsed = start.elapsed();
+                                        let elapsed_ms = elapsed.as_secs_f32() * 1000.0;
+                                        *decode_mode.write().unwrap() =
+                                            Some(crate::mobile_video::HW_DECODE_MODE_LABEL);
+                                        {
+                                            let mut ms = decode_ms.write().unwrap();
+                                            *ms = Some(crate::mobile_video::update_decode_ms_ewma(
+                                                *ms, elapsed_ms,
+                                            ));
+                                        }
+                                        if let Some(handler) = video_handler.as_mut() {
+                                            if w > 0 && h > 0 {
+                                                handler.texture.w = w;
+                                                handler.texture.h = h;
+                                            }
+                                            if handler.record {
+                                                if let Some(frame) = &vf.union {
+                                                    if let Some(r) =
+                                                        handler.recorder.lock().unwrap().as_mut()
+                                                    {
+                                                        r.write_frame(
+                                                            frame,
+                                                            handler.texture.w,
+                                                            handler.texture.h,
+                                                        )
+                                                        .ok();
+                                                    }
+                                                }
+                                            }
+                                            video_callback(
+                                                display,
+                                                &mut handler.rgb,
+                                                surface_handle as *mut c_void,
+                                                false,
+                                            );
+                                        }
+                                        let tmp_chroma = Some(Chroma::I420);
+                                        if last_chroma != tmp_chroma {
+                                            last_chroma = tmp_chroma;
+                                            *chroma.write().unwrap() = tmp_chroma;
+                                        }
+                                        fps_calculate(
+                                            &mut skip_beginning,
+                                            &fps,
+                                            format_changed,
+                                            elapsed,
+                                            &mut count,
+                                            &mut duration,
+                                        );
+                                        continue;
+                                    }
+
+                                    if need_keyframe && !had_error {
+                                        let should_req = mobile_hw_last_keyframe_req
+                                            .map(|t| t.elapsed() >= std::time::Duration::from_millis(500))
+                                            .unwrap_or(true);
+                                        if should_req {
+                                            mobile_hw_last_keyframe_req =
+                                                Some(std::time::Instant::now());
+                                            session.refresh_video(display as _);
+                                        }
+                                        continue;
+                                    }
+
+                                    if !had_error {
+                                        // Parameter-set-only or buffered packet; wait for next packet.
+                                        continue;
+                                    }
+
+                                    mobile_hw_fail_count += 1;
+                                    log::warn!(
+                                        "Mobile HW decode error ({mobile_hw_fail_count}/{}) for {format:?}",
+                                        crate::mobile_video::MOBILE_HW_MAX_CONSECUTIVE_ERRORS
+                                    );
+                                    if mobile_hw_fail_count
+                                        >= crate::mobile_video::MOBILE_HW_MAX_CONSECUTIVE_ERRORS
+                                    {
+                                        log::warn!(
+                                            "Disabling mobile HW decode for {format:?} in this session; falling back to software"
+                                        );
+                                        mobile_hw_disabled_format = Some(format);
+                                        crate::mobile_video::reset_decoder(surface_handle);
+                                        session.refresh_video(display as _);
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+
                         if let Some(handler) = video_handler.as_mut() {
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
+                                    let elapsed = start.elapsed();
+                                    let elapsed_ms = elapsed.as_secs_f32() * 1000.0;
+                                    {
+                                        let mut ms = decode_ms.write().unwrap();
+                                        *ms = Some(crate::mobile_video::update_decode_ms_ewma(
+                                            *ms, elapsed_ms,
+                                        ));
+                                    }
+                                    #[cfg(all(feature = "flutter", target_os = "ios"))]
+                                    {
+                                        let uses_gpu_tex = use_texture_render()
+                                            && session
+                                                .ui_handler
+                                                .get_mobile_gpu_surface_handle(display)
+                                                != 0;
+                                        *decode_mode.write().unwrap() = Some(if uses_gpu_tex {
+                                            crate::mobile_video::SW_GPU_DECODE_MODE_LABEL
+                                        } else {
+                                            crate::mobile_video::SW_CPU_DECODE_MODE_LABEL
+                                        });
+                                    }
+                                    #[cfg(all(feature = "flutter", target_os = "android"))]
+                                    {
+                                        *decode_mode.write().unwrap() =
+                                            Some(crate::mobile_video::SW_CPU_DECODE_MODE_LABEL);
+                                    }
                                     video_callback(
                                         display,
                                         &mut handler.rgb,
@@ -4082,7 +4258,7 @@ pub fn start_video_thread<F, T>(
                                         &mut skip_beginning,
                                         &fps,
                                         format_changed,
-                                        start.elapsed(),
+                                        elapsed,
                                         &mut count,
                                         &mut duration,
                                     );
@@ -4128,6 +4304,21 @@ pub fn start_video_thread<F, T>(
                         }
                     }
                     MediaData::Reset => {
+                        #[cfg(all(
+                            feature = "flutter",
+                            any(target_os = "ios", target_os = "android")
+                        ))]
+                        {
+                            mobile_hw_fail_count = 0;
+                            mobile_hw_disabled_format = None;
+                            mobile_hw_last_keyframe_req = None;
+                            mobile_hw_last_format = CodecFormat::Unknown;
+                            let surface_handle =
+                                session.ui_handler.get_mobile_gpu_surface_handle(display);
+                            if surface_handle != 0 {
+                                crate::mobile_video::reset_decoder(surface_handle);
+                            }
+                        }
                         if let Some(handler) = video_handler.as_mut() {
                             handler.reset(None);
                         }

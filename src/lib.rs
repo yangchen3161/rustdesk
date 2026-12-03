@@ -41,6 +41,7 @@ mod bridge_generated;
 pub mod flutter;
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 pub mod flutter_ffi;
+pub mod mobile_video;
 use common::*;
 mod auth_2fa;
 mod trusted_devices;

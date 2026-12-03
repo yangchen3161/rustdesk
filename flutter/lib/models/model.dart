@@ -1922,6 +1922,10 @@ class ImageModel with ChangeNotifier {
 
   ui.Image? get image => _image;
 
+  bool _hasTextureFrame = false;
+  bool get hasTextureFrame => _hasTextureFrame;
+  bool get hasFrame => _image != null || _hasTextureFrame;
+
   String id = '';
 
   late final SessionID sessionId;
@@ -1940,7 +1944,22 @@ class ImageModel with ChangeNotifier {
 
   addCallbackOnFirstImage(Function(String) cb) => callbacksOnFirstImage.add(cb);
 
-  clearImage() => _image = null;
+  clearImage() {
+    _image = null;
+    _hasTextureFrame = false;
+  }
+
+  Future<void> onTextureFrame(int display, {required bool gpuTexture}) async {
+    final active = isIOS || gpuTexture;
+    final wasReady = hasFrame;
+    if (_hasTextureFrame != active) {
+      _hasTextureFrame = active;
+    }
+    if (active && !wasReady && parent.target != null) {
+      await initializeCursorAndCanvas(parent.target!);
+    }
+    notifyListeners();
+  }
 
   bool _webDecodingRgba = false;
   final List<Uint8List> _webRgbaList = List.empty(growable: true);
@@ -2027,27 +2046,56 @@ class ImageModel with ChangeNotifier {
     return true;
   }
 
+  double get _effectiveFrameWidth {
+    if (_image != null) return _image!.width.toDouble();
+    final pi = parent.target?.ffiModel.pi;
+    final displays = pi?.getCurDisplays();
+    if (displays != null && displays.length == 1 && displays[0].width > 0) {
+      return displays[0].width.toDouble();
+    }
+    final rect = parent.target?.ffiModel.rect;
+    if (rect != null && rect.width > 0) return rect.width;
+    return 0;
+  }
+
+  double get _effectiveFrameHeight {
+    if (_image != null) return _image!.height.toDouble();
+    final pi = parent.target?.ffiModel.pi;
+    final displays = pi?.getCurDisplays();
+    if (displays != null && displays.length == 1 && displays[0].height > 0) {
+      return displays[0].height.toDouble();
+    }
+    final rect = parent.target?.ffiModel.rect;
+    if (rect != null && rect.height > 0) return rect.height;
+    return 0;
+  }
+
   // mobile only
   double get maxScale {
-    if (_image == null) return 1.5;
+    final w = _effectiveFrameWidth;
+    final h = _effectiveFrameHeight;
+    if (!hasFrame || w <= 0 || h <= 0) return 1.5;
     final size = parent.target!.canvasModel.getSize();
-    final xscale = size.width / _image!.width;
-    final yscale = size.height / _image!.height;
+    final xscale = size.width / w;
+    final yscale = size.height / h;
     return max(1.5, max(xscale, yscale));
   }
 
   // mobile only
   double get minScale {
-    if (_image == null) return 1.5;
+    final w = _effectiveFrameWidth;
+    final h = _effectiveFrameHeight;
+    if (!hasFrame || w <= 0 || h <= 0) return 1.5;
     final size = parent.target!.canvasModel.getSize();
-    final xscale = size.width / _image!.width;
-    final yscale = size.height / _image!.height;
+    final xscale = size.width / w;
+    final yscale = size.height / h;
     return min(xscale, yscale) / 1.5;
   }
 
   updateUserTextureRender() {
     final preValue = _useTextureRender;
-    _useTextureRender = isDesktop && bind.mainGetUseTextureRender();
+    _useTextureRender =
+        (isDesktop || isMobile) && bind.mainGetUseTextureRender();
     if (preValue != _useTextureRender) {
       notifyListeners();
     }
@@ -2061,6 +2109,7 @@ class ImageModel with ChangeNotifier {
   void disposeImage() {
     _image?.dispose();
     _image = null;
+    _hasTextureFrame = false;
   }
 }
 
@@ -2743,7 +2792,7 @@ class CanvasModel with ChangeNotifier {
   /// Mobile-only: pans zoomed axes within viewport bounds while keeping
   /// unzoomed axes locked in place.
   void panClamped(Offset delta) {
-    if (parent.target?.imageModel.image == null) return;
+    if (!(parent.target?.imageModel.hasFrame ?? false)) return;
     if (_size.isEmpty) {
       updateSize();
     }
@@ -2769,7 +2818,7 @@ class CanvasModel with ChangeNotifier {
   /// Mobile-only: pure pinch zoom around [focalPoint] with clean boundary clamp
   /// (and auto-recenter when shrinking back inside the viewport).
   void scaleClamped(double factor, Offset focalPoint) {
-    if (parent.target?.imageModel.image == null) return;
+    if (!(parent.target?.imageModel.hasFrame ?? false)) return;
     if (_size.isEmpty) {
       updateSize();
     }
@@ -2790,7 +2839,7 @@ class CanvasModel with ChangeNotifier {
 
   // mobile only
   updateScale(double v, Offset focalPoint, {bool notify = true}) {
-    if (parent.target?.imageModel.image == null) return;
+    if (!(parent.target?.imageModel.hasFrame ?? false)) return;
     final s = _scale;
     _scale *= v;
     final maxs = parent.target?.imageModel.maxScale ?? 1;
@@ -3466,7 +3515,7 @@ class CursorModel with ChangeNotifier {
     }
     double dx = delta.dx;
     double dy = delta.dy;
-    if (parent.target?.imageModel.image == null) return;
+    if (!(parent.target?.imageModel.hasFrame ?? false)) return;
     final scale = parent.target?.canvasModel.scale ?? 1.0;
     dx /= scale;
     dy /= scale;
@@ -3997,6 +4046,8 @@ class QualityMonitorData {
   String? targetBitrate;
   String? codecFormat;
   String? chroma;
+  String? decodeMode;
+  String? decodeMs;
   int? firstFrameConnectMs;
   double? avgRenderMs;
   String? inputCoalesceLabel;
@@ -4013,6 +4064,16 @@ class QualityMonitorModel with ChangeNotifier {
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+
+  void resetSessionMetrics() {
+    _data.decodeMode = null;
+    _data.decodeMs = null;
+    _data.firstFrameConnectMs = null;
+    _data.avgRenderMs = null;
+    _data.inputCoalesceLabel = null;
+    _inputRawWindow = 0;
+    _inputSentWindow = 0;
+  }
 
   void recordFirstFrameConnectMs(int elapsedMs) {
     if (elapsedMs <= 0) return;
@@ -4117,6 +4178,14 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('chroma') && (evt['chroma'] as String).isNotEmpty) {
         _data.chroma = evt['chroma'];
+      }
+      if (evt.containsKey('decode_mode') &&
+          (evt['decode_mode'] as String).isNotEmpty) {
+        _data.decodeMode = evt['decode_mode'];
+      }
+      if (evt.containsKey('decode_ms') &&
+          (evt['decode_ms'] as String).isNotEmpty) {
+        _data.decodeMs = evt['decode_ms'];
       }
       notifyListeners();
     } catch (e) {
@@ -4253,6 +4322,8 @@ class FFI {
     ffiModel.waitForImageDialogShow.value = true;
     ffiModel.waitForImageTimer?.cancel();
     ffiModel.waitForImageTimer = null;
+    imageModel.clearImage();
+    qualityMonitorModel.resetSessionMetrics();
   }
 
   /// Start with the given [id]. Only transfer file if [isFileTransfer], only view camera if [isViewCamera], only port forward if [isPortForward].
@@ -4337,7 +4408,7 @@ class FFI {
       }
       ffiModel.pi.currentDisplay = display;
     }
-    if (isDesktop && connType == ConnType.defaultConn) {
+    if ((isDesktop || isMobile) && connType == ConnType.defaultConn) {
       textureModel.updateCurrentDisplay(display ?? 0);
     }
     // FIXME: separate cameras displays or shift all indices.
@@ -4460,6 +4531,9 @@ class FFI {
             return;
           }
           textureModel.setTextureType(display: display, gpuTexture: gpuTexture);
+          if (isMobile) {
+            await imageModel.onTextureFrame(display, gpuTexture: gpuTexture);
+          }
           onEvent2UIRgba();
         }
       }();
@@ -4533,7 +4607,7 @@ class FFI {
       model.dispose();
     }
     _terminalModels.clear();
-    if (imageModel.image != null && !isWebDesktop) {
+    if (imageModel.hasFrame && !isWebDesktop) {
       await setCanvasConfig(
           sessionId,
           cursorModel.x,
@@ -4542,6 +4616,9 @@ class FFI {
           canvasModel.y,
           canvasModel.scale,
           ffiModel.pi.currentDisplay);
+    }
+    if (isMobile) {
+      await textureModel.onRemotePageDispose(closeSession);
     }
     imageModel.callbacksOnFirstImage.clear();
     shortcutModel.clear();

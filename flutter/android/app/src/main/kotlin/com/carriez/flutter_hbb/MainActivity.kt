@@ -78,9 +78,16 @@ class MainActivity : FlutterActivity() {
 
     private var isAudioStart = false
     private val audioRecordHandle = AudioRecordHandle(this, { false }, { isAudioStart })
+    private var videoTextureManager: LumeVideoTextureManager? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        videoTextureManager?.disposeAll()
+        videoTextureManager = LumeVideoTextureManager(
+            flutterEngine.renderer,
+            flutterEngine.dartExecutor.binaryMessenger
+        )
+        FFI.registerVideoTextureManager(videoTextureManager)
         if (MainService.isReady) {
             Intent(activity, MainService::class.java).also {
                 bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
@@ -255,6 +262,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         documentPicker.close()
+        FFI.registerVideoTextureManager(null)
+        videoTextureManager?.disposeAll()
+        videoTextureManager = null
         Log.e(logTag, "onDestroy")
         // The process can outlive the UI whenever something keeps it alive:
         // MainService, or the accessibility InputService on its own. Only the

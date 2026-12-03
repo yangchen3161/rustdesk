@@ -30,6 +30,7 @@ lazy_static! {
     static ref CLIPBOARD_MANAGER: RwLock<Option<GlobalRef>> = RwLock::new(None);
     static ref CLIPBOARDS_HOST: Mutex<Option<MultiClipboards>> = Mutex::new(None);
     static ref CLIPBOARDS_CLIENT: Mutex<Option<MultiClipboards>> = Mutex::new(None);
+    static ref VIDEO_TEXTURE_MANAGER: RwLock<Option<GlobalRef>> = RwLock::new(None);
 }
 
 const MAX_VIDEO_FRAME_TIMEOUT: Duration = Duration::from_millis(100);
@@ -259,6 +260,102 @@ pub fn get_codec_info() -> Option<MediaCodecInfos> {
 
 pub fn clear_codec_info() {
     *MEDIA_CODEC_INFOS.write().unwrap() = None;
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ffi_FFI_registerVideoTextureManager(
+    env: JNIEnv,
+    _class: JClass,
+    manager: JObject,
+) {
+    if manager.is_null() {
+        *VIDEO_TEXTURE_MANAGER.write().unwrap() = None;
+        return;
+    }
+    if let Ok(jvm) = env.get_java_vm() {
+        let mut jvm_lock = JVM.write().unwrap();
+        if jvm_lock.is_none() {
+            *jvm_lock = Some(jvm);
+        }
+    }
+    match env.new_global_ref(manager) {
+        Ok(global) => {
+            *VIDEO_TEXTURE_MANAGER.write().unwrap() = Some(global);
+            log::info!("Registered Android LumeVideoTextureManager");
+        }
+        Err(e) => {
+            log::error!("Failed to create global ref for video texture manager: {e}");
+        }
+    }
+}
+
+pub fn has_video_texture_manager() -> bool {
+    VIDEO_TEXTURE_MANAGER.read().unwrap().is_some()
+}
+
+pub fn decode_video_frame(handle: i64, codec_type: i32, data: &[u8]) -> i64 {
+    let manager = match VIDEO_TEXTURE_MANAGER.read().unwrap().clone() {
+        Some(m) => m,
+        None => return -1,
+    };
+    let jvm_guard = JVM.read().unwrap();
+    let Some(jvm) = jvm_guard.as_ref() else {
+        return -1;
+    };
+    let Ok(mut env) = jvm.attach_current_thread_as_daemon() else {
+        return -1;
+    };
+    let res = env.with_local_frame(8, |env| -> JniResult<i64> {
+        let direct_buf = unsafe { env.new_direct_byte_buffer(data.as_ptr() as *mut u8, data.len()) }?;
+        let obj = JObject::from(direct_buf);
+        let val = env
+            .call_method(
+                &manager,
+                "decodeFrame",
+                "(JILjava/nio/ByteBuffer;)J",
+                &[
+                    JValue::Long(handle),
+                    JValue::Int(codec_type),
+                    JValue::Object(&obj),
+                ],
+            )?
+            .j()?;
+        Ok(val)
+    });
+    match res {
+        Ok(v) => v,
+        Err(e) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            log::error!("JNI decodeFrame failed: {e}");
+            -1
+        }
+    }
+}
+
+pub fn reset_video_decoder(handle: i64) {
+    let manager = match VIDEO_TEXTURE_MANAGER.read().unwrap().clone() {
+        Some(m) => m,
+        None => return,
+    };
+    let jvm_guard = JVM.read().unwrap();
+    let Some(jvm) = jvm_guard.as_ref() else {
+        return;
+    };
+    let Ok(mut env) = jvm.attach_current_thread_as_daemon() else {
+        return;
+    };
+    let res = env.with_local_frame(4, |env| -> JniResult<()> {
+        env.call_method(&manager, "resetDecoder", "(J)V", &[JValue::Long(handle)])?;
+        Ok(())
+    });
+    if let Err(e) = res {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        log::debug!("JNI resetDecoder failed: {e}");
+    }
 }
 
 // another way to fix "reference table overflow" error caused by new_string and call_main_service_pointer_input frequently calld

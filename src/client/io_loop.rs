@@ -447,11 +447,22 @@ impl<T: InvokeUiSession> Remote<T> {
                             } else {
                                 Some(self.video_format.clone())
                             };
+                            let decode_mode = self
+                                .video_threads
+                                .values()
+                                .find_map(|v| *v.decode_mode.read().unwrap())
+                                .map(|s| s.to_string());
+                            let decode_ms = self
+                                .video_threads
+                                .values()
+                                .find_map(|v| *v.decode_ms.read().unwrap());
                             self.handler.update_quality_status(QualityStatus {
                                 speed: Some(speed),
                                 fps,
                                 chroma,
                                 codec_format,
+                                decode_mode,
+                                decode_ms,
                                 ..Default::default()
                             });
                         }
@@ -2931,6 +2942,8 @@ impl<T: InvokeUiSession> Remote<T> {
         let decode_fps = Arc::new(RwLock::new(None));
         let frame_count = Arc::new(RwLock::new(0));
         let discard_queue = Arc::new(RwLock::new(false));
+        let decode_mode = Arc::new(RwLock::new(None));
+        let decode_ms = Arc::new(RwLock::new(None));
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
             video_sender,
@@ -2938,6 +2951,8 @@ impl<T: InvokeUiSession> Remote<T> {
             frame_count: frame_count.clone(),
             fps_control: Default::default(),
             discard_queue: discard_queue.clone(),
+            decode_mode: decode_mode.clone(),
+            decode_ms: decode_ms.clone(),
         };
         let handler = self.handler.ui_handler.clone();
         crate::client::start_video_thread(
@@ -2948,6 +2963,8 @@ impl<T: InvokeUiSession> Remote<T> {
             decode_fps,
             self.chroma.clone(),
             discard_queue,
+            decode_mode,
+            decode_ms,
             move |display: usize,
                   data: &mut scrap::ImageRgb,
                   _texture: *mut c_void,
@@ -2958,6 +2975,11 @@ impl<T: InvokeUiSession> Remote<T> {
                 } else {
                     #[cfg(all(feature = "vram", feature = "flutter"))]
                     handler.on_texture(display, _texture);
+                    #[cfg(all(
+                        feature = "flutter",
+                        any(target_os = "ios", target_os = "android")
+                    ))]
+                    handler.on_mobile_gpu_frame(display);
                 }
             },
         );
@@ -3188,6 +3210,8 @@ struct VideoThread {
     frame_count: Arc<RwLock<usize>>,
     discard_queue: Arc<RwLock<bool>>,
     fps_control: FpsControl,
+    decode_mode: Arc<RwLock<Option<&'static str>>>,
+    decode_ms: Arc<RwLock<Option<f32>>>,
 }
 
 impl Drop for VideoThread {

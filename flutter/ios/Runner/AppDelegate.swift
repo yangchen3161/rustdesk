@@ -15,6 +15,14 @@ import AVFoundation
       NSLog("Failed to configure audio mixing: %@", error.localizedDescription)
     }
     dummyMethodToEnforceBundling();
+    LumeVideoTextureManager.shared.registerRustCallbacks()
+    if let controller = window?.rootViewController as? FlutterViewController,
+       let registry = controller.engine?.textureRegistry {
+      LumeVideoTextureManager.shared.attach(
+        messenger: controller.binaryMessenger,
+        textureRegistry: registry
+      )
+    }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
@@ -24,6 +32,15 @@ import AVFoundation
   func sceneWillConnect(window: UIWindow?, launchURL: URL?) {
     self.window = window
     GeneratedPluginRegistrant.register(with: self)
+    if let registrar = self.registrar(forPlugin: "LumeVideoTextureManager") {
+      LumeVideoTextureManager.shared.attach(to: registrar)
+    } else if let controller = window?.rootViewController as? FlutterViewController,
+              let registry = controller.engine?.textureRegistry {
+      LumeVideoTextureManager.shared.attach(
+        messenger: controller.binaryMessenger,
+        textureRegistry: registry
+      )
+    }
     var launchOptions: [UIApplication.LaunchOptionsKey: Any] = [:]
     if let launchURL = launchURL {
       launchOptions[.url] = launchURL

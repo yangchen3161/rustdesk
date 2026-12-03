@@ -246,7 +246,7 @@ struct SessionHandler {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum RenderType {
     PixelBuffer,
-    #[cfg(feature = "vram")]
+    #[cfg(any(feature = "vram", target_os = "ios", target_os = "android"))]
     Texture,
 }
 
@@ -342,7 +342,7 @@ struct DisplaySessionInfo {
     // TextureRgba pointer in flutter native.
     texture_rgba_ptr: TextureRgbaPtr,
     size: (usize, usize),
-    #[cfg(feature = "vram")]
+    #[cfg(any(feature = "vram", target_os = "ios", target_os = "android"))]
     gpu_output_ptr: usize,
     notify_render_type: Option<RenderType>,
 }
@@ -425,7 +425,7 @@ impl VideoRenderer {
                 DisplaySessionInfo {
                     texture_rgba_ptr: usize::default(),
                     size: (width, height),
-                    #[cfg(feature = "vram")]
+                    #[cfg(any(feature = "vram", target_os = "ios", target_os = "android"))]
                     gpu_output_ptr: usize::default(),
                     notify_render_type: None,
                 },
@@ -440,7 +440,7 @@ impl VideoRenderer {
                 if info.texture_rgba_ptr != usize::default() {
                     info.texture_rgba_ptr = usize::default();
                 }
-                #[cfg(feature = "vram")]
+                #[cfg(any(feature = "vram", target_os = "ios", target_os = "android"))]
                 if info.gpu_output_ptr != usize::default() {
                     return;
                 }
@@ -466,7 +466,7 @@ impl VideoRenderer {
                         DisplaySessionInfo {
                             texture_rgba_ptr: ptr as _,
                             size: (0, 0),
-                            #[cfg(feature = "vram")]
+                            #[cfg(any(feature = "vram", target_os = "ios", target_os = "android"))]
                             gpu_output_ptr: usize::default(),
                             notify_render_type: None,
                         },
@@ -476,7 +476,7 @@ impl VideoRenderer {
         }
     }
 
-    #[cfg(feature = "vram")]
+    #[cfg(any(feature = "vram", target_os = "ios", target_os = "android"))]
     pub fn register_gpu_output(&self, display: usize, ptr: usize) {
         let mut sessions_lock = self.map_display_sessions.write().unwrap();
         if ptr == 0 {
@@ -513,6 +513,64 @@ impl VideoRenderer {
                     );
                 }
             }
+        }
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub fn get_gpu_output(&self, display: usize) -> usize {
+        let read_lock = self.map_display_sessions.read().unwrap();
+        if let Some(info) = read_lock.get(&display) {
+            if info.gpu_output_ptr != 0 {
+                return info.gpu_output_ptr;
+            }
+        }
+        if !self.is_support_multi_ui_session {
+            if let Some(info) = read_lock.values().find(|v| v.gpu_output_ptr != 0) {
+                return info.gpu_output_ptr;
+            }
+        }
+        0
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub fn mark_mobile_render_type(&self, display: usize, render_type: RenderType) -> bool {
+        let mut write_lock = self.map_display_sessions.write().unwrap();
+        let opt_info = if let Some(info) = write_lock.get_mut(&display) {
+            Some(info)
+        } else if !self.is_support_multi_ui_session {
+            write_lock.values_mut().next()
+        } else {
+            None
+        };
+        let Some(info) = opt_info else {
+            return false;
+        };
+        if info.notify_render_type != Some(render_type) {
+            info.notify_render_type = Some(render_type);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub fn clear_mobile_texture_if_active(&self, display: usize) -> bool {
+        let mut write_lock = self.map_display_sessions.write().unwrap();
+        let opt_info = if let Some(info) = write_lock.get_mut(&display) {
+            Some(info)
+        } else if !self.is_support_multi_ui_session {
+            write_lock.values_mut().next()
+        } else {
+            None
+        };
+        let Some(info) = opt_info else {
+            return false;
+        };
+        if info.notify_render_type == Some(RenderType::Texture) {
+            info.notify_render_type = Some(RenderType::PixelBuffer);
+            true
+        } else {
+            false
         }
     }
 
@@ -774,6 +832,16 @@ impl InvokeUiSession for FlutterHandler {
                     &status.codec_format.map_or(NULL, |it| it.to_string()),
                 ),
                 ("chroma", &status.chroma.map_or(NULL, |it| it.to_string())),
+                (
+                    "decode_mode",
+                    &status.decode_mode.map_or(NULL, |it| it),
+                ),
+                (
+                    "decode_ms",
+                    &status
+                        .decode_ms
+                        .map_or(NULL, |it| format!("{:.1}", it)),
+                ),
             ],
             &[],
         );
@@ -919,7 +987,62 @@ impl InvokeUiSession for FlutterHandler {
     #[inline]
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
+        #[cfg(target_os = "ios")]
+        if self.use_texture_render.load(Ordering::Relaxed) {
+            let handle = self.get_mobile_gpu_surface_handle(display);
+            if handle != 0 && crate::mobile_video::present_rgba(handle, rgba) {
+                for (_, session) in self.session_handlers.read().unwrap().iter() {
+                    if session
+                        .renderer
+                        .mark_mobile_render_type(display, RenderType::PixelBuffer)
+                    {
+                        if let Some(stream) = &session.event_stream {
+                            stream.add(EventToUI::Texture(display, false));
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            for (_, session) in self.session_handlers.read().unwrap().iter() {
+                if session.renderer.clear_mobile_texture_if_active(display) {
+                    if let Some(stream) = &session.event_stream {
+                        stream.add(EventToUI::Texture(display, false));
+                    }
+                }
+            }
+        }
         self.on_rgba_soft_render(display, rgba);
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    fn get_mobile_gpu_surface_handle(&self, display: usize) -> usize {
+        for (_, session) in self.session_handlers.read().unwrap().iter() {
+            let ptr = session.renderer.get_gpu_output(display);
+            if ptr != 0 {
+                return ptr;
+            }
+        }
+        0
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    fn on_mobile_gpu_frame(&self, display: usize) {
+        if !self.use_texture_render.load(Ordering::Relaxed) {
+            return;
+        }
+        for (_, session) in self.session_handlers.read().unwrap().iter() {
+            if session
+                .renderer
+                .mark_mobile_render_type(display, RenderType::Texture)
+            {
+                if let Some(stream) = &session.event_stream {
+                    stream.add(EventToUI::Texture(display, true));
+                }
+            }
+        }
     }
 
     #[inline]
@@ -1832,7 +1955,7 @@ pub fn session_register_pixelbuffer_texture(session_id: SessionID, display: usiz
 
 #[inline]
 pub fn session_register_gpu_texture(_session_id: SessionID, _display: usize, _output_ptr: usize) {
-    #[cfg(feature = "vram")]
+    #[cfg(any(feature = "vram", target_os = "ios", target_os = "android"))]
     for s in sessions::get_sessions() {
         if let Some(h) = s
             .ui_handler

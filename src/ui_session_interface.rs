@@ -1758,6 +1758,12 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn next_rgba(&self, display: usize);
     #[cfg(all(feature = "vram", feature = "flutter"))]
     fn on_texture(&self, display: usize, texture: *mut c_void);
+    #[cfg(all(feature = "flutter", any(target_os = "ios", target_os = "android")))]
+    fn get_mobile_gpu_surface_handle(&self, _display: usize) -> usize {
+        0
+    }
+    #[cfg(all(feature = "flutter", any(target_os = "ios", target_os = "android")))]
+    fn on_mobile_gpu_frame(&self, _display: usize) {}
     fn set_multiple_windows_session(&self, sessions: Vec<WindowsSession>);
     fn set_current_display(&self, disp_idx: i32);
     #[cfg(feature = "flutter")]

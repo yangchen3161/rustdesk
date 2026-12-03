@@ -1768,14 +1768,64 @@ class ImagePaint extends StatelessWidget {
     final m = Provider.of<ImageModel>(context);
     final c = Provider.of<CanvasModel>(context);
     var s = c.scale;
-    if (ffiModel.isPeerLinux) {
-      final displays = ffiModel.pi.getCurDisplays();
-      if (displays.isNotEmpty) {
-        s = s / displays[0].scale;
-      }
+    final displays = ffiModel.pi.getCurDisplays();
+    if (ffiModel.isPeerLinux && displays.isNotEmpty) {
+      s = s / displays[0].scale;
     }
     final adjust = c.getAdjustY();
     final dpr = MediaQuery.devicePixelRatioOf(context);
+    final ffi = c.parent.target;
+    if (m.useTextureRender && m.hasTextureFrame && ffi != null) {
+      final rect = ffiModel.rect;
+      final frameW = displays.length == 1 && displays[0].width > 0
+          ? displays[0].width.toDouble()
+          : (rect?.width ?? 0);
+      final frameH = displays.length == 1 && displays[0].height > 0
+          ? displays[0].height.toDouble()
+          : (rect?.height ?? 0);
+      final filterQuality = resolveRemoteImageFilterQuality(
+        scale: s,
+        devicePixelRatio: dpr,
+        isMobilePlatform: isMobile,
+        isWebPlatform: isWeb,
+      );
+      return Obx(() {
+        final tid = ffi.textureModel.mobileTextureId.value;
+        if (tid < 0 ||
+            frameW <= 0 ||
+            frameH <= 0 ||
+            s <= 0 ||
+            c.x.isNaN ||
+            c.y.isNaN) {
+          return CustomPaint(
+            painter: ImagePainter(
+              image: m.image,
+              x: c.x / s,
+              y: (c.y + adjust) / s,
+              scale: s,
+              devicePixelRatio: dpr,
+            ),
+          );
+        }
+        return SizedBox.expand(
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned(
+                left: c.x,
+                top: c.y + adjust,
+                width: frameW * s,
+                height: frameH * s,
+                child: Texture(
+                  textureId: tid,
+                  filterQuality: filterQuality,
+                ),
+              ),
+            ],
+          ),
+        );
+      });
+    }
     return CustomPaint(
       painter: ImagePainter(
         image: m.image,

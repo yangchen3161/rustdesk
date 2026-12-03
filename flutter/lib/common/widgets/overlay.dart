@@ -605,6 +605,20 @@ class QualityMonitor extends StatelessWidget {
                           "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
                       _row(
                           "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
+                      if (qualityMonitorModel.data.decodeMode != null)
+                        _row(
+                          "Decode",
+                          qualityMonitorModel.data.decodeMode!,
+                          rightColor: qualityMonitorModel.data.decodeMode!
+                                  .startsWith('HW')
+                              ? Colors.green
+                              : (qualityMonitorModel.data.decodeMode!
+                                      .contains('GPU')
+                                  ? Colors.lightBlueAccent
+                                  : Colors.orange),
+                        ),
+                      if (qualityMonitorModel.data.decodeMs != null)
+                        _row("Dec ms", "${qualityMonitorModel.data.decodeMs}ms"),
                       _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
                       if (qualityMonitorModel.connectionRoute != null)
                         _row(
@@ -617,7 +631,13 @@ class QualityMonitor extends StatelessWidget {
                       if (qualityMonitorModel.data.firstFrameConnectMs != null)
                         _row("Connect",
                             "${qualityMonitorModel.data.firstFrameConnectMs}ms"),
-                      if (qualityMonitorModel.data.avgRenderMs != null)
+                      if (qualityMonitorModel.data.decodeMode != null &&
+                          (qualityMonitorModel.data.decodeMode!
+                                  .startsWith('HW') ||
+                              qualityMonitorModel.data.decodeMode!
+                                  .contains('GPU')))
+                        _row("Render", "GPU 0-copy", rightColor: Colors.green)
+                      else if (qualityMonitorModel.data.avgRenderMs != null)
                         _row("Render",
                             "${qualityMonitorModel.data.avgRenderMs!.toStringAsFixed(1)}ms"),
                       if (qualityMonitorModel.data.inputCoalesceLabel != null)

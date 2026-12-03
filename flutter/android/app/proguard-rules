@@ -5,3 +5,7 @@
 
 # Keep rustls-platform-verifier classes for JNI
 -keep, includedescriptorclasses class org.rustls.platformverifier.** { *; }
+
+# Keep LumeDesk native JNI video texture bridge
+-keep, includedescriptorclasses class ffi.FFI { *; }
+-keep, includedescriptorclasses class com.carriez.flutter_hbb.LumeVideoTextureManager { *; }
