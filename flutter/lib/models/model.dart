@@ -1189,7 +1189,12 @@ class FfiModel with ChangeNotifier {
       closeConnection();
     }
 
-    if (waitForFirstImage.isFalse) return;
+    if (waitForFirstImage.isFalse ||
+        (parent.target?.imageModel.hasFrame ?? false)) {
+      waitForImageDialogShow.value = false;
+      clearWaitingForImage(dialogManager, sessionId);
+      return;
+    }
     dialogManager.show(
       (setState, close, context) => CustomAlertDialog(
           title: null,
@@ -1201,9 +1206,13 @@ class FfiModel with ChangeNotifier {
       tag: '$sessionId-waiting-for-image',
     );
     waitForImageDialogShow.value = true;
+    waitForImageTimer?.cancel();
     waitForImageTimer = Timer(Duration(milliseconds: 1500), () {
       if (waitForFirstImage.isTrue && !isRefreshing) {
         bind.sessionInputOsPassword(sessionId: sessionId, value: '');
+        if (_pi.isSet.isTrue) {
+          sessionRefreshVideo(sessionId, _pi);
+        }
       }
     });
     bind.sessionOnWaitingForImageDialogShow(sessionId: sessionId);
@@ -1453,11 +1462,14 @@ class FfiModel with ChangeNotifier {
         _pendingRestoreTimer = Timer(const Duration(milliseconds: 1500),
             () => parent.target?._applyPendingMonitorRestore());
       }
+      final alreadyHasFrame = parent.target?.imageModel.hasFrame ?? false;
       if (displays.isNotEmpty) {
         _reconnects = 1;
         _offlineReconnectStartTime = null;
         resetRestartReconnectState();
-        waitForFirstImage.value = true;
+        if (!alreadyHasFrame) {
+          waitForFirstImage.value = true;
+        }
         isRefreshing = false;
       }
       Map<String, dynamic> features = json.decode(evt['features']);
@@ -1498,6 +1510,27 @@ class FfiModel with ChangeNotifier {
     }
 
     notifyListeners();
+
+    // If the first GPU texture / RGBA frame arrived before handlePeerInfo
+    // finished awaiting, re-run canvas layout & dismiss any waiting dialog now
+    // that `_pi.displays` and `_rect` are populated.
+    final ffi = parent.target;
+    if (ffi != null &&
+        ffi.imageModel.hasFrame &&
+        (connType == ConnType.defaultConn || connType == ConnType.viewCamera)) {
+      if (waitForImageDialogShow.isTrue) {
+        waitForImageDialogShow.value = false;
+        waitForImageTimer?.cancel();
+        clearWaitingForImage(ffi.dialogManager, sessionId);
+      }
+      waitForFirstImage.value = false;
+      ffi.dialogManager.dismissAll();
+      await ffi.canvasModel.updateViewStyle();
+      await ffi.canvasModel.updateScrollStyle();
+      await ffi.canvasModel.initializeEdgeScrollEdgeThickness();
+      await initializeCursorAndCanvas(ffi);
+      ffi.imageModel.notifyFrameLayoutChanged();
+    }
 
     if (!isCache) {
       tryUseAllMyDisplaysForTheRemoteSession(peerId);
@@ -1958,6 +1991,10 @@ class ImageModel with ChangeNotifier {
     if (active && !wasReady && parent.target != null) {
       await initializeCursorAndCanvas(parent.target!);
     }
+    notifyListeners();
+  }
+
+  void notifyFrameLayoutChanged() {
     notifyListeners();
   }
 

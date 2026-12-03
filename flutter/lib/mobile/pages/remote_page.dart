@@ -147,8 +147,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
-      gFFI.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      if (mounted &&
+          gFFI.ffiModel.waitForFirstImage.isTrue &&
+          !gFFI.imageModel.hasFrame) {
+        gFFI.dialogManager
+            .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      }
     });
     WakelockManager.enable(_uniqueKey);
     _physicalFocusNode.requestFocus();
@@ -1767,16 +1771,17 @@ class ImagePaint extends StatelessWidget {
   Widget build(BuildContext context) {
     final m = Provider.of<ImageModel>(context);
     final c = Provider.of<CanvasModel>(context);
+    final liveFfiModel = Provider.of<FfiModel>(context);
     var s = c.scale;
-    final displays = ffiModel.pi.getCurDisplays();
-    if (ffiModel.isPeerLinux && displays.isNotEmpty) {
+    final displays = liveFfiModel.pi.getCurDisplays();
+    if (liveFfiModel.isPeerLinux && displays.isNotEmpty) {
       s = s / displays[0].scale;
     }
     final adjust = c.getAdjustY();
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final ffi = c.parent.target;
     if (m.useTextureRender && m.hasTextureFrame && ffi != null) {
-      final rect = ffiModel.rect;
+      final rect = liveFfiModel.rect;
       final frameW = displays.length == 1 && displays[0].width > 0
           ? displays[0].width.toDouble()
           : (rect?.width ?? 0);

@@ -846,6 +846,9 @@ class OverlayDialogManager {
     }
 
     final dialog = Dialog<T>();
+    if (_dialogs.containsKey(dialogTag)) {
+      dismissByTag(dialogTag);
+    }
     _dialogs[dialogTag] = dialog;
 
     close([res]) {

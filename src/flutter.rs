@@ -648,6 +648,19 @@ impl VideoRenderer {
         }
     }
 
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub fn rendered_mobile_displays(&self) -> Vec<(usize, bool)> {
+        let read_lock = self.map_display_sessions.read().unwrap();
+        read_lock
+            .iter()
+            .filter_map(|(&display, info)| match info.notify_render_type {
+                Some(RenderType::Texture) => Some((display, true)),
+                Some(RenderType::PixelBuffer) if cfg!(target_os = "ios") => Some((display, false)),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn reset_all_display_render_type(&self) {
         let mut write_lock = self.map_display_sessions.write().unwrap();
         write_lock
@@ -659,7 +672,19 @@ impl VideoRenderer {
 
 impl SessionHandler {
     pub fn on_waiting_for_image_dialog_show(&self) {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let already_rendered = self.renderer.rendered_mobile_displays();
         self.renderer.reset_all_display_render_type();
+        // On mobile GPU texture mode, if a static first frame was already
+        // decoded and presented before the waiting-for-image dialog appeared,
+        // no second frame may arrive on an idle desktop. Re-emit the texture
+        // event immediately so the dialog dismisses right away.
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        if let Some(stream) = &self.event_stream {
+            for (display, is_gpu) in already_rendered {
+                stream.add(EventToUI::Texture(display, is_gpu));
+            }
+        }
         // rgba array render will notify every frame
     }
 }
