@@ -236,6 +236,8 @@ const String kOptionKeepAwakeDuringOutgoingSessions = "keep-awake-during-outgoin
 
 const String kOptionShowMobileAction = "showMobileActions";
 const String kOptionMobileManualRemoteIdDraft = "mobile-manual-remote-id-draft";
+const String kOptionLumeServerDefaultsInit = "lume-server-defaults-init-v1";
+const String kOptionLumeNetworkDefaultsInit = "lume-network-defaults-init-v1";
 
 const String kUrlActionClose = "close";
 
