@@ -4111,6 +4111,19 @@ pub fn start_video_thread<F, T>(
                                     && crate::mobile_video::is_hw_decoder_available()
                                     && mobile_hw_disabled_format != Some(format);
                                 if allow_hw {
+                                    let (hint_w, hint_h) = session
+                                        .lc
+                                        .read()
+                                        .unwrap()
+                                        .peer_info
+                                        .as_ref()
+                                        .and_then(|pi| {
+                                            pi.displays
+                                                .get(display)
+                                                .or_else(|| pi.displays.first())
+                                        })
+                                        .map(|d| (d.width.max(0) as usize, d.height.max(0) as usize))
+                                        .unwrap_or((0, 0));
                                     let format_changed = mobile_hw_last_format != format;
                                     let mut rendered_dims: Option<(usize, usize)> = None;
                                     let mut need_keyframe = false;
@@ -4119,6 +4132,8 @@ pub fn start_video_thread<F, T>(
                                         match crate::mobile_video::decode_frame(
                                             surface_handle,
                                             format,
+                                            hint_w,
+                                            hint_h,
                                             &pkt.data,
                                         ) {
                                             crate::mobile_video::MobileDecodeResult::Rendered {

@@ -29,4 +29,5 @@ object FFI {
     external fun onClipboardUpdate(clips: ByteBuffer)
     external fun isServiceClipboardEnabled(): Boolean
     external fun registerVideoTextureManager(manager: Any?)
+    external fun onAndroidVideoEvent(handle: Long, eventType: Int, arg1: Int, arg2: Int)
 }

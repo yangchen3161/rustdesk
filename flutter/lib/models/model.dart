@@ -726,8 +726,9 @@ class FfiModel with ChangeNotifier {
   _handleUseTextureRender(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) {
     parent.target?.imageModel.setUseTextureRender(evt['v'] == 'Y');
+    parent.target?.imageModel.clearImage();
     waitForFirstImage.value = true;
-    isRefreshing = true;
+    isRefreshing = false;
     showConnectedWaitingForImage(parent.target!.dialogManager, sessionId,
         'success', 'Successful', kMsgboxTextWaitingForImage);
   }
@@ -1121,6 +1122,12 @@ class FfiModel with ChangeNotifier {
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
+    waitForImageTimer?.cancel();
+    waitForImageTimer = null;
+    waitForFirstImage.value = true;
+    waitForImageDialogShow.value = true;
+    isRefreshing = false;
+    parent.target?.imageModel.clearImage();
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
     dialogManager.dismissAll();
@@ -1209,12 +1216,21 @@ class FfiModel with ChangeNotifier {
     waitForImageTimer?.cancel();
     var retryCount = 0;
     waitForImageTimer = Timer.periodic(const Duration(milliseconds: 1500), (t) {
-      if (waitForFirstImage.isFalse || (parent.target?.closed ?? true)) {
+      final ffi = parent.target;
+      if (waitForFirstImage.isFalse || (ffi?.closed ?? true)) {
         t.cancel();
         return;
       }
+      if (ffi != null && ffi.imageModel.hasFrame) {
+        t.cancel();
+        ffi.onEvent2UIRgba();
+        return;
+      }
       retryCount++;
-      if (!isRefreshing) {
+      // Retry every 1.5s for the first 4 attempts, then every 3s as a gentle
+      // safety net so transient network stalls never leave the dialog stuck.
+      final shouldFire = retryCount <= 4 || retryCount.isEven;
+      if (!isRefreshing && shouldFire) {
         if (retryCount == 1) {
           bind.sessionInputOsPassword(sessionId: sessionId, value: '');
         }
@@ -1223,7 +1239,7 @@ class FfiModel with ChangeNotifier {
         }
         bind.sessionOnWaitingForImageDialogShow(sessionId: sessionId);
       }
-      if (retryCount >= 4) {
+      if (retryCount >= 20) {
         t.cancel();
       }
     });
@@ -4508,6 +4524,68 @@ class FFI {
     final hasGpuTextureRender = bind.mainHasGpuTextureRender();
     final SimpleWrapper<bool> isToNewWindowNotified = SimpleWrapper(false);
     // Preserved for the rgba data.
+    // Serialize control events (`EventToUI_Event`) and GPU texture state
+    // transitions (`EventToUI_Texture`) on a strict FIFO chain so `peer_info`,
+    // `msgbox(waiting-for-image)`, and first-frame `Texture` events can never
+    // interleave out of order across async awaits on Android or iOS.
+    Future<void> controlEventChain = Future<void>.value();
+    Future<void> dispatchMessage(EventToUI message) async {
+      if (closed) return;
+      if (message is EventToUI_Event) {
+        if (message.field0 == "close") {
+          closed = true;
+          debugPrint('Exit session event loop');
+          return;
+        }
+
+        Map<String, dynamic>? event;
+        try {
+          event = json.decode(message.field0);
+        } catch (e) {
+          debugPrint('json.decode fail1(): $e, ${message.field0}');
+        }
+        if (event != null) {
+          await cb(event);
+        }
+      } else if (message is EventToUI_Rgba) {
+        final display = message.field0;
+        // Fetch the image buffer from rust codes.
+        final sz = platformFFI.getRgbaSize(sessionId, display);
+        if (sz == 0) {
+          platformFFI.nextRgba(sessionId, display);
+          return;
+        }
+        final rgba = platformFFI.getRgba(sessionId, display, sz);
+        if (rgba != null) {
+          onEvent2UIRgba();
+          await imageModel.onRgba(display, rgba);
+        } else {
+          platformFFI.nextRgba(sessionId, display);
+        }
+      } else if (message is EventToUI_Cursor) {
+        await ffiModel.handleCursorData(message.id, message.hotx, message.hoty,
+            message.width, message.height, message.colors);
+      } else if (message is EventToUI_Texture) {
+        final display = message.field0;
+        final gpuTexture = message.field1;
+        debugPrint(
+            "EventToUI_Texture display:$display, gpuTexture:$gpuTexture");
+        if (gpuTexture && !hasGpuTextureRender) {
+          debugPrint('the gpuTexture is not supported.');
+          return;
+        }
+        textureModel.setTextureType(display: display, gpuTexture: gpuTexture);
+        if (isMobile) {
+          await imageModel.onTextureFrame(display, gpuTexture: gpuTexture);
+        }
+        // On Android, gpuTexture=false signals a fallback back to software RGBA;
+        // wait for the actual EventToUI_Rgba frame before dismissing the dialog.
+        if (!isMobile || isIOS || gpuTexture) {
+          await onEvent2UIRgba();
+        }
+      }
+    }
+
     stream.listen((message) {
       if (closed) return;
       if (tabWindowId != null && !isToNewWindowNotified.value) {
@@ -4535,57 +4613,15 @@ class FFI {
         });
         isToNewWindowNotified.value = true;
       }
-      () async {
-        if (message is EventToUI_Event) {
-          if (message.field0 == "close") {
-            closed = true;
-            debugPrint('Exit session event loop');
-            return;
-          }
-
-          Map<String, dynamic>? event;
-          try {
-            event = json.decode(message.field0);
-          } catch (e) {
-            debugPrint('json.decode fail1(): $e, ${message.field0}');
-          }
-          if (event != null) {
-            await cb(event);
-          }
-        } else if (message is EventToUI_Rgba) {
-          final display = message.field0;
-          // Fetch the image buffer from rust codes.
-          final sz = platformFFI.getRgbaSize(sessionId, display);
-          if (sz == 0) {
-            platformFFI.nextRgba(sessionId, display);
-            return;
-          }
-          final rgba = platformFFI.getRgba(sessionId, display, sz);
-          if (rgba != null) {
-            onEvent2UIRgba();
-            await imageModel.onRgba(display, rgba);
-          } else {
-            platformFFI.nextRgba(sessionId, display);
-          }
-        } else if (message is EventToUI_Cursor) {
-          await ffiModel.handleCursorData(message.id, message.hotx,
-              message.hoty, message.width, message.height, message.colors);
-        } else if (message is EventToUI_Texture) {
-          final display = message.field0;
-          final gpuTexture = message.field1;
-          debugPrint(
-              "EventToUI_Texture display:$display, gpuTexture:$gpuTexture");
-          if (gpuTexture && !hasGpuTextureRender) {
-            debugPrint('the gpuTexture is not supported.');
-            return;
-          }
-          textureModel.setTextureType(display: display, gpuTexture: gpuTexture);
-          if (isMobile) {
-            await imageModel.onTextureFrame(display, gpuTexture: gpuTexture);
-          }
-          onEvent2UIRgba();
-        }
-      }();
+      if (message is EventToUI_Event || message is EventToUI_Texture) {
+        controlEventChain = controlEventChain
+            .then((_) => dispatchMessage(message))
+            .catchError((e, st) {
+          debugPrint('Session event dispatch error: $e');
+        });
+      } else {
+        unawaited(dispatchMessage(message));
+      }
     });
     // every instance will bind a stream
     this.id = id;

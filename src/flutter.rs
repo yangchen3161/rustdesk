@@ -649,6 +649,35 @@ impl VideoRenderer {
     }
 
     #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub fn find_display_for_gpu_handle(&self, handle: usize) -> Option<usize> {
+        if handle == 0 {
+            return None;
+        }
+        let read_lock = self.map_display_sessions.read().unwrap();
+        for (&display, info) in read_lock.iter() {
+            if info.gpu_output_ptr == handle {
+                return Some(display);
+            }
+        }
+        None
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub fn all_gpu_handles(&self) -> Vec<usize> {
+        let read_lock = self.map_display_sessions.read().unwrap();
+        read_lock
+            .values()
+            .filter_map(|info| {
+                if info.gpu_output_ptr != 0 {
+                    Some(info.gpu_output_ptr)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     pub fn rendered_mobile_displays(&self) -> Vec<(usize, bool)> {
         let read_lock = self.map_display_sessions.read().unwrap();
         read_lock
@@ -686,6 +715,16 @@ impl SessionHandler {
             }
         }
         // rgba array render will notify every frame
+    }
+
+    /// Resets per-connection render state when starting a reconnect without
+    /// re-emitting stale frames from the previous connection round.
+    pub fn reset_for_reconnect(&self) {
+        self.renderer.reset_all_display_render_type();
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        for handle in self.renderer.all_gpu_handles() {
+            crate::mobile_video::reset_decoder(handle);
+        }
     }
 }
 
@@ -2161,6 +2200,53 @@ pub fn session_on_waiting_for_image_dialog_show(session_id: SessionID) {
             h.on_waiting_for_image_dialog_show();
         }
     }
+}
+
+#[inline]
+pub fn session_reset_for_reconnect(session_id: SessionID) {
+    for s in sessions::get_sessions() {
+        if let Some(h) = s.session_handlers.write().unwrap().get_mut(&session_id) {
+            h.reset_for_reconnect();
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn handle_android_async_video_event(handle: i64, event_type: i32, _arg1: i32, _arg2: i32) {
+    if handle <= 0 {
+        return;
+    }
+    let handle_usize = handle as usize;
+    let mut matched_session: Option<(FlutterSession, usize)> = None;
+    for s in sessions::get_sessions() {
+        let handlers = s.session_handlers.read().unwrap();
+        for (_, h) in handlers.iter() {
+            if let Some(display) = h.renderer.find_display_for_gpu_handle(handle_usize) {
+                matched_session = Some((s.clone(), display));
+                break;
+            }
+        }
+        if matched_session.is_some() {
+            break;
+        }
+    }
+    let Some((session, display)) = matched_session else {
+        return;
+    };
+    match event_type {
+        crate::mobile_video::ANDROID_VIDEO_EVENT_FRAME_RENDERED => {
+            session.on_mobile_gpu_frame(display);
+        }
+        crate::mobile_video::ANDROID_VIDEO_EVENT_NEED_KEYFRAME => {
+            session.refresh_video(display as _);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn register_android_video_event_handler() {
+    scrap::android::ffi::set_video_event_callback(handle_android_async_video_event);
 }
 
 #[inline]

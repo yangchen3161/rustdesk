@@ -31,6 +31,7 @@ lazy_static! {
     static ref CLIPBOARDS_HOST: Mutex<Option<MultiClipboards>> = Mutex::new(None);
     static ref CLIPBOARDS_CLIENT: Mutex<Option<MultiClipboards>> = Mutex::new(None);
     static ref VIDEO_TEXTURE_MANAGER: RwLock<Option<GlobalRef>> = RwLock::new(None);
+    static ref VIDEO_EVENT_CALLBACK: RwLock<Option<fn(i64, i32, i32, i32)>> = RwLock::new(None);
 }
 
 const MAX_VIDEO_FRAME_TIMEOUT: Duration = Duration::from_millis(100);
@@ -293,7 +294,32 @@ pub fn has_video_texture_manager() -> bool {
     VIDEO_TEXTURE_MANAGER.read().unwrap().is_some()
 }
 
-pub fn decode_video_frame(handle: i64, codec_type: i32, data: &[u8]) -> i64 {
+pub fn set_video_event_callback(cb: fn(i64, i32, i32, i32)) {
+    *VIDEO_EVENT_CALLBACK.write().unwrap() = Some(cb);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ffi_FFI_onAndroidVideoEvent(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: i64,
+    event_type: i32,
+    arg1: i32,
+    arg2: i32,
+) {
+    let cb = *VIDEO_EVENT_CALLBACK.read().unwrap();
+    if let Some(func) = cb {
+        func(handle, event_type, arg1, arg2);
+    }
+}
+
+pub fn decode_video_frame(
+    handle: i64,
+    codec_type: i32,
+    hint_width: i32,
+    hint_height: i32,
+    data: &[u8],
+) -> i64 {
     let manager = match VIDEO_TEXTURE_MANAGER.read().unwrap().clone() {
         Some(m) => m,
         None => return -1,
@@ -312,10 +338,12 @@ pub fn decode_video_frame(handle: i64, codec_type: i32, data: &[u8]) -> i64 {
             .call_method(
                 &manager,
                 "decodeFrame",
-                "(JILjava/nio/ByteBuffer;)J",
+                "(JIIILjava/nio/ByteBuffer;)J",
                 &[
                     JValue::Long(handle),
                     JValue::Int(codec_type),
+                    JValue::Int(hint_width),
+                    JValue::Int(hint_height),
                     JValue::Object(&obj),
                 ],
             )?

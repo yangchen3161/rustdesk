@@ -13,6 +13,10 @@ pub const MOBILE_DECODE_NEED_KEYFRAME: i32 = 2;
 pub const MOBILE_CODEC_H264: i32 = 1;
 pub const MOBILE_CODEC_H265: i32 = 2;
 
+/// Async event types pushed from Android Kotlin MediaCodec callback to Rust.
+pub const ANDROID_VIDEO_EVENT_FRAME_RENDERED: i32 = 1;
+pub const ANDROID_VIDEO_EVENT_NEED_KEYFRAME: i32 = 2;
+
 /// Number of consecutive hardware decode errors before automatically falling back
 /// to software decoding for the current codec in this session.
 pub const MOBILE_HW_MAX_CONSECUTIVE_ERRORS: usize = 3;
@@ -225,6 +229,8 @@ pub fn is_hw_decoder_available() -> bool {
 pub fn decode_frame(
     surface_handle: usize,
     format: CodecFormat,
+    _hint_width: usize,
+    _hint_height: usize,
     data: &[u8],
 ) -> MobileDecodeResult {
     let Some(codec_id) = codec_format_to_mobile_id(format) else {
@@ -255,6 +261,8 @@ pub fn is_hw_decoder_available() -> bool {
 pub fn decode_frame(
     surface_handle: usize,
     format: CodecFormat,
+    hint_width: usize,
+    hint_height: usize,
     data: &[u8],
 ) -> MobileDecodeResult {
     if surface_handle == 0 || data.is_empty() {
@@ -263,7 +271,13 @@ pub fn decode_frame(
     let Some(codec_id) = codec_format_to_mobile_id(format) else {
         return MobileDecodeResult::Error;
     };
-    let packed = scrap::android::ffi::decode_video_frame(surface_handle as i64, codec_id, data);
+    let packed = scrap::android::ffi::decode_video_frame(
+        surface_handle as i64,
+        codec_id,
+        hint_width as i32,
+        hint_height as i32,
+        data,
+    );
     unpack_mobile_decode_result(packed)
 }
 

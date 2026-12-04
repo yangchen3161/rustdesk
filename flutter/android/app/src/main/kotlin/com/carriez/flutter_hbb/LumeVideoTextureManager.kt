@@ -5,12 +5,17 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.util.Log
+import android.view.Surface
+import ffi.FFI
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
 import java.nio.ByteBuffer
+import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -21,6 +26,12 @@ private const val LUME_DECODE_NEED_KEYFRAME = 2
 
 private const val LUME_CODEC_H264 = 1
 private const val LUME_CODEC_H265 = 2
+
+// Async event types pushed back to Rust via FFI.onAndroidVideoEvent
+private const val LUME_EVENT_FRAME_RENDERED = 1
+private const val LUME_EVENT_NEED_KEYFRAME = 2
+
+private const val MAX_PENDING_PACKETS = 8
 
 private fun packDecodeResult(status: Int, width: Int, height: Int): Long {
     if (status < 0) return -1L
@@ -37,43 +48,77 @@ private data class SelectedHwDecoder(
     val maxHeight: Int
 )
 
+private data class PendingEncodedPacket(
+    val data: ByteArray,
+    val isIdr: Boolean
+)
+
 private class LumeAndroidVideoSurface(
     val handle: Long,
     private val producer: TextureRegistry.SurfaceProducer
 ) {
     private val logTag = "LumeVideoSurface"
-    private val lock = Any()
+    private val lock = Object()
+
+    private val callbackThread = HandlerThread("LumeMediaCodec-$handle").apply { start() }
+    private val callbackHandler = Handler(callbackThread.looper)
 
     private var disposed = false
     private var surfaceReady = true
     private var activeCodecType = 0
     private var codec: MediaCodec? = null
+    private var codecGeneration = 0L
+    private var boundSurface: Surface? = null
     private var activeVps: ByteArray? = null
     private var activeSps: ByteArray? = null
     private var activePps: ByteArray? = null
     private var needsKeyframe = true
-    private var awaitingFirstFrame = true
-    private var outputWidth = 1920
-    private var outputHeight = 1080
+    private var hasRenderedFrame = false
+    private var asyncErrorOccurred = false
+    private var outputWidth = 0
+    private var outputHeight = 0
+    private var producerWidth = 0
+    private var producerHeight = 0
     private var presentationTimeUs = 0L
-    private val bufferInfo = MediaCodec.BufferInfo()
-    private var packetScratch = ByteArray(0)
+    private var renderedSeq = 0L
+    private var firstFrameNudgeCount = 0
+
+    private val availableInputIndices = ArrayDeque<Int>(16)
+    private val pendingPackets = ArrayDeque<PendingEncodedPacket>(MAX_PENDING_PACKETS + 2)
 
     val textureId: Long
         get() = producer.id()
 
     init {
-        try {
-            producer.setSize(outputWidth, outputHeight)
-        } catch (e: Exception) {
-            Log.w(logTag, "Initial setSize failed: ${e.message}")
-        }
         producer.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
             override fun onSurfaceCreated() {
+                var shouldNudgeKeyframe = false
                 synchronized(lock) {
+                    if (disposed) return
                     surfaceReady = true
-                    needsKeyframe = true
-                    awaitingFirstFrame = true
+                    if (codec == null) {
+                        needsKeyframe = true
+                        hasRenderedFrame = false
+                        shouldNudgeKeyframe = true
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        try {
+                            val newSurface = producer.surface
+                            if (newSurface.isValid && newSurface !== boundSurface) {
+                                codec?.setOutputSurface(newSurface)
+                                boundSurface = newSurface
+                                shouldNudgeKeyframe = true
+                            }
+                        } catch (e: Exception) {
+                            Log.w(logTag, "setOutputSurface on resume failed: ${e.message}")
+                            releaseCodecLocked()
+                            needsKeyframe = true
+                            hasRenderedFrame = false
+                            shouldNudgeKeyframe = true
+                        }
+                    }
+                }
+                if (shouldNudgeKeyframe) {
+                    dispatchAsyncEvent(LUME_EVENT_NEED_KEYFRAME, 0, 0)
                 }
             }
 
@@ -82,7 +127,7 @@ private class LumeAndroidVideoSurface(
                     surfaceReady = false
                     releaseCodecLocked()
                     needsKeyframe = true
-                    awaitingFirstFrame = true
+                    hasRenderedFrame = false
                 }
             }
         })
@@ -96,7 +141,9 @@ private class LumeAndroidVideoSurface(
             activePps = null
             activeCodecType = 0
             needsKeyframe = true
-            awaitingFirstFrame = true
+            hasRenderedFrame = false
+            asyncErrorOccurred = false
+            firstFrameNudgeCount = 0
         }
     }
 
@@ -106,6 +153,7 @@ private class LumeAndroidVideoSurface(
             disposed = true
             surfaceReady = false
             releaseCodecLocked()
+            lock.notifyAll()
             try {
                 producer.setCallback(null)
             } catch (_: Exception) {
@@ -116,22 +164,32 @@ private class LumeAndroidVideoSurface(
                 Log.w(logTag, "SurfaceProducer.release failed: ${e.message}")
             }
         }
+        callbackHandler.removeCallbacksAndMessages(null)
+        callbackThread.quitSafely()
     }
 
-    fun decodeFrame(codecType: Int, directBuffer: ByteBuffer): Long {
+    fun decodeFrame(codecType: Int, hintWidth: Int, hintHeight: Int, directBuffer: ByteBuffer): Long {
+        val length = directBuffer.remaining()
+        if (length <= 0) {
+            return packDecodeResult(LUME_DECODE_NEED_MORE, 0, 0)
+        }
+        val packetBytes = ByteArray(length)
+        directBuffer.get(packetBytes)
+
         synchronized(lock) {
-            if (disposed || !surfaceReady) {
+            if (disposed) {
+                return -1L
+            }
+            if (asyncErrorOccurred) {
+                asyncErrorOccurred = false
+                releaseCodecLocked()
+                needsKeyframe = true
+                hasRenderedFrame = false
+                return -1L
+            }
+            if (!surfaceReady) {
                 return packDecodeResult(LUME_DECODE_NEED_KEYFRAME, 0, 0)
             }
-            val length = directBuffer.remaining()
-            if (length <= 0) {
-                return packDecodeResult(LUME_DECODE_NEED_MORE, 0, 0)
-            }
-
-            if (packetScratch.size < length) {
-                packetScratch = ByteArray(length)
-            }
-            directBuffer.get(packetScratch, 0, length)
 
             if (activeCodecType != codecType) {
                 releaseCodecLocked()
@@ -140,9 +198,11 @@ private class LumeAndroidVideoSurface(
                 activePps = null
                 activeCodecType = codecType
                 needsKeyframe = true
+                hasRenderedFrame = false
+                firstFrameNudgeCount = 0
             }
 
-            val nalRanges = parseAnnexBNalRanges(packetScratch, length)
+            val nalRanges = parseAnnexBNalRanges(packetBytes, length)
             if (nalRanges.isEmpty()) {
                 return packDecodeResult(LUME_DECODE_NEED_MORE, 0, 0)
             }
@@ -157,11 +217,11 @@ private class LumeAndroidVideoSurface(
                 val start = nalRanges[idx]
                 val end = nalRanges[idx + 1]
                 if (start >= end) continue
-                val firstByte = packetScratch[start].toInt() and 0xFF
+                val firstByte = packetBytes[start].toInt() and 0xFF
                 if (codecType == LUME_CODEC_H264) {
                     when (firstByte and 0x1F) {
-                        7 -> newSps = packetScratch.copyOfRange(start, end)
-                        8 -> newPps = packetScratch.copyOfRange(start, end)
+                        7 -> newSps = packetBytes.copyOfRange(start, end)
+                        8 -> newPps = packetBytes.copyOfRange(start, end)
                         5 -> {
                             hasIdr = true
                             hasVclSlice = true
@@ -170,9 +230,9 @@ private class LumeAndroidVideoSurface(
                     }
                 } else if (codecType == LUME_CODEC_H265) {
                     when ((firstByte shr 1) and 0x3F) {
-                        32 -> newVps = packetScratch.copyOfRange(start, end)
-                        33 -> newSps = packetScratch.copyOfRange(start, end)
-                        34 -> newPps = packetScratch.copyOfRange(start, end)
+                        32 -> newVps = packetBytes.copyOfRange(start, end)
+                        33 -> newSps = packetBytes.copyOfRange(start, end)
+                        34 -> newPps = packetBytes.copyOfRange(start, end)
                         19, 20, 21 -> {
                             hasIdr = true
                             hasVclSlice = true
@@ -200,11 +260,22 @@ private class LumeAndroidVideoSurface(
 
             if (paramsChanged || codec == null) {
                 if (hasRequiredParameterSetsLocked(codecType)) {
-                    if (!configureCodecLocked(codecType)) {
+                    val targetW = when {
+                        hintWidth > 0 -> hintWidth
+                        outputWidth > 0 -> outputWidth
+                        else -> 1920
+                    }
+                    val targetH = when {
+                        hintHeight > 0 -> hintHeight
+                        outputHeight > 0 -> outputHeight
+                        else -> 1080
+                    }
+                    if (!configureCodecLocked(codecType, targetW, targetH)) {
                         return -1L
                     }
                     needsKeyframe = true
-                    awaitingFirstFrame = true
+                    hasRenderedFrame = false
+                    firstFrameNudgeCount = 0
                 }
             }
 
@@ -212,120 +283,139 @@ private class LumeAndroidVideoSurface(
                 return packDecodeResult(LUME_DECODE_NEED_MORE, 0, 0)
             }
 
-            val activeCodec = codec ?: return packDecodeResult(LUME_DECODE_NEED_KEYFRAME, 0, 0)
+            if (codec == null) {
+                return packDecodeResult(LUME_DECODE_NEED_KEYFRAME, 0, 0)
+            }
             if (needsKeyframe && !hasIdr) {
-                // Drain any already-decoded output frame before requesting a new keyframe.
-                if (drainOutputsLocked(activeCodec, 0L)) {
-                    awaitingFirstFrame = false
-                    return packDecodeResult(LUME_DECODE_RENDERED, outputWidth, outputHeight)
-                }
                 return packDecodeResult(LUME_DECODE_NEED_KEYFRAME, 0, 0)
             }
 
+            if (hasIdr) {
+                needsKeyframe = false
+                if (pendingPackets.size >= 2) {
+                    // Fresh keyframe supersedes any backed-up older frames.
+                    pendingPackets.clear()
+                }
+            } else if (pendingPackets.size >= MAX_PENDING_PACKETS) {
+                // Keep queue bounded for low latency; request a fresh IDR.
+                pendingPackets.clear()
+                needsKeyframe = true
+                return packDecodeResult(LUME_DECODE_NEED_KEYFRAME, 0, 0)
+            }
+
+            val seqBefore = renderedSeq
+            pendingPackets.addLast(PendingEncodedPacket(packetBytes, hasIdr))
             try {
-                val inputIndex = activeCodec.dequeueInputBuffer(10_000L)
-                if (inputIndex < 0) {
-                    // Drain any backed-up output before retrying input dequeue once.
-                    drainOutputsLocked(activeCodec, 0L)
-                    val retryIndex = activeCodec.dequeueInputBuffer(5_000L)
-                    if (retryIndex < 0) {
-                        return packDecodeResult(LUME_DECODE_NEED_MORE, 0, 0)
-                    }
-                    queueInputLocked(activeCodec, retryIndex, length, hasIdr)
-                } else {
-                    queueInputLocked(activeCodec, inputIndex, length, hasIdr)
-                }
-
-                // Once an IDR is queued into MediaCodec, subsequent P-frames are valid even if
-                // the hardware decoder takes a few extra milliseconds to emit output buffer #0.
-                if (hasIdr) {
-                    needsKeyframe = false
-                }
-
-                // Cold-start MediaCodec emits INFO_OUTPUT_FORMAT_CHANGED before the first decoded
-                // frame; give the first frame a larger budget so static desktops never stall.
-                val drainBudgetUs = if (awaitingFirstFrame) 150_000L else 15_000L
-                val rendered = drainOutputsLocked(activeCodec, drainBudgetUs)
-                if (rendered) {
-                    awaitingFirstFrame = false
-                    return packDecodeResult(LUME_DECODE_RENDERED, outputWidth, outputHeight)
-                }
-                return packDecodeResult(LUME_DECODE_NEED_MORE, 0, 0)
+                pumpInputsLocked()
             } catch (e: Exception) {
-                Log.w(logTag, "MediaCodec decode exception: ${e.message}")
+                Log.w(logTag, "Async MediaCodec queueInput exception: ${e.message}")
                 releaseCodecLocked()
                 needsKeyframe = true
-                awaitingFirstFrame = true
+                hasRenderedFrame = false
                 return -1L
             }
-        }
-    }
 
-    private fun queueInputLocked(
-        activeCodec: MediaCodec,
-        inputIndex: Int,
-        length: Int,
-        hasIdr: Boolean
-    ) {
-        val inputBuffer = activeCodec.getInputBuffer(inputIndex)
-            ?: throw IllegalStateException("MediaCodec input buffer $inputIndex is null")
-        inputBuffer.clear()
-        if (inputBuffer.remaining() < length) {
-            throw IllegalStateException("Packet ($length) exceeds MediaCodec input buffer (${inputBuffer.remaining()})")
-        }
-        inputBuffer.put(packetScratch, 0, length)
-        presentationTimeUs += 16_666L
-        val flags = if (hasIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-        activeCodec.queueInputBuffer(inputIndex, 0, length, presentationTimeUs, flags)
-    }
-
-    private fun drainOutputsLocked(activeCodec: MediaCodec, budgetUs: Long): Boolean {
-        val deadlineNs = if (budgetUs > 0L) System.nanoTime() + budgetUs * 1_000L else 0L
-        var latestIndex = -1
-        while (true) {
-            val pollTimeoutUs = if (latestIndex >= 0 || budgetUs <= 0L) {
-                // Already have a frame ready (or non-blocking poll): drain backlog without waiting.
-                0L
-            } else {
-                val remainingUs = (deadlineNs - System.nanoTime()) / 1_000L
-                if (remainingUs <= 0L) {
-                    0L
-                } else {
-                    minOf(remainingUs, 15_000L)
-                }
+            if (!hasRenderedFrame && hasIdr) {
+                scheduleFirstFrameNudgeLocked(codecGeneration)
             }
-            val outIndex = activeCodec.dequeueOutputBuffer(bufferInfo, pollTimeoutUs)
-            when {
-                outIndex >= 0 -> {
-                    if (latestIndex >= 0) {
-                        // Drop stale queued frame to minimize display latency.
-                        activeCodec.releaseOutputBuffer(latestIndex, false)
-                    }
-                    latestIndex = outIndex
-                }
-                outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    // Keep waiting up to deadlineNs for the actual first decoded frame.
-                    applyOutputFormatLocked(activeCodec.outputFormat)
-                }
-                outIndex == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> {
-                    // Deprecated status on older APIs; continue polling within budget.
-                }
-                outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                    if (latestIndex >= 0 || budgetUs <= 0L || System.nanoTime() >= deadlineNs) {
+
+            // On cold start (before first rendered frame), briefly wait up to 25ms on the
+            // async callback condvar so fast decoders return RENDERED immediately on the
+            // very same call. If the decoder takes longer (e.g. 50-300ms), we return
+            // NEED_MORE without blocking Rust; onOutputBufferAvailable will push the frame
+            // to the Surface and notify Rust/Flutter the exact millisecond it completes.
+            if (!hasRenderedFrame) {
+                val waitDeadlineMs = System.currentTimeMillis() + 25L
+                while (!disposed && !asyncErrorOccurred && renderedSeq == seqBefore) {
+                    val remaining = waitDeadlineMs - System.currentTimeMillis()
+                    if (remaining <= 0L) break
+                    try {
+                        lock.wait(remaining)
+                    } catch (_: InterruptedException) {
                         break
                     }
                 }
-                else -> break
             }
+
+            if (asyncErrorOccurred) {
+                asyncErrorOccurred = false
+                releaseCodecLocked()
+                needsKeyframe = true
+                hasRenderedFrame = false
+                return -1L
+            }
+
+            if (renderedSeq > seqBefore) {
+                return packDecodeResult(
+                    LUME_DECODE_RENDERED,
+                    outputWidth.coerceAtLeast(1),
+                    outputHeight.coerceAtLeast(1)
+                )
+            }
+            return packDecodeResult(LUME_DECODE_NEED_MORE, 0, 0)
         }
-        if (latestIndex >= 0) {
-            activeCodec.releaseOutputBuffer(latestIndex, true)
-            return true
-        }
-        return false
     }
 
-    private fun applyOutputFormatLocked(format: MediaFormat) {
+    private fun scheduleFirstFrameNudgeLocked(expectedGen: Long) {
+        if (firstFrameNudgeCount >= 2) return
+        val delayMs = if (firstFrameNudgeCount == 0) 350L else 900L
+        firstFrameNudgeCount += 1
+        callbackHandler.postDelayed({
+            var shouldNudge = false
+            synchronized(lock) {
+                if (!disposed &&
+                    surfaceReady &&
+                    codec != null &&
+                    codecGeneration == expectedGen &&
+                    !hasRenderedFrame
+                ) {
+                    shouldNudge = true
+                }
+            }
+            if (shouldNudge) {
+                Log.i(logTag, "No HW output yet for static first frame (gen=$expectedGen); requesting keyframe nudge")
+                dispatchAsyncEvent(LUME_EVENT_NEED_KEYFRAME, 0, 0)
+            }
+        }, delayMs)
+    }
+
+    private fun pumpInputsLocked() {
+        val activeCodec = codec ?: return
+        while (availableInputIndices.isNotEmpty() && pendingPackets.isNotEmpty()) {
+            val inputIndex = availableInputIndices.removeFirst()
+            val pkt = pendingPackets.removeFirst()
+            val inputBuffer = activeCodec.getInputBuffer(inputIndex)
+            if (inputBuffer == null) {
+                continue
+            }
+            inputBuffer.clear()
+            if (inputBuffer.remaining() < pkt.data.size) {
+                throw IllegalStateException(
+                    "Packet (${pkt.data.size}) exceeds MediaCodec input buffer (${inputBuffer.remaining()})"
+                )
+            }
+            inputBuffer.put(pkt.data)
+            presentationTimeUs += 16_666L
+            val flags = if (pkt.isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+            activeCodec.queueInputBuffer(inputIndex, 0, pkt.data.size, presentationTimeUs, flags)
+        }
+    }
+
+    private fun ensureProducerSizeLocked(w: Int, h: Int): Boolean {
+        if (w <= 0 || h <= 0) return false
+        if (w == producerWidth && h == producerHeight) return false
+        producerWidth = w
+        producerHeight = h
+        try {
+            producer.setSize(w, h)
+            return true
+        } catch (e: Exception) {
+            Log.w(logTag, "SurfaceProducer.setSize($w, $h) failed: ${e.message}")
+            return false
+        }
+    }
+
+    private fun applyOutputFormatLocked(activeCodec: MediaCodec, format: MediaFormat) {
         var w = if (format.containsKey(MediaFormat.KEY_WIDTH)) {
             format.getInteger(MediaFormat.KEY_WIDTH)
         } else {
@@ -342,13 +432,20 @@ private class LumeAndroidVideoSurface(
         if (format.containsKey("crop-top") && format.containsKey("crop-bottom")) {
             h = format.getInteger("crop-bottom") - format.getInteger("crop-top") + 1
         }
-        if (w > 0 && h > 0 && (w != outputWidth || h != outputHeight)) {
+        if (w > 0 && h > 0) {
             outputWidth = w
             outputHeight = h
-            try {
-                producer.setSize(w, h)
-            } catch (e: Exception) {
-                Log.w(logTag, "SurfaceProducer.setSize($w, $h) failed: ${e.message}")
+            val sizeChanged = ensureProducerSizeLocked(w, h)
+            if (sizeChanged && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                try {
+                    val newSurface = producer.surface
+                    if (newSurface.isValid && newSurface !== boundSurface) {
+                        activeCodec.setOutputSurface(newSurface)
+                        boundSurface = newSurface
+                    }
+                } catch (e: Exception) {
+                    Log.w(logTag, "setOutputSurface after format change ($w x $h) failed: ${e.message}")
+                }
             }
         }
     }
@@ -361,7 +458,7 @@ private class LumeAndroidVideoSurface(
         }
     }
 
-    private fun configureCodecLocked(codecType: Int): Boolean {
+    private fun configureCodecLocked(codecType: Int, targetW: Int, targetH: Int): Boolean {
         releaseCodecLocked()
         val mime = when (codecType) {
             LUME_CODEC_H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
@@ -373,6 +470,15 @@ private class LumeAndroidVideoSurface(
             Log.w(logTag, "No hardware MediaCodec decoder available for $mime")
             return false
         }
+
+        // Critical for Flutter 3.24+ Android Impeller (ImageReaderSurfaceProducer):
+        // Set the real display resolution BEFORE acquiring `producer.surface` and
+        // configuring MediaCodec so the underlying ImageReader is created at the
+        // target size upfront instead of resizing/recreating mid-frame #0.
+        outputWidth = targetW.coerceAtLeast(64)
+        outputHeight = targetH.coerceAtLeast(64)
+        ensureProducerSizeLocked(outputWidth, outputHeight)
+
         val surface = try {
             producer.surface
         } catch (e: Exception) {
@@ -384,14 +490,23 @@ private class LumeAndroidVideoSurface(
             return false
         }
 
-        val formatWithExtras = buildMediaFormatLocked(codecType, mime, selected, includeLowLatency = true)
-        if (tryStartCodecLocked(selected.name, formatWithExtras, surface)) {
-            Log.i(logTag, "Started HW decoder ${selected.name} ($mime, lowLatency=${selected.supportsLowLatency})")
+        val nextGen = codecGeneration + 1L
+        val formatWithExtras =
+            buildMediaFormatLocked(codecType, mime, selected, includeLowLatency = true)
+        if (tryStartAsyncCodecLocked(selected.name, formatWithExtras, surface, nextGen)) {
+            Log.i(
+                logTag,
+                "Started async HW decoder ${selected.name} ($mime ${outputWidth}x${outputHeight}, lowLatency=${selected.supportsLowLatency})"
+            )
             return true
         }
-        val minimalFormat = buildMediaFormatLocked(codecType, mime, selected, includeLowLatency = false)
-        if (tryStartCodecLocked(selected.name, minimalFormat, surface)) {
-            Log.i(logTag, "Started HW decoder ${selected.name} ($mime, minimal format fallback)")
+        val minimalFormat =
+            buildMediaFormatLocked(codecType, mime, selected, includeLowLatency = false)
+        if (tryStartAsyncCodecLocked(selected.name, minimalFormat, surface, nextGen)) {
+            Log.i(
+                logTag,
+                "Started async HW decoder ${selected.name} ($mime ${outputWidth}x${outputHeight}, minimal format fallback)"
+            )
             return true
         }
         return false
@@ -403,7 +518,11 @@ private class LumeAndroidVideoSurface(
         selected: SelectedHwDecoder,
         includeLowLatency: Boolean
     ): MediaFormat {
-        val format = MediaFormat.createVideoFormat(mime, outputWidth.coerceAtLeast(64), outputHeight.coerceAtLeast(64))
+        val format = MediaFormat.createVideoFormat(
+            mime,
+            outputWidth.coerceAtLeast(64),
+            outputHeight.coerceAtLeast(64)
+        )
         if (codecType == LUME_CODEC_H264) {
             activeSps?.let { format.setByteBuffer("csd-0", wrapWithStartCode(it)) }
             activePps?.let { format.setByteBuffer("csd-1", wrapWithStartCode(it)) }
@@ -421,29 +540,128 @@ private class LumeAndroidVideoSurface(
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
             }
             if (selected.supportsAdaptivePlayback) {
                 format.setInteger(MediaFormat.KEY_MAX_WIDTH, minOf(3840, selected.maxWidth))
                 format.setInteger(MediaFormat.KEY_MAX_HEIGHT, minOf(2160, selected.maxHeight))
             }
+            // Vendor zero-reorder / low-latency keys (safe: minimalFormat fallback catches any rejection).
+            val lowerName = selected.name.lowercase()
+            when {
+                lowerName.contains("qti") || lowerName.contains("qcom") -> {
+                    format.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                    format.setInteger("vendor.qti-ext-dec-picture-order.enable", 1)
+                }
+                lowerName.contains("mtk") -> {
+                    format.setInteger("vendor.low-latency.enable", 1)
+                }
+                lowerName.contains("hisi") -> {
+                    format.setInteger(
+                        "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req",
+                        1
+                    )
+                }
+                lowerName.contains("exynos") || lowerName.contains("sec.") -> {
+                    format.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+                }
+            }
         }
         return format
     }
 
-    private fun tryStartCodecLocked(
+    private fun tryStartAsyncCodecLocked(
         decoderName: String,
         format: MediaFormat,
-        surface: android.view.Surface
+        surface: Surface,
+        gen: Long
     ): Boolean {
         var instance: MediaCodec? = null
         return try {
             instance = MediaCodec.createByCodecName(decoderName)
+            val cb = object : MediaCodec.Callback() {
+                override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
+                    synchronized(lock) {
+                        if (disposed || codec !== mc || codecGeneration != gen) return
+                        availableInputIndices.addLast(index)
+                        try {
+                            pumpInputsLocked()
+                        } catch (e: Exception) {
+                            Log.w(logTag, "pumpInputs in callback failed: ${e.message}")
+                            asyncErrorOccurred = true
+                            lock.notifyAll()
+                        }
+                    }
+                }
+
+                override fun onOutputBufferAvailable(
+                    mc: MediaCodec,
+                    index: Int,
+                    info: MediaCodec.BufferInfo
+                ) {
+                    var renderedW = 0
+                    var renderedH = 0
+                    var shouldNotifyRust = false
+                    synchronized(lock) {
+                        if (disposed || codec !== mc || codecGeneration != gen) {
+                            try {
+                                mc.releaseOutputBuffer(index, false)
+                            } catch (_: Exception) {
+                            }
+                            return
+                        }
+                        try {
+                            mc.releaseOutputBuffer(index, true)
+                            hasRenderedFrame = true
+                            renderedSeq += 1L
+                            renderedW = outputWidth.coerceAtLeast(1)
+                            renderedH = outputHeight.coerceAtLeast(1)
+                            shouldNotifyRust = true
+                            lock.notifyAll()
+                        } catch (e: Exception) {
+                            Log.w(logTag, "releaseOutputBuffer failed: ${e.message}")
+                            asyncErrorOccurred = true
+                            lock.notifyAll()
+                        }
+                    }
+                    if (shouldNotifyRust) {
+                        dispatchAsyncEvent(LUME_EVENT_FRAME_RENDERED, renderedW, renderedH)
+                    }
+                }
+
+                override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+                    Log.w(logTag, "Async MediaCodec onError: ${e.diagnosticInfo}")
+                    synchronized(lock) {
+                        if (disposed || codec !== mc || codecGeneration != gen) return
+                        asyncErrorOccurred = true
+                        lock.notifyAll()
+                    }
+                }
+
+                override fun onOutputFormatChanged(mc: MediaCodec, newFormat: MediaFormat) {
+                    synchronized(lock) {
+                        if (disposed || codec !== mc || codecGeneration != gen) return
+                        applyOutputFormatLocked(mc, newFormat)
+                    }
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                instance.setCallback(cb, callbackHandler)
+            } else {
+                instance.setCallback(cb)
+            }
             instance.configure(format, surface, null, 0)
             instance.start()
             codec = instance
+            codecGeneration = gen
+            boundSurface = surface
+            availableInputIndices.clear()
+            pendingPackets.clear()
+            asyncErrorOccurred = false
             true
         } catch (e: Exception) {
-            Log.w(logTag, "Failed to start $decoderName: ${e.message}")
+            Log.w(logTag, "Failed to start async $decoderName: ${e.message}")
             try {
                 instance?.release()
             } catch (_: Exception) {
@@ -453,8 +671,12 @@ private class LumeAndroidVideoSurface(
     }
 
     private fun releaseCodecLocked() {
+        codecGeneration += 1L
         val c = codec
         codec = null
+        boundSurface = null
+        availableInputIndices.clear()
+        pendingPackets.clear()
         if (c != null) {
             try {
                 c.stop()
@@ -464,6 +686,14 @@ private class LumeAndroidVideoSurface(
                 c.release()
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun dispatchAsyncEvent(eventType: Int, arg1: Int, arg2: Int) {
+        try {
+            FFI.onAndroidVideoEvent(handle, eventType, arg1, arg2)
+        } catch (e: Throwable) {
+            Log.w(logTag, "FFI.onAndroidVideoEvent($eventType) failed: ${e.message}")
         }
     }
 
@@ -603,9 +833,15 @@ class LumeVideoTextureManager(
     }
 
     // Invoked from Rust via JNI (`libs/scrap/src/android/ffi.rs`)
-    fun decodeFrame(handle: Long, codecType: Int, buffer: ByteBuffer): Long {
+    fun decodeFrame(
+        handle: Long,
+        codecType: Int,
+        hintWidth: Int,
+        hintHeight: Int,
+        buffer: ByteBuffer
+    ): Long {
         val surface = surfaces[handle] ?: return -1L
-        return surface.decodeFrame(codecType, buffer)
+        return surface.decodeFrame(codecType, hintWidth, hintHeight, buffer)
     }
 
     // Invoked from Rust via JNI (`libs/scrap/src/android/ffi.rs`)
