@@ -1791,7 +1791,7 @@ void main() {
     });
 
     testWidgets(
-        'MacLandscapeEdgeHandle exposes 屏幕 button replacing 窗口 and invokes onOpenMonitors',
+        'MacLandscapeEdgeHandle exposes 显示器 button with MultiDisplayIcon replacing 窗口',
         (tester) async {
       final sink = _RecordingSink();
       var monitorsCount = 0;
@@ -1817,10 +1817,11 @@ void main() {
 
       await tester.tap(find.byIcon(Icons.chevron_left));
       await tester.pump();
-      expect(find.text('屏幕'), findsOneWidget);
+      expect(find.text('显示器'), findsOneWidget);
+      expect(find.byType(MultiDisplayIcon), findsOneWidget);
       expect(find.text('窗口'), findsNothing);
 
-      await tester.tap(find.text('屏幕'));
+      await tester.tap(find.text('显示器'));
       await tester.pump();
       expect(monitorsCount, 1);
 
@@ -1892,6 +1893,8 @@ void main() {
       // Top row replaces 所有窗口 with quick monitor card and exposes Level-1 switcher.
       expect(find.text('所有窗口'), findsNothing);
       expect(find.byKey(const ValueKey('drawer-quick-monitors')), findsOneWidget);
+      expect(find.byType(MultiDisplayIcon), findsOneWidget);
+      expect(find.text('显示器 1/2'), findsOneWidget);
       expect(find.byKey(const ValueKey('drawer-root-monitor-switcher')),
           findsOneWidget);
 

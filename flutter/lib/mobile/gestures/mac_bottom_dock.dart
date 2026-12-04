@@ -714,8 +714,8 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
             },
           ),
           _railAction(
-            icon: Icons.monitor_rounded,
-            label: '屏幕',
+            iconWidget: const MultiDisplayIcon(size: 16, color: Colors.white),
+            label: '显示器',
             onTap: () {
               setState(() => _expanded = false);
               _scheduleIdleDim();
@@ -737,7 +737,8 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
   }
 
   Widget _railAction({
-    required IconData icon,
+    IconData? icon,
+    Widget? iconWidget,
     required String label,
     required VoidCallback onTap,
   }) {
@@ -752,7 +753,7 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, color: Colors.white, size: 16),
+            iconWidget ?? Icon(icon, color: Colors.white, size: 16),
             const SizedBox(width: 5),
             Text(
               label,
@@ -982,7 +983,7 @@ Future<void> showMacActionDrawer({
       String pageTitle(MacActionDrawerPage page) {
         switch (page) {
           case MacActionDrawerPage.monitors:
-            return '显示器与分辨率';
+            return '显示器分辨率';
           case MacActionDrawerPage.display:
             return '显示';
           case MacActionDrawerPage.security:
@@ -1057,8 +1058,8 @@ Future<void> showMacActionDrawer({
                         ? localCurrentDisplay
                         : 0);
             final monitorCardLabel = hasMultiDisplays
-                ? '屏 ${activeDispIdx + 1}/${monitorSnap.displays.length}'
-                : '屏幕分辨率';
+                ? '显示器 ${activeDispIdx + 1}/${monitorSnap.displays.length}'
+                : '显示器分辨率';
 
             return Column(
               key: const ValueKey('drawer-page-root'),
@@ -1102,7 +1103,10 @@ Future<void> showMacActionDrawer({
                     const SizedBox(width: 6),
                     _compactActionCard(
                       key: const ValueKey('drawer-quick-monitors'),
-                      icon: Icons.monitor_rounded,
+                      iconWidget: const MultiDisplayIcon(
+                        size: 20,
+                        color: Colors.white,
+                      ),
                       label: monitorCardLabel,
                       active: hasMultiDisplays,
                       onTap: () => setSheetState(
@@ -1459,8 +1463,11 @@ Future<void> showMacActionDrawer({
                       ),
                       _divider(),
                       _submenuRow(
-                        icon: Icons.monitor_rounded,
-                        title: '显示器与分辨率',
+                        iconWidget: MultiDisplayIcon(
+                          size: 18,
+                          color: Colors.white.withOpacity(0.86),
+                        ),
+                        title: '显示器分辨率',
                         trailingText: '切屏 · 分辨率',
                         onTap: () => setSheetState(
                             () => activePage = MacActionDrawerPage.monitors),
@@ -2787,7 +2794,8 @@ Widget _choicePill({
 
 Widget _submenuRow({
   Key? key,
-  required IconData icon,
+  IconData? icon,
+  Widget? iconWidget,
   required String title,
   required String trailingText,
   required VoidCallback onTap,
@@ -2801,7 +2809,7 @@ Widget _submenuRow({
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
       child: Row(
         children: [
-          Icon(icon, color: Colors.white.withOpacity(0.86), size: 18),
+          iconWidget ?? Icon(icon, color: Colors.white.withOpacity(0.86), size: 18),
           const SizedBox(width: 10),
           Text(
             title,
@@ -2867,9 +2875,93 @@ Widget _resBadge(String text, {required Color bg, required Color fg}) {
   );
 }
 
+/// Apple SF Symbols `display.2`-inspired dual overlapping monitor icon.
+///
+/// Communicates multi-display & display settings at a glance at 16-24dp.
+class MultiDisplayIcon extends StatelessWidget {
+  final double size;
+  final Color color;
+
+  const MultiDisplayIcon({
+    super.key,
+    this.size = 20,
+    this.color = Colors.white,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: size,
+      height: size,
+      child: CustomPaint(
+        painter: _MultiDisplayIconPainter(color: color),
+      ),
+    );
+  }
+}
+
+class _MultiDisplayIconPainter extends CustomPainter {
+  final Color color;
+
+  const _MultiDisplayIconPainter({required this.color});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final sx = size.width / 24.0;
+    final sy = size.height / 24.0;
+    final scale = (sx + sy) * 0.5;
+
+    final stroke = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.7 * scale
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    // Back monitor peeking cleanly above and to the right of the front display.
+    final backPath = Path()
+      ..moveTo(8.8 * sx, 6.2 * sy)
+      ..lineTo(8.8 * sx, 4.8 * sy)
+      ..quadraticBezierTo(8.8 * sx, 3.0 * sy, 10.6 * sx, 3.0 * sy)
+      ..lineTo(20.2 * sx, 3.0 * sy)
+      ..quadraticBezierTo(22.0 * sx, 3.0 * sy, 22.0 * sx, 4.8 * sy)
+      ..lineTo(22.0 * sx, 10.2 * sy)
+      ..quadraticBezierTo(22.0 * sx, 12.0 * sy, 20.2 * sx, 12.0 * sy)
+      ..lineTo(17.2 * sx, 12.0 * sy);
+    canvas.drawPath(backPath, stroke);
+
+    // Front monitor frame + stand.
+    final frontRect = RRect.fromLTRBR(
+      2.0 * sx,
+      8.2 * sy,
+      15.2 * sx,
+      17.2 * sy,
+      Radius.circular(1.8 * scale),
+    );
+    canvas.drawRRect(frontRect, stroke);
+
+    // Stand neck and base.
+    canvas.drawLine(
+      Offset(8.6 * sx, 17.2 * sy),
+      Offset(8.6 * sx, 20.1 * sy),
+      stroke,
+    );
+    canvas.drawLine(
+      Offset(5.6 * sx, 20.2 * sy),
+      Offset(11.6 * sx, 20.2 * sy),
+      stroke,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _MultiDisplayIconPainter oldDelegate) =>
+      oldDelegate.color != color;
+}
+
 Widget _compactActionCard({
   Key? key,
-  required IconData icon,
+  IconData? icon,
+  Widget? iconWidget,
   required String label,
   required VoidCallback onTap,
   bool active = false,
@@ -2889,16 +2981,18 @@ Widget _compactActionCard({
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(icon, color: fg, size: 20),
+              iconWidget ?? Icon(icon, color: fg, size: 20),
               const SizedBox(height: 5),
-              Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: fg,
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w500,
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  style: const TextStyle(
+                    color: fg,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w500,
+                  ),
                 ),
               ),
             ],
