@@ -1256,6 +1256,24 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn switch_display(&self, display: &SwitchDisplay) {
+        {
+            let mut pi = self.peer_info.write().unwrap();
+            if let Some(d) = pi.displays.get_mut(display.display as usize) {
+                if display.width > 0 && display.height > 0 {
+                    d.x = display.x;
+                    d.y = display.y;
+                    d.width = display.width;
+                    d.height = display.height;
+                    d.cursor_embedded = display.cursor_embedded;
+                    if display.original_resolution.is_some() {
+                        d.original_resolution = display.original_resolution.clone();
+                    }
+                }
+            }
+            if display.resolutions.is_some() {
+                pi.resolutions = display.resolutions.clone();
+            }
+        }
         let resolutions = serialize_resolutions(&display.resolutions.resolutions);
         self.push_event(
             "switch_display",

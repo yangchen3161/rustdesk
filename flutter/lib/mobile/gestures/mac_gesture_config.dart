@@ -740,3 +740,179 @@ String formatSecurityDrawerSummary({
   if (autoLock) return '已开自动锁屏';
   return '未开启';
 }
+
+/// Lightweight `(width, height)` resolution descriptor decoupled from FFI models.
+class RemoteResolutionPair {
+  final int width;
+  final int height;
+
+  const RemoteResolutionPair(this.width, this.height);
+
+  String get key => '${width}x$height';
+  String get label => '$width×$height';
+
+  @override
+  bool operator ==(Object other) =>
+      other is RemoteResolutionPair &&
+      other.width == width &&
+      other.height == height;
+
+  @override
+  int get hashCode => Object.hash(width, height);
+}
+
+/// Resolved active display resolution accounting for macOS Retina HiDPI scaling.
+class EffectiveDisplayResolution {
+  final int width;
+  final int height;
+  final int physicalWidth;
+  final int physicalHeight;
+  final double scale;
+  final bool isHiDpi;
+
+  const EffectiveDisplayResolution({
+    required this.width,
+    required this.height,
+    required this.physicalWidth,
+    required this.physicalHeight,
+    required this.scale,
+    required this.isHiDpi,
+  });
+
+  String get key => '${width}x$height';
+  String get label => '$width×$height';
+
+  String get summaryLabel {
+    if (!isHiDpi) return label;
+    final scaleStr = scale == scale.roundToDouble()
+        ? '${scale.round()}x'
+        : '${scale.toStringAsFixed(1)}x';
+    return '$width×$height（Retina $scaleStr · 物理 $physicalWidth×$physicalHeight）';
+  }
+}
+
+/// Resolves the active display's logical resolution so macOS Retina (2x)
+/// displays match their HiDPI mode (e.g. `1512x982`) instead of falsely
+/// highlighting the 1x physical mode (`3024x1964`).
+EffectiveDisplayResolution resolveEffectiveDisplayResolution({
+  required int width,
+  required int height,
+  required double scale,
+  required String peerPlatform,
+  List<RemoteResolutionPair> supportedResolutions = const [],
+}) {
+  if (peerPlatform == kPeerPlatformMacOS &&
+      scale > 1.05 &&
+      width > 0 &&
+      height > 0) {
+    final logicalW = (width / scale).round();
+    final logicalH = (height / scale).round();
+    final logicalSupported = supportedResolutions.isEmpty ||
+        supportedResolutions
+            .any((r) => r.width == logicalW && r.height == logicalH);
+    final physicalSupported = supportedResolutions
+        .any((r) => r.width == width && r.height == height);
+    if (logicalSupported || !physicalSupported) {
+      return EffectiveDisplayResolution(
+        width: logicalW,
+        height: logicalH,
+        physicalWidth: width,
+        physicalHeight: height,
+        scale: scale,
+        isHiDpi: true,
+      );
+    }
+  }
+  return EffectiveDisplayResolution(
+    width: width,
+    height: height,
+    physicalWidth: width,
+    physicalHeight: height,
+    scale: scale > 0 ? scale : 1.0,
+    isHiDpi: false,
+  );
+}
+
+/// Single resolution entry classified for display in the resolution picker.
+class ClassifiedResolutionOption {
+  final int width;
+  final int height;
+  final bool isHiDpi;
+  final bool isPhysical1x;
+  final bool isCurrent;
+  final bool isOriginal;
+
+  const ClassifiedResolutionOption({
+    required this.width,
+    required this.height,
+    required this.isHiDpi,
+    required this.isPhysical1x,
+    required this.isCurrent,
+    required this.isOriginal,
+  });
+
+  String get key => '${width}x$height';
+  String get label => '$width×$height';
+}
+
+/// Classifies remote display resolutions into clean UI entries.
+///
+/// On macOS Retina displays where `MacGetModes` returns both HiDPI logical
+/// modes (`1512x982`, `1280x800`, ...) and 1x physical modes (`3024x1964`,
+/// `2560x1600`, ...), this separates them cleanly so users never confuse a
+/// logical HiDPI mode with its 2x physical counterpart.
+List<ClassifiedResolutionOption> classifyResolutionOptions({
+  required List<RemoteResolutionPair> resolutions,
+  required String peerPlatform,
+  required EffectiveDisplayResolution current,
+  int originalWidth = -1,
+  int originalHeight = -1,
+}) {
+  final unique = <RemoteResolutionPair>[];
+  final keySet = <String>{};
+  for (final r in resolutions) {
+    if (r.width <= 0 || r.height <= 0) continue;
+    if (keySet.add(r.key)) {
+      unique.add(r);
+    }
+  }
+  unique.sort((a, b) {
+    if (b.width != a.width) return b.width - a.width;
+    return b.height - a.height;
+  });
+
+  final isMac = peerPlatform == kPeerPlatformMacOS;
+  var hasHiDpiSplit = false;
+  if (isMac) {
+    for (final r in unique) {
+      if (r.width.isEven &&
+          r.height.isEven &&
+          keySet.contains('${r.width ~/ 2}x${r.height ~/ 2}')) {
+        hasHiDpiSplit = true;
+        break;
+      }
+    }
+  }
+
+  return unique.map((r) {
+    final isPhysical1x = isMac &&
+        hasHiDpiSplit &&
+        r.width.isEven &&
+        r.height.isEven &&
+        keySet.contains('${r.width ~/ 2}x${r.height ~/ 2}');
+    final isHiDpi = isMac && hasHiDpiSplit && !isPhysical1x;
+    final isCurrent = r.width == current.width && r.height == current.height;
+    final isOriginal = originalWidth > 0 &&
+        originalHeight > 0 &&
+        r.width == originalWidth &&
+        r.height == originalHeight;
+    return ClassifiedResolutionOption(
+      width: r.width,
+      height: r.height,
+      isHiDpi: isHiDpi,
+      isPhysical1x: isPhysical1x,
+      isCurrent: isCurrent,
+      isOriginal: isOriginal,
+    );
+  }).toList(growable: false);
+}

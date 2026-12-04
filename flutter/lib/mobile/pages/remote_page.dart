@@ -704,14 +704,46 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     unawaited(applyMacOrientationLock(next));
   }
 
-  void _openMacActionDrawer() {
+  MacActionDrawerMonitorSnapshot _readMonitorSnapshot() {
+    final pi = gFFI.ffiModel.pi;
+    final privacyModeState = PrivacyModeState.find(widget.id);
+    final canSwitchDisplay = pi.displays.length > 1 &&
+        pi.currentDisplay != kAllDisplayValue &&
+        (privacyModeState.isEmpty ||
+            allowDisplaySwitchInPrivacyMode(pi, privacyModeState.value));
+    final canChangeResolution =
+        gFFI.ffiModel.keyboard && !gFFI.ffiModel.viewOnly;
+    return MacActionDrawerMonitorSnapshot(
+      displays: [
+        for (var i = 0; i < pi.displays.length; i++)
+          MacActionDrawerDisplayItem(
+            index: i,
+            width: pi.displays[i].width,
+            height: pi.displays[i].height,
+            scale: pi.displays[i].scale,
+            originalWidth: pi.displays[i].originalWidth,
+            originalHeight: pi.displays[i].originalHeight,
+          ),
+      ],
+      currentDisplay: pi.currentDisplay,
+      resolutions: pi.resolutions
+          .map((r) => RemoteResolutionPair(r.width, r.height))
+          .toList(growable: false),
+      canSwitchDisplay: canSwitchDisplay,
+      canChangeResolution: canChangeResolution,
+    );
+  }
+
+  void _openMacActionDrawer(
+      {MacActionDrawerPage initialPage = MacActionDrawerPage.root}) {
     if (_macKeyboardPanelOpen) {
       _closeMacKeyboardPanel();
     }
-    unawaited(_openMacActionDrawerAsync());
+    unawaited(_openMacActionDrawerAsync(initialPage: initialPage));
   }
 
-  Future<void> _openMacActionDrawerAsync() async {
+  Future<void> _openMacActionDrawerAsync(
+      {MacActionDrawerPage initialPage = MacActionDrawerPage.root}) async {
     final imageQuality =
         await bind.sessionGetImageQuality(sessionId: sessionId) ??
             kRemoteImageQualityBalanced;
@@ -755,6 +787,23 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     await showMacActionDrawer(
       context: context,
       sink: _macDockSink,
+      initialPage: initialPage,
+      monitorListenable: gFFI.ffiModel,
+      readMonitorSnapshot: _readMonitorSnapshot,
+      onSwitchDisplay: (i) {
+        if (i == gFFI.ffiModel.pi.currentDisplay) return;
+        openMonitorInTheSameTab(i, gFFI, gFFI.ffiModel.pi);
+        showToast('已切换到显示器 ${i + 1}');
+      },
+      onChangeResolution: (displayIdx, w, h) {
+        unawaited(bind.sessionChangeResolution(
+          sessionId: sessionId,
+          display: displayIdx,
+          width: w,
+          height: h,
+        ));
+        showToast('已请求切换分辨率：$w×$h');
+      },
       sessionState: MacActionDrawerSessionState(
         peerPlatform: pi.platform,
         peerVersion: pi.version,
@@ -774,6 +823,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         isRecording: gFFI.recordingModel.start,
         canRestartRemote: canRestart,
         canToggleRecording: canRecord,
+        monitors: _readMonitorSnapshot(),
       ),
       onToggleMute: () {
         unawaited(bind.sessionToggleOption(
@@ -1108,6 +1158,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                   dockOnLeft: _landscapeHandleOnLeft,
                                   onToggleKeyboard: _toggleMacKeyboardPanel,
                                   onOpenActions: _openMacActionDrawer,
+                                  onOpenMonitors: () => _openMacActionDrawer(
+                                    initialPage: MacActionDrawerPage.monitors,
+                                  ),
                                   onToggleRotation: _toggleForcedRotation,
                                 ),
                               ],
@@ -2154,28 +2207,99 @@ TTextMenu? getResolutionMenu(FFI ffi, String id) {
   return TTextMenu(
     child: Text(translate("Resolution")),
     onPressed: () {
+      final pairs = resolutions
+          .map((e) => RemoteResolutionPair(e.width, e.height))
+          .toList(growable: false);
+      final effective = resolveEffectiveDisplayResolution(
+        width: display.width,
+        height: display.height,
+        scale: display.scale,
+        peerPlatform: pi.platform,
+        supportedResolutions: pairs,
+      );
+      final options = classifyResolutionOptions(
+        resolutions: pairs,
+        peerPlatform: pi.platform,
+        current: effective,
+        originalWidth: display.originalWidth,
+        originalHeight: display.originalHeight,
+      );
+      final hiDpi = options.where((o) => o.isHiDpi).toList(growable: false);
+      final phys = options.where((o) => o.isPhysical1x).toList(growable: false);
+      final ordered = (hiDpi.isNotEmpty && phys.isNotEmpty)
+          ? [...hiDpi, ...phys]
+          : options;
+
       ffi.dialogManager.show((setState, close, context) {
-        final children = resolutions
-            .map((e) => getRadio<String>(
-                  Text('${e.width}x${e.height}'),
-                  '${e.width}x${e.height}',
-                  '${display.width}x${display.height}',
-                  (value) {
-                    close();
-                    bind.sessionChangeResolution(
-                      sessionId: ffi.sessionId,
-                      display: pi.currentDisplay,
-                      width: e.width,
-                      height: e.height,
-                    );
-                  },
-                ))
-            .toList();
+        final children = <Widget>[
+          if (effective.isHiDpi)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                '当前：${effective.summaryLabel}',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+          if (display.originalWidth > 0 &&
+              display.originalHeight > 0 &&
+              (display.originalWidth != effective.width ||
+                  display.originalHeight != effective.height) &&
+              options.any((o) =>
+                  o.width == display.originalWidth &&
+                  o.height == display.originalHeight))
+            ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.restore_rounded, size: 18),
+              title: Text(
+                  '${translate('resolution_original_tip')} (${display.originalWidth}×${display.originalHeight})'),
+              onTap: () {
+                close();
+                bind.sessionChangeResolution(
+                  sessionId: ffi.sessionId,
+                  display: pi.currentDisplay,
+                  width: display.originalWidth,
+                  height: display.originalHeight,
+                );
+                showToast(
+                    '已请求恢复原始分辨率：${display.originalWidth}×${display.originalHeight}');
+              },
+            ),
+          ...ordered.map((e) {
+            final suffix = e.isHiDpi
+                ? ' (HiDPI)'
+                : (e.isPhysical1x ? ' (1x 物理)' : '');
+            final origTag = e.isOriginal ? ' · 原始' : '';
+            return getRadio<String>(
+              Text('${e.width}×${e.height}$suffix$origTag'),
+              e.key,
+              effective.key,
+              (value) {
+                close();
+                bind.sessionChangeResolution(
+                  sessionId: ffi.sessionId,
+                  display: pi.currentDisplay,
+                  width: e.width,
+                  height: e.height,
+                );
+                showToast('已请求切换分辨率：${e.width}×${e.height}');
+              },
+            );
+          }),
+        ];
         return CustomAlertDialog(
           title: Text(translate('Resolution')),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: children,
+          content: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(context).height * 0.55,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: children,
+              ),
+            ),
           ),
         );
       }, clickMaskDismiss: true, backDismiss: true).then((value) {

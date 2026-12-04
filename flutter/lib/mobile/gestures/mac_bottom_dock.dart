@@ -385,6 +385,7 @@ class MacLandscapeEdgeHandle extends StatefulWidget {
   final bool dockOnLeft;
   final VoidCallback onToggleKeyboard;
   final VoidCallback onOpenActions;
+  final VoidCallback? onOpenMonitors;
   final VoidCallback onToggleRotation;
 
   const MacLandscapeEdgeHandle({
@@ -395,6 +396,7 @@ class MacLandscapeEdgeHandle extends StatefulWidget {
     this.dockOnLeft = false,
     required this.onToggleKeyboard,
     required this.onOpenActions,
+    this.onOpenMonitors,
     required this.onToggleRotation,
   });
 
@@ -712,12 +714,12 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
             },
           ),
           _railAction(
-            icon: Icons.grid_view_rounded,
-            label: '窗口',
+            icon: Icons.monitor_rounded,
+            label: '屏幕',
             onTap: () {
               setState(() => _expanded = false);
               _scheduleIdleDim();
-              unawaited(_shortcuts.missionControl());
+              (widget.onOpenMonitors ?? widget.onOpenActions)();
             },
           ),
           _railAction(
@@ -766,10 +768,55 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
 /// Active page inside the two-level dark action drawer.
 enum MacActionDrawerPage {
   root,
+  monitors,
   display,
   security,
   shortcuts,
   more,
+}
+
+/// Snapshot of a single remote monitor for the action drawer.
+class MacActionDrawerDisplayItem {
+  final int index;
+  final int width;
+  final int height;
+  final double scale;
+  final int originalWidth;
+  final int originalHeight;
+
+  const MacActionDrawerDisplayItem({
+    required this.index,
+    required this.width,
+    required this.height,
+    this.scale = 1.0,
+    this.originalWidth = -1,
+    this.originalHeight = -1,
+  });
+}
+
+/// Live snapshot of remote displays and resolutions for the monitor/resolution picker.
+class MacActionDrawerMonitorSnapshot {
+  final List<MacActionDrawerDisplayItem> displays;
+  final int currentDisplay;
+  final List<RemoteResolutionPair> resolutions;
+  final bool canSwitchDisplay;
+  final bool canChangeResolution;
+
+  const MacActionDrawerMonitorSnapshot({
+    this.displays = const [],
+    this.currentDisplay = 0,
+    this.resolutions = const [],
+    this.canSwitchDisplay = true,
+    this.canChangeResolution = true,
+  });
+
+  MacActionDrawerDisplayItem? get activeDisplay {
+    if (displays.isEmpty) return null;
+    if (currentDisplay >= 0 && currentDisplay < displays.length) {
+      return displays[currentDisplay];
+    }
+    return displays.first;
+  }
 }
 
 /// Snapshot of per-session options passed into [showMacActionDrawer].
@@ -792,6 +839,7 @@ class MacActionDrawerSessionState {
   final bool isRecording;
   final bool canRestartRemote;
   final bool canToggleRecording;
+  final MacActionDrawerMonitorSnapshot monitors;
 
   const MacActionDrawerSessionState({
     this.peerPlatform = kPeerPlatformMacOS,
@@ -812,6 +860,7 @@ class MacActionDrawerSessionState {
     this.isRecording = false,
     this.canRestartRemote = true,
     this.canToggleRecording = true,
+    this.monitors = const MacActionDrawerMonitorSnapshot(),
   });
 }
 
@@ -837,6 +886,11 @@ Future<void> showMacActionDrawer({
   required VoidCallback onOpenMoreActions,
   MacActionDrawerSessionState sessionState =
       const MacActionDrawerSessionState(),
+  MacActionDrawerPage initialPage = MacActionDrawerPage.root,
+  Listenable? monitorListenable,
+  MacActionDrawerMonitorSnapshot Function()? readMonitorSnapshot,
+  ValueChanged<int>? onSwitchDisplay,
+  void Function(int display, int width, int height)? onChangeResolution,
   ValueChanged<String>? onSetImageQuality,
   ValueChanged<String>? onSetViewStyle,
   VoidCallback? onToggleQualityMonitor,
@@ -874,7 +928,7 @@ Future<void> showMacActionDrawer({
   // Hoist drawer UI state outside `showModalBottomSheet.builder` so route
   // rebuilds (drag gestures, MediaQuery changes, or sub-dialogs) never reset
   // `activePage` back to root or wipe unsaved local toggle states.
-  var activePage = MacActionDrawerPage.root;
+  var activePage = initialPage;
   var localMuted = sessionState.isMuted;
   var localHandleLeft = sessionState.landscapeHandleOnLeft;
   var localQuality = sessionState.imageQuality.isEmpty
@@ -892,6 +946,8 @@ Future<void> showMacActionDrawer({
   var localViewOnly = sessionState.isViewOnly;
   var localDisableClipboard = sessionState.isClipboardDisabled;
   var localRecording = sessionState.isRecording;
+  var localCurrentDisplay = sessionState.monitors.currentDisplay;
+  String? pendingResolutionKey;
 
   return showModalBottomSheet<void>(
     context: context,
@@ -925,6 +981,8 @@ Future<void> showMacActionDrawer({
 
       String pageTitle(MacActionDrawerPage page) {
         switch (page) {
+          case MacActionDrawerPage.monitors:
+            return '显示器与分辨率';
           case MacActionDrawerPage.display:
             return '显示';
           case MacActionDrawerPage.security:
@@ -980,7 +1038,7 @@ Future<void> showMacActionDrawer({
             setSheetState(() {});
           }
 
-          Widget buildRootContent() {
+          Widget buildRootContent(MacActionDrawerMonitorSnapshot monitorSnap) {
             final securitySummary = formatSecurityDrawerSummary(
               autoUnlock: localAutoUnlock,
               autoLock: localAutoLock,
@@ -988,6 +1046,19 @@ Future<void> showMacActionDrawer({
             final securityActive = localAutoUnlock || localAutoLock;
             final displaySummary =
                 '${qualityLabel(localQuality)} · ${cursorLabel(cfg.cursorVisibility)}';
+            final hasMultiDisplays =
+                monitorSnap.displays.length > 1 && monitorSnap.canSwitchDisplay;
+            final activeDispIdx =
+                (monitorSnap.currentDisplay >= 0 &&
+                        monitorSnap.currentDisplay < monitorSnap.displays.length)
+                    ? monitorSnap.currentDisplay
+                    : (localCurrentDisplay >= 0 &&
+                            localCurrentDisplay < monitorSnap.displays.length
+                        ? localCurrentDisplay
+                        : 0);
+            final monitorCardLabel = hasMultiDisplays
+                ? '屏 ${activeDispIdx + 1}/${monitorSnap.displays.length}'
+                : '屏幕分辨率';
 
             return Column(
               key: const ValueKey('drawer-page-root'),
@@ -1030,12 +1101,12 @@ Future<void> showMacActionDrawer({
                     ),
                     const SizedBox(width: 6),
                     _compactActionCard(
-                      icon: Icons.grid_view_rounded,
-                      label: '所有窗口',
-                      onTap: () {
-                        Navigator.of(sheetCtx).pop();
-                        unawaited(shortcuts.missionControl());
-                      },
+                      key: const ValueKey('drawer-quick-monitors'),
+                      icon: Icons.monitor_rounded,
+                      label: monitorCardLabel,
+                      active: hasMultiDisplays,
+                      onTap: () => setSheetState(
+                          () => activePage = MacActionDrawerPage.monitors),
                     ),
                     const SizedBox(width: 6),
                     _compactActionCard(
@@ -1048,6 +1119,48 @@ Future<void> showMacActionDrawer({
                     ),
                   ],
                 ),
+                if (hasMultiDisplays) ...[
+                  const SizedBox(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      _sectionTitle('切换显示器'),
+                      Text(
+                        '当前显示器 ${activeDispIdx + 1}/${monitorSnap.displays.length}',
+                        style: const TextStyle(
+                          color: Color(0xFF60A5FA),
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Container(
+                    key: const ValueKey('drawer-root-monitor-switcher'),
+                    padding: const EdgeInsets.all(3),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF2A2D36),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Row(
+                      children: [
+                        for (var i = 0; i < monitorSnap.displays.length; i++)
+                          _segmentTab(
+                            label: '显示器 ${i + 1}',
+                            selected: i == activeDispIdx,
+                            onTap: () {
+                              if (i == activeDispIdx) return;
+                              setSheetState(() {
+                                localCurrentDisplay = i;
+                                pendingResolutionKey = null;
+                              });
+                              onSwitchDisplay?.call(i);
+                            },
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 14),
                 _sectionTitle('操控模式'),
                 const SizedBox(height: 8),
@@ -1347,7 +1460,15 @@ Future<void> showMacActionDrawer({
                       _divider(),
                       _submenuRow(
                         icon: Icons.monitor_rounded,
-                        title: '多显示器与编码设置',
+                        title: '显示器与分辨率',
+                        trailingText: '切屏 · 分辨率',
+                        onTap: () => setSheetState(
+                            () => activePage = MacActionDrawerPage.monitors),
+                      ),
+                      _divider(),
+                      _submenuRow(
+                        icon: Icons.settings_display_rounded,
+                        title: '编码与高级显示设置',
                         trailingText: '高级选项',
                         onTap: () {
                           Navigator.of(sheetCtx).pop();
@@ -1790,10 +1911,446 @@ Future<void> showMacActionDrawer({
             );
           }
 
-          Widget buildActiveBody() {
+          Widget buildMonitorsSubpage(
+              MacActionDrawerMonitorSnapshot monitorSnap) {
+            final activeDispIdx =
+                (monitorSnap.currentDisplay >= 0 &&
+                        monitorSnap.currentDisplay < monitorSnap.displays.length)
+                    ? monitorSnap.currentDisplay
+                    : (localCurrentDisplay >= 0 &&
+                            localCurrentDisplay < monitorSnap.displays.length
+                        ? localCurrentDisplay
+                        : 0);
+            final activeDisp = monitorSnap.displays.isNotEmpty
+                ? monitorSnap.displays[activeDispIdx]
+                : null;
+            final effective = activeDisp != null
+                ? resolveEffectiveDisplayResolution(
+                    width: activeDisp.width,
+                    height: activeDisp.height,
+                    scale: activeDisp.scale,
+                    peerPlatform: peerPlatform,
+                    supportedResolutions: monitorSnap.resolutions,
+                  )
+                : null;
+            if (effective != null && pendingResolutionKey == effective.key) {
+              pendingResolutionKey = null;
+            }
+            final options = effective != null
+                ? classifyResolutionOptions(
+                    resolutions: monitorSnap.resolutions,
+                    peerPlatform: peerPlatform,
+                    current: effective,
+                    originalWidth: activeDisp?.originalWidth ?? -1,
+                    originalHeight: activeDisp?.originalHeight ?? -1,
+                  )
+                : const <ClassifiedResolutionOption>[];
+            final hiDpiOptions =
+                options.where((o) => o.isHiDpi).toList(growable: false);
+            final physical1xOptions =
+                options.where((o) => o.isPhysical1x).toList(growable: false);
+            final hasMacHiDpiSplit =
+                hiDpiOptions.isNotEmpty && physical1xOptions.isNotEmpty;
+            final origW = activeDisp?.originalWidth ?? -1;
+            final origH = activeDisp?.originalHeight ?? -1;
+            final canRestoreOriginal = monitorSnap.canChangeResolution &&
+                origW > 0 &&
+                origH > 0 &&
+                effective != null &&
+                (origW != effective.width || origH != effective.height) &&
+                options.any((o) => o.width == origW && o.height == origH);
+
+            Widget buildResolutionRows(List<ClassifiedResolutionOption> list) {
+              return Container(
+                decoration: BoxDecoration(
+                  color: const Color(0xFF23262F),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Column(
+                  children: [
+                    for (var idx = 0; idx < list.length; idx++) ...[
+                      if (idx > 0) _divider(),
+                      Builder(builder: (_) {
+                        final opt = list[idx];
+                        final isSelected = opt.isCurrent;
+                        final isPending = pendingResolutionKey == opt.key &&
+                            !opt.isCurrent;
+                        return InkWell(
+                          key: ValueKey('drawer-res-${opt.key}'),
+                          borderRadius: BorderRadius.vertical(
+                            top: idx == 0
+                                ? const Radius.circular(12)
+                                : Radius.zero,
+                            bottom: idx == list.length - 1
+                                ? const Radius.circular(12)
+                                : Radius.zero,
+                          ),
+                          onTap: () {
+                            if (!monitorSnap.canChangeResolution) return;
+                            if (opt.isCurrent) return;
+                            setSheetState(
+                                () => pendingResolutionKey = opt.key);
+                            onChangeResolution?.call(
+                                activeDispIdx, opt.width, opt.height);
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 10),
+                            decoration: BoxDecoration(
+                              color: isSelected
+                                  ? const Color(0xFF3378FF).withOpacity(0.14)
+                                  : Colors.transparent,
+                              borderRadius: BorderRadius.vertical(
+                                top: idx == 0
+                                    ? const Radius.circular(12)
+                                    : Radius.zero,
+                                bottom: idx == list.length - 1
+                                    ? const Radius.circular(12)
+                                    : Radius.zero,
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Row(
+                                    children: [
+                                      Text(
+                                        opt.label,
+                                        style: TextStyle(
+                                          color: isSelected
+                                              ? const Color(0xFF93C5FD)
+                                              : Colors.white.withOpacity(0.92),
+                                          fontSize: 13,
+                                          fontWeight: isSelected
+                                              ? FontWeight.w600
+                                              : FontWeight.w500,
+                                        ),
+                                      ),
+                                      if (opt.isHiDpi) ...[
+                                        const SizedBox(width: 6),
+                                        _resBadge(
+                                          'HiDPI',
+                                          bg: const Color(0xFF3378FF)
+                                              .withOpacity(0.18),
+                                          fg: const Color(0xFF93C5FD),
+                                        ),
+                                      ] else if (opt.isPhysical1x) ...[
+                                        const SizedBox(width: 6),
+                                        _resBadge(
+                                          '1x 物理',
+                                          bg: Colors.white.withOpacity(0.08),
+                                          fg: Colors.white.withOpacity(0.62),
+                                        ),
+                                      ],
+                                      if (opt.isOriginal) ...[
+                                        const SizedBox(width: 6),
+                                        _resBadge(
+                                          '原始',
+                                          bg: const Color(0xFF10B981)
+                                              .withOpacity(0.18),
+                                          fg: const Color(0xFF6EE7B7),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                                if (isPending)
+                                  Text(
+                                    '切换中…',
+                                    style: TextStyle(
+                                      color: Colors.white.withOpacity(0.55),
+                                      fontSize: 11.5,
+                                    ),
+                                  )
+                                else if (isSelected)
+                                  const Icon(
+                                    Icons.check_circle_rounded,
+                                    color: Color(0xFF60A5FA),
+                                    size: 18,
+                                  ),
+                              ],
+                            ),
+                          ),
+                        );
+                      }),
+                    ],
+                  ],
+                ),
+              );
+            }
+
+            return Column(
+              key: const ValueKey('drawer-page-monitors'),
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    _sectionTitle(monitorSnap.displays.length > 1
+                        ? '多显示器切换（共 ${monitorSnap.displays.length} 台）'
+                        : '当前显示器'),
+                    if (effective != null)
+                      Flexible(
+                        child: Text(
+                          effective.isHiDpi
+                              ? '逻辑 ${effective.label} · 2x'
+                              : effective.label,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Color(0xFF60A5FA),
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                if (monitorSnap.displays.length > 1 &&
+                    monitorSnap.canSwitchDisplay)
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (var i = 0; i < monitorSnap.displays.length; i++)
+                        Builder(builder: (_) {
+                          final d = monitorSnap.displays[i];
+                          final dispEff = resolveEffectiveDisplayResolution(
+                            width: d.width,
+                            height: d.height,
+                            scale: d.scale,
+                            peerPlatform: peerPlatform,
+                          );
+                          final selected = i == activeDispIdx;
+                          return InkWell(
+                            key: ValueKey('drawer-monitor-$i'),
+                            borderRadius: BorderRadius.circular(10),
+                            onTap: () {
+                              if (selected) return;
+                              setSheetState(() {
+                                localCurrentDisplay = i;
+                                pendingResolutionKey = null;
+                              });
+                              onSwitchDisplay?.call(i);
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 9),
+                              decoration: BoxDecoration(
+                                color: selected
+                                    ? const Color(0xFF3378FF).withOpacity(0.2)
+                                    : const Color(0xFF23262F),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: selected
+                                      ? const Color(0xFF60A5FA)
+                                      : Colors.white.withOpacity(0.1),
+                                  width: selected ? 1.1 : 0.8,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.monitor_rounded,
+                                    size: 16,
+                                    color: selected
+                                        ? const Color(0xFF60A5FA)
+                                        : Colors.white.withOpacity(0.75),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        '显示器 ${i + 1}',
+                                        style: TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 12.5,
+                                          fontWeight: selected
+                                              ? FontWeight.w600
+                                              : FontWeight.w500,
+                                        ),
+                                      ),
+                                      Text(
+                                        dispEff.label,
+                                        style: TextStyle(
+                                          color: Colors.white.withOpacity(0.55),
+                                          fontSize: 10.5,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        }),
+                    ],
+                  )
+                else if (effective != null)
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF23262F),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.monitor_rounded,
+                          color: Color(0xFF60A5FA),
+                          size: 18,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                '显示器 1',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                effective.summaryLabel,
+                                style: TextStyle(
+                                  color: Colors.white.withOpacity(0.62),
+                                  fontSize: 11.5,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                const SizedBox(height: 14),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    _sectionTitle('分辨率设置'),
+                    if (canRestoreOriginal)
+                      InkWell(
+                        key: const ValueKey('drawer-res-restore-original'),
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: () {
+                          setSheetState(() =>
+                              pendingResolutionKey = '${origW}x$origH');
+                          onChangeResolution?.call(activeDispIdx, origW, origH);
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF10B981).withOpacity(0.16),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            '恢复原始 $origW×$origH',
+                            style: const TextStyle(
+                              color: Color(0xFF6EE7B7),
+                              fontSize: 11,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                if (!monitorSnap.canChangeResolution)
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF23262F),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      '当前无键鼠控制权限，无法切换远端分辨率',
+                      style: TextStyle(
+                        color: Colors.white.withOpacity(0.55),
+                        fontSize: 12,
+                      ),
+                    ),
+                  )
+                else if (options.length <= 1)
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF23262F),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      '当前显示器无可切换的其他分辨率',
+                      style: TextStyle(
+                        color: Colors.white.withOpacity(0.55),
+                        fontSize: 12,
+                      ),
+                    ),
+                  )
+                else if (hasMacHiDpiSplit) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Text(
+                      'Retina HiDPI（推荐 · 清晰缩放）',
+                      style: TextStyle(
+                        color: Colors.white.withOpacity(0.58),
+                        fontSize: 11,
+                      ),
+                    ),
+                  ),
+                  buildResolutionRows(hiDpiOptions),
+                  const SizedBox(height: 12),
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Text(
+                      '1x 物理分辨率（原生像素，字号较小）',
+                      style: TextStyle(
+                        color: Colors.white.withOpacity(0.5),
+                        fontSize: 11,
+                      ),
+                    ),
+                  ),
+                  buildResolutionRows(physical1xOptions),
+                ] else
+                  buildResolutionRows(options),
+                const SizedBox(height: 14),
+                Container(
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF23262F),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: _submenuRow(
+                    icon: Icons.settings_display_rounded,
+                    title: '编码与虚拟显示器设置',
+                    trailingText: '高级选项',
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      onOpenDisplayOptions();
+                    },
+                  ),
+                ),
+              ],
+            );
+          }
+
+          Widget buildActiveBody(MacActionDrawerMonitorSnapshot monitorSnap) {
             switch (activePage) {
               case MacActionDrawerPage.root:
-                return buildRootContent();
+                return buildRootContent(monitorSnap);
+              case MacActionDrawerPage.monitors:
+                return buildMonitorsSubpage(monitorSnap);
               case MacActionDrawerPage.display:
                 return buildDisplaySubpage();
               case MacActionDrawerPage.security:
@@ -1805,103 +2362,115 @@ Future<void> showMacActionDrawer({
             }
           }
 
-          return Container(
-            constraints: BoxConstraints(maxHeight: maxHeight),
-            decoration: const BoxDecoration(
-              color: Color(0xFF181A20),
-              borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
-            ),
-            child: SafeArea(
-              top: false,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const SizedBox(height: 8),
-                  Container(
-                    width: 36,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: Colors.white.withOpacity(0.24),
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                  if (activePage != MacActionDrawerPage.root)
+          Widget buildSheetShell(MacActionDrawerMonitorSnapshot monitorSnap) {
+            return Container(
+              constraints: BoxConstraints(maxHeight: maxHeight),
+              decoration: const BoxDecoration(
+                color: Color(0xFF181A20),
+                borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+              ),
+              child: SafeArea(
+                top: false,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const SizedBox(height: 8),
                     Container(
-                      padding: const EdgeInsets.fromLTRB(6, 4, 14, 6),
+                      width: 36,
+                      height: 4,
                       decoration: BoxDecoration(
-                        border: Border(
-                          bottom: BorderSide(
-                            color: Colors.white.withOpacity(0.08),
-                            width: 0.6,
+                        color: Colors.white.withOpacity(0.24),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                    if (activePage != MacActionDrawerPage.root)
+                      Container(
+                        padding: const EdgeInsets.fromLTRB(6, 4, 14, 6),
+                        decoration: BoxDecoration(
+                          border: Border(
+                            bottom: BorderSide(
+                              color: Colors.white.withOpacity(0.08),
+                              width: 0.6,
+                            ),
                           ),
                         ),
-                      ),
-                      child: Row(
-                        children: [
-                          InkWell(
-                            key: const ValueKey('drawer-back-btn'),
-                            borderRadius: BorderRadius.circular(8),
-                            onTap: () => setSheetState(
-                                () => activePage = MacActionDrawerPage.root),
-                            child: const Padding(
-                              padding: EdgeInsets.symmetric(
-                                  horizontal: 6, vertical: 5),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.chevron_left_rounded,
-                                    color: Color(0xFF60A5FA),
-                                    size: 20,
-                                  ),
-                                  Text(
-                                    '返回',
-                                    style: TextStyle(
+                        child: Row(
+                          children: [
+                            InkWell(
+                              key: const ValueKey('drawer-back-btn'),
+                              borderRadius: BorderRadius.circular(8),
+                              onTap: () => setSheetState(
+                                  () => activePage = MacActionDrawerPage.root),
+                              child: const Padding(
+                                padding: EdgeInsets.symmetric(
+                                    horizontal: 6, vertical: 5),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.chevron_left_rounded,
                                       color: Color(0xFF60A5FA),
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w500,
+                                      size: 20,
                                     ),
-                                  ),
-                                ],
+                                    Text(
+                                      '返回',
+                                      style: TextStyle(
+                                        color: Color(0xFF60A5FA),
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
                             ),
-                          ),
-                          Expanded(
-                            child: Text(
-                              pageTitle(activePage),
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600,
+                            Expanded(
+                              child: Text(
+                                pageTitle(activePage),
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 52),
-                        ],
+                            const SizedBox(width: 52),
+                          ],
+                        ),
+                      ),
+                    Flexible(
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
+                        child: AnimatedSwitcher(
+                          duration: const Duration(milliseconds: 180),
+                          switchInCurve: Curves.easeOutCubic,
+                          switchOutCurve: Curves.easeInCubic,
+                          transitionBuilder: (child, anim) {
+                            return FadeTransition(
+                              opacity: anim,
+                              child: child,
+                            );
+                          },
+                          child: buildActiveBody(monitorSnap),
+                        ),
                       ),
                     ),
-                  Flexible(
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
-                      child: AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 180),
-                        switchInCurve: Curves.easeOutCubic,
-                        switchOutCurve: Curves.easeInCubic,
-                        transitionBuilder: (child, anim) {
-                          return FadeTransition(
-                            opacity: anim,
-                            child: child,
-                          );
-                        },
-                        child: buildActiveBody(),
-                      ),
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-          );
+            );
+          }
+
+          if (monitorListenable != null) {
+            return AnimatedBuilder(
+              animation: monitorListenable,
+              builder: (_, __) => buildSheetShell(
+                  readMonitorSnapshot?.call() ?? sessionState.monitors),
+            );
+          }
+          return buildSheetShell(
+              readMonitorSnapshot?.call() ?? sessionState.monitors);
         },
       );
     },
@@ -2280,7 +2849,26 @@ Widget _sectionTitle(String text) => Text(
       ),
     );
 
+Widget _resBadge(String text, {required Color bg, required Color fg}) {
+  return Container(
+    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+    decoration: BoxDecoration(
+      color: bg,
+      borderRadius: BorderRadius.circular(5),
+    ),
+    child: Text(
+      text,
+      style: TextStyle(
+        color: fg,
+        fontSize: 10,
+        fontWeight: FontWeight.w500,
+      ),
+    ),
+  );
+}
+
 Widget _compactActionCard({
+  Key? key,
   required IconData icon,
   required String label,
   required VoidCallback onTap,
@@ -2290,6 +2878,7 @@ Widget _compactActionCard({
   const fg = Colors.white;
   return Expanded(
     child: Material(
+      key: key,
       color: bg,
       borderRadius: BorderRadius.circular(12),
       child: InkWell(

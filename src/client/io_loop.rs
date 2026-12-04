@@ -2380,16 +2380,28 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(misc::Union::SwitchDisplay(s)) => {
+                        let mut scale = 1.0;
+                        if let Some(pi) = self.handler.lc.write().unwrap().peer_info.as_mut() {
+                            if let Some(d) = pi.displays.get_mut(s.display as usize) {
+                                scale = d.scale;
+                                if s.width > 0 && s.height > 0 {
+                                    d.x = s.x;
+                                    d.y = s.y;
+                                    d.width = s.width;
+                                    d.height = s.height;
+                                    d.cursor_embedded = s.cursor_embedded;
+                                    if s.original_resolution.is_some() {
+                                        d.original_resolution = s.original_resolution.clone();
+                                    }
+                                }
+                            }
+                            if s.resolutions.is_some() {
+                                pi.resolutions = s.resolutions.clone();
+                            }
+                        }
                         self.handler.handle_peer_switch_display(&s);
                         if let Some(thread) = self.video_threads.get_mut(&(s.display as usize)) {
                             thread.video_sender.send(MediaData::Reset).ok();
-                        }
-
-                        let mut scale = 1.0;
-                        if let Some(pi) = &self.handler.lc.read().unwrap().peer_info {
-                            if let Some(d) = pi.displays.get(s.display as usize) {
-                                scale = d.scale;
-                            }
                         }
 
                         if s.width > 0 && s.height > 0 {

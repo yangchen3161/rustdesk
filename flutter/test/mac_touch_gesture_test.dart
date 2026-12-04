@@ -1689,6 +1689,232 @@ void main() {
       expect(coalescer.sentEventCount, 2);
     });
   });
+
+  group('Monitor switcher & macOS Retina resolution picker', () {
+    const mbp14Modes = [
+      RemoteResolutionPair(3024, 1964),
+      RemoteResolutionPair(2704, 1756),
+      RemoteResolutionPair(2560, 1600),
+      RemoteResolutionPair(1920, 1200),
+      RemoteResolutionPair(1800, 1169),
+      RemoteResolutionPair(1512, 982),
+      RemoteResolutionPair(1352, 878),
+      RemoteResolutionPair(1280, 800),
+      RemoteResolutionPair(960, 600),
+    ];
+
+    test('resolveEffectiveDisplayResolution maps macOS Retina 2x to logical mode',
+        () {
+      final retina = resolveEffectiveDisplayResolution(
+        width: 3024,
+        height: 1964,
+        scale: 2.0,
+        peerPlatform: kPeerPlatformMacOS,
+        supportedResolutions: mbp14Modes,
+      );
+      expect(retina.width, 1512);
+      expect(retina.height, 982);
+      expect(retina.isHiDpi, isTrue);
+      expect(retina.key, '1512x982');
+
+      final physical1x = resolveEffectiveDisplayResolution(
+        width: 3024,
+        height: 1964,
+        scale: 1.0,
+        peerPlatform: kPeerPlatformMacOS,
+        supportedResolutions: mbp14Modes,
+      );
+      expect(physical1x.width, 3024);
+      expect(physical1x.height, 1964);
+      expect(physical1x.isHiDpi, isFalse);
+
+      final win = resolveEffectiveDisplayResolution(
+        width: 2560,
+        height: 1440,
+        scale: 1.0,
+        peerPlatform: kPeerPlatformWindows,
+      );
+      expect(win.width, 2560);
+      expect(win.height, 1440);
+      expect(win.isHiDpi, isFalse);
+    });
+
+    test('classifyResolutionOptions separates macOS HiDPI vs 1x physical modes',
+        () {
+      final current = resolveEffectiveDisplayResolution(
+        width: 3024,
+        height: 1964,
+        scale: 2.0,
+        peerPlatform: kPeerPlatformMacOS,
+        supportedResolutions: mbp14Modes,
+      );
+      final opts = classifyResolutionOptions(
+        resolutions: mbp14Modes,
+        peerPlatform: kPeerPlatformMacOS,
+        current: current,
+        originalWidth: 1512,
+        originalHeight: 982,
+      );
+
+      final byKey = {for (final o in opts) o.key: o};
+      expect(byKey['1512x982']!.isCurrent, isTrue);
+      expect(byKey['1512x982']!.isOriginal, isTrue);
+      expect(byKey['1512x982']!.isHiDpi, isTrue);
+      expect(byKey['1800x1169']!.isHiDpi, isTrue);
+      expect(byKey['1280x800']!.isHiDpi, isTrue);
+
+      // 3024x1964 is the 1x physical counterpart and must NOT be selected.
+      expect(byKey['3024x1964']!.isCurrent, isFalse);
+      expect(byKey['3024x1964']!.isPhysical1x, isTrue);
+      expect(byKey['2560x1600']!.isPhysical1x, isTrue);
+      expect(byKey['1920x1200']!.isPhysical1x, isTrue);
+
+      // Windows modes stay unsplit.
+      final winOpts = classifyResolutionOptions(
+        resolutions: const [
+          RemoteResolutionPair(2560, 1440),
+          RemoteResolutionPair(1920, 1080),
+          RemoteResolutionPair(1280, 720),
+        ],
+        peerPlatform: kPeerPlatformWindows,
+        current: const EffectiveDisplayResolution(
+          width: 1920,
+          height: 1080,
+          physicalWidth: 1920,
+          physicalHeight: 1080,
+          scale: 1.0,
+          isHiDpi: false,
+        ),
+      );
+      expect(winOpts.every((o) => !o.isHiDpi && !o.isPhysical1x), isTrue);
+      expect(winOpts.singleWhere((o) => o.isCurrent).key, '1920x1080');
+    });
+
+    testWidgets(
+        'MacLandscapeEdgeHandle exposes 屏幕 button replacing 窗口 and invokes onOpenMonitors',
+        (tester) async {
+      final sink = _RecordingSink();
+      var monitorsCount = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Stack(
+              fit: StackFit.expand,
+              children: [
+                MacLandscapeEdgeHandle(
+                  sink: sink,
+                  onToggleKeyboard: () {},
+                  onOpenActions: () {},
+                  onOpenMonitors: () => monitorsCount++,
+                  onToggleRotation: () {},
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byIcon(Icons.chevron_left));
+      await tester.pump();
+      expect(find.text('屏幕'), findsOneWidget);
+      expect(find.text('窗口'), findsNothing);
+
+      await tester.tap(find.text('屏幕'));
+      await tester.pump();
+      expect(monitorsCount, 1);
+
+      await tester.pump(const Duration(seconds: 4));
+    });
+
+    testWidgets(
+        'showMacActionDrawer exposes shallow multi-monitor switcher and Retina resolution picker',
+        (tester) async {
+      final sink = _RecordingSink();
+      int? switchedTo;
+      (int, int, int)? changedRes;
+
+      const snapshot = MacActionDrawerMonitorSnapshot(
+        displays: [
+          MacActionDrawerDisplayItem(
+            index: 0,
+            width: 3024,
+            height: 1964,
+            scale: 2.0,
+            originalWidth: 1512,
+            originalHeight: 982,
+          ),
+          MacActionDrawerDisplayItem(
+            index: 1,
+            width: 2560,
+            height: 1440,
+            scale: 1.0,
+            originalWidth: 2560,
+            originalHeight: 1440,
+          ),
+        ],
+        currentDisplay: 0,
+        resolutions: mbp14Modes,
+        canSwitchDisplay: true,
+        canChangeResolution: true,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () => showMacActionDrawer(
+                  context: ctx,
+                  sink: sink,
+                  sessionState: const MacActionDrawerSessionState(
+                    peerPlatform: kPeerPlatformMacOS,
+                    peerVersion: '1.5.3',
+                    monitors: snapshot,
+                  ),
+                  onToggleMute: () {},
+                  onToggleLandscapeHandleSide: () {},
+                  onOpenDisplayOptions: () {},
+                  onOpenMoreActions: () {},
+                  onSwitchDisplay: (i) => switchedTo = i,
+                  onChangeResolution: (d, w, h) => changedRes = (d, w, h),
+                ),
+                child: const Text('Open'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+
+      // Top row replaces 所有窗口 with quick monitor card and exposes Level-1 switcher.
+      expect(find.text('所有窗口'), findsNothing);
+      expect(find.byKey(const ValueKey('drawer-quick-monitors')), findsOneWidget);
+      expect(find.byKey(const ValueKey('drawer-root-monitor-switcher')),
+          findsOneWidget);
+
+      // 1-tap monitor switch right from root page.
+      await tester.tap(find.text('显示器 2'));
+      await tester.pumpAndSettle();
+      expect(switchedTo, 1);
+
+      // Open monitors & resolution subpage.
+      await tester.tap(find.byKey(const ValueKey('drawer-quick-monitors')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('drawer-page-monitors')), findsOneWidget);
+      expect(find.text('Retina HiDPI（推荐 · 清晰缩放）'), findsOneWidget);
+      expect(find.text('1x 物理分辨率（原生像素，字号较小）'), findsOneWidget);
+
+      // 1512x982 is marked current (checkmark), tapping 1280x800 fires change.
+      final res1280 = find.byKey(const ValueKey('drawer-res-1280x800'));
+      await tester.ensureVisible(res1280);
+      await tester.tap(res1280);
+      await tester.pumpAndSettle();
+      expect(changedRes, (0, 1280, 800));
+    });
+  });
 }
 
 class _NoopPainter extends CustomPainter {
