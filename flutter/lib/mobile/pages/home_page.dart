@@ -169,7 +169,7 @@ class HomePageState extends State<HomePage> {
       );
     }
     final appName = bind.mainGetAppNameSync();
-    return Text(isMobile && appName == 'RustDesk' ? 'LumeDesk' : appName);
+    return Text(isMobile && appName == 'RustDesk' ? 'KapiDesk' : appName);
   }
 }
 

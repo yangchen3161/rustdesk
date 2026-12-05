@@ -153,8 +153,8 @@ class ConnectionPageState extends State<ConnectionPage> {
     final parsed = decodePeerTransferList(raw);
     if (parsed == null || parsed.isEmpty) {
       showToast(isZh
-          ? '剪贴板中未识别到有效的 LumeDesk 设备列表'
-          : 'No valid LumeDesk device list in clipboard');
+          ? '剪贴板中未识别到有效的 KapiDesk 设备列表'
+          : 'No valid KapiDesk device list in clipboard');
       return null;
     }
     final selfId = normalizePeerId(await bind.mainGetMyId());

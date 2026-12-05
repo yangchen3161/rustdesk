@@ -9,14 +9,25 @@ class LumeBuiltInServerConfig {
   final String key;
   final String apiServer;
 
+  /// Comma-separated list of previous built-in ID server hosts that should be
+  /// automatically migrated once to [idServer] when existing users upgrade.
+  final String migrateFromServers;
+
   const LumeBuiltInServerConfig({
     required this.idServer,
     required this.relayServer,
     required this.key,
     this.apiServer = '',
+    this.migrateFromServers = '',
   });
 
   bool get hasServer => idServer.trim().isNotEmpty;
+
+  Set<String> get migrateFromHosts => migrateFromServers
+      .split(',')
+      .map(_normalizeServerHost)
+      .where((h) => h.isNotEmpty)
+      .toSet();
 
   static const LumeBuiltInServerConfig fromEnvironment =
       LumeBuiltInServerConfig(
@@ -24,29 +35,63 @@ class LumeBuiltInServerConfig {
     relayServer: String.fromEnvironment('LUMEDESK_RELAY_SERVER'),
     key: String.fromEnvironment('LUMEDESK_SERVER_KEY'),
     apiServer: String.fromEnvironment('LUMEDESK_API_SERVER'),
+    migrateFromServers: String.fromEnvironment('LUMEDESK_MIGRATE_FROM_SERVERS'),
   );
 }
 
-/// Computes which server options should be written on first launch.
+String _normalizeServerHost(String raw) {
+  var value = raw.trim().toLowerCase();
+  if (value.isEmpty) return '';
+  // Strip optional :port suffix for IPv4/domain values (skip bracketed IPv6).
+  if (!value.startsWith('[')) {
+    final colon = value.lastIndexOf(':');
+    if (colon > 0 && value.indexOf(':') == colon) {
+      value = value.substring(0, colon);
+    }
+  }
+  return value;
+}
+
+/// Computes which server options should be written on first launch or during a
+/// one-time migration from a retired built-in server.
 ///
 /// Rules:
 /// - Only applies when a built-in server was provided at build time.
-/// - Never runs again once [initFlag] == `'Y'`, so user edits or clears in
-///   Settings -> ID/Relay Server are always respected.
-/// - Never overwrites an already-configured [currentIdServer].
+/// - On clean install ([initFlag] empty and [currentIdServer] empty): writes
+///   the built-in server config.
+/// - On upgrade from a retired built-in server ([currentIdServer] matches
+///   [LumeBuiltInServerConfig.migrateFromHosts] and [initFlag] != target host):
+///   migrates automatically once to the new built-in server.
+/// - Never runs again once [initFlag] matches the target built-in server host
+///   (or legacy `'Y'` when [currentIdServer] is not a retired built-in host),
+///   so user edits or clears in Settings -> ID/Relay Server are always respected.
 Map<String, String> computeLumeServerBootstrapUpdates({
   required LumeBuiltInServerConfig builtIn,
   required String initFlag,
   required String currentIdServer,
 }) {
-  if (!builtIn.hasServer || initFlag == 'Y') {
-    return const {};
-  }
-  if (currentIdServer.trim().isNotEmpty) {
+  if (!builtIn.hasServer) {
     return const {};
   }
 
   final id = builtIn.idServer.trim();
+  final targetHost = _normalizeServerHost(id);
+  final currentHost = _normalizeServerHost(currentIdServer);
+  final flagNorm = initFlag.trim();
+
+  if (flagNorm == id || _normalizeServerHost(flagNorm) == targetHost) {
+    return const {};
+  }
+
+  final isCleanInstall = flagNorm.isEmpty && currentHost.isEmpty;
+  final isRetiredBuiltIn = currentHost.isNotEmpty &&
+      currentHost != targetHost &&
+      builtIn.migrateFromHosts.contains(currentHost);
+
+  if (!isCleanInstall && !isRetiredBuiltIn) {
+    return const {};
+  }
+
   final relay = builtIn.relayServer.trim();
   final key = builtIn.key.trim();
   final api = builtIn.apiServer.trim();
@@ -55,7 +100,7 @@ Map<String, String> computeLumeServerBootstrapUpdates({
     'custom-rendezvous-server': id,
     if (relay.isNotEmpty) 'relay-server': relay,
     if (key.isNotEmpty) 'key': key,
-    if (api.isNotEmpty) 'api-server': api,
+    if (api.isNotEmpty || isRetiredBuiltIn) 'api-server': api,
   };
 }
 
@@ -149,11 +194,13 @@ Future<void> ensureLumeDeskMobileDefaults({
       LumeBuiltInServerConfig.fromEnvironment,
 }) async {
   try {
-    // 1. Built-in ID / Relay server & public key (one-time if unset).
+    // 1. Built-in ID / Relay server & public key (one-time bootstrap or
+    //    one-time migration from a retired built-in server).
     if (builtInServer.hasServer) {
+      final targetServerId = builtInServer.idServer.trim();
       final serverInitFlag =
           bind.mainGetLocalOption(key: kOptionLumeServerDefaultsInit);
-      if (serverInitFlag != 'Y') {
+      if (serverInitFlag != targetServerId) {
         final currentIdServer =
             bind.mainGetOptionSync(key: 'custom-rendezvous-server');
         final updates = computeLumeServerBootstrapUpdates(
@@ -166,7 +213,7 @@ Future<void> ensureLumeDeskMobileDefaults({
         }
         await bind.mainSetLocalOption(
           key: kOptionLumeServerDefaultsInit,
-          value: 'Y',
+          value: targetServerId,
         );
       }
     }
