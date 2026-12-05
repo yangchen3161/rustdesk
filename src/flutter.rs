@@ -2230,7 +2230,7 @@ pub fn session_reset_for_reconnect(session_id: SessionID) {
 }
 
 #[cfg(target_os = "android")]
-fn handle_android_async_video_event(handle: i64, event_type: i32, _arg1: i32, _arg2: i32) {
+fn handle_android_async_video_event(handle: i64, event_type: i32, arg1: i32, _arg2: i32) {
     if handle <= 0 {
         return;
     }
@@ -2253,6 +2253,7 @@ fn handle_android_async_video_event(handle: i64, event_type: i32, _arg1: i32, _a
     };
     match event_type {
         crate::mobile_video::ANDROID_VIDEO_EVENT_FRAME_RENDERED => {
+            crate::mobile_video::record_async_frame_rendered(handle_usize, arg1);
             session.on_mobile_gpu_frame(display);
         }
         crate::mobile_video::ANDROID_VIDEO_EVENT_NEED_KEYFRAME => {

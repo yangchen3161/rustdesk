@@ -50,7 +50,8 @@ private data class SelectedHwDecoder(
 
 private data class PendingEncodedPacket(
     val data: ByteArray,
-    val isIdr: Boolean
+    val isIdr: Boolean,
+    val enqueueTimeNs: Long = System.nanoTime()
 )
 
 private class LumeAndroidVideoSurface(
@@ -82,9 +83,11 @@ private class LumeAndroidVideoSurface(
     private var presentationTimeUs = 0L
     private var renderedSeq = 0L
     private var firstFrameNudgeCount = 0
+    private var waitingForSyncFirstFrame = false
 
     private val availableInputIndices = ArrayDeque<Int>(16)
     private val pendingPackets = ArrayDeque<PendingEncodedPacket>(MAX_PENDING_PACKETS + 2)
+    private val inflightEnqueueNs = HashMap<Long, Long>(16)
 
     val textureId: Long
         get() = producer.id()
@@ -304,7 +307,7 @@ private class LumeAndroidVideoSurface(
             }
 
             val seqBefore = renderedSeq
-            pendingPackets.addLast(PendingEncodedPacket(packetBytes, hasIdr))
+            pendingPackets.addLast(PendingEncodedPacket(packetBytes, hasIdr, System.nanoTime()))
             try {
                 pumpInputsLocked()
             } catch (e: Exception) {
@@ -325,6 +328,7 @@ private class LumeAndroidVideoSurface(
             // NEED_MORE without blocking Rust; onOutputBufferAvailable will push the frame
             // to the Surface and notify Rust/Flutter the exact millisecond it completes.
             if (!hasRenderedFrame) {
+                waitingForSyncFirstFrame = true
                 val waitDeadlineMs = System.currentTimeMillis() + 25L
                 while (!disposed && !asyncErrorOccurred && renderedSeq == seqBefore) {
                     val remaining = waitDeadlineMs - System.currentTimeMillis()
@@ -335,6 +339,7 @@ private class LumeAndroidVideoSurface(
                         break
                     }
                 }
+                waitingForSyncFirstFrame = false
             }
 
             if (asyncErrorOccurred) {
@@ -396,6 +401,10 @@ private class LumeAndroidVideoSurface(
             }
             inputBuffer.put(pkt.data)
             presentationTimeUs += 16_666L
+            if (inflightEnqueueNs.size >= 64) {
+                inflightEnqueueNs.clear()
+            }
+            inflightEnqueueNs[presentationTimeUs] = pkt.enqueueTimeNs
             val flags = if (pkt.isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
             activeCodec.queueInputBuffer(inputIndex, 0, pkt.data.size, presentationTimeUs, flags)
         }
@@ -599,8 +608,7 @@ private class LumeAndroidVideoSurface(
                     index: Int,
                     info: MediaCodec.BufferInfo
                 ) {
-                    var renderedW = 0
-                    var renderedH = 0
+                    var decodeUs = -1
                     var shouldNotifyRust = false
                     synchronized(lock) {
                         if (disposed || codec !== mc || codecGeneration != gen) {
@@ -611,12 +619,20 @@ private class LumeAndroidVideoSurface(
                             return
                         }
                         try {
+                            val enqueueNs = inflightEnqueueNs.remove(info.presentationTimeUs)
+                            if (enqueueNs != null) {
+                                decodeUs = ((System.nanoTime() - enqueueNs) / 1000L)
+                                    .coerceIn(0L, 10_000_000L)
+                                    .toInt()
+                            }
                             mc.releaseOutputBuffer(index, true)
                             hasRenderedFrame = true
                             renderedSeq += 1L
-                            renderedW = outputWidth.coerceAtLeast(1)
-                            renderedH = outputHeight.coerceAtLeast(1)
-                            shouldNotifyRust = true
+                            val handledBySyncCaller = waitingForSyncFirstFrame
+                            if (handledBySyncCaller) {
+                                waitingForSyncFirstFrame = false
+                            }
+                            shouldNotifyRust = !handledBySyncCaller
                             lock.notifyAll()
                         } catch (e: Exception) {
                             Log.w(logTag, "releaseOutputBuffer failed: ${e.message}")
@@ -625,7 +641,7 @@ private class LumeAndroidVideoSurface(
                         }
                     }
                     if (shouldNotifyRust) {
-                        dispatchAsyncEvent(LUME_EVENT_FRAME_RENDERED, renderedW, renderedH)
+                        dispatchAsyncEvent(LUME_EVENT_FRAME_RENDERED, decodeUs, 0)
                     }
                 }
 
@@ -675,8 +691,10 @@ private class LumeAndroidVideoSurface(
         val c = codec
         codec = null
         boundSurface = null
+        waitingForSyncFirstFrame = false
         availableInputIndices.clear()
         pendingPackets.clear()
+        inflightEnqueueNs.clear()
         if (c != null) {
             try {
                 c.stop()

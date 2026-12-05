@@ -427,6 +427,29 @@ impl<T: InvokeUiSession> Remote<T> {
                             speed = speed * 1000 / elapsed as usize;
                             let speed = format!("{:.2}kB/s", speed as f32 / 1024 as f32);
 
+                            #[cfg(all(feature = "flutter", target_os = "android"))]
+                            for (&display, v) in self.video_threads.iter() {
+                                let surface_handle = self
+                                    .handler
+                                    .ui_handler
+                                    .get_mobile_gpu_surface_handle(display);
+                                let delta = crate::mobile_video::take_async_render_metrics(
+                                    surface_handle,
+                                );
+                                if delta.frame_count > 0 {
+                                    *v.frame_count.write().unwrap() += delta.frame_count;
+                                    *v.decode_mode.write().unwrap() =
+                                        Some(crate::mobile_video::HW_DECODE_MODE_LABEL);
+                                    if let Some(ms) = delta.decode_ms {
+                                        *v.decode_ms.write().unwrap() = Some(ms);
+                                    }
+                                    let mut chroma_guard = self.chroma.write().unwrap();
+                                    if chroma_guard.is_none() {
+                                        *chroma_guard = Some(Chroma::I420);
+                                    }
+                                }
+                            }
+
                             let fps = self.video_threads.iter().map(|(k, v)| {
                                 // Correcting the inaccuracy of status_timer
                                 (k.clone(), (*v.frame_count.read().unwrap() as i32) * 1000 / elapsed as i32)
@@ -507,6 +530,14 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn handle_disconnected(&self, round: u32) {
+        #[cfg(all(feature = "flutter", target_os = "android"))]
+        for &display in self.video_threads.keys() {
+            let surface_handle = self
+                .handler
+                .ui_handler
+                .get_mobile_gpu_surface_handle(display);
+            crate::mobile_video::clear_async_render_metrics(surface_handle);
+        }
         // set_disconnected_ok is used to check if new connection round is started.
         let _set_disconnected_ok = self
             .handler

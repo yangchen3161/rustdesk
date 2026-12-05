@@ -90,6 +90,68 @@ pub const HW_DECODE_MODE_LABEL: &str = "HW";
 pub const SW_GPU_DECODE_MODE_LABEL: &str = "SW (GPU)";
 pub const SW_CPU_DECODE_MODE_LABEL: &str = "SW (CPU)";
 
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct AsyncRenderMetricsDelta {
+    pub frame_count: usize,
+    pub decode_ms: Option<f32>,
+}
+
+struct AsyncSurfaceMetrics {
+    frame_count: usize,
+    decode_ms: Option<f32>,
+}
+
+lazy_static::lazy_static! {
+    static ref ASYNC_RENDER_METRICS: std::sync::Mutex<std::collections::HashMap<usize, AsyncSurfaceMetrics>> =
+        std::sync::Mutex::new(std::collections::HashMap::new());
+}
+
+/// Record one asynchronously rendered hardware video frame for `surface_handle`.
+/// `decode_us`: non-negative decode latency in microseconds if measured, or `< 0` if unknown.
+pub fn record_async_frame_rendered(surface_handle: usize, decode_us: i32) {
+    if surface_handle == 0 {
+        return;
+    }
+    let sample_ms = if decode_us >= 0 {
+        Some(decode_us as f32 / 1000.0)
+    } else {
+        None
+    };
+    let mut map = ASYNC_RENDER_METRICS.lock().unwrap();
+    let entry = map.entry(surface_handle).or_insert(AsyncSurfaceMetrics {
+        frame_count: 0,
+        decode_ms: None,
+    });
+    entry.frame_count = entry.frame_count.saturating_add(1);
+    if let Some(ms) = sample_ms {
+        entry.decode_ms = Some(update_decode_ms_ewma(entry.decode_ms, ms));
+    }
+}
+
+/// Drain the accumulated async frame count (resetting it to 0) and return the
+/// latest smoothed decode latency for `surface_handle`.
+pub fn take_async_render_metrics(surface_handle: usize) -> AsyncRenderMetricsDelta {
+    if surface_handle == 0 {
+        return AsyncRenderMetricsDelta::default();
+    }
+    let mut map = ASYNC_RENDER_METRICS.lock().unwrap();
+    let Some(entry) = map.get_mut(&surface_handle) else {
+        return AsyncRenderMetricsDelta::default();
+    };
+    let frame_count = std::mem::take(&mut entry.frame_count);
+    AsyncRenderMetricsDelta {
+        frame_count,
+        decode_ms: entry.decode_ms,
+    }
+}
+
+pub fn clear_async_render_metrics(surface_handle: usize) {
+    if surface_handle == 0 {
+        return;
+    }
+    ASYNC_RENDER_METRICS.lock().unwrap().remove(&surface_handle);
+}
+
 // ---------------------------------------------------------------------------
 // iOS C-ABI callbacks registered by AppDelegate / LumeVideoTextureManager.swift
 // ---------------------------------------------------------------------------
@@ -284,6 +346,7 @@ pub fn decode_frame(
 #[cfg(target_os = "android")]
 pub fn reset_decoder(surface_handle: usize) {
     if surface_handle != 0 {
+        clear_async_render_metrics(surface_handle);
         scrap::android::ffi::reset_video_decoder(surface_handle as i64);
     }
 }
@@ -331,5 +394,30 @@ mod tests {
         assert!((first - 2.0).abs() < 1e-6);
         let second = update_decode_ms_ewma(Some(first), 1.0);
         assert!((second - 1.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn async_render_metrics_tracks_frames_and_drains_cleanly() {
+        let h: usize = 0xDEAD_BEEF_1234;
+        clear_async_render_metrics(h);
+
+        record_async_frame_rendered(0, 2000);
+        assert_eq!(take_async_render_metrics(0), AsyncRenderMetricsDelta::default());
+
+        record_async_frame_rendered(h, 4000); // 4.0 ms
+        record_async_frame_rendered(h, 2000); // EWMA: 4.0 * 0.75 + 2.0 * 0.25 = 3.5 ms
+        record_async_frame_rendered(h, -1); // unknown latency still counts frame
+
+        let delta1 = take_async_render_metrics(h);
+        assert_eq!(delta1.frame_count, 3);
+        assert!((delta1.decode_ms.unwrap() - 3.5).abs() < 1e-5);
+
+        // Second drain returns 0 frames while preserving last EWMA decode_ms
+        let delta2 = take_async_render_metrics(h);
+        assert_eq!(delta2.frame_count, 0);
+        assert!((delta2.decode_ms.unwrap() - 3.5).abs() < 1e-5);
+
+        clear_async_render_metrics(h);
+        assert_eq!(take_async_render_metrics(h), AsyncRenderMetricsDelta::default());
     }
 }
