@@ -1355,7 +1355,7 @@ pub fn get_ipv6_punch_enabled() -> bool {
 }
 
 pub const DOMESTIC_ICE_SERVERS: &str =
-    "stun:stun.chat.bilibili.com:3478,stun:stun.douyucdn.cn:18000,stun:stun.hitv.com:3478";
+    "stun:uu.kapi.work:21116,stun:stun.chat.bilibili.com:3478,stun:stun.douyucdn.cn:18000,stun:stun.hitv.com:3478";
 const LEGACY_AUTO_ICE_SERVERS: &str =
     "stun:stun.miwifi.com:3478,stun:stun.chat.bilibili.com:3478,stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302";
 
@@ -2887,6 +2887,7 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
     Some(tokio::spawn(async {
         use hbb_common::futures::future::{select_ok, FutureExt};
         let stun_servers = vec![
+            "uu.kapi.work:21116".to_owned(),
             "stun.chat.bilibili.com:3478".to_owned(),
             "stun.douyucdn.cn:18000".to_owned(),
             "stun.hitv.com:3478".to_owned(),
@@ -3686,6 +3687,7 @@ mod tests {
             resolve_domestic_ice_servers("stun:custom.example.com:3478"),
             None
         );
+        assert!(DOMESTIC_ICE_SERVERS.starts_with("stun:uu.kapi.work:21116,"));
         assert!(!DOMESTIC_ICE_SERVERS.contains("google"));
         assert!(!DOMESTIC_ICE_SERVERS.contains("cloudflare"));
         assert!(!DOMESTIC_ICE_SERVERS.contains("miwifi"));
