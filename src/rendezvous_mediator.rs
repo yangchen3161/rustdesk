@@ -917,6 +917,7 @@ impl RendezvousMediator {
             );
             return Ok(String::new());
         };
+        crate::ensure_domestic_ice_servers();
         let mut stream =
             WebRTCStream::new(&ph.webrtc_sdp_offer, relay_only_ice, CONNECT_TIMEOUT).await?;
         let answer = stream.local_endpoint().to_owned();

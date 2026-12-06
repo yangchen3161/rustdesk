@@ -1354,6 +1354,27 @@ pub fn get_ipv6_punch_enabled() -> bool {
     )
 }
 
+pub const DOMESTIC_ICE_SERVERS: &str =
+    "stun:stun.chat.bilibili.com:3478,stun:stun.douyucdn.cn:18000,stun:stun.hitv.com:3478";
+const LEGACY_AUTO_ICE_SERVERS: &str =
+    "stun:stun.miwifi.com:3478,stun:stun.chat.bilibili.com:3478,stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302";
+
+fn resolve_domestic_ice_servers(current: &str) -> Option<&'static str> {
+    let trimmed = current.trim();
+    if trimmed.is_empty() || trimmed == LEGACY_AUTO_ICE_SERVERS {
+        Some(DOMESTIC_ICE_SERVERS)
+    } else {
+        None
+    }
+}
+
+pub fn ensure_domestic_ice_servers() {
+    let current = Config::get_option(keys::OPTION_ICE_SERVERS);
+    if let Some(target) = resolve_domestic_ice_servers(&current) {
+        Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), target.to_owned());
+    }
+}
+
 pub fn get_webrtc_enabled() -> bool {
     config::option2bool(
         keys::OPTION_ENABLE_WEBRTC,
@@ -2865,11 +2886,11 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
 
     Some(tokio::spawn(async {
         use hbb_common::futures::future::{select_ok, FutureExt};
-        let mut stun_servers = vec![
-            "stun.miwifi.com:3478".to_owned(),
+        let stun_servers = vec![
             "stun.chat.bilibili.com:3478".to_owned(),
+            "stun.douyucdn.cn:18000".to_owned(),
+            "stun.hitv.com:3478".to_owned(),
         ];
-        stun_servers.extend(hbb_common::webrtc::WebRTCStream::default_stun_servers());
         let tests = stun_servers
             .into_iter()
             .map(|stun| stun_ipv6_test(stun).boxed())
@@ -3651,5 +3672,22 @@ mod tests {
         // `decode_id_pk` is the same blob minus the fingerprint, so the field is invisible to
         // non-WebRTC handshakes.
         assert_eq!(decode_id_pk(&signed, &pk).unwrap(), (id, their_pk));
+    }
+
+    #[test]
+    fn test_resolve_domestic_ice_servers() {
+        assert_eq!(resolve_domestic_ice_servers(""), Some(DOMESTIC_ICE_SERVERS));
+        assert_eq!(resolve_domestic_ice_servers("   "), Some(DOMESTIC_ICE_SERVERS));
+        assert_eq!(
+            resolve_domestic_ice_servers(LEGACY_AUTO_ICE_SERVERS),
+            Some(DOMESTIC_ICE_SERVERS)
+        );
+        assert_eq!(
+            resolve_domestic_ice_servers("stun:custom.example.com:3478"),
+            None
+        );
+        assert!(!DOMESTIC_ICE_SERVERS.contains("google"));
+        assert!(!DOMESTIC_ICE_SERVERS.contains("cloudflare"));
+        assert!(!DOMESTIC_ICE_SERVERS.contains("miwifi"));
     }
 }

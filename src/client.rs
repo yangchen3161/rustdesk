@@ -529,12 +529,7 @@ impl Client {
         // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
         // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
         let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface) {
-            if Config::get_option(keys::OPTION_ICE_SERVERS).trim().is_empty() {
-                Config::set_option(
-                    keys::OPTION_ICE_SERVERS.to_owned(),
-                    "stun:stun.miwifi.com:3478,stun:stun.chat.bilibili.com:3478,stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302".to_owned(),
-                );
-            }
+            crate::ensure_domestic_ice_servers();
             // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
             // latter is set for the classic paths, but ICE opens its own sockets and may
             // still go direct - that is the only P2P path ws deployments have.
