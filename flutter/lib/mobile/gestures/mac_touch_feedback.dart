@@ -14,10 +14,76 @@ enum MacTouchRippleKind {
 
 enum MacLeftHolder { canvasDrag, virtualLeft }
 
+class _LeftPress {
+  MacGestureActionSink? sink;
+  final downReady = Completer<void>();
+  bool downSent = false;
+  bool cancelMotion = false;
+  FfiMacGestureActionSink? movingSink;
+  Future<void>? _up;
+  Completer<void>? _pulse;
+  Timer? _pulseTimer;
+
+  _LeftPress(this.sink);
+
+  Future<void> sendDown() async {
+    try {
+      if (cancelMotion) return;
+      downSent = true;
+      await sink?.mouseDown(MouseButtons.left);
+    } finally {
+      downReady.complete();
+    }
+  }
+
+  Future<void>? minimumPulse(Duration duration) {
+    if (duration <= Duration.zero) return null;
+    final existing = _pulse;
+    if (existing != null) return existing.future;
+    final pulse = _pulse = Completer<void>();
+    unawaited(downReady.future.then((_) {
+      if (!pulse.isCompleted) _pulseTimer = Timer(duration, pulse.complete);
+    }));
+    return pulse.future;
+  }
+
+  Future<void> release() async {
+    final pulse = _pulse;
+    if (pulse != null && !pulse.isCompleted) await pulse.future;
+    final target = sink;
+    if (!cancelMotion && target is FfiMacGestureActionSink) {
+      final moves = target.flushCursorMoves();
+      if (moves != null) await moves;
+    }
+    await _sendUp();
+  }
+
+  Future<void> releaseOnTeardown() {
+    cancelMotion = true;
+    movingSink?.discardPendingCursorMove();
+    _pulseTimer?.cancel();
+    final pulse = _pulse;
+    if (pulse != null && !pulse.isCompleted) pulse.complete();
+    if (downSent && !downReady.isCompleted) {
+      return downReady.future.then((_) => _sendUp());
+    }
+    return _sendUp();
+  }
+
+  Future<void> _sendUp() {
+    final target = sink;
+    if (!downSent || target == null) return Future<void>.value();
+    return _up ??= target is FfiMacGestureActionSink
+        ? target.sendLeftUp()
+        : target.mouseUp(MouseButtons.left);
+  }
+}
+
 class _HeldCursorMove {
   final MacGestureActionSink sink;
-  Offset delta;
-  _HeldCursorMove(this.sink, this.delta);
+  final bool absolute;
+  Offset offset;
+  _HeldCursorMove(this.sink, this.offset, this.absolute);
 }
 
 class MacTouchRipple {
@@ -55,8 +121,8 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   final _leftHolders = <MacLeftHolder>{};
   final _leftInput = MacInputQueue();
   _HeldCursorMove? _pendingMove;
-  MacGestureActionSink? _movingSink;
-  MacGestureActionSink? _leftButtonSink;
+  _LeftPress? _leftPress;
+  final _releasing = <_LeftPress, MacLeftHolder>{};
 
   Timer? _reticleFadeTimer;
 
@@ -76,59 +142,102 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   bool acquireLeftHold(MacLeftHolder holder, [MacGestureActionSink? sink]) {
     if (!_leftHolders.add(holder)) return false;
     final first = _leftHolders.length == 1;
-    if (first && sink != null) {
-      _leftButtonSink = sink;
-      unawaited(queueLeftInput(() => sink.mouseDown(MouseButtons.left)));
+    if (first) {
+      final press = _leftPress = _LeftPress(sink);
+      if (sink == null) {
+        // The compatibility setter represents an already pressed external button.
+        press.downSent = true;
+        press.downReady.complete();
+      } else {
+        unawaited(queueLeftInput(press.sendDown));
+      }
     }
     notifyListeners();
     return first;
   }
 
-  bool releaseLeftHold(MacLeftHolder holder, [MacGestureActionSink? sink]) {
+  Future<void>? minimumLeftPulse(Duration duration) =>
+      _leftPress?.minimumPulse(duration);
+
+  bool releaseLeftHold(MacLeftHolder holder, [MacGestureActionSink? sink]) =>
+      _releaseLeftHold(holder, sink, teardown: false);
+
+  void forceReleaseLeftHold(MacLeftHolder holder, [MacGestureActionSink? sink]) {
+    // A lift can already have queued this owner's up when disposal begins.
+    for (final entry in _releasing.entries) {
+      if (entry.value == holder && !entry.key.cancelMotion) {
+        unawaited(entry.key.releaseOnTeardown());
+      }
+    }
+    _releaseLeftHold(holder, sink, teardown: true);
+  }
+
+  bool _releaseLeftHold(MacLeftHolder holder, MacGestureActionSink? sink,
+      {required bool teardown}) {
     if (!_leftHolders.remove(holder)) return false;
     final last = _leftHolders.isEmpty;
-    if (last) _releaseLeftButton(sink);
+    if (last) {
+      final press = _leftPress!;
+      _leftPress = null;
+      press.sink ??= sink;
+      _releasing[press] = holder;
+      if (teardown) {
+        unawaited(press.releaseOnTeardown());
+      } else {
+        unawaited(press.movingSink?.flushCursorMoves());
+      }
+      unawaited(queueLeftInput(() async {
+        try {
+          await press.release();
+        } finally {
+          _releasing.remove(press);
+        }
+      }));
+    }
     notifyListeners();
     return last;
   }
 
-  void _releaseLeftButton([MacGestureActionSink? releasingSink]) {
-    _flushHeldMotion();
-    final sink = _leftButtonSink ?? releasingSink;
-    _leftButtonSink = null;
-    if (sink != null) {
-      unawaited(queueLeftInput(() => sink.mouseUp(MouseButtons.left)));
-    }
-  }
-
-  // A final release (including disposal) may never get another display frame.
-  void _flushHeldMotion() {
-    final sink = _movingSink;
-    if (sink is FfiMacGestureActionSink) sink.flushCursorMoves();
-  }
-
-  Future<void> queueLeftInput(Future<void> Function() send) {
+  Future<T> queueLeftInput<T>(FutureOr<T> Function() send) {
     _pendingMove = null;
     return _leftInput.run(send);
   }
 
-  void moveHeldCursor(MacGestureActionSink sink, Offset delta) {
+  void moveHeldCursor(MacGestureActionSink sink, Offset delta) =>
+      _queueCursorMove(sink, delta, absolute: false);
+
+  void moveHeldCursorToLocal(MacGestureActionSink sink, Offset position) =>
+      _queueCursorMove(sink, position, absolute: true);
+
+  void _queueCursorMove(MacGestureActionSink sink, Offset offset,
+      {required bool absolute}) {
     final pending = _pendingMove;
-    if (pending != null && identical(pending.sink, sink)) {
-      pending.delta += delta;
+    if (pending != null &&
+        identical(pending.sink, sink) &&
+        pending.absolute == absolute) {
+      pending.offset = absolute ? offset : pending.offset + offset;
       return;
     }
-    final move = _HeldCursorMove(sink, delta);
+    final press = _leftPress;
+    final move = _HeldCursorMove(sink, offset, absolute);
     _pendingMove = move;
-    unawaited(_leftInput.run(() async {
+    unawaited(_leftInput.run<void>(() async {
       if (identical(_pendingMove, move)) _pendingMove = null;
-      _movingSink = sink;
+      if (press?.cancelMotion == true) return;
+      if (absolute) {
+        await sink.moveCursorToLocal(move.offset);
+        return;
+      }
+      final frameSink = sink is FfiMacGestureActionSink ? sink : null;
+      press?.movingSink = frameSink;
       try {
-        final moved = sink.moveCursorByDelta(move.delta, isTouchMode: false);
-        if (_leftHolders.isEmpty) _flushHeldMotion();
+        final moved = sink.moveCursorByDelta(move.offset, isTouchMode: false);
+        if (!identical(press, _leftPress) || press == null) {
+          unawaited(frameSink?.flushCursorMoves());
+        }
         await moved;
       } finally {
-        _movingSink = null;
+        press?.movingSink = null;
       }
     }));
   }
@@ -239,7 +348,10 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     _reticleSticky = false;
     // The canvas resets these visuals on disposal. Its sibling overlay can
     // still own a real press and will release it on pointer up or disposal.
-    if (_leftButtonSink == null) _leftHolders.remove(MacLeftHolder.virtualLeft);
+    if (_leftPress?.sink == null) {
+      _leftHolders.remove(MacLeftHolder.virtualLeft);
+      if (_leftHolders.isEmpty) _leftPress = null;
+    }
     notifyListeners();
   }
 }

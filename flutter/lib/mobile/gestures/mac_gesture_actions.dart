@@ -221,13 +221,13 @@ class MacInputQueue {
   bool get isBusy => _tail != null;
   Future<void> get drained => _tail ?? Future<void>.value();
 
-  Future<void> run(FutureOr<void> Function() send) async {
+  Future<T> run<T>(FutureOr<T> Function() send) async {
     final previous = _tail;
     final done = Completer<void>();
     _tail = done.future;
     try {
       if (previous != null) await previous;
-      await send();
+      return await send();
     } finally {
       if (identical(_tail, done.future)) _tail = null;
       done.complete();
@@ -247,6 +247,7 @@ class MacPerFrameInputCoalescer {
   Offset _pendingDelta = Offset.zero;
   Completer<void>? _pendingMove;
   final _moves = MacInputQueue();
+  int _cursorGeneration = 0;
   bool _pendingDeltaTouchMode = false;
   int _pendingScrollDx = 0;
   int _pendingScrollDy = 0;
@@ -254,6 +255,15 @@ class MacPerFrameInputCoalescer {
 
   int rawEventCount = 0;
   int sentEventCount = 0;
+
+  bool get hasCursorMotion => _pendingMove != null || _moves.isBusy;
+
+  void discardPendingCursorMove() {
+    _cursorGeneration++;
+    _pendingDelta = Offset.zero;
+    _pendingMove?.complete();
+    _pendingMove = null;
+  }
 
   MacPerFrameInputCoalescer({
     required this.onEmitDeltaMove,
@@ -307,7 +317,12 @@ class MacPerFrameInputCoalescer {
       _pendingDelta = Offset.zero;
       _pendingMove = null;
       if (delta != Offset.zero) {
-        batch.complete(_moves.run(() => onEmitDeltaMove(delta, touchMode)));
+        final generation = _cursorGeneration;
+        batch.complete(_moves.run<void>(() {
+          if (generation == _cursorGeneration) {
+            return onEmitDeltaMove(delta, touchMode);
+          }
+        }));
         sent++;
       } else {
         batch.complete();
@@ -396,7 +411,16 @@ class FfiMacGestureActionSink implements MacGestureActionSink {
     await ffi.inputModel.moveMouse(target.x, target.y);
   }
 
-  void flushCursorMoves() => unawaited(_coalescer.flush());
+  Future<void>? flushCursorMoves() {
+    final waitForMove = _coalescer.hasCursorMotion;
+    final flushed = _coalescer.flush();
+    return waitForMove ? flushed : null;
+  }
+
+  void discardPendingCursorMove() => _coalescer.discardPendingCursorMove();
+
+  Future<void> sendLeftUp() =>
+      ffi.inputModel.sendMouse('up', MouseButtons.left);
 
   @override
   bool get isCanvasLocked => ffi.canvasModel.locked;
@@ -414,7 +438,8 @@ class FfiMacGestureActionSink implements MacGestureActionSink {
 
   @override
   Future<bool> moveCursorToLocal(Offset localPosition) async {
-    await _coalescer.flush();
+    final moves = flushCursorMoves();
+    if (moves != null) await moves;
     return ffi.cursorModel.move(localPosition.dx, localPosition.dy);
   }
 
@@ -431,7 +456,8 @@ class FfiMacGestureActionSink implements MacGestureActionSink {
 
   @override
   Future<void> mouseDown(MouseButtons button) async {
-    await _coalescer.flush();
+    final moves = flushCursorMoves();
+    if (moves != null) await moves;
     return ffi.inputModel.sendMouse('down', button);
   }
 

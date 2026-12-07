@@ -18,6 +18,11 @@ class _RecordingSink implements MacGestureActionSink {
 
   Completer<void>? downGate;
   Completer<void>? moveGate;
+  Completer<void>? absoluteGate;
+  Completer<void>? upGate;
+  bool closed = false;
+  Offset cursor = Offset.zero;
+  final downPositions = <Offset>[];
 
   final List<Offset> cursorMovesTo = [];
   final List<Offset> cursorDeltas = [];
@@ -39,6 +44,8 @@ class _RecordingSink implements MacGestureActionSink {
   Future<bool> moveCursorToLocal(Offset localPosition) async {
     cursorMovesTo.add(localPosition);
     eventLog.add('moveTo');
+    if (absoluteGate != null) await absoluteGate!.future;
+    cursor = localPosition;
     return true;
   }
 
@@ -53,6 +60,7 @@ class _RecordingSink implements MacGestureActionSink {
       await moveGate!.future;
       eventLog.add('moveComplete');
     }
+    cursor += delta;
   }
 
   @override
@@ -63,6 +71,7 @@ class _RecordingSink implements MacGestureActionSink {
 
   @override
   Future<void> mouseDown(MouseButtons button) async {
+    downPositions.add(cursor);
     mouseEvents.add(('down', button));
     eventLog.add('down:${button.name}');
     if (downGate != null) {
@@ -73,8 +82,10 @@ class _RecordingSink implements MacGestureActionSink {
 
   @override
   Future<void> mouseUp(MouseButtons button) async {
+    if (closed) return;
     mouseEvents.add(('up', button));
     eventLog.add('up:${button.name}');
+    if (upGate != null) await upGate!.future;
   }
 
   @override
@@ -381,7 +392,7 @@ void main() {
 
           // 3. Interrupted by dispose() while dragging
           sink.clear();
-          final lastMove = sink.moveGate = Completer<void>();
+          final pendingDown = sink.downGate = Completer<void>();
           controller.handlePointerDown(_down(4, const Offset(120, 120), 1600));
           await tester.pump(const Duration(milliseconds: 450));
           controller.handlePointerMove(_move(4, const Offset(145, 120), 2070));
@@ -390,10 +401,11 @@ void main() {
 
           controller.dispose();
           await tester.pump();
-          expect(sink.eventLog, ['down:left', 'moveDelta']);
-          lastMove.complete();
+          expect(sink.eventLog, ['down:left']);
+          pendingDown.complete();
           await tester.pump();
-          sink.moveGate = null;
+          sink.downGate = null;
+          expect(sink.eventLog, ['down:left', 'downComplete', 'up:left']);
           expect(controller.isLeftButtonHeld, isFalse);
           expect(
             sink.mouseEvents,
@@ -487,7 +499,38 @@ void main() {
       });
     }
 
-    testWidgets('a preset switch takes effect on the next canvas gesture',
+    for (final lifted in [false, true]) {
+      testWidgets(
+          'dispose submits left up before session close (lifted: $lifted)',
+          (tester) async {
+        final sink = _RecordingSink();
+        final controller = MacTouchGestureController(
+          sink: sink,
+          configProvider: () =>
+              const MacGestureConfig(preset: MacGesturePreset.enhancedTrackpad),
+        );
+        final move = sink.moveGate = Completer<void>();
+        controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
+        await tester.pump(const Duration(milliseconds: 450));
+        controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
+        await tester.pump();
+        expect(sink.eventLog, ['down:left', 'moveDelta']);
+        controller.handlePointerMove(_move(1, const Offset(130, 100), 470));
+        if (lifted) {
+          controller.handlePointerUp(_up(1, const Offset(130, 100), 471));
+        }
+        controller.dispose();
+        sink.closed = true;
+        expect(sink.eventLog, ['down:left', 'moveDelta', 'up:left']);
+        move.complete();
+        await tester.pump();
+        expect(sink.eventLog,
+            ['down:left', 'moveDelta', 'up:left', 'moveComplete']);
+      });
+    }
+
+    testWidgets(
+        'new direct contact pre-hovers only after the old trackpad release',
         (tester) async {
       var preset = MacGesturePreset.enhancedTrackpad;
       final sink = _RecordingSink();
@@ -496,20 +539,143 @@ void main() {
         configProvider: () => MacGestureConfig(preset: preset),
       );
       addTearDown(controller.dispose);
-      const start = Offset(100, 100);
-      controller.handlePointerDown(_down(1, start, 0));
+      final down = sink.downGate = Completer<void>();
+      final up = sink.upGate = Completer<void>();
+      const next = Offset(300, 100);
+      controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
       await tester.pump(const Duration(milliseconds: 450));
       controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
-      await tester.pump();
       preset = MacGesturePreset.directTouchScroll;
-      controller.handlePointerMove(_move(1, const Offset(121, 100), 470));
-      controller.handlePointerUp(_up(1, const Offset(121, 100), 480));
+      controller.handlePointerMove(_move(1, const Offset(120, 101), 470));
+      controller.handlePointerUp(_up(1, const Offset(120, 101), 480));
+      controller.handlePointerDown(_down(2, next, 490));
+      expect(sink.eventLog, ['down:left']);
+      down.complete();
       await tester.pump();
-      expect(sink.cursorDeltas, hasLength(2));
-      expect(sink.cursorMovesTo, isEmpty);
-      controller.handlePointerDown(_down(2, start, 600));
-      expect(sink.cursorMovesTo, [start]);
-      controller.handlePointerCancel(_cancel(2, start, 601));
+      expect(
+          sink.eventLog, ['down:left', 'downComplete', 'moveDelta', 'up:left']);
+      expect(sink.cursorDeltas.single.dy, greaterThan(0));
+      up.complete();
+      await tester.pump();
+      expect(sink.eventLog,
+          ['down:left', 'downComplete', 'moveDelta', 'up:left', 'moveTo']);
+      expect(sink.cursorMovesTo, [next]);
+      controller.handlePointerCancel(_cancel(2, next, 500));
+    });
+
+    testWidgets(
+        'same-packet precision move and lift click at the adjusted anchor',
+        (tester) async {
+      final sink = _RecordingSink();
+      final controller = MacTouchGestureController(
+        sink: sink,
+        configProvider: () => const MacGestureConfig(
+            preset: MacGesturePreset.directTouchScroll,
+            precisionAutoClickOnRelease: true),
+        clickPulseDuration: Duration.zero,
+      );
+      addTearDown(controller.dispose);
+      controller.handlePointerDown(_down(1, const Offset(100, 50), 0));
+      await tester.pump(const Duration(milliseconds: 450));
+      final anchor = sink.absoluteGate = Completer<void>();
+      final delta = sink.moveGate = Completer<void>();
+      controller.handlePointerMove(_move(1, const Offset(120, 50), 460));
+      controller.handlePointerUp(_up(1, const Offset(120, 50), 460));
+      await tester.pump();
+      expect(sink.cursorMovesTo.last, const Offset(100, 14));
+      expect(sink.cursorDeltas, isEmpty);
+      anchor.complete();
+      await tester.pump();
+      expect(sink.cursorDeltas, [const Offset(7, 0)]);
+      expect(sink.mouseEvents, isEmpty);
+      delta.complete();
+      await tester.pump();
+      expect(sink.downPositions, [const Offset(107, 14)]);
+      expect(sink.mouseEvents,
+          [('down', MouseButtons.left), ('up', MouseButtons.left)]);
+    });
+
+    for (final stallMove in [false, true]) {
+      testWidgets(
+          'direct drag keeps the latest absolute target during a stalled ${stallMove ? "move" : "down"}',
+          (tester) async {
+        final sink = _RecordingSink();
+        final controller = MacTouchGestureController(
+          sink: sink,
+          configProvider: () => const MacGestureConfig(
+              preset: MacGesturePreset.directTouchScroll),
+          clickPulseDuration: Duration.zero,
+        );
+        addTearDown(controller.dispose);
+        const start = Offset(100, 100);
+        controller.handlePointerDown(_down(1, start, 0));
+        controller.handlePointerUp(_up(1, start, 10));
+        await tester.pump();
+        final down = sink.downGate = Completer<void>();
+        controller.handlePointerDown(_down(2, start, 30));
+        controller.handlePointerMove(_move(2, const Offset(120, 100), 40));
+        await tester.pump();
+        expect(sink.eventLog.last, 'down:left');
+        sink.clear();
+        final blocked =
+            stallMove ? (sink.absoluteGate = Completer<void>()) : down;
+        if (stallMove) {
+          down.complete();
+          await tester.pump();
+        }
+        final expected = [if (stallMove) const Offset(120, 100)];
+        for (var i = 1; i <= 40; i++) {
+          controller
+              .handlePointerMove(_move(2, Offset(120.0 + i, 100), 40 + i));
+        }
+        controller.handlePointerUp(_up(2, const Offset(160, 100), 81));
+        expect(sink.cursorMovesTo, expected);
+        expect(sink.mouseEvents, isEmpty);
+        blocked.complete();
+        await tester.pump();
+        expect(sink.cursorMovesTo, [...expected, const Offset(160, 100)]);
+        expect(sink.eventLog.last, 'up:left');
+        expect(sink.mouseEvents, [('up', MouseButtons.left)]);
+      });
+    }
+
+    testWidgets('virtual Left keeps a full pulse after a queued native down',
+        (tester) async {
+      final bus = MacTouchFeedbackBus();
+      final drag = _RecordingSink();
+      final overlay = _RecordingSink();
+      final store = MacGestureConfigStore.instance;
+      final saved = store.config;
+      await store.update(saved.copyWith(showVirtualMouseButtons: true));
+      try {
+        await tester.pumpWidget(MaterialApp(
+            home: MacVirtualMouseOverlay(
+          sink: overlay,
+          feedback: bus,
+          configStore: store,
+        )));
+        final up = drag.upGate = Completer<void>();
+        bus.acquireLeftHold(MacLeftHolder.canvasDrag, drag);
+        bus.releaseLeftHold(MacLeftHolder.canvasDrag);
+        final down = overlay.downGate = Completer<void>();
+        await tester.tap(find.byKey(const ValueKey('virtual-mouse-left-btn')));
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(overlay.mouseEvents, isEmpty);
+        up.complete();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 30));
+        expect(overlay.eventLog, ['down:left']);
+        down.complete();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 24));
+        expect(overlay.eventLog, ['down:left', 'downComplete']);
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(overlay.eventLog, ['down:left', 'downComplete', 'up:left']);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        bus.resetAll();
+        await store.update(saved);
+      }
     });
 
     testWidgets('a release flush waits for both the in-flight and final frame',
@@ -661,6 +827,7 @@ void main() {
             sink.cursorMovesTo.last,
             computePrecisionOffsetOrigin(const Offset(150, 200)),
           );
+          await tester.pump();
           expect(sink.cursorDeltas.first.dx, closeTo(20.0 * 0.35, 0.01));
 
           controller.handlePointerMove(_move(1, const Offset(190, 200), 490));

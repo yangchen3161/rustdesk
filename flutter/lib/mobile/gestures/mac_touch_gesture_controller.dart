@@ -239,7 +239,8 @@ class MacTouchGestureController {
   void dispose() {
     stopFling();
     _cancelLongPressTimer();
-    _releaseLeftButtonIfHeld();
+    _leftButtonHeld = false;
+    _leftHold.forceReleaseLeftHold(MacLeftHolder.canvasDrag, sink);
     _pointers.clear();
   }
 
@@ -275,7 +276,7 @@ class MacTouchGestureController {
     // finish processing mouseMoved/mouseEntered before the click arrives on lift.
     if (_effectivePreset == MacGesturePreset.directTouchScroll &&
         sink.isInRemoteRect(event.localPosition)) {
-      unawaited(sink.moveCursorToLocal(event.localPosition));
+      unawaited(_moveDirectCursor(event.localPosition));
     }
   }
 
@@ -298,7 +299,7 @@ class MacTouchGestureController {
         transient: false,
       );
       if (isDirect && sink.isInRemoteRect(armedPos)) {
-        unawaited(sink.moveCursorToLocal(armedPos));
+        unawaited(_moveDirectCursor(armedPos));
       }
     });
   }
@@ -363,10 +364,13 @@ class MacTouchGestureController {
             );
             final offsetAnchor =
                 computePrecisionOffsetOrigin(track.downPosition);
-            if (sink.isInRemoteRect(offsetAnchor)) {
-              unawaited(sink.moveCursorToLocal(offsetAnchor));
-            }
-            _moveCursorPrecision(delta);
+            final firstDelta = delta * _config.precisionCursorFactor;
+            unawaited(_leftHold.queueLeftInput(() async {
+              if (sink.isInRemoteRect(offsetAnchor)) {
+                await sink.moveCursorToLocal(offsetAnchor);
+              }
+              await sink.moveCursorByDelta(firstDelta, isTouchMode: false);
+            }));
           } else {
             _phase = MacGesturePhase.dragging;
             feedback?.clearHold();
@@ -390,9 +394,7 @@ class MacTouchGestureController {
         feedback?.updateDrag(track.position);
         if (_effectivePreset == MacGesturePreset.directTouchScroll) {
           if (_leftHold.canvasDragHeld && sink.isInRemoteRect(track.position)) {
-            final position = track.position;
-            unawaited(_leftHold.queueLeftInput(
-                () => sink.moveCursorToLocal(position)));
+            _leftHold.moveHeldCursorToLocal(sink, track.position);
           }
         } else {
           feedback?.showReticle(sticky: false);
@@ -447,15 +449,18 @@ class MacTouchGestureController {
     _leftHold.acquireLeftHold(MacLeftHolder.canvasDrag, sink);
   }
 
+  Future<bool> _moveDirectCursor(Offset position) =>
+      _leftHold.queueLeftInput(() => sink.moveCursorToLocal(position));
+
   Future<void> _startDirectDragAsync(_ActivePointer track) async {
-    final moved = await sink.moveCursorToLocal(track.downPosition);
+    final moved = await _moveDirectCursor(track.downPosition);
     if (!moved || !_leftButtonHeld || !identical(_pointers[track.pointer], track)) {
       return;
     }
     _acquireCanvasDrag();
     final position = track.position;
     if (sink.isInRemoteRect(position)) {
-      await _leftHold.queueLeftInput(() => sink.moveCursorToLocal(position));
+      _leftHold.moveHeldCursorToLocal(sink, position);
     }
   }
 
@@ -524,7 +529,7 @@ class MacTouchGestureController {
   }) async {
     // Only re-send move if finger shifted noticeably from the pre-hovered downPos.
     if ((localPosition - downPos).distance > 2.0) {
-      final moved = await sink.moveCursorToLocal(localPosition);
+      final moved = await _moveDirectCursor(localPosition);
       if (!moved) return;
       if (clickPulseDuration > Duration.zero) {
         await Future<void>.delayed(const Duration(milliseconds: 12));
@@ -699,7 +704,7 @@ class MacTouchGestureController {
   }
 
   Future<void> _performDirectRightTap(Offset localPosition) async {
-    final moved = await sink.moveCursorToLocal(localPosition);
+    final moved = await _moveDirectCursor(localPosition);
     if (!moved) return;
     if (clickPulseDuration > Duration.zero) {
       await Future<void>.delayed(const Duration(milliseconds: 12));
@@ -773,7 +778,7 @@ class MacTouchGestureController {
   void _moveCursorPrecision(Offset delta) {
     if (delta == Offset.zero) return;
     final scaled = delta * _config.precisionCursorFactor;
-    unawaited(sink.moveCursorByDelta(scaled, isTouchMode: false));
+    _leftHold.moveHeldCursor(sink, scaled);
   }
 
   void _resetScrollAxisState() {

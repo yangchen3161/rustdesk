@@ -49,8 +49,7 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
 
   int? _leftPointerId;
   bool _leftDownSent = false;
-  DateTime? _leftDownAt;
-  Timer? _leftReleaseTimer;
+  Future<void>? _leftPulse;
 
   int? _rightPointerId;
   bool _rightDownSent = false;
@@ -111,15 +110,13 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
 
   void _onLeftPointerDown(PointerDownEvent event) {
     if (_leftPointerId != null) return;
-    if (_leftReleaseTimer != null) {
-      _leftReleaseTimer?.cancel();
-      _leftReleaseTimer = null;
+    if (_leftDownSent) {
       _commitLeftRelease(notifyUi: false);
     }
     _leftPointerId = event.pointer;
     _leftDownSent = true;
-    _leftDownAt = DateTime.now();
     _feedback.acquireLeftHold(MacLeftHolder.virtualLeft, widget.sink);
+    _leftPulse = _feedback.minimumLeftPulse(widget.clickPulseDuration);
     _feedback.showReticle(sticky: true);
     widget.sink.triggerHaptic(MacHapticType.light);
     if (mounted) setState(() {});
@@ -128,42 +125,34 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
   void _onLeftPointerUp(PointerUpEvent event) {
     if (_leftPointerId != event.pointer) return;
     _leftPointerId = null;
-    _scheduleOrCommitLeftRelease();
+    final pulse = _leftPulse;
+    if (pulse == null) {
+      _commitLeftRelease();
+    } else {
+      unawaited(pulse.then((_) {
+        if (identical(_leftPulse, pulse) && _leftPointerId == null) {
+          _commitLeftRelease();
+        }
+      }));
+    }
   }
 
   void _onLeftPointerCancel(PointerCancelEvent event) {
     if (_leftPointerId != event.pointer) return;
     _leftPointerId = null;
-    _leftReleaseTimer?.cancel();
-    _leftReleaseTimer = null;
-    _commitLeftRelease();
+    _commitLeftRelease(teardown: true);
   }
 
-  void _scheduleOrCommitLeftRelease() {
-    if (!_leftDownSent) return;
-    final elapsed = _leftDownAt != null
-        ? DateTime.now().difference(_leftDownAt!)
-        : widget.clickPulseDuration;
-    final remaining = widget.clickPulseDuration - elapsed;
-    if (remaining > Duration.zero) {
-      _leftReleaseTimer?.cancel();
-      _leftReleaseTimer = Timer(remaining, () {
-        _leftReleaseTimer = null;
-        _commitLeftRelease();
-      });
-      return;
-    }
-    _commitLeftRelease();
-  }
-
-  void _commitLeftRelease({bool notifyUi = true}) {
+  void _commitLeftRelease({bool notifyUi = true, bool teardown = false}) {
     final wasDown = _leftDownSent;
     _leftDownSent = false;
-    _leftDownAt = null;
-    if (wasDown) {
+    _leftPulse = null;
+    if (teardown) {
+      _feedback.forceReleaseLeftHold(MacLeftHolder.virtualLeft);
+    } else if (wasDown) {
       _feedback.releaseLeftHold(MacLeftHolder.virtualLeft);
-      _feedback.hideReticle(delay: const Duration(milliseconds: 220));
     }
+    if (wasDown) _feedback.hideReticle(delay: const Duration(milliseconds: 220));
     if (notifyUi && mounted) setState(() {});
   }
 
@@ -221,9 +210,7 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
 
   void _forceReleaseAll({bool notifyUi = true}) {
     _leftPointerId = null;
-    _leftReleaseTimer?.cancel();
-    _leftReleaseTimer = null;
-    _commitLeftRelease(notifyUi: notifyUi);
+    _commitLeftRelease(notifyUi: notifyUi, teardown: true);
 
     _rightPointerId = null;
     _rightReleaseTimer?.cancel();
