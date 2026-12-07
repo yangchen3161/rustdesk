@@ -10,6 +10,7 @@ import 'package:flutter_hbb/mobile/gestures/mac_keyboard_panel.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_controller.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_virtual_mouse_overlay.dart';
+import 'package:flutter_hbb/mobile/pages/remote_page.dart' show buildMobileCanvasViewport;
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/utils/image.dart';
@@ -1247,6 +1248,52 @@ void main() {
       addTearDown(() => common.isMobile = wasMobile);
     });
 
+    for (final tab in MacKeyboardTab.values) {
+      testWidgets(
+          'widening the open ${tab.name} viewport reveals the left edge',
+          (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(350, 800);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final session = _CanvasSession(900);
+        final canvas = session.canvasModel;
+        var panelOpen = false;
+        Future<void> layout() => tester.pumpWidget(MaterialApp(
+              home: Scaffold(
+                body: Column(children: [
+                  Expanded(
+                    child: buildMobileCanvasViewport(
+                      canvas: canvas,
+                      isKeyboardPanelOpen: () => panelOpen,
+                      builder: (_) => const SizedBox.expand(),
+                    ),
+                  ),
+                  if (panelOpen)
+                    MacKeyboardPanel(
+                      activeTab: tab,
+                      sink: _RecordingSink(),
+                      onSelectTab: (_) {},
+                      onClose: () {},
+                    ),
+                ]),
+              ),
+            ));
+        await layout();
+        canvas.panClamped(const Offset(-40, 0));
+        canvas.saveMobileOffsetBeforeSoftKeyboard();
+        canvas.isMobileCanvasChanged = false;
+        panelOpen = true;
+        await layout();
+        expect(canvas.x, -40);
+
+        tester.view.physicalSize = const Size(410, 800);
+        await tester.pump();
+        expect(canvas.x, 0);
+        expect(canvas.isMobileCanvasChanged, isFalse);
+      });
+    }
+
     testWidgets('PC focus waits for its layout even when the frame is late',
         (tester) async {
       final session = _CanvasSession(900);
@@ -1307,17 +1354,20 @@ void main() {
       expect(canvas.y, -48);
     });
 
-    testWidgets('legacy toolbar leaves the cursor above the keyboard',
+    testWidgets('cursor focus repairs the left edge and clears the legacy toolbar',
         (tester) async {
       final session = _CanvasSession(900);
       final canvas = session.canvasModel;
-      canvas.updateMobileViewportSize(const Size(390, 300));
+      canvas.updateMobileViewportSize(const Size(350, 300));
+      canvas.panClamped(const Offset(-40, 0));
+      canvas.updateMobileViewportSize(const Size(410, 300));
       session.cursorModel.moveLocal(0, 240);
       session.cursorModel.keyHelpToolsVisibilityChanged(
         const Rect.fromLTWH(0, 0, 390, 96),
         true,
       );
       await tester.pump(const Duration(milliseconds: 100));
+      expect(canvas.x, 0);
       expect(canvas.getAdjustY() + canvas.y + session.cursorModel.y, 252);
     });
   });
@@ -2162,6 +2212,34 @@ void main() {
       await tester.tap(control);
       await tester.pumpAndSettle();
     }
+
+    testWidgets(
+        'portrait grabber follows a slow drag and dismisses after a pause',
+        (tester) async {
+      await openDrawer(tester, const Size(390, 800));
+      final shell = find.byKey(const ValueKey('mac-action-drawer-shell'));
+      final rect = tester.getRect(shell);
+      expect(rect.height, 400);
+      final grabber = rect.topCenter + const Offset(0, 10);
+      final cancelled = await tester.startGesture(grabber);
+      await cancelled.moveBy(const Offset(0, 150));
+      await tester.pump();
+      await cancelled.cancel();
+      await tester.pumpAndSettle();
+      expect(tester.getRect(shell), rect);
+
+      final drag = await tester.startGesture(grabber);
+      for (var step = 1; step <= 5; step++) {
+        await drag.moveBy(const Offset(0, 50),
+            timeStamp: Duration(milliseconds: step * 250));
+        await tester.pump(const Duration(milliseconds: 250));
+      }
+      expect(tester.getTopLeft(shell).dy, rect.top + 250);
+      await tester.pump(const Duration(milliseconds: 500));
+      await drag.up(timeStamp: const Duration(milliseconds: 1750));
+      await tester.pumpAndSettle();
+      expect(shell, findsNothing);
+    });
 
     for (final size in [const Size(844, 390), const Size(390, 844)]) {
       testWidgets('open Security keeps its edits across rotation from $size',

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -2531,67 +2532,46 @@ Future<void> showMacActionDrawer({
               );
             }
 
-            return Container(
-              key: const ValueKey('mac-action-drawer-shell'),
-              width: double.infinity,
-              constraints: BoxConstraints(maxHeight: maxHeight),
-              decoration: const BoxDecoration(
-                color: Color(0xFF181A20),
-                borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
-              ),
-              child: SafeArea(
-                top: false,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const SizedBox(height: 8),
-                    Container(
-                      width: 36,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: Colors.white.withOpacity(0.24),
-                        borderRadius: BorderRadius.circular(2),
+            return _PortraitDrawerSheet(
+              maxHeight: maxHeight,
+              children: [
+                if (activePage != MacActionDrawerPage.root)
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(6, 4, 14, 6),
+                    decoration: BoxDecoration(
+                      border: Border(
+                        bottom: BorderSide(
+                          color: Colors.white.withOpacity(0.08),
+                          width: 0.6,
+                        ),
                       ),
                     ),
-                    if (activePage != MacActionDrawerPage.root)
-                      Container(
-                        padding: const EdgeInsets.fromLTRB(6, 4, 14, 6),
-                        decoration: BoxDecoration(
-                          border: Border(
-                            bottom: BorderSide(
-                              color: Colors.white.withOpacity(0.08),
-                              width: 0.6,
+                    child: Row(
+                      children: [
+                        buildBackButton(),
+                        Expanded(
+                          child: Text(
+                            pageTitle(activePage),
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                         ),
-                        child: Row(
-                          children: [
-                            buildBackButton(),
-                            Expanded(
-                              child: Text(
-                                pageTitle(activePage),
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 52),
-                          ],
-                        ),
-                      ),
-                    Flexible(
-                      child: _MacDrawerScrollViewport(
-                        pageKey: activePage,
-                        padding: const EdgeInsets.fromLTRB(14, 10, 14, 16),
-                        child: buildAnimatedBody(monitorSnap),
-                      ),
+                        const SizedBox(width: 52),
+                      ],
                     ),
-                  ],
+                  ),
+                Flexible(
+                  child: _MacDrawerScrollViewport(
+                    pageKey: activePage,
+                    padding: const EdgeInsets.fromLTRB(14, 10, 14, 16),
+                    child: buildAnimatedBody(monitorSnap),
+                  ),
                 ),
-              ),
+              ],
             );
           }
 
@@ -2625,18 +2605,9 @@ Future<void> showMacActionDrawer({
           MediaQuery.orientationOf(sheetCtx) == Orientation.landscape;
       return Align(
         alignment: landscape ? Alignment.centerRight : Alignment.bottomCenter,
-        child: GestureDetector(
-          onVerticalDragEnd: landscape
-              ? null
-              : (details) {
-                  if ((details.primaryVelocity ?? 0) > 300) {
-                    Navigator.of(sheetCtx).pop();
-                  }
-                },
-          child: Material(
-            color: Colors.transparent,
-            child: buildDrawerRouteBody(sheetCtx, isLandscapeSideDrawer: landscape),
-          ),
+        child: Material(
+          color: Colors.transparent,
+          child: buildDrawerRouteBody(sheetCtx, isLandscapeSideDrawer: landscape),
         ),
       );
     },
@@ -2655,6 +2626,87 @@ Future<void> showMacActionDrawer({
       );
     },
   );
+}
+
+class _PortraitDrawerSheet extends StatefulWidget {
+  const _PortraitDrawerSheet({required this.maxHeight, required this.children});
+
+  final double maxHeight;
+  final List<Widget> children;
+
+  @override
+  State<_PortraitDrawerSheet> createState() => _PortraitDrawerSheetState();
+}
+
+class _PortraitDrawerSheetState extends State<_PortraitDrawerSheet> {
+  double _dragOffset = 0;
+
+  void _resetDrag() {
+    if (_dragOffset != 0) setState(() => _dragOffset = 0);
+  }
+
+  void _endDrag(DragEndDetails details) {
+    if (_dragOffset == 0) return;
+    final threshold = math.min(120.0, context.size!.height * 0.35);
+    if ((details.primaryVelocity ?? 0) > 300 || _dragOffset >= threshold) {
+      Navigator.of(context).pop();
+    } else {
+      _resetDrag();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Transform.translate(
+      offset: Offset(0, _dragOffset),
+      child: Container(
+        key: const ValueKey('mac-action-drawer-shell'),
+        width: double.infinity,
+        constraints: BoxConstraints(maxHeight: widget.maxHeight),
+        decoration: const BoxDecoration(
+          color: Color(0xFF181A20),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+        ),
+        child: SafeArea(
+          top: false,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              GestureDetector(
+                dragStartBehavior: DragStartBehavior.down,
+                onVerticalDragUpdate: (details) => setState(() {
+                  _dragOffset = (_dragOffset + details.delta.dy)
+                      .clamp(0.0, widget.maxHeight)
+                      .toDouble();
+                }),
+                onVerticalDragEnd: _endDrag,
+                onVerticalDragCancel: _resetDrag,
+                // Flutter 3.24 ends an accepted drag even on pointer cancel.
+                child: Listener(
+                  behavior: HitTestBehavior.opaque,
+                  onPointerCancel: (_) => _resetDrag(),
+                  child: Container(
+                    width: double.infinity,
+                    alignment: Alignment.center,
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Container(
+                      width: 36,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: Colors.white.withOpacity(0.24),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              ...widget.children,
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _MacDrawerScrollViewport extends StatefulWidget {

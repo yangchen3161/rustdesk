@@ -72,6 +72,24 @@ bool handleMobileLocalKeyEvent(KeyEvent event,
   return false;
 }
 
+LayoutBuilder buildMobileCanvasViewport({
+  required CanvasModel canvas,
+  required bool Function() isKeyboardPanelOpen,
+  required WidgetBuilder builder,
+}) {
+  return LayoutBuilder(builder: (context, constraints) {
+    if (canvas.updateMobileViewportSize(constraints.biggest) &&
+        isKeyboardPanelOpen()) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (context.mounted && isKeyboardPanelOpen()) {
+          canvas.clampMobileOffsetToViewport();
+        }
+      });
+    }
+    return builder(context);
+  });
+}
+
 class RemotePage extends StatefulWidget {
   RemotePage(
       {Key? key,
@@ -303,9 +321,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (!mounted || !_useMacUnifiedChrome()) {
       return;
     }
-    gFFI.canvasModel.updateSize();
-    if (!_macKeyboardPanelOpen || _macKeyboardTab != MacKeyboardTab.ime) {
-      if (!_macKeyboardPanelOpen && gFFI.canvasModel.isMobileCanvasChanged) {
+    final canvas = gFFI.canvasModel;
+    canvas.updateSize();
+    if (!_macKeyboardPanelOpen) {
+      if (canvas.isMobileCanvasChanged) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted || _macKeyboardPanelOpen) return;
           gFFI.canvasModel.clampMobileOffsetToViewport(recenterIfFits: true);
@@ -313,23 +332,23 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       }
       return;
     }
+    final tab = _macKeyboardTab;
+    final previousWidth = canvas.liveViewportSize.width;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_macKeyboardPanelOpen || _macKeyboardTab != tab) return;
+      if (tab == MacKeyboardTab.pcKeyboard ||
+          canvas.isMobileCanvasChanged ||
+          canvas.liveViewportSize.width != previousWidth) {
+        canvas.clampMobileOffsetToViewport();
+      }
+    });
+    if (_macKeyboardTab != MacKeyboardTab.ime) return;
     final view = View.maybeOf(context);
     if (view == null) return;
     final mediaData = MediaQueryData.fromView(view);
     final orientation = mediaData.orientation;
     _syncMobileKeyboardOverscroll(orientation: orientation);
-    if (gFFI.canvasModel.isMobileCanvasChanged) {
-      // Preserve manual zoom/pan while keeping viewport bounds fresh when
-      // third-party IMEs (e.g. WeChat IME) expand candidate/toolbar rows later.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted ||
-            !_macKeyboardPanelOpen ||
-            _macKeyboardTab != MacKeyboardTab.ime) return;
-        gFFI.canvasModel.clampMobileOffsetToViewport();
-      });
-      return;
-    }
-    if (mediaData.viewInsets.bottom > 0) {
+    if (!canvas.isMobileCanvasChanged && mediaData.viewInsets.bottom > 0) {
       // Re-run vertical avoidance once Android's IME animation expands
       // viewInsets.bottom to its final height.
       gFFI.canvasModel.mobileFocusCanvasCursor(
@@ -1163,16 +1182,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                     : SafeArea(
                                         bottom: !(unifiedNow &&
                                             _macKeyboardPanelOpen),
-                                        child: LayoutBuilder(
-                                            builder: (ctx, constraints) {
-                                          final liveSize = constraints.biggest;
-                                          if (liveSize.width > 0 &&
-                                              liveSize.height > 0 &&
-                                              liveSize.isFinite) {
-                                            gFFI.canvasModel
-                                                .updateMobileViewportSize(
-                                                    liveSize);
-                                          }
+                                        child: buildMobileCanvasViewport(
+                                            canvas: gFFI.canvasModel,
+                                            isKeyboardPanelOpen: () =>
+                                                _macKeyboardPanelOpen,
+                                            builder: (ctx) {
                                           // Use MediaQuery.orientationOf instead of OrientationBuilder so
                                           // opening the soft keyboard in portrait does not make the shrunk
                                           // body height trigger a false landscape transition and reset zoom/pan.

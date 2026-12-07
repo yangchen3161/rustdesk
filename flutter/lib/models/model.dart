@@ -2863,9 +2863,11 @@ class CanvasModel with ChangeNotifier {
     notifyListeners();
   }
 
-  void updateMobileViewportSize(Size size) {
-    if (size.width <= 0 || size.height <= 0 || !size.isFinite) return;
+  bool updateMobileViewportSize(Size size) {
+    if (size.isEmpty || !size.isFinite) return false;
+    final widthChanged = size.width != _liveViewportSize.width;
     _liveViewportSize = size;
+    return widthChanged;
   }
 
   void setMobileBottomOverscroll(double value, {bool clampNow = true}) {
@@ -3063,10 +3065,19 @@ class CanvasModel with ChangeNotifier {
         final cursor = parent.target?.cursorModel;
         if (cursor != null) {
           final double visibleHeight;
+          var nextX = _x;
           if (!_liveViewportSize.isEmpty) {
             // Live viewport from LayoutBuilder already excludes the keyboard
             // panel and any active Scaffold viewInsets.bottom.
             visibleHeight = max(0.0, _liveViewportSize.height - getAdjustY());
+            nextX = clampMobileCanvasOffset(
+              currentOffset: Offset(_x, _y),
+              viewportSize: _liveViewportSize,
+              scaledDisplaySize: Size(
+                getDisplayWidth() * _scale,
+                getDisplayHeight() * _scale,
+              ),
+            ).dx;
           } else {
             final effectiveSize = ignoreSystemBottomInset
                 ? getSize(ignoreBottomInset: true)
@@ -3086,7 +3097,8 @@ class CanvasModel with ChangeNotifier {
             visibleHeight: visibleHeight,
             displayHeight: getDisplayHeight().toDouble(),
           );
-          if (nextY != _y) {
+          if (nextX != _x || nextY != _y) {
+            _x = nextX;
             _y = nextY;
             notifyListeners();
           }
