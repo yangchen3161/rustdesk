@@ -84,8 +84,7 @@ Map<String, String> computeLumeServerBootstrapUpdates({
   final destinationApi =
       resolveBuiltInApiServer(builtIn: builtIn, currentIdServer: id);
   final matchesAutomaticApi = savedApi.isNotEmpty && savedApi == previousApi;
-  // Manual APIs release the retired binding before the ID write. During a
-  // transfer the saved API can be on either side of its own write.
+  // Older builds wrote the destination ID before transferring the API.
   final apiWriteFinished = savedApi == destinationApi &&
       (savedApi.isEmpty || (previousApi.isNotEmpty && previousApi != 'Y'));
   final resuming = atTarget &&
@@ -99,19 +98,24 @@ Map<String, String> computeLumeServerBootstrapUpdates({
 
   final relay = builtIn.relayServer.trim();
   final key = builtIn.key.trim();
-  final canTransfer = (savedApi.isEmpty && previousApi.isEmpty) ||
-      (matchesAutomaticApi && _sameIdServer(autoBoundId, currentIdServer));
+  final transferRetiredApi = isRetiredBuiltIn &&
+      ((previousApi.isEmpty &&
+              (savedApi.isEmpty || savedApi == destinationApi)) ||
+          (matchesAutomaticApi && _sameIdServer(autoBoundId, currentIdServer)));
+  final pendingTransfer = destinationApi.isNotEmpty &&
+      _sameIdServer(autoBoundId, id) &&
+      (matchesAutomaticApi || savedApi == destinationApi);
 
   return <String, String>{
     if (!resuming) 'custom-rendezvous-server': id,
     if (relay.isNotEmpty) 'relay-server': relay,
     if (key.isNotEmpty) 'key': key,
-    if (resuming || (isRetiredBuiltIn && canTransfer))
+    if (resuming || transferRetiredApi || pendingTransfer)
       'api-server': destinationApi,
   };
 }
 
-Uri? _idServerEndpoint(String raw) {
+Uri? _idServerEndpoint(String raw, {bool preserveRootDot = false}) {
   final id = raw.trim();
   final authority =
       !id.startsWith('[') && ':'.allMatches(id).length > 1 ? '[$id]' : id;
@@ -122,7 +126,7 @@ Uri? _idServerEndpoint(String raw) {
       uri.userInfo.isNotEmpty ||
       uri.hasQuery ||
       uri.hasFragment) return null;
-  final host = _normalizeServerHost(uri.host);
+  final host = preserveRootDot ? uri.host : _normalizeServerHost(uri.host);
   if (host.isEmpty) return null;
   try {
     return Uri(host: host, port: uri.hasPort ? uri.port : 21116);
@@ -193,10 +197,7 @@ bool _canBootstrapApiServer(
   required bool fromSettingsForm,
 }) {
   if (autoBoundId.isEmpty) {
-    return (
-      apiServer: submittedApiServer,
-      releaseBinding: !fromSettingsForm && submittedApiServer.trim().isNotEmpty
-    );
+    return (apiServer: submittedApiServer, releaseBinding: false);
   }
   if (!fromSettingsForm ||
       automaticApi.isEmpty ||
@@ -215,8 +216,9 @@ bool _canBootstrapApiServer(
 bool lumeApiOriginChanged(
     String currentId, String currentApi, String nextId, String nextApi,
     {({String current, String next})? resolved}) {
-  if (resolved != null &&
-      (resolved.current.isNotEmpty || resolved.next.isNotEmpty)) {
+  final hasResolvedUrls = resolved != null &&
+      (resolved.current.isNotEmpty || resolved.next.isNotEmpty);
+  if (hasResolvedUrls) {
     if (resolved.current == resolved.next) return false;
     if (resolved.current.isEmpty || resolved.next.isEmpty) return true;
     currentApi = resolved.current;
@@ -227,7 +229,7 @@ bool lumeApiOriginChanged(
 
   Uri? origin(String id, String api) {
     if (api.trim().isEmpty) {
-      final server = _idServerEndpoint(id);
+      final server = _idServerEndpoint(id, preserveRootDot: true);
       if (server == null || server.port <= 2) return null;
       return Uri(scheme: 'http', host: server.host, port: server.port - 2);
     }
@@ -239,10 +241,14 @@ bool lumeApiOriginChanged(
         uri.scheme == 'https' &&
         uri.port == 21114 &&
         bind.mainGetBuildinOption(key: 'allow-https-21114') != 'Y';
+    // Rust has already removed one trailing slash from resolved URLs.
+    final path = !hasResolvedUrls && uri.path.endsWith('/')
+        ? uri.path.substring(0, uri.path.length - 1)
+        : uri.path;
     return Uri(
         scheme: uri.scheme,
         host: uri.host,
-        path: uri.path.replaceAll(RegExp(r'/+$'), ''),
+        path: path,
         port: normalizeHttpsPort ? 443 : uri.port);
   }
 
@@ -412,30 +418,38 @@ Future<void> ensureLumeDeskMobileDefaults({
       await bind.mainClearAb();
       await bind.mainSaveGroup(json: '');
     }
-    Future<void> recordApiOwnership(String api) async {
-      await bind.mainSetLocalOption(
-          key: kOptionLumeApiServerDefaultsInit,
-          value: api.isEmpty ? 'Y' : api);
-      await bind.mainSetLocalOption(
-          key: kOptionLumeApiServerAutoBoundId,
-          value: api.isEmpty ? '' : nextId);
+    final idUpdate = updates['custom-rendezvous-server'];
+    for (final key in ['relay-server', 'key']) {
+      final value = updates[key];
+      if (value != null) await bind.mainSetOption(key: key, value: value);
     }
-
-    if (apiUpdate == null &&
-        (evaluateApi || (updates.isNotEmpty && autoBoundId.isNotEmpty))) {
-      await recordApiOwnership('');
-    }
-    for (final entry in updates.entries) {
-      if (entry.key == 'api-server') continue;
-      await bind.mainSetOption(key: entry.key, value: entry.value);
+    // While the retired ID is still saved, the destination owner identifies an
+    // interrupted transfer even if the API and its URL marker still differ.
+    final bindBeforeApi =
+        idUpdate != null && apiUpdate != null && apiUpdate.isNotEmpty;
+    if (bindBeforeApi) {
+      await bind.mainSetLocalOption(
+          key: kOptionLumeApiServerAutoBoundId, value: nextId);
     }
     if (apiUpdate != null) {
       await bind.mainSetOption(key: 'api-server', value: apiUpdate);
-      await recordApiOwnership(apiUpdate);
     }
-    if (builtInServer.hasServer && serverInitFlag != targetServerId) {
+    if (apiUpdate != null ||
+        evaluateApi ||
+        (updates.isNotEmpty && autoBoundId.isNotEmpty)) {
+      final api = apiUpdate ?? '';
       await bind.mainSetLocalOption(
-          key: kOptionLumeServerDefaultsInit, value: targetServerId);
+          key: kOptionLumeApiServerDefaultsInit,
+          value: api.isEmpty ? 'Y' : api);
+      if (!bindBeforeApi) {
+        await bind.mainSetLocalOption(
+            key: kOptionLumeApiServerAutoBoundId,
+            value: api.isEmpty ? '' : nextId);
+      }
+    }
+    if (idUpdate != null) {
+      await bind.mainSetOption(
+          key: 'custom-rendezvous-server', value: idUpdate);
     }
 
     // 2. Network / P2P / display defaults (one-time if unset).
@@ -486,6 +500,10 @@ Future<void> ensureLumeDeskMobileDefaults({
         key: kOptionLumeNetworkDefaultsInit,
         value: 'Y',
       );
+    }
+    if (builtInServer.hasServer && serverInitFlag != targetServerId) {
+      await bind.mainSetLocalOption(
+          key: kOptionLumeServerDefaultsInit, value: targetServerId);
     }
   } catch (_) {
     // Ignore when native FFI bridge is unavailable (e.g. unit tests).

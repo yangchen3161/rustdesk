@@ -91,22 +91,25 @@ void showServerSettingsWithValue(ServerConfig serverConfig,
 
   dialogManager.show((setState, close, context) {
     Future<bool> submit() async {
+      if (isInProgress) return false;
       setState(() {
         isInProgress = true;
       });
-      bool ret = await setServerConfig(
-          null,
-          errMsgs,
-          ServerConfig(
-              idServer: idCtrl.text.trim(),
-              relayServer: relayCtrl.text.trim(),
-              apiServer: apiCtrl.text.trim(),
-              key: keyCtrl.text.trim()),
-          fromSettingsForm: fromSettingsForm);
-      setState(() {
-        isInProgress = false;
-      });
-      return ret;
+      try {
+        return await setServerConfig(
+            null,
+            errMsgs,
+            ServerConfig(
+                idServer: idCtrl.text.trim(),
+                relayServer: relayCtrl.text.trim(),
+                apiServer: apiCtrl.text.trim(),
+                key: keyCtrl.text.trim()),
+            fromSettingsForm: fromSettingsForm);
+      } finally {
+        setState(() {
+          isInProgress = false;
+        });
+      }
     }
 
     Widget buildField(
@@ -208,6 +211,7 @@ void showServerSettingsWithValue(ServerConfig serverConfig,
         dialogButton(
           'OK',
           onPressed: () async {
+            if (isInProgress) return;
             if (await submit()) {
               close();
               showToast(translate('Successful'));

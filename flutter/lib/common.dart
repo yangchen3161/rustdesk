@@ -3700,8 +3700,7 @@ Future<bool> _saveServerConfig(
       ? bind.mainGetLocalOption(key: kOptionLumeApiServerAutoBoundId)
       : '';
   var releaseBinding = false;
-  if (autoBoundId.isNotEmpty ||
-      (isMobile && !fromSettingsForm && submittedApiServer.isNotEmpty)) {
+  if (autoBoundId.isNotEmpty) {
     final resolved = resolveApiServerAfterSettingsSave(
       autoBoundId: autoBoundId,
       automaticApi:
