@@ -231,11 +231,16 @@ bool lumeApiOriginChanged(
       (currentApi.trim().isNotEmpty || currentId == nextId)) return false;
 
   Uri? origin(String id, String api) {
+    const accountPath = '/api/currentUser';
     var raw = api.trim();
     if (raw.isEmpty) {
       final server = _idServerEndpoint(id, preserveRootDot: true);
       if (server == null || server.port <= 2) return null;
-      return Uri(scheme: 'http', host: server.host, port: server.port - 2);
+      return Uri(
+          scheme: 'http',
+          host: server.host,
+          port: server.port - 2,
+          path: accountPath);
     }
     // get_api_server applies its suffix rules to the full string before parsing.
     if (!hasResolvedUrls) {
@@ -246,11 +251,16 @@ bool lumeApiOriginChanged(
         raw = raw.replaceAll(':21114', '');
       }
     }
-    final uri = Uri.tryParse(raw);
+    final uri = Uri.tryParse('$raw$accountPath');
     if (uri == null ||
         uri.host.isEmpty ||
         (uri.scheme != 'https' && uri.scheme != 'http')) return null;
-    return uri;
+    try {
+      uri.port; // Uri can defer port validation until this getter is read.
+      return uri;
+    } on FormatException {
+      return null;
+    }
   }
 
   final next = origin(nextId, nextApi);
@@ -434,7 +444,10 @@ Future<void> ensureLumeDeskMobileDefaults({
     }
     // A blank API follows the saved ID immediately. Keep the explicit URL
     // pinned until requests can derive their destination from the new ID.
-    if (idUpdate != null && apiUpdate == '') {
+    final writeIdBeforeBlankApi = idUpdate != null &&
+        apiUpdate == '' &&
+        currentApiServer.trim().isNotEmpty;
+    if (writeIdBeforeBlankApi) {
       await bind.mainSetOption(
           key: 'custom-rendezvous-server', value: idUpdate);
     }
@@ -454,7 +467,7 @@ Future<void> ensureLumeDeskMobileDefaults({
             value: api.isEmpty ? '' : nextId);
       }
     }
-    if (idUpdate != null && apiUpdate != '') {
+    if (idUpdate != null && !writeIdBeforeBlankApi) {
       await bind.mainSetOption(
           key: 'custom-rendezvous-server', value: idUpdate);
     }

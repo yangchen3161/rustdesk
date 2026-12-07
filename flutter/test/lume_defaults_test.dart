@@ -710,6 +710,19 @@ void main() {
         key: 'new-key',
         migrateFromServers: 'tenant.test:21116,old.test');
     const oldApi = 'https://old-api.test';
+    const migrationWrites = [
+      'access_token',
+      'user_info',
+      'address book',
+      'group',
+      'relay-server',
+      'key',
+      'api-server',
+      kOptionLumeApiServerAutoBoundId,
+      kOptionLumeApiServerDefaultsInit,
+      'custom-rendezvous-server',
+      kOptionLumeServerDefaultsInit,
+    ];
 
     _BootstrapBinding signedIn(String id) {
       final binding = _BootstrapBinding();
@@ -759,19 +772,7 @@ void main() {
         () async {
       const oldId = 'old.test';
       for (final owned in [false, true]) {
-        for (final key in [
-          'access_token',
-          'user_info',
-          'address book',
-          'group',
-          'relay-server',
-          'key',
-          'api-server',
-          kOptionLumeApiServerAutoBoundId,
-          kOptionLumeApiServerDefaultsInit,
-          'custom-rendezvous-server',
-          kOptionLumeServerDefaultsInit,
-        ]) {
+        for (final key in migrationWrites) {
           final binding = signedIn(oldId)..interruptBefore = key;
           binding.options
               .addAll({'relay-server': 'old-relay.test', 'key': 'old-key'});
@@ -805,6 +806,46 @@ void main() {
           expect(binding.cacheCleared, isTrue);
           expect(binding.groupCache, isEmpty);
         }
+      }
+    });
+
+    test('a blank API survives an interrupted retirement and a later default',
+        () async {
+      const next = LumeBuiltInServerConfig(
+          idServer: 'new.test',
+          relayServer: 'relay.new.test',
+          key: 'new-key',
+          migrateFromServers: 'old.test');
+      for (final key in migrationWrites) {
+        final binding = _BootstrapBinding()..interruptBefore = key;
+        platformFFI.setBindingForTesting(binding);
+        binding.options
+            .addAll({'custom-rendezvous-server': 'old.test', 'api-server': ''});
+        binding.local[kOptionLumeServerDefaultsInit] = 'old.test';
+        await ensureLumeDeskMobileDefaults(builtInServer: next);
+        expect(binding.interruptBefore, isNull, reason: key);
+        if (binding.options['custom-rendezvous-server'] == next.idServer) {
+          expect(binding.local[kOptionLumeApiServerDefaultsInit], 'Y',
+              reason: key);
+        }
+        await ensureLumeDeskMobileDefaults(builtInServer: next);
+        expect(binding.options['custom-rendezvous-server'], next.idServer);
+        expect(binding.local[kOptionLumeServerDefaultsInit], next.idServer);
+        expect(binding.local[kOptionLumeApiServerDefaultsInit], 'Y',
+            reason: key);
+        expect(binding.local['access_token'], isEmpty);
+
+        binding.local['access_token'] = 'new-session';
+        await ensureLumeDeskMobileDefaults(
+            builtInServer: LumeBuiltInServerConfig(
+                idServer: next.idServer,
+                relayServer: next.relayServer,
+                key: next.key,
+                apiServer: 'https://api.new.test'));
+        expect(binding.options['api-server'], isEmpty, reason: key);
+        expect(binding.mainGetLocalOption(key: kOptionLumeApiServerAutoBoundId),
+            isEmpty);
+        expect(binding.local['access_token'], 'new-session', reason: key);
       }
     });
 
@@ -873,24 +914,35 @@ void main() {
       }
     });
 
-    test('bootstrap signs out when the API path before a query changes',
-        () async {
-      const before = 'https://gateway.test/t?route=';
-      const after = 'https://gateway.test/t/?route=';
-      final binding = signedIn('old.test');
-      binding.options['api-server'] = before;
-      binding.local[kOptionLumeApiServerDefaultsInit] = before;
-      await ensureLumeDeskMobileDefaults(
-          builtInServer: const LumeBuiltInServerConfig(
-              idServer: 'new.test',
-              relayServer: '',
-              key: '',
-              apiServer: after,
-              migrateFromServers: 'old.test'));
-      expect(binding.options['api-server'], after);
-      expect(binding.local['access_token'], isEmpty);
-      expect(binding.tokensAtServerWrite, everyElement(''));
-    });
+    const base = 'https://gateway.test/t';
+    for (final (before, after, resolvedAfter) in [
+      ('$base?route=', '$base/?route=', '$base/?route='),
+      ('$base/.', '$base//', '$base/'),
+    ]) {
+      test(
+          'bootstrap signs out when the account request changes from $before to $after',
+          () async {
+        final binding = signedIn('old.test');
+        expect(lumeApiOriginChanged('old.test', before, 'new.test', after),
+            isTrue);
+        expect(
+            lumeApiOriginChanged('old.test', before, 'new.test', after,
+                resolved: (current: before, next: resolvedAfter)),
+            isTrue);
+        binding.options['api-server'] = before;
+        binding.local[kOptionLumeApiServerDefaultsInit] = before;
+        await ensureLumeDeskMobileDefaults(
+            builtInServer: LumeBuiltInServerConfig(
+                idServer: 'new.test',
+                relayServer: '',
+                key: '',
+                apiServer: after,
+                migrateFromServers: 'old.test'));
+        expect(binding.options['api-server'], after);
+        expect(binding.local['access_token'], isEmpty);
+        expect(binding.tokensAtServerWrite, everyElement(''));
+      });
+    }
   });
 
   group('setServerConfig', () {
@@ -1230,6 +1282,10 @@ void main() {
   test('API comparison applies Rust suffix rules to the full URL', () {
     platformFFI.setBindingForTesting(_BootstrapBinding());
     const base = 'https://gateway.test/t';
+    const badPort = 'https://gateway.test:999999999999999999999/t';
+    for (final api in ['http://my.test:21114', 'http://my.test:21114/']) {
+      expect(lumeApiOriginChanged('my.test', '', 'my.test', api), isFalse);
+    }
     for (final (before, after, changed) in [
       ('$base?route=', '$base/?route=', true),
       ('$base?route=a', '$base?route=b', true),
@@ -1244,7 +1300,9 @@ void main() {
       ),
       ('https://gateway.test:21114/t?port=:21114/', '$base?port=', false),
       ('https://GATEWAY.TEST:443/t', base, false),
+      (base, '$base/', false),
       ('$base//', '$base/', true),
+      (badPort, '$badPort/', true),
     ]) {
       expect(lumeApiOriginChanged('', before, '', after), changed,
           reason: '$before vs $after');
