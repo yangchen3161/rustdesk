@@ -107,6 +107,7 @@ class MacKeyboardPanel extends StatefulWidget {
   final VoidCallback onClose;
   final MacVirtualKeyboardController? controller;
   final String peerPlatform;
+  final double? bottomSafeInset;
 
   const MacKeyboardPanel({
     super.key,
@@ -116,6 +117,7 @@ class MacKeyboardPanel extends StatefulWidget {
     required this.onClose,
     this.controller,
     this.peerPlatform = kPeerPlatformMacOS,
+    this.bottomSafeInset,
   });
 
   /// Header strip height adapted per orientation (36pt portrait, 32pt landscape).
@@ -125,9 +127,20 @@ class MacKeyboardPanel extends StatefulWidget {
 
   /// Estimated total height occupied by the panel when in [MacKeyboardTab.pcKeyboard]
   /// mode, used to compute vertical cursor avoidance above the keyboard.
-  static double estimatedPcKeyboardHeight(Orientation orientation) {
+  static double estimatedPcKeyboardHeight(Orientation orientation,
+      {double bottomSafeInset = 0}) {
     return headerHeightFor(orientation) +
-        (orientation == Orientation.landscape ? 192.0 : 284.0);
+        _pcBodyHeight(orientation, bottomSafeInset);
+  }
+
+  static double _pcBodyHeight(Orientation orientation, double bottomSafeInset) {
+    return (orientation == Orientation.landscape ? 186.0 : 278.0) +
+        (bottomSafeInset > 0 ? bottomSafeInset : 6.0);
+  }
+
+  static double bottomSafeInsetOf(BuildContext context) {
+    return math.max(MediaQuery.paddingOf(context).bottom,
+        MediaQuery.viewPaddingOf(context).bottom);
   }
 
   /// Portrait header bar height when using the system IME tab.
@@ -233,9 +246,8 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
     final leftSafe = math.max(mediaPadding.left, viewPadding.left);
     final rightSafe = math.max(mediaPadding.right, viewPadding.right);
     final bottomInset = widget.activeTab == MacKeyboardTab.pcKeyboard
-        ? math.max(mediaPadding.bottom, viewPadding.bottom)
+        ? widget.bottomSafeInset ?? MacKeyboardPanel.bottomSafeInsetOf(context)
         : 0.0;
-    final pcBodyHeight = isLandscape ? 186.0 : 278.0;
 
     return Material(
       color: const Color(0xFF16181F),
@@ -257,7 +269,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
                 rightSafe,
                 bottomInset > 0 ? bottomInset : 6,
               ),
-              height: pcBodyHeight + (bottomInset > 0 ? bottomInset : 6),
+              height: MacKeyboardPanel._pcBodyHeight(orientation, bottomInset),
               child: Column(
                 children: [
                   _buildModifierRow(compact: isLandscape),

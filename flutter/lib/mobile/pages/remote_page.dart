@@ -322,7 +322,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       // Preserve manual zoom/pan while keeping viewport bounds fresh when
       // third-party IMEs (e.g. WeChat IME) expand candidate/toolbar rows later.
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !_macKeyboardPanelOpen) return;
+        if (!mounted ||
+            !_macKeyboardPanelOpen ||
+            _macKeyboardTab != MacKeyboardTab.ime) return;
         gFFI.canvasModel.clampMobileOffsetToViewport();
       });
       return;
@@ -332,6 +334,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       // viewInsets.bottom to its final height.
       gFFI.canvasModel.mobileFocusCanvasCursor(
         extraBottomInset: MacKeyboardPanel.headerHeightFor(orientation),
+        skipIfUserChanged: true,
         delay: const Duration(milliseconds: 35),
       );
     }
@@ -445,11 +448,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         }
         _mobileFocusNode.requestFocus();
       });
-      if (useUnified && _macKeyboardPanelOpen) {
+      if (useUnified &&
+          _macKeyboardPanelOpen &&
+          _macKeyboardTab == MacKeyboardTab.ime) {
         final orientation = MediaQuery.orientationOf(context);
         _syncMobileKeyboardOverscroll(orientation: orientation);
         gFFI.canvasModel.mobileFocusCanvasCursor(
-            extraBottomInset: MacKeyboardPanel.headerHeightFor(orientation));
+          extraBottomInset: MacKeyboardPanel.headerHeightFor(orientation),
+          skipIfUserChanged: true,
+        );
       }
     }
     // update for Scaffold
@@ -700,25 +707,25 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _macKeyboardTab = targetTab;
       _showGestureHelp = false;
     });
-    _syncMobileKeyboardOverscroll(orientation: orientation);
+    _syncMobileKeyboardOverscroll(
+      orientation: orientation,
+      clampNow: targetTab != MacKeyboardTab.pcKeyboard,
+    );
     if (targetTab == MacKeyboardTab.ime) {
       openKeyboard();
       gFFI.canvasModel.mobileFocusCanvasCursor(
-          extraBottomInset: MacKeyboardPanel.headerHeightFor(orientation));
+        extraBottomInset: MacKeyboardPanel.headerHeightFor(orientation),
+        skipIfUserChanged: true,
+      );
     } else {
-      final padBottom = MediaQuery.paddingOf(context).bottom;
-      final viewBottom = MediaQuery.viewPaddingOf(context).bottom;
-      final bottomSafe = padBottom > viewBottom ? padBottom : viewBottom;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !_macKeyboardPanelOpen) return;
-        gFFI.canvasModel.clampMobileOffsetToViewport();
-      });
-      gFFI.canvasModel.mobileFocusCanvasCursor(
-        extraBottomInset:
-            MacKeyboardPanel.estimatedPcKeyboardHeight(orientation) +
-                bottomSafe,
-        ignoreSystemBottomInset: true,
-        delay: const Duration(milliseconds: 35),
+      gFFI.canvasModel.focusAfterPcKeyboardLayout(
+        isPcKeyboardOpen: () =>
+            mounted && _macKeyboardPanelOpen &&
+            _macKeyboardTab == MacKeyboardTab.pcKeyboard,
+        estimatedPanelHeight: MacKeyboardPanel.estimatedPcKeyboardHeight(
+          orientation,
+          bottomSafeInset: MacKeyboardPanel.bottomSafeInsetOf(context),
+        ),
       );
     }
   }
@@ -1046,6 +1053,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final useMacUnified = _useMacUnifiedChrome();
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
+    final outerBottomSafeInset = MacKeyboardPanel.bottomSafeInsetOf(context);
 
     return WillPopScope(
       onWillPop: () async {
@@ -1237,6 +1245,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 if (unifiedNow && _macKeyboardPanelOpen)
                   MacKeyboardPanel(
                     activeTab: _macKeyboardTab,
+                    bottomSafeInset: outerBottomSafeInset,
                     sink: _macDockSink,
                     peerPlatform: gFFI.ffiModel.pi.platform,
                     onSelectTab: (tab) => _openMacKeyboardPanel(tab: tab),

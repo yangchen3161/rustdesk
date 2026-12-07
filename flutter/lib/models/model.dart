@@ -2922,6 +2922,7 @@ class CanvasModel with ChangeNotifier {
       bottomOverscroll: _mobileBottomOverscroll,
     );
     if (next.dx == _x && next.dy == _y) return;
+    _timerMobileFocusCanvasCursor?.cancel();
     _x = next.dx;
     _y = next.dy;
     if (isMobile) {
@@ -2938,6 +2939,7 @@ class CanvasModel with ChangeNotifier {
       updateSize();
     }
     final viewport = _effectiveMobileViewportSize;
+    _timerMobileFocusCanvasCursor?.cancel();
     updateScale(factor, focalPoint, notify: false);
     final scaled = Size(
       getDisplayWidth() * _scale,
@@ -3028,13 +3030,34 @@ class CanvasModel with ChangeNotifier {
         .isEffectiveForPeer(ffiModel.pi.platform);
   }
 
+  void focusAfterPcKeyboardLayout({
+    required bool Function() isPcKeyboardOpen,
+    required double estimatedPanelHeight,
+  }) {
+    _timerMobileFocusCanvasCursor?.cancel();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!isPcKeyboardOpen()) return;
+      clampMobileOffsetToViewport();
+      if (!isMobileCanvasChanged) {
+        mobileFocusCanvasCursor(
+          extraBottomInset: estimatedPanelHeight,
+          ignoreSystemBottomInset: true,
+          skipIfUserChanged: true,
+          delay: Duration.zero,
+        );
+      }
+    });
+  }
+
   void mobileFocusCanvasCursor({
     double extraBottomInset = 0,
     bool ignoreSystemBottomInset = false,
+    bool skipIfUserChanged = false,
     Duration delay = const Duration(milliseconds: 100),
   }) {
     _timerMobileFocusCanvasCursor?.cancel();
     _timerMobileFocusCanvasCursor = Timer(delay, () async {
+      if (skipIfUserChanged && isMobileCanvasChanged) return;
       updateSize();
       if (_isMacTouchGestureActive()) {
         final cursor = parent.target?.cursorModel;
@@ -3043,7 +3066,7 @@ class CanvasModel with ChangeNotifier {
           if (!_liveViewportSize.isEmpty) {
             // Live viewport from LayoutBuilder already excludes the keyboard
             // panel and any active Scaffold viewInsets.bottom.
-            visibleHeight = _liveViewportSize.height;
+            visibleHeight = max(0.0, _liveViewportSize.height - getAdjustY());
           } else {
             final effectiveSize = ignoreSystemBottomInset
                 ? getSize(ignoreBottomInset: true)

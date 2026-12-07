@@ -1,5 +1,6 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart' as common;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_bottom_dock.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
@@ -10,8 +11,10 @@ import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_controller.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_virtual_mouse_overlay.dart';
 import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/utils/image.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:uuid/uuid.dart';
 
 class _RecordingSink implements MacGestureActionSink {
   @override
@@ -109,6 +112,37 @@ class _RecordingSink implements MacGestureActionSink {
   @override
   void showStatusHint(String? message, {bool transient = true}) =>
       hints.add(message);
+}
+
+class _CanvasSession extends Fake implements FFI {
+  _CanvasSession(double displayHeight) {
+    ffiModel = _CanvasPeer(this, displayHeight)
+      ..pi.platform = kPeerPlatformMacOS;
+  }
+
+  @override
+  final common.SessionID sessionId = const Uuid().v4obj();
+  @override
+  late final FfiModel ffiModel;
+  @override
+  final ImageModel imageModel = _ReadyFrame();
+  @override
+  late final cursorModel = CursorModel(WeakReference(this));
+  @override
+  late final canvasModel = CanvasModel(WeakReference(this));
+}
+
+class _CanvasPeer extends FfiModel {
+  _CanvasPeer(FFI session, double height)
+      : rect = Rect.fromLTWH(0, 0, 390, height),
+        super(WeakReference(session));
+  @override
+  final Rect rect;
+}
+
+class _ReadyFrame extends Fake implements ImageModel {
+  @override
+  bool get hasFrame => true;
 }
 
 PointerDownEvent _down(int pointer, Offset pos, int ms) => PointerDownEvent(
@@ -1093,88 +1127,69 @@ void main() {
       expect(closeRect.width, closeTo(40.0, 0.5));
     });
 
-    testWidgets(
-        'MacKeyboardPanel in landscape spans full width edge-to-edge with 32pt header and single bottom inset',
-        (tester) async {
-      tester.view.physicalSize = const Size(844, 390);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(() {
-        tester.view.resetPhysicalSize();
-        tester.view.resetDevicePixelRatio();
+    for (final landscape in [false, true]) {
+      testWidgets(
+          'PC keyboard keeps the home inset inside the Scaffold body '
+          'in ${landscape ? "landscape" : "portrait"}', (tester) async {
+        final size = landscape ? const Size(844, 390) : const Size(390, 844);
+        final bottom = landscape ? 21.0 : 34.0;
+        final side = landscape ? 59.0 : 0.0;
+        final padding = EdgeInsets.fromLTRB(side, 0, side, bottom);
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        var tab = MacKeyboardTab.ime;
+        final sink = _RecordingSink();
+        await tester.pumpWidget(MaterialApp(
+          home: MediaQuery(
+            data: MediaQueryData(
+                size: size, padding: padding, viewPadding: padding),
+            child: StatefulBuilder(builder: (context, setState) {
+              final inset = MacKeyboardPanel.bottomSafeInsetOf(context);
+              return Scaffold(
+                bottomNavigationBar: const Offstage(),
+                body: Column(children: [
+                  const Expanded(child: SizedBox.expand()),
+                  MacKeyboardPanel(
+                    activeTab: tab,
+                    bottomSafeInset: inset,
+                    sink: sink,
+                    onSelectTab: (value) => setState(() => tab = value),
+                    onClose: () {},
+                  ),
+                ]),
+              );
+            }),
+          ),
+        ));
+
+        final panel = find.byType(MacKeyboardPanel);
+        expect(MediaQuery.viewPaddingOf(tester.element(panel)).bottom, 0);
+        final headerHeight = landscape ? 32.0 : 36.0;
+        expect(tester.getSize(panel), Size(size.width, headerHeight));
+        final close = tester
+            .getRect(find.byKey(const ValueKey('mac-keyboard-close-btn')));
+        expect(close.size, Size(40, headerHeight));
+        expect(close.right, lessThanOrEqualTo(size.width - side));
+
+        await tester.tap(find.text('电脑键盘'));
+        await tester.pumpAndSettle();
+        final rect = tester.getRect(panel);
+        expect(rect.bottomRight, Offset(size.width, size.height));
+        expect(rect.width, size.width);
+        expect(rect.height - headerHeight - (landscape ? 186 : 278), bottom);
+        expect(tester.getBottomRight(find.byType(PageView)).dy,
+            lessThanOrEqualTo(size.height - bottom));
+        expect(
+            MacKeyboardPanel.estimatedPcKeyboardHeight(
+              MediaQuery.orientationOf(tester.element(panel)),
+              bottomSafeInset: bottom,
+            ),
+            rect.height);
       });
-
-      final sink = _RecordingSink();
-      await tester.pumpWidget(
-        MaterialApp(
-          home: MediaQuery(
-            data: const MediaQueryData(
-              size: Size(844, 390),
-              padding: EdgeInsets.only(left: 59, right: 59, bottom: 21),
-              viewPadding: EdgeInsets.only(left: 59, right: 59, bottom: 21),
-            ),
-            child: Scaffold(
-              resizeToAvoidBottomInset: false,
-              body: Column(
-                children: [
-                  const Expanded(child: SizedBox.expand()),
-                  MacKeyboardPanel(
-                    activeTab: MacKeyboardTab.ime,
-                    sink: sink,
-                    onSelectTab: (_) {},
-                    onClose: () {},
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      );
-
-      final imeRect = tester.getRect(find.byType(MacKeyboardPanel));
-      // Full-width edge-to-edge (not clipped by 59pt landscape notch) & 0 bottom inset in IME tab.
-      expect(imeRect.left, closeTo(0.0, 0.5));
-      expect(imeRect.right, closeTo(844.0, 0.5));
-      expect(imeRect.height, closeTo(32.0, 0.5));
-      final closeRect =
-          tester.getRect(find.byKey(const ValueKey('mac-keyboard-close-btn')));
-      expect(closeRect.width, closeTo(40.0, 0.5));
-      expect(closeRect.height, closeTo(32.0, 0.5));
-      // Close button is inset inside the 59pt right notch safe area.
-      expect(closeRect.right, lessThanOrEqualTo(844.0 - 59.0));
-
-      // PC keyboard tab spans full width and applies 21pt bottom safe area exactly once.
-      await tester.pumpWidget(
-        MaterialApp(
-          home: MediaQuery(
-            data: const MediaQueryData(
-              size: Size(844, 390),
-              padding: EdgeInsets.only(left: 59, right: 59, bottom: 21),
-              viewPadding: EdgeInsets.only(left: 59, right: 59, bottom: 21),
-            ),
-            child: Scaffold(
-              resizeToAvoidBottomInset: false,
-              body: Column(
-                children: [
-                  const Expanded(child: SizedBox.expand()),
-                  MacKeyboardPanel(
-                    activeTab: MacKeyboardTab.pcKeyboard,
-                    sink: sink,
-                    onSelectTab: (_) {},
-                    onClose: () {},
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      );
-
-      final pcRect = tester.getRect(find.byType(MacKeyboardPanel));
-      expect(pcRect.left, closeTo(0.0, 0.5));
-      expect(pcRect.right, closeTo(844.0, 0.5));
-      // 32 (header) + 186 (landscape PC body) + 21 (single bottom inset) = 239.
-      expect(pcRect.height, closeTo(239.0, 0.5));
-    });
+    }
 
     testWidgets(
         'MacKeyboardPanel in PC tab stays anchored to screen bottom while IME inset is still dismissing',
@@ -1222,6 +1237,88 @@ void main() {
           1.0,
         ),
       );
+    });
+  });
+
+  group('Mobile keyboard canvas viewport', () {
+    setUp(() {
+      final wasMobile = common.isMobile;
+      common.isMobile = true;
+      addTearDown(() => common.isMobile = wasMobile);
+    });
+
+    testWidgets('PC focus waits for its layout even when the frame is late',
+        (tester) async {
+      final session = _CanvasSession(900);
+      final canvas = session.canvasModel;
+      session.cursorModel.moveLocal(0, 600);
+      canvas.updateMobileViewportSize(const Size(390, 730));
+      canvas.focusAfterPcKeyboardLayout(
+        isPcKeyboardOpen: () => true,
+        estimatedPanelHeight: 230,
+      );
+      await tester.pumpWidget(
+        Center(
+            child: SizedBox(
+          width: 390,
+          height: 500,
+          child: LayoutBuilder(builder: (_, constraints) {
+            canvas.updateMobileViewportSize(constraints.biggest);
+            return const SizedBox.expand();
+          }),
+        )),
+        duration: const Duration(milliseconds: 60),
+      );
+      await tester.pump(Duration.zero);
+      expect(canvas.y, -148);
+    });
+
+    testWidgets('IME to PC preserves a pan inside the smaller PC viewport',
+        (tester) async {
+      final session = _CanvasSession(600);
+      final canvas = session.canvasModel;
+      canvas.updateMobileViewportSize(const Size(390, 550));
+      canvas.setMobileBottomOverscroll(88);
+      canvas.panClamped(const Offset(0, -130));
+      canvas.setMobileBottomOverscroll(0, clampNow: false);
+      canvas.focusAfterPcKeyboardLayout(
+        isPcKeyboardOpen: () => true,
+        estimatedPanelHeight: 90,
+      );
+      canvas.updateMobileViewportSize(const Size(390, 460));
+      await tester.pump();
+      await tester.pump(Duration.zero);
+      expect(canvas.y, -130);
+    });
+
+    testWidgets(
+        'queued IME focus preserves a manual lift for the candidate row',
+        (tester) async {
+      final session = _CanvasSession(380);
+      final canvas = session.canvasModel;
+      canvas.updateMobileViewportSize(const Size(390, 420));
+      canvas.setMobileBottomOverscroll(88);
+      canvas.mobileFocusCanvasCursor(
+        delay: const Duration(milliseconds: 35),
+        skipIfUserChanged: true,
+      );
+      canvas.panClamped(const Offset(0, -48));
+      await tester.pump(const Duration(milliseconds: 40));
+      expect(canvas.y, -48);
+    });
+
+    testWidgets('legacy toolbar leaves the cursor above the keyboard',
+        (tester) async {
+      final session = _CanvasSession(900);
+      final canvas = session.canvasModel;
+      canvas.updateMobileViewportSize(const Size(390, 300));
+      session.cursorModel.moveLocal(0, 240);
+      session.cursorModel.keyHelpToolsVisibilityChanged(
+        const Rect.fromLTWH(0, 0, 390, 96),
+        true,
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(canvas.getAdjustY() + canvas.y + session.cursorModel.y, 252);
     });
   });
 
@@ -1353,6 +1450,25 @@ void main() {
         ),
         const Offset(0, 258),
       );
+    });
+
+    test('widening a panned viewport brings a fitting frame back on screen',
+        () {
+      const display = Size(390, 600);
+      final offset = clampCanvasPanOffset(
+        currentOffset: Offset.zero,
+        delta: const Offset(-40, 0),
+        viewportSize: const Size(350, 600),
+        scaledDisplaySize: display,
+      );
+      expect(offset.dx, -40);
+      expect(
+          clampMobileCanvasOffset(
+            currentOffset: offset,
+            viewportSize: const Size(410, 600),
+            scaledDisplaySize: display,
+          ).dx,
+          0);
     });
 
     test(
@@ -2002,6 +2118,115 @@ void main() {
       expect(shellRect.height, lessThan(600.0));
       expect(find.byKey(const ValueKey('drawer-scroll-more-hint')), findsNothing);
     });
+
+    Future<void> openDrawer(WidgetTester tester, Size size) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = size;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+      showMacActionDrawer(
+        context: tester.element(find.byType(Scaffold)),
+        sink: _RecordingSink(),
+        sessionState: const MacActionDrawerSessionState(
+          peerVersion: '1.5.3',
+          monitors: MacActionDrawerMonitorSnapshot(
+            displays: [
+              MacActionDrawerDisplayItem(
+                  index: 0,
+                  width: 3024,
+                  height: 1964,
+                  scale: 2,
+                  originalWidth: 3024,
+                  originalHeight: 1964),
+              MacActionDrawerDisplayItem(index: 1, width: 1920, height: 1080),
+            ],
+            resolutions: [
+              RemoteResolutionPair(1512, 982),
+              RemoteResolutionPair(3024, 1964)
+            ],
+          ),
+        ),
+        onToggleMute: () {},
+        onToggleLandscapeHandleSide: () {},
+        onOpenDisplayOptions: () {},
+        onOpenMoreActions: () {},
+      );
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> tapDrawerControl(WidgetTester tester, String key) async {
+      final control = find.byKey(ValueKey(key));
+      await tester.ensureVisible(control);
+      await tester.pumpAndSettle();
+      await tester.tap(control);
+      await tester.pumpAndSettle();
+    }
+
+    for (final size in [const Size(844, 390), const Size(390, 844)]) {
+      testWidgets('open Security keeps its edits across rotation from $size',
+          (tester) async {
+        await openDrawer(tester, size);
+        await tapDrawerControl(tester, 'drawer-entry-security');
+        await tapDrawerControl(tester, 'switch-auto-unlock');
+        await tester.enterText(
+            find.byKey(const ValueKey('os-password-field')), 'rotation-test');
+        await tapDrawerControl(tester, 'os-password-save-btn');
+        await tapDrawerControl(tester, 'switch-auto-lock');
+
+        tester.view.physicalSize = Size(size.height, size.width);
+        await tester.pumpAndSettle();
+        final shell = tester
+            .getRect(find.byKey(const ValueKey('mac-action-drawer-shell')));
+        if (size.width > size.height) {
+          expect(shell.bottomRight, const Offset(390, 844));
+          expect(shell.width, 390);
+          expect(shell.height, lessThanOrEqualTo(422));
+        } else {
+          expect(shell.bottomRight, const Offset(844, 390));
+          expect(shell.height, 390);
+          expect(shell.width, inInclusiveRange(280, 422));
+        }
+        expect(
+            find.byKey(const ValueKey('drawer-page-security')), findsOneWidget);
+        expect(find.text('已保存 ••••••'), findsOneWidget);
+        for (final key in ['switch-auto-unlock', 'switch-auto-lock']) {
+          expect(
+              tester.widget<Switch>(find.byKey(ValueKey(key))).value, isTrue);
+        }
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('mac-action-drawer-shell')),
+            findsNothing);
+      });
+    }
+
+    for (final size in [const Size(568, 320), const Size(320, 568)]) {
+      testWidgets('all action drawer pages fit the narrow $size viewport',
+          (tester) async {
+        await openDrawer(tester, size);
+        expect(tester.takeException(), isNull, reason: 'root');
+        for (final page in [
+          'security',
+          'monitors',
+          'display',
+          'shortcuts',
+          'more'
+        ]) {
+          await tapDrawerControl(
+              tester,
+              page == 'monitors'
+                  ? 'drawer-quick-monitors'
+                  : 'drawer-entry-$page');
+          expect(find.byKey(ValueKey('drawer-page-$page')), findsOneWidget);
+          if (page == 'security') {
+            expect(find.text('✓ 1.5.3 锁屏安全检测'), findsOneWidget);
+          }
+          expect(tester.takeException(), isNull, reason: page);
+          await tapDrawerControl(tester, 'drawer-back-btn');
+        }
+      });
+    }
 
     test('security helper detects safe OSLogin peers and formats summaries',
         () {

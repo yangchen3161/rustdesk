@@ -927,9 +927,7 @@ Future<void> showMacActionDrawer({
   final safeOsLogin =
       isSafeOsLoginPeer(peerPlatform, sessionState.peerVersion);
 
-  // Hoist drawer UI state outside `showModalBottomSheet.builder` so route
-  // rebuilds (drag gestures, MediaQuery changes, or sub-dialogs) never reset
-  // `activePage` back to root or wipe unsaved local toggle states.
+  // Keep the current page and local edits when rotation rebuilds the route.
   var activePage = initialPage;
   var localMuted = sessionState.isMuted;
   var localHandleLeft = sessionState.landscapeHandleOnLeft;
@@ -1527,34 +1525,40 @@ Future<void> showMacActionDrawer({
               key: const ValueKey('drawer-page-security'),
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    _sectionTitle('锁屏与解锁（两项独立生效）'),
-                    if (sessionState.peerVersion.isNotEmpty)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 7, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: safeOsLogin
-                              ? const Color(0xFF10B981).withOpacity(0.16)
-                              : const Color(0xFFF59E0B).withOpacity(0.16),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          safeOsLogin
-                              ? '✓ ${sessionState.peerVersion} 锁屏安全检测'
-                              : '⚠ ${sessionState.peerVersion} 旧版',
-                          style: TextStyle(
+                SizedBox(
+                  width: double.infinity,
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      _sectionTitle('锁屏与解锁（两项独立生效）'),
+                      if (sessionState.peerVersion.isNotEmpty)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 7, vertical: 2),
+                          decoration: BoxDecoration(
                             color: safeOsLogin
-                                ? const Color(0xFF34D399)
-                                : const Color(0xFFFBBF24),
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w500,
+                                ? const Color(0xFF10B981).withOpacity(0.16)
+                                : const Color(0xFFF59E0B).withOpacity(0.16),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            safeOsLogin
+                                ? '✓ ${sessionState.peerVersion} 锁屏安全检测'
+                                : '⚠ ${sessionState.peerVersion} 旧版',
+                            style: TextStyle(
+                              color: safeOsLogin
+                                  ? const Color(0xFF34D399)
+                                  : const Color(0xFFFBBF24),
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w500,
+                            ),
                           ),
                         ),
-                      ),
-                  ],
+                    ],
+                  ),
                 ),
                 const SizedBox(height: 8),
                 Container(
@@ -2529,6 +2533,7 @@ Future<void> showMacActionDrawer({
 
             return Container(
               key: const ValueKey('mac-action-drawer-shell'),
+              width: double.infinity,
               constraints: BoxConstraints(maxHeight: maxHeight),
               decoration: const BoxDecoration(
                 color: Color(0xFF181A20),
@@ -2603,51 +2608,52 @@ Future<void> showMacActionDrawer({
     );
   }
 
-  if (MediaQuery.orientationOf(context) == Orientation.landscape) {
-    return showGeneralDialog<void>(
-      context: context,
-      barrierDismissible: true,
-      barrierLabel: Localizations.of<MaterialLocalizations>(
-              context, MaterialLocalizations)
-          ?.modalBarrierDismissLabel ??
-          'Dismiss',
-      barrierColor: Colors.black54,
-      transitionDuration: const Duration(milliseconds: 220),
-      pageBuilder: (sheetCtx, _, __) => Align(
-        alignment: Alignment.centerRight,
-        child: Material(
-          color: Colors.transparent,
-          child: buildDrawerRouteBody(
-            sheetCtx,
-            isLandscapeSideDrawer: true,
+  final launchedInLandscape =
+      MediaQuery.orientationOf(context) == Orientation.landscape;
+  return showGeneralDialog<void>(
+    context: context,
+    barrierDismissible: true,
+    useRootNavigator: launchedInLandscape,
+    barrierLabel: Localizations.of<MaterialLocalizations>(
+            context, MaterialLocalizations)
+        ?.modalBarrierDismissLabel ??
+        'Dismiss',
+    barrierColor: Colors.black54,
+    transitionDuration: const Duration(milliseconds: 220),
+    pageBuilder: (sheetCtx, _, __) {
+      final landscape =
+          MediaQuery.orientationOf(sheetCtx) == Orientation.landscape;
+      return Align(
+        alignment: landscape ? Alignment.centerRight : Alignment.bottomCenter,
+        child: GestureDetector(
+          onVerticalDragEnd: landscape
+              ? null
+              : (details) {
+                  if ((details.primaryVelocity ?? 0) > 300) {
+                    Navigator.of(sheetCtx).pop();
+                  }
+                },
+          child: Material(
+            color: Colors.transparent,
+            child: buildDrawerRouteBody(sheetCtx, isLandscapeSideDrawer: landscape),
           ),
         ),
-      ),
-      transitionBuilder: (_, animation, __, child) {
-        final curved = CurvedAnimation(
-          parent: animation,
-          curve: Curves.easeOutCubic,
-          reverseCurve: Curves.easeInCubic,
-        );
-        return SlideTransition(
-          position: Tween<Offset>(
-            begin: const Offset(1.0, 0.0),
-            end: Offset.zero,
-          ).animate(curved),
-          child: child,
-        );
-      },
-    );
-  }
-
-  return showModalBottomSheet<void>(
-    context: context,
-    backgroundColor: Colors.transparent,
-    isScrollControlled: true,
-    builder: (sheetCtx) => buildDrawerRouteBody(
-      sheetCtx,
-      isLandscapeSideDrawer: false,
-    ),
+      );
+    },
+    transitionBuilder: (_, animation, __, child) {
+      final curved = CurvedAnimation(
+        parent: animation,
+        curve: Curves.easeOutCubic,
+        reverseCurve: Curves.easeInCubic,
+      );
+      return SlideTransition(
+        position: Tween<Offset>(
+          begin: launchedInLandscape ? const Offset(1, 0) : const Offset(0, 1),
+          end: Offset.zero,
+        ).animate(curved),
+        child: child,
+      );
+    },
   );
 }
 

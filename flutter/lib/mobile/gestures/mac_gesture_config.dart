@@ -658,10 +658,11 @@ Offset clampMobileCanvasOffset({
   if (scaledDisplaySize.width > viewportSize.width + 0.5) {
     final minX = viewportSize.width - scaledDisplaySize.width;
     nextX = currentOffset.dx.clamp(minX, 0.0).toDouble();
+  } else if (recenterUnzoomed) {
+    nextX = (viewportSize.width - scaledDisplaySize.width) / 2.0;
   } else {
-    nextX = recenterUnzoomed
-        ? (viewportSize.width - scaledDisplaySize.width) / 2.0
-        : currentOffset.dx;
+    final maxX = math.max(0.0, viewportSize.width - scaledDisplaySize.width);
+    nextX = currentOffset.dx.clamp(0.0, maxX).toDouble();
   }
 
   final double nextY;
