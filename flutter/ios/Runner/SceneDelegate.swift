@@ -18,4 +18,12 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
       _ = appDelegate.application(UIApplication.shared, open: context.url, options: [:])
     }
   }
+
+  func sceneDidEnterBackground(_ scene: UIScene) {
+    LumeBackgroundKeepaliveManager.shared.handleDidEnterBackground()
+  }
+
+  func sceneWillEnterForeground(_ scene: UIScene) {
+    LumeBackgroundKeepaliveManager.shared.handleWillEnterForeground()
+  }
 }

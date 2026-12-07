@@ -10,6 +10,7 @@ import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_keyboard_panel.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_virtual_mouse_overlay.dart';
+import 'package:flutter_hbb/mobile/mobile_background_keepalive.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
 import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
@@ -96,6 +97,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Timer? _timer;
   bool _showBar = !isWebDesktop;
   bool _showGestureHelp = false;
+  bool _wasBackgrounded = false;
   String _value = '';
   Orientation? _currentOrientation;
   final _uniqueKey = UniqueKey();
@@ -146,6 +148,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
     );
+    unawaited(MobileBackgroundKeepalive.beginSession(sessionId.toString()));
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       if (mounted &&
@@ -235,6 +238,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // "Connecting...". Dispatching it here makes teardown happen synchronously on
     // pop; the `sessionClose` in `gFFI.close()` becomes a no-op once removed.
     final sid = sessionId;
+    unawaited(MobileBackgroundKeepalive.endSession(sid.toString()));
+    gFFI.ffiModel.clearSilentResumeReconnect(leavingSession: true);
     final shouldAutoLockOnClose = gFFI.ffiModel.pi.isSet.isTrue &&
         gFFI.ffiModel.waitForFirstImage.isFalse &&
         gFFI.ffiModel.keyboard &&
@@ -285,11 +290,19 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      _wasBackgrounded = true;
+      gFFI.ffiModel.markMobileBackgrounded();
+    }
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
       // Proactively request a fresh video frame on foreground resume: if the
       // transport survived background suspension we get an immediate keyframe,
       // and if the OS tore down the socket it accelerates failure detection.
+      if (_wasBackgrounded) {
+        _wasBackgrounded = false;
+        gFFI.ffiModel.markMobileForegroundResumed();
+      }
       if (gFFI.ffiModel.pi.isSet.isTrue &&
           gFFI.ffiModel.waitForFirstImage.isFalse) {
         sessionRefreshVideo(sessionId, gFFI.ffiModel.pi);
@@ -1172,6 +1185,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               ],
                             ),
                           ),
+                        if (gFFI.ffiModel.silentResumeReconnecting.value)
+                          _silentResumeStatus(),
                       ],
                     ),
                   ),
@@ -1190,6 +1205,41 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               ],
             );
           })),
+    );
+  }
+
+  Widget _silentResumeStatus() {
+    final colors = Theme.of(context).colorScheme;
+    return Positioned(
+      top: 8,
+      left: 0,
+      right: 0,
+      child: SafeArea(
+        bottom: false,
+        child: Center(
+          child: Material(
+            color: colors.surface,
+            elevation: 2,
+            borderRadius: BorderRadius.circular(24),
+            child: Padding(
+              padding: const EdgeInsets.only(left: 14),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                const SizedBox.square(
+                  dimension: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: 8),
+                Text(translate('Connecting...')),
+                IconButton(
+                  icon: const Icon(Icons.close, size: 18),
+                  tooltip: translate('Cancel'),
+                  onPressed: closeConnection,
+                ),
+              ]),
+            ),
+          ),
+        ),
+      ),
     );
   }
 
