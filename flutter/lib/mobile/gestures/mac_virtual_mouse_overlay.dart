@@ -39,6 +39,48 @@ class MacVirtualMouseOverlay extends StatefulWidget {
   State<MacVirtualMouseOverlay> createState() => _MacVirtualMouseOverlayState();
 }
 
+class _RightPress {
+  final MacGestureActionSink sink;
+  final _heldFor = WidgetsBinding.instance.samplingClock.stopwatch();
+  final _released = Completer<void>();
+  Timer? _pulseTimer;
+  bool _canceled = false;
+
+  _RightPress(this.sink);
+
+  Future<void> sendDown() async {
+    // Match the virtual Left dispatch boundary within a pointer packet.
+    await Future<void>.value();
+    if (_canceled) return;
+    await sink.mouseDown(MouseButtons.right);
+    _heldFor.start();
+    if (_canceled) _sendUp();
+  }
+
+  Future<void> release(Duration minimum) {
+    if (!_heldFor.isRunning) return Future<void>.value();
+    final remaining = minimum - _heldFor.elapsed;
+    if (!_canceled && remaining > Duration.zero) {
+      _pulseTimer = Timer(remaining, _sendUp);
+    } else {
+      _sendUp();
+    }
+    return _released.future;
+  }
+
+  void cancel() {
+    _canceled = true;
+    _pulseTimer?.cancel();
+    if (_heldFor.isRunning) _sendUp();
+  }
+
+  void _sendUp() {
+    if (!_released.isCompleted) {
+      _released.complete(sink.mouseUp(MouseButtons.right));
+    }
+  }
+}
+
 class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
     with WidgetsBindingObserver {
   static const double _kPillWidth = 152.0;
@@ -50,9 +92,9 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
   int? _leftPointerId;
 
   int? _rightPointerId;
-  bool _rightDownSent = false;
-  DateTime? _rightDownAt;
-  Timer? _rightReleaseTimer;
+  final _rightInput = MacInputQueue();
+  _RightPress? _rightPress;
+  final _releasingRight = <_RightPress>{};
 
   MacGestureConfigStore get _store =>
       widget.configStore ?? MacGestureConfigStore.instance;
@@ -122,14 +164,17 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
 
   void _onLeftPointerCancel(PointerCancelEvent event) {
     if (_leftPointerId != event.pointer) return;
-    _commitLeftRelease(teardown: true);
+    _commitLeftRelease(cancelPointer: true);
   }
 
-  void _commitLeftRelease({bool notifyUi = true, bool teardown = false}) {
+  void _commitLeftRelease(
+      {bool notifyUi = true, bool teardown = false, bool cancelPointer = false}) {
     final wasDown = _leftPointerId != null;
     _leftPointerId = null;
     if (teardown) {
       _feedback.forceReleaseLeftHold(MacLeftHolder.virtualLeft);
+    } else if (cancelPointer) {
+      _feedback.cancelLeftHold(MacLeftHolder.virtualLeft, widget.sink);
     } else if (wasDown) {
       _feedback.releaseLeftHold(MacLeftHolder.virtualLeft, widget.sink,
           minHoldDuration: widget.clickPulseDuration);
@@ -140,52 +185,41 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
 
   void _onRightPointerDown(PointerDownEvent event) {
     if (_rightPointerId != null) return;
-    if (_rightReleaseTimer != null) {
-      _rightReleaseTimer?.cancel();
-      _rightReleaseTimer = null;
-      _commitRightRelease(notifyUi: false);
-    }
     _rightPointerId = event.pointer;
-    _rightDownSent = true;
-    _rightDownAt = DateTime.now();
+    final press = _rightPress = _RightPress(widget.sink);
     widget.sink.triggerHaptic(MacHapticType.light);
-    unawaited(widget.sink.mouseDown(MouseButtons.right));
+    unawaited(_rightInput.run(press.sendDown));
     if (mounted) setState(() {});
   }
 
   void _onRightPointerUp(PointerUpEvent event) {
     if (_rightPointerId != event.pointer) return;
-    _rightPointerId = null;
-    if (!_rightDownSent) return;
-    final elapsed = _rightDownAt != null
-        ? DateTime.now().difference(_rightDownAt!)
-        : widget.clickPulseDuration;
-    final remaining = widget.clickPulseDuration - elapsed;
-    if (remaining > Duration.zero) {
-      _rightReleaseTimer?.cancel();
-      _rightReleaseTimer = Timer(remaining, () {
-        _rightReleaseTimer = null;
-        _commitRightRelease();
-      });
-      return;
-    }
     _commitRightRelease();
   }
 
   void _onRightPointerCancel(PointerCancelEvent event) {
     if (_rightPointerId != event.pointer) return;
-    _rightPointerId = null;
-    _rightReleaseTimer?.cancel();
-    _rightReleaseTimer = null;
-    _commitRightRelease();
+    _commitRightRelease(cancelPointer: true);
   }
 
-  void _commitRightRelease({bool notifyUi = true}) {
-    final wasDown = _rightDownSent;
-    _rightDownSent = false;
-    _rightDownAt = null;
-    if (wasDown) {
-      unawaited(widget.sink.mouseUp(MouseButtons.right));
+  void _commitRightRelease({bool notifyUi = true, bool cancelPointer = false}) {
+    final press = _rightPress;
+    _rightPress = null;
+    _rightPointerId = null;
+    if (press != null) {
+      if (cancelPointer) {
+        press.cancel();
+      } else {
+        _releasingRight.add(press);
+      }
+      final pulse = widget.clickPulseDuration;
+      unawaited(_rightInput.run(() async {
+        try {
+          await press.release(pulse);
+        } finally {
+          if (_releasingRight.remove(press) && mounted) setState(() {});
+        }
+      }));
     }
     if (notifyUi && mounted) setState(() {});
   }
@@ -193,10 +227,11 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
   void _forceReleaseAll({bool notifyUi = true}) {
     _commitLeftRelease(notifyUi: notifyUi, teardown: true);
 
-    _rightPointerId = null;
-    _rightReleaseTimer?.cancel();
-    _rightReleaseTimer = null;
-    _commitRightRelease(notifyUi: notifyUi);
+    for (final press in _releasingRight) {
+      press.cancel();
+    }
+    _releasingRight.clear();
+    _commitRightRelease(notifyUi: notifyUi, cancelPointer: true);
   }
 
   Offset _clampedPosition(Size viewport) {
@@ -230,7 +265,7 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
           }
           final pos = _clampedPosition(viewport);
           final leftActive = _leftPointerId != null;
-          final rightActive = _rightPointerId != null || _rightDownSent;
+          final rightActive = _rightPointerId != null || _releasingRight.isNotEmpty;
 
           return Stack(
             fit: StackFit.expand,

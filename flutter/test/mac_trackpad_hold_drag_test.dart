@@ -157,6 +157,32 @@ PointerCancelEvent _cancel(int pointer, Offset pos, int ms) =>
       kind: PointerDeviceKind.touch,
     );
 
+Future<void> _withVirtualMouse(
+  WidgetTester tester,
+  MacTouchFeedbackBus bus,
+  _RecordingSink sink,
+  Future<void> Function(Offset left, Offset right) exercise, {
+  Duration pulse = const Duration(milliseconds: 25),
+}) async {
+  final store = MacGestureConfigStore.instance;
+  final saved = store.config;
+  await store.update(saved.copyWith(showVirtualMouseButtons: true));
+  try {
+    await tester.pumpWidget(MaterialApp(
+      home: MacVirtualMouseOverlay(
+          sink: sink, feedback: bus, configStore: store, clickPulseDuration: pulse),
+    ));
+    await exercise(
+      tester.getCenter(find.byKey(const ValueKey('virtual-mouse-left-btn'))),
+      tester.getCenter(find.byKey(const ValueKey('virtual-mouse-right-btn'))),
+    );
+  } finally {
+    await tester.pumpWidget(const SizedBox.shrink());
+    bus.resetAll();
+    await store.update(saved);
+  }
+}
+
 void main() {
   group('Enhanced trackpad long-press drag', () {
     testWidgets(
@@ -855,6 +881,65 @@ void main() {
             minHoldDuration: const Duration(milliseconds: 25));
       }
 
+      for (final cancelSecond in [false, true]) {
+        testWidgets('rejected origin preserves first virtual tap (cancel second: $cancelSecond)',
+            (tester) async {
+          await _withVirtualMouse(tester, bus, virtual, (left, _) async {
+            await secondTapDown(tester);
+            canvas.canPosition = false;
+            final originGate = canvas.absoluteGate = Completer<void>();
+            controller.handlePointerMove(_move(2, end, 30));
+            final send = tester.binding.handlePointerEvent;
+            send(_down(3, left, 30));
+            send(_up(3, left, 31));
+            await tester.pump(const Duration(milliseconds: 100));
+            send(_down(4, left, 130));
+            expect(virtual.eventLog, isEmpty);
+            originGate.complete();
+            await tester.pump();
+            send(cancelSecond ? _cancel(4, left, 131) : _up(4, left, 131));
+            await tester.pump(const Duration(milliseconds: 24));
+            expect(virtual.eventLog, ['down:left']);
+            await tester.pump(const Duration(milliseconds: 1));
+            final events = ['down:left', 'up:left', if (!cancelSecond) 'down:left'];
+            expect(virtual.eventLog, events);
+            await tester.pump(const Duration(milliseconds: 24));
+            expect(virtual.eventLog, events);
+            await tester.pump(const Duration(milliseconds: 1));
+            expect(virtual.eventLog, [...events, if (!cancelSecond) 'up:left']);
+            controller.handlePointerUp(_up(2, end, 180));
+            expect(canvas.mouseEvents, isEmpty);
+          });
+        });
+      }
+
+      for (final canvasLifted in [false, true]) {
+        testWidgets('rejected origin replays completed taps (canvas lifted: $canvasLifted)',
+            (tester) async {
+          await secondTapDown(tester);
+          canvas.canPosition = false;
+          final gate = canvas.absoluteGate = Completer<void>();
+          controller.handlePointerMove(_move(2, end, 30));
+          tapVirtualLeft();
+          bus.acquireLeftHold(MacLeftHolder.virtualLeft, virtual);
+          bus.releaseLeftHold(MacLeftHolder.virtualLeft, virtual,
+              minHoldDuration: const Duration(milliseconds: 10));
+          if (canvasLifted) controller.handlePointerUp(_up(2, end, 40));
+          gate.complete();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 24));
+          expect(virtual.eventLog, ['down:left']);
+          await tester.pump(const Duration(milliseconds: 1));
+          expect(virtual.eventLog, ['down:left', 'up:left', 'down:left']);
+          await tester.pump(const Duration(milliseconds: 9));
+          expect(virtual.eventLog.last, 'down:left');
+          await tester.pump(const Duration(milliseconds: 1));
+          expect(virtual.eventLog, ['down:left', 'up:left', 'down:left', 'up:left']);
+          if (!canvasLifted) controller.handlePointerUp(_up(2, end, 70));
+          expect(canvas.mouseEvents, isEmpty);
+        });
+      }
+
       testWidgets('rejected canvas cannot commit a canceled virtual press',
           (tester) async {
         await secondTapDown(tester);
@@ -1151,6 +1236,97 @@ void main() {
         await store.update(saved);
       }
     });
+
+    for (final button in [MouseButtons.left, MouseButtons.right]) {
+      testWidgets('virtual ${button.name} pointer cancel preserves the preceding tap',
+          (tester) async {
+        final sink = _RecordingSink();
+        await _withVirtualMouse(tester, MacTouchFeedbackBus(), sink, (left, right) async {
+          final pos = button == MouseButtons.left ? left : right;
+          final send = tester.binding.handlePointerEvent;
+          send(_down(1, pos, 0));
+          send(_up(1, pos, 0));
+          send(_down(2, pos, 0));
+          send(_cancel(2, pos, 0));
+          await tester.pump(const Duration(milliseconds: 24));
+          expect(sink.mouseEvents, [('down', button)]);
+          await tester.pump(const Duration(milliseconds: 1));
+          expect(sink.mouseEvents, [('down', button), ('up', button)]);
+        });
+      });
+
+      testWidgets('virtual ${button.name} down is dispatched first in its packet',
+          (tester) async {
+        final sink = _RecordingSink();
+        await _withVirtualMouse(tester, MacTouchFeedbackBus(), sink, (left, right) async {
+          final leftFirst = button == MouseButtons.left;
+          final first = leftFirst ? left : right;
+          final second = leftFirst ? right : left;
+          final send = tester.binding.handlePointerEvent;
+          send(_down(1, first, 0));
+          send(_down(2, second, 0));
+          await tester.pump();
+          expect(sink.mouseEvents,
+              [('down', button), ('down', leftFirst ? MouseButtons.right : MouseButtons.left)]);
+          send(_up(1, first, 1));
+          send(_up(2, second, 1));
+          await tester.pump(const Duration(milliseconds: 25));
+        });
+      });
+    }
+
+    for (final ms in [0, 25]) {
+      testWidgets('virtual Right holds for ${ms}ms from native down completion',
+          (tester) async {
+        final sink = _RecordingSink();
+        await _withVirtualMouse(tester, MacTouchFeedbackBus(), sink, (_, right) async {
+          final send = tester.binding.handlePointerEvent;
+          send(_down(1, right, 0));
+          send(_cancel(1, right, 0));
+          await tester.pump();
+          expect(sink.eventLog, isEmpty);
+          final down = sink.downGate = Completer<void>();
+          send(_down(2, right, 5));
+          send(_up(2, right, 5));
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(sink.eventLog, ['down:right']);
+          down.complete();
+          await tester.pump();
+          if (ms > 0) {
+            await tester.pump(Duration(milliseconds: ms - 1));
+            expect(sink.eventLog, ['down:right', 'downComplete']);
+            await tester.pump(const Duration(milliseconds: 1));
+          }
+          expect(sink.eventLog, ['down:right', 'downComplete', 'up:right']);
+        }, pulse: Duration(milliseconds: ms));
+      });
+    }
+
+    for (final dispose in [true, false]) {
+      testWidgets('overlay teardown releases virtual Right (dispose: $dispose)',
+          (tester) async {
+        final sink = _RecordingSink();
+        await _withVirtualMouse(tester, MacTouchFeedbackBus(), sink, (_, right) async {
+          final send = tester.binding.handlePointerEvent;
+          send(_down(1, right, 0));
+          await tester.pump();
+          if (dispose) {
+            await tester.pumpWidget(const SizedBox.shrink());
+            send(_cancel(1, right, 1));
+          } else {
+            send(_up(1, right, 1));
+            await tester.pump();
+            send(_down(2, right, 1)); // Queued behind the first pulse.
+            tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+            send(_cancel(2, right, 1));
+            tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          }
+          expect(sink.eventLog, ['down:right', 'up:right']);
+          await tester.pump(const Duration(milliseconds: 50));
+          expect(sink.eventLog, ['down:right', 'up:right']);
+        });
+      });
+    }
 
     testWidgets('a release flush waits for both the in-flight and final frame',
         (tester) async {
