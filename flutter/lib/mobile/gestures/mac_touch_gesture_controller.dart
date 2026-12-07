@@ -287,9 +287,12 @@ class MacTouchGestureController {
       _phase = MacGesturePhase.longPressArmed;
       feedback?.markHoldArmed();
       sink.triggerHaptic(MacHapticType.medium);
-      sink.showStatusHint('松手右键 · 移动微调光标', transient: false);
-      if (_config.preset == MacGesturePreset.directTouchScroll &&
-          sink.isInRemoteRect(armedPos)) {
+      final isDirect = _config.preset == MacGesturePreset.directTouchScroll;
+      sink.showStatusHint(
+        isDirect ? '松手右键 · 移动微调光标' : '松手右键 · 拖动左键框选',
+        transient: false,
+      );
+      if (isDirect && sink.isInRemoteRect(armedPos)) {
         unawaited(sink.moveCursorToLocal(armedPos));
       }
     });
@@ -338,29 +341,43 @@ class MacTouchGestureController {
         }
         break;
       case MacGesturePhase.longPressArmed:
-        final armedDist = (track.position -
-                (_longPressArmedPos ?? track.downPosition))
-            .distance;
+        final armedOrigin = _longPressArmedPos ?? track.downPosition;
+        final armedDist = (track.position - armedOrigin).distance;
         if (armedDist >= kPrecisionMoveSlop) {
-          _phase = MacGesturePhase.precisionCursor;
-          feedback?.clearHold();
-          feedback?.showReticle(sticky: true);
-          feedback?.updatePrecisionFinger(track.position);
-          sink.triggerHaptic(MacHapticType.selection);
-          sink.showStatusHint(
-            _config.precisionAutoClickOnRelease
-                ? '精准微调 · 松手点击'
-                : '精准微调光标',
-            transient: false,
-          );
           if (_config.preset == MacGesturePreset.directTouchScroll) {
+            _phase = MacGesturePhase.precisionCursor;
+            feedback?.clearHold();
+            feedback?.showReticle(sticky: true);
+            feedback?.updatePrecisionFinger(track.position);
+            sink.triggerHaptic(MacHapticType.selection);
+            sink.showStatusHint(
+              _config.precisionAutoClickOnRelease
+                  ? '精准微调 · 松手点击'
+                  : '精准微调光标',
+              transient: false,
+            );
             final offsetAnchor =
                 computePrecisionOffsetOrigin(track.downPosition);
             if (sink.isInRemoteRect(offsetAnchor)) {
               unawaited(sink.moveCursorToLocal(offsetAnchor));
             }
+            _moveCursorPrecision(delta);
+          } else {
+            _phase = MacGesturePhase.dragging;
+            feedback?.clearHold();
+            feedback?.updateDrag(track.position);
+            feedback?.showReticle(sticky: false);
+            sink.triggerHaptic(MacHapticType.light);
+            sink.showStatusHint('拖拽中', transient: false);
+            if (feedback?.virtualLeftButtonHeld != true) {
+              _leftButtonHeld = true;
+              unawaited(sink.mouseDown(MouseButtons.left));
+            }
+            _moveCursorAccelerated(
+              track.position - armedOrigin,
+              track.velocityTracker.getVelocity().pixelsPerSecond.distance,
+            );
           }
-          _moveCursorPrecision(delta);
         }
         break;
       case MacGesturePhase.precisionCursor:
