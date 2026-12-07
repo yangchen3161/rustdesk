@@ -20,6 +20,7 @@ class _RecordingSink implements MacGestureActionSink {
   Completer<void>? moveGate;
   Completer<void>? absoluteGate;
   Completer<void>? upGate;
+  bool canPosition = true;
   bool closed = false;
   Offset cursor = Offset.zero;
   final downPositions = <Offset>[];
@@ -45,6 +46,7 @@ class _RecordingSink implements MacGestureActionSink {
     cursorMovesTo.add(localPosition);
     eventLog.add('moveTo');
     if (absoluteGate != null) await absoluteGate!.future;
+    if (!canPosition) return false;
     cursor = localPosition;
     return true;
   }
@@ -632,6 +634,46 @@ void main() {
           [('down', MouseButtons.left), ('up', MouseButtons.left)]);
     });
 
+    for (final liftEarly in [false, true]) {
+      testWidgets(
+          'corrected direct tap finishes before a drag (early lift: $liftEarly)',
+          (tester) async {
+        final sink = _RecordingSink();
+        final controller = MacTouchGestureController(
+          sink: sink,
+          configProvider: () =>
+              const MacGestureConfig(preset: MacGesturePreset.directTouchScroll),
+        );
+        addTearDown(controller.dispose);
+        const tap = Offset(100, 100);
+        const origin = Offset(105, 100);
+        const end = Offset(130, 100);
+        controller.handlePointerDown(_down(1, tap, 0));
+        await tester.pump();
+        final correction = sink.absoluteGate = Completer<void>();
+        controller.handlePointerUp(_up(1, origin, 10));
+        controller.handlePointerDown(_down(2, origin, 15));
+        controller.handlePointerMove(_move(2, end, 20));
+        if (liftEarly) controller.handlePointerUp(_up(2, end, 21));
+        expect(sink.cursorMovesTo, [tap, origin]);
+
+        correction.complete();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 11));
+        expect(sink.eventLog, ['moveTo', 'moveTo']);
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(sink.mouseEvents, [('down', MouseButtons.left)]);
+        if (!liftEarly) controller.handlePointerUp(_up(2, end, 32));
+        await tester.pump(const Duration(milliseconds: 25));
+        expect(sink.eventLog, [
+          'moveTo', 'moveTo', 'down:left', 'up:left',
+          'moveTo', 'moveTo', 'down:left', 'moveTo', 'up:left',
+        ]);
+        expect(sink.downPositions, [origin, origin]);
+        expect(sink.cursor, end);
+      });
+    }
+
     for (final cancel in [false, true]) {
       testWidgets(
           'direct drag behind a pending tap release: ${cancel ? "cancel" : "lift"}',
@@ -666,7 +708,7 @@ void main() {
         await tester.pump();
         if (cancel) {
           expect(sink.mouseEvents, isEmpty);
-          expect(sink.cursorMovesTo, isNot(contains(end)));
+          expect(sink.cursorMovesTo, [origin]); // Only the finger-down pre-hover.
         } else {
           expect(sink.downPositions, [tap, origin]);
           expect(sink.eventLog, containsAllInOrder(
@@ -677,6 +719,133 @@ void main() {
         }
       });
     }
+
+    for (final virtualLiftsFirst in [true, false]) {
+      testWidgets(
+          'virtual Left survives a queued drag cancel (virtual lifts first: $virtualLiftsFirst)',
+          (tester) async {
+        final bus = MacTouchFeedbackBus();
+        final canvas = _RecordingSink();
+        final virtual = _RecordingSink(eventLog: canvas.eventLog);
+        final controller = MacTouchGestureController(
+          sink: canvas,
+          feedback: bus,
+          configProvider: () =>
+              const MacGestureConfig(preset: MacGesturePreset.directTouchScroll),
+          clickPulseDuration: Duration.zero,
+        );
+        addTearDown(controller.dispose);
+        const origin = Offset(100, 100);
+        const end = Offset(125, 100);
+        final previousUp = canvas.upGate = Completer<void>();
+        controller.handlePointerDown(_down(1, origin, 0));
+        controller.handlePointerUp(_up(1, origin, 10));
+        await tester.pump();
+        expect(canvas.eventLog.last, 'up:left');
+        canvas.clear();
+
+        controller.handlePointerDown(_down(2, origin, 20));
+        controller.handlePointerMove(_move(2, end, 30));
+        bus.acquireLeftHold(MacLeftHolder.virtualLeft, virtual);
+        void liftVirtual() => bus.releaseLeftHold(
+            MacLeftHolder.virtualLeft, virtual,
+            minHoldDuration: const Duration(milliseconds: 25));
+        if (virtualLiftsFirst) liftVirtual();
+        controller.handlePointerCancel(_cancel(2, end, 31));
+        if (!virtualLiftsFirst) liftVirtual();
+        previousUp.complete();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 24));
+        expect(canvas.eventLog, ['moveTo', 'down:left']);
+        expect(canvas.cursorMovesTo, [origin]); // Pre-hover precedes virtual down.
+        expect(canvas.mouseEvents, isEmpty);
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(virtual.mouseEvents,
+            [('down', MouseButtons.left), ('up', MouseButtons.left)]);
+      });
+    }
+
+    testWidgets(
+        'cancel during canvas positioning transfers the press to virtual Left',
+        (tester) async {
+      final bus = MacTouchFeedbackBus();
+      final canvas = _RecordingSink();
+      final virtual = _RecordingSink();
+      final positioning = canvas.absoluteGate = Completer<void>();
+      const origin = Offset(100, 100);
+      bus.acquireLeftHold(MacLeftHolder.canvasDrag, canvas, dragOrigin: origin);
+      bus.moveHeldCursorToLocal(canvas, const Offset(125, 100));
+      expect(canvas.cursorMovesTo, [origin]);
+      bus.acquireLeftHold(MacLeftHolder.virtualLeft, virtual);
+      bus.releaseLeftHold(MacLeftHolder.canvasDrag, canvas, cancelUnstarted: true);
+      bus.releaseLeftHold(MacLeftHolder.virtualLeft, virtual);
+      positioning.complete();
+      await tester.pump();
+      expect(canvas.cursorMovesTo, [origin]);
+      expect(canvas.mouseEvents, isEmpty);
+      expect(virtual.mouseEvents,
+          [('down', MouseButtons.left), ('up', MouseButtons.left)]);
+    });
+
+    for (final virtualState in ['absent', 'lifted', 'canceled']) {
+      testWidgets(
+          'failed drag positioning with a normally lifted canvas (virtual Left $virtualState)',
+          (tester) async {
+        final bus = MacTouchFeedbackBus();
+        final canvas = _RecordingSink()..canPosition = false;
+        final virtual = _RecordingSink();
+        const origin = Offset(100, 100);
+        bus.acquireLeftHold(MacLeftHolder.canvasDrag, canvas, dragOrigin: origin);
+        bus.moveHeldCursorToLocal(canvas, const Offset(125, 100));
+        if (virtualState != 'absent') {
+          bus.acquireLeftHold(MacLeftHolder.virtualLeft, virtual);
+          if (virtualState == 'canceled') {
+            bus.forceReleaseLeftHold(MacLeftHolder.virtualLeft, virtual);
+          } else {
+            bus.releaseLeftHold(MacLeftHolder.virtualLeft, virtual);
+          }
+        }
+        bus.releaseLeftHold(MacLeftHolder.canvasDrag, canvas);
+        await tester.pump();
+        expect(canvas.cursorMovesTo, [origin]);
+        expect(canvas.mouseEvents, isEmpty);
+        expect(
+          virtual.mouseEvents,
+          virtualState == 'lifted'
+              ? [('down', MouseButtons.left), ('up', MouseButtons.left)]
+              : isEmpty,
+        );
+      });
+    }
+
+    testWidgets(
+        'virtual Left keeps cursor motion and the next canvas drag after cancel',
+        (tester) async {
+      final bus = MacTouchFeedbackBus();
+      final virtual = _RecordingSink();
+      final canvas = _RecordingSink();
+      final down = virtual.downGate = Completer<void>();
+      bus.acquireLeftHold(MacLeftHolder.virtualLeft, virtual);
+      bus.acquireLeftHold(MacLeftHolder.canvasDrag, canvas,
+          dragOrigin: const Offset(100, 100));
+      bus.moveHeldCursorToLocal(canvas, const Offset(125, 100));
+      bus.moveHeldCursor(canvas, const Offset(10, 0));
+      bus.releaseLeftHold(MacLeftHolder.canvasDrag, canvas, cancelUnstarted: true);
+      bus.moveHeldCursor(canvas, const Offset(3, 0));
+      const next = Offset(200, 100);
+      const end = Offset(225, 100);
+      bus.acquireLeftHold(MacLeftHolder.canvasDrag, canvas, dragOrigin: next);
+      bus.moveHeldCursorToLocal(canvas, end);
+      bus.releaseLeftHold(MacLeftHolder.canvasDrag, canvas);
+      bus.releaseLeftHold(MacLeftHolder.virtualLeft, virtual);
+      down.complete();
+      await tester.pump();
+      expect(canvas.cursorDeltas, [const Offset(3, 0)]);
+      expect(canvas.cursorMovesTo, [next, end]);
+      expect(virtual.mouseEvents,
+          [('down', MouseButtons.left), ('up', MouseButtons.left)]);
+      expect(canvas.mouseEvents, isEmpty);
+    });
 
     for (final stallMove in [false, true]) {
       testWidgets(

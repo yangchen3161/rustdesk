@@ -18,7 +18,14 @@ class _LeftPress {
   MacGestureActionSink? sink;
   final downReady = Completer<void>();
   bool downSent = false;
-  bool cancelMotion = false;
+  bool cancelPress = false;
+  bool virtualLeftHeld = false;
+  bool hasCommittedHold = false;
+  bool _virtualClickCommitted = false;
+  MacGestureActionSink? virtualSink;
+  int activeCanvasDragEpoch = 0;
+  final _startedCanvasEpochs = <int>{};
+  final _canceledCanvasEpochs = <int>{};
   FfiMacGestureActionSink? movingSink;
   Future<void>? _up;
   final _heldFor = WidgetsBinding.instance.samplingClock.stopwatch();
@@ -28,15 +35,38 @@ class _LeftPress {
 
   _LeftPress(this.sink);
 
-  Future<void> sendDown(Offset? dragOrigin) async {
+  bool get requiresPress => virtualLeftHeld || hasCommittedHold;
+
+  bool beginMove(int? canvasEpoch) {
+    if (cancelPress || _canceledCanvasEpochs.contains(canvasEpoch)) return false;
+    if (canvasEpoch != null) {
+      if (!downSent) return false;
+      _startedCanvasEpochs.add(canvasEpoch);
+    }
+    return true;
+  }
+
+  Future<void> sendDown(Offset? dragOrigin, {int? canvasEpoch}) async {
     try {
-      if (cancelMotion) return;
-      final target = sink!;
-      if (dragOrigin != null) {
-        final positioned = await target.moveCursorToLocal(dragOrigin);
-        if (!positioned || cancelMotion) return;
+      if (cancelPress) return;
+      if (dragOrigin != null && !_canceledCanvasEpochs.contains(canvasEpoch)) {
+        final positioned = await sink!.moveCursorToLocal(dragOrigin);
+        if (cancelPress) return;
+        if (!positioned) {
+          // A failed canvas origin can still leave a virtual click to deliver.
+          if (canvasEpoch != null) _canceledCanvasEpochs.add(canvasEpoch);
+          if (!virtualLeftHeld && !_virtualClickCommitted) return;
+        }
       }
+      // Canvas cancellation can arrive while positioning is in flight.
+      final originCanceled = _canceledCanvasEpochs.contains(canvasEpoch);
+      if (originCanceled) sink = virtualSink ?? sink;
+      final target = sink;
+      if (target == null) return;
       downSent = true;
+      if (canvasEpoch != null && !originCanceled) {
+        _startedCanvasEpochs.add(canvasEpoch);
+      }
       await target.mouseDown(MouseButtons.left);
       _heldFor.start();
     } finally {
@@ -46,13 +76,13 @@ class _LeftPress {
 
   Future<void> release() async {
     final remaining = minHoldDuration - _heldFor.elapsed;
-    if (downSent && !cancelMotion && remaining > Duration.zero) {
+    if (downSent && !cancelPress && remaining > Duration.zero) {
       final pulse = _pulse = Completer<void>();
       _pulseTimer = Timer(remaining, pulse.complete);
       await pulse.future;
     }
     final target = sink;
-    if (!cancelMotion && target is FfiMacGestureActionSink) {
+    if (!cancelPress && target is FfiMacGestureActionSink) {
       final moves = target.flushCursorMoves();
       if (moves != null) await moves;
     }
@@ -60,7 +90,10 @@ class _LeftPress {
   }
 
   Future<void> releaseOnTeardown() {
-    cancelMotion = true;
+    cancelPress = true;
+    if (activeCanvasDragEpoch != 0) {
+      _canceledCanvasEpochs.add(activeCanvasDragEpoch);
+    }
     movingSink?.discardPendingCursorMove();
     _pulseTimer?.cancel();
     final pulse = _pulse;
@@ -83,8 +116,14 @@ class _LeftPress {
 class _HeldCursorMove {
   final MacGestureActionSink sink;
   final bool absolute;
+  final _LeftPress? press;
+  final int? canvasEpoch;
   Offset offset;
-  _HeldCursorMove(this.sink, this.offset, this.absolute);
+  _HeldCursorMove(
+      this.sink, this.offset, this.absolute, this.press, this.canvasEpoch);
+
+  bool belongsTo(_LeftPress? owner, int? epoch) =>
+      identical(press, owner) && canvasEpoch == epoch;
 }
 
 class MacTouchRipple {
@@ -144,20 +183,29 @@ class MacTouchFeedbackBus extends ChangeNotifier {
       {Offset? dragOrigin}) {
     if (!_leftHolders.add(holder)) return false;
     final first = _leftHolders.length == 1;
+    final press = _leftPress ??= _LeftPress(sink);
+    final canvasEpoch = holder == MacLeftHolder.canvasDrag
+        ? ++press.activeCanvasDragEpoch
+        : null;
+    if (holder == MacLeftHolder.virtualLeft) {
+      press.virtualLeftHeld = true;
+      if (sink != null) press.virtualSink = sink;
+    }
     if (first) {
-      final press = _leftPress = _LeftPress(sink);
       if (sink == null) {
         // The compatibility setter represents an already pressed external button.
         press.downSent = true;
         press._heldFor.start();
         press.downReady.complete();
       } else {
-        unawaited(queueLeftInput(() => press.sendDown(dragOrigin)));
+        unawaited(queueLeftInput(
+            () => press.sendDown(dragOrigin, canvasEpoch: canvasEpoch)));
       }
-    } else if (dragOrigin != null && sink != null) {
-      final press = _leftPress!;
+    } else if (canvasEpoch != null && dragOrigin != null && sink != null) {
       unawaited(queueLeftInput(() async {
-        if (!press.cancelMotion) await sink.moveCursorToLocal(dragOrigin);
+        if (press.beginMove(canvasEpoch)) {
+          await sink.moveCursorToLocal(dragOrigin);
+        }
       }));
     }
     notifyListeners();
@@ -176,7 +224,7 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   void forceReleaseLeftHold(MacLeftHolder holder, [MacGestureActionSink? sink]) {
     // A lift can already have queued this owner's up when disposal begins.
     for (final entry in _releasing.entries) {
-      if (entry.value == holder && !entry.key.cancelMotion) {
+      if (entry.value == holder && !entry.key.cancelPress) {
         unawaited(entry.key.releaseOnTeardown());
       }
     }
@@ -192,12 +240,28 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   }) {
     if (!_leftHolders.remove(holder)) return false;
     final press = _leftPress!;
+    if (holder == MacLeftHolder.virtualLeft) {
+      press.virtualLeftHeld = false;
+    } else {
+      final epoch = press.activeCanvasDragEpoch;
+      if (teardown ||
+          (cancelUnstarted && !press._startedCanvasEpochs.contains(epoch))) {
+        press._canceledCanvasEpochs.add(epoch);
+        if (_pendingMove?.belongsTo(press, epoch) == true) _pendingMove = null;
+      }
+    }
+    if (!teardown && !cancelUnstarted) {
+      press.hasCommittedHold = true;
+      if (holder == MacLeftHolder.virtualLeft) press._virtualClickCommitted = true;
+    }
     if (minHoldDuration > press.minHoldDuration) {
       press.minHoldDuration = minHoldDuration;
     }
     final last = _leftHolders.isEmpty;
     if (last) {
-      if (cancelUnstarted && !press.downSent) press.cancelMotion = true;
+      if (cancelUnstarted && !press.downSent && !press.requiresPress) {
+        press.cancelPress = true;
+      }
       _leftPress = null;
       press.sink ??= sink;
       _releasing[press] = holder;
@@ -231,19 +295,21 @@ class MacTouchFeedbackBus extends ChangeNotifier {
 
   void _queueCursorMove(MacGestureActionSink sink, Offset offset,
       {required bool absolute}) {
+    final press = _leftPress;
+    final canvasEpoch = canvasDragHeld ? press?.activeCanvasDragEpoch : null;
     final pending = _pendingMove;
     if (pending != null &&
         identical(pending.sink, sink) &&
+        pending.belongsTo(press, canvasEpoch) &&
         pending.absolute == absolute) {
       pending.offset = absolute ? offset : pending.offset + offset;
       return;
     }
-    final press = _leftPress;
-    final move = _HeldCursorMove(sink, offset, absolute);
+    final move = _HeldCursorMove(sink, offset, absolute, press, canvasEpoch);
     _pendingMove = move;
     unawaited(_leftInput.run<void>(() async {
       if (identical(_pendingMove, move)) _pendingMove = null;
-      if (press?.cancelMotion == true) return;
+      if (press != null && !press.beginMove(canvasEpoch)) return;
       if (absolute) {
         if (press?.downSent != true) return;
         await sink.moveCursorToLocal(move.offset);
@@ -371,6 +437,7 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     // still own a real press and will release it on pointer up or disposal.
     if (_leftPress?.sink == null) {
       _leftHolders.remove(MacLeftHolder.virtualLeft);
+      _leftPress?.virtualLeftHeld = false;
       if (_leftHolders.isEmpty) _leftPress = null;
     }
     notifyListeners();

@@ -523,32 +523,37 @@ class MacTouchGestureController {
     Offset localPosition, {
     required Offset downPos,
   }) async {
-    // Only re-send move if finger shifted noticeably from the pre-hovered downPos.
-    if ((localPosition - downPos).distance > 2.0) {
-      final moved = await _moveDirectCursor(localPosition);
-      if (!moved) return;
-      if (clickPulseDuration > Duration.zero) {
-        await Future<void>.delayed(const Duration(milliseconds: 12));
+    final shouldClick = !_leftHold.leftButtonHeld;
+    final needsMove = (localPosition - downPos).distance > 2.0;
+    if (!needsMove && !shouldClick) return;
+    await _leftHold.queueLeftInput(() async {
+      if (needsMove) {
+        if (!await sink.moveCursorToLocal(localPosition)) return;
+        if (shouldClick && clickPulseDuration > Duration.zero) {
+          await Future<void>.delayed(const Duration(milliseconds: 12));
+        }
       }
-    }
-    await _performPulsedClick(MouseButtons.left);
+      if (shouldClick) await _emitPulsedClick(MouseButtons.left);
+    });
   }
 
   /// Holds the mouse button briefly so macOS WindowServer / Electron / Web apps
   /// reliably register the click instead of treating a 0ms down+up as focus-only.
-  Future<void> _performPulsedClick(MouseButtons button) async {
-    Future<void> pulse() async {
-      await sink.mouseDown(button);
-      if (clickPulseDuration > Duration.zero) {
-        await Future<void>.delayed(clickPulseDuration);
-      }
-      await sink.mouseUp(button);
+  Future<void> _emitPulsedClick(MouseButtons button) async {
+    await sink.mouseDown(button);
+    if (clickPulseDuration > Duration.zero) {
+      await Future<void>.delayed(clickPulseDuration);
     }
+    await sink.mouseUp(button);
+  }
 
+  Future<void> _performPulsedClick(MouseButtons button) async {
     if (button == MouseButtons.left) {
-      if (!_leftHold.leftButtonHeld) await _leftHold.queueLeftInput(pulse);
+      if (!_leftHold.leftButtonHeld) {
+        await _leftHold.queueLeftInput(() => _emitPulsedClick(button));
+      }
     } else {
-      await pulse();
+      await _emitPulsedClick(button);
     }
   }
 
