@@ -223,6 +223,176 @@ void main() {
     });
   });
 
+  group('KapiDesk default API server bootstrap', () {
+    test('resolveBuiltInApiServer maps uu.kapi.work and respects explicit override',
+        () {
+      const kapiIdOnly = LumeBuiltInServerConfig(
+        idServer: 'uu.kapi.work',
+        relayServer: 'uu.kapi.work',
+        key: 'TEST_KEY==',
+      );
+      const emptyBuiltIn = LumeBuiltInServerConfig(
+        idServer: '',
+        relayServer: '',
+        key: '',
+      );
+      const explicitOverride = LumeBuiltInServerConfig(
+        idServer: 'uu.kapi.work',
+        relayServer: 'uu.kapi.work',
+        key: 'TEST_KEY==',
+        apiServer: 'https://custom.api.test',
+      );
+
+      expect(
+        resolveBuiltInApiServer(builtIn: kapiIdOnly),
+        kKapiDeskDefaultApiServer,
+      );
+      expect(
+        resolveBuiltInApiServer(
+          builtIn: emptyBuiltIn,
+          currentIdServer: ' UU.KAPI.WORK:21116 ',
+        ),
+        kKapiDeskDefaultApiServer,
+      );
+      expect(
+        resolveBuiltInApiServer(
+          builtIn: explicitOverride,
+          currentIdServer: 'uu.kapi.work',
+        ),
+        'https://custom.api.test',
+      );
+      for (final thirdParty in ['id.example.test', '192.168.1.10', '']) {
+        expect(
+          resolveBuiltInApiServer(
+            builtIn: emptyBuiltIn,
+            currentIdServer: thirdParty,
+          ),
+          isEmpty,
+          reason: 'host=$thirdParty',
+        );
+      }
+      expect(
+        resolveBuiltInApiServer(
+          builtIn: kapiIdOnly,
+          currentIdServer: 'id.example.test',
+        ),
+        isEmpty,
+      );
+    });
+
+    test('uu.kapi.work clean install without LUMEDESK_API_SERVER bootstraps once',
+        () async {
+      final binding = _BootstrapBinding();
+      platformFFI.setBindingForTesting(binding);
+      const builtIn = LumeBuiltInServerConfig(
+        idServer: 'uu.kapi.work',
+        relayServer: 'uu.kapi.work',
+        key: 'TEST_KEY==',
+      );
+
+      await ensureLumeDeskMobileDefaults(builtInServer: builtIn);
+      expect(binding.options['custom-rendezvous-server'], 'uu.kapi.work');
+      expect(binding.options['api-server'], kKapiDeskDefaultApiServer);
+      expect(binding.local[kOptionLumeApiServerDefaultsInit],
+          kKapiDeskDefaultApiServer);
+      expect(binding.tokensAtServerWrite, everyElement(''));
+
+      // User manually clears api-server -> respected on subsequent launches.
+      binding.options['api-server'] = '';
+      binding.local['access_token'] = 'active-session';
+      await ensureLumeDeskMobileDefaults(builtInServer: builtIn);
+      expect(binding.options['api-server'], isEmpty);
+      expect(binding.local['access_token'], 'active-session');
+
+      // User manually edits api-server -> respected on subsequent launches.
+      binding.options['api-server'] = 'https://self-hosted.api.test';
+      await ensureLumeDeskMobileDefaults(builtInServer: builtIn);
+      expect(binding.options['api-server'], 'https://self-hosted.api.test');
+      expect(binding.local['access_token'], 'active-session');
+    });
+
+    test(
+        'existing 1.5.3+215 uu.kapi.work install bootstraps API with or without dart-define',
+        () async {
+      final configs = [
+        const LumeBuiltInServerConfig(
+          idServer: 'uu.kapi.work',
+          relayServer: 'uu.kapi.work',
+          key: 'TEST_KEY==',
+        ),
+        const LumeBuiltInServerConfig(
+          idServer: '',
+          relayServer: '',
+          key: '',
+        ),
+      ];
+
+      for (final builtIn in configs) {
+        final binding = _BootstrapBinding();
+        binding.options['custom-rendezvous-server'] = 'UU.KAPI.WORK:21116';
+        binding.options['api-server'] = '';
+        binding.local[kOptionLumeServerDefaultsInit] = 'uu.kapi.work';
+        platformFFI.setBindingForTesting(binding);
+
+        await ensureLumeDeskMobileDefaults(builtInServer: builtIn);
+        expect(binding.options['api-server'], kKapiDeskDefaultApiServer);
+        expect(binding.local[kOptionLumeApiServerDefaultsInit],
+            kKapiDeskDefaultApiServer);
+        expect(binding.tokensAtServerWrite, everyElement(''));
+        expect(binding.local['access_token'], isEmpty);
+        expect(binding.cacheCleared, isTrue);
+
+        // Clearing api-server after bootstrap is respected on next launch.
+        binding.options['api-server'] = '';
+        binding.local['access_token'] = 'fresh-session';
+        await ensureLumeDeskMobileDefaults(builtInServer: builtIn);
+        expect(binding.options['api-server'], isEmpty);
+        expect(binding.local['access_token'], 'fresh-session');
+      }
+    });
+
+    test('explicit LUMEDESK_API_SERVER overrides KapiDesk default', () async {
+      final binding = _BootstrapBinding();
+      binding.options['custom-rendezvous-server'] = 'uu.kapi.work';
+      binding.local[kOptionLumeServerDefaultsInit] = 'uu.kapi.work';
+      platformFFI.setBindingForTesting(binding);
+
+      await ensureLumeDeskMobileDefaults(
+        builtInServer: const LumeBuiltInServerConfig(
+          idServer: 'uu.kapi.work',
+          relayServer: 'uu.kapi.work',
+          key: 'TEST_KEY==',
+          apiServer: 'https://custom.api.test',
+        ),
+      );
+      expect(binding.options['api-server'], 'https://custom.api.test');
+      expect(binding.local[kOptionLumeApiServerDefaultsInit],
+          'https://custom.api.test');
+    });
+
+    test('non-KapiDesk ID servers without explicit API never get kapidesk-api',
+        () async {
+      for (final host in ['id.example.test', '192.168.1.10']) {
+        final binding = _BootstrapBinding();
+        binding.options['custom-rendezvous-server'] = host;
+        platformFFI.setBindingForTesting(binding);
+
+        await ensureLumeDeskMobileDefaults(
+          builtInServer: const LumeBuiltInServerConfig(
+            idServer: '',
+            relayServer: '',
+            key: '',
+          ),
+        );
+        expect(binding.options['api-server'], isNull, reason: 'host=$host');
+        expect(binding.local[kOptionLumeApiServerDefaultsInit], isNull,
+            reason: 'host=$host');
+        expect(binding.local['access_token'], 'old-session',
+            reason: 'host=$host');
+      }
+    });
+  });
+
   test('bootstrap invalidates the old session before changing endpoints', () async {
     for (final api in ['', 'https://api.example.test']) {
       final binding = _BootstrapBinding();

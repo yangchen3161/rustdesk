@@ -11,6 +11,12 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../common.dart';
+import '../../utils/http_service.dart'
+    show
+        ClientException,
+        HttpTransportException,
+        extractHttpTransportReason,
+        isRustHttpTransportError;
 import './dialog.dart';
 import './oidc_auth_status.dart';
 
@@ -698,6 +704,53 @@ class LoginWidgetUserPass extends StatelessWidget {
 
 const kAuthReqTypeOidc = 'oidc/';
 
+String formatLoginOptionsError(
+  Object error, {
+  String apiServerLabel = 'API Server',
+  String idRelayServerLabel = 'ID/Relay Server',
+}) {
+  final settingsHint = 'Check $idRelayServerLabel -> $apiServerLabel.';
+  if (error is HttpTransportException) {
+    return '$error. $settingsHint';
+  }
+  if (error is TimeoutException) {
+    return 'Connection timed out. $settingsHint';
+  }
+  if (error is ClientException) {
+    final uri = error.uri;
+    final endpoint = uri != null && uri.hasAuthority && uri.scheme.isNotEmpty
+        ? '${uri.scheme}://${uri.authority}'
+        : null;
+    final reason = isRustHttpTransportError(error.message)
+        ? extractHttpTransportReason(error.message)
+        : error.message.trim();
+    final base = endpoint != null
+        ? (reason.isNotEmpty
+            ? 'Failed to connect to $endpoint ($reason)'
+            : 'Failed to connect to $endpoint')
+        : (reason.isNotEmpty
+            ? 'Failed to connect to $apiServerLabel ($reason)'
+            : 'Failed to connect to $apiServerLabel');
+    return '$base. $settingsHint';
+  }
+  if (error is RequestException) {
+    final cause = error.cause.trim();
+    if (error.statusCode > 0 && cause.isNotEmpty) {
+      return 'HTTP ${error.statusCode}: $cause';
+    }
+    if (error.statusCode > 0) {
+      return 'HTTP ${error.statusCode}';
+    }
+    return cause.isNotEmpty ? cause : error.toString();
+  }
+  final raw = error.toString();
+  if (isRustHttpTransportError(raw)) {
+    final reason = extractHttpTransportReason(raw);
+    return 'Failed to connect to $apiServerLabel ($reason). $settingsHint';
+  }
+  return raw;
+}
+
 Future<bool?>? _activeLoginDialog;
 
 // call this directly
@@ -743,7 +796,11 @@ Future<bool?> _openLoginDialog() async {
       loginOptions.value = await UserModel.queryOidcLoginOptions();
       loginOptionsError.value = null;
     } catch (e) {
-      debugPrint("queryOidcLoginOptions failed: $e");
+      if (e is HttpTransportException) {
+        debugPrint("queryOidcLoginOptions failed: $e\n${e.detail}");
+      } else {
+        debugPrint("queryOidcLoginOptions failed: $e");
+      }
       loginOptionsError.value = e;
     } finally {
       loginOptionsInProgress.value = false;
@@ -880,7 +937,11 @@ Future<bool?> _openLoginDialog() async {
                 ),
                 if (!inProgress)
                   SelectableText(
-                    error.toString(),
+                    formatLoginOptionsError(
+                      error,
+                      apiServerLabel: translate('API Server'),
+                      idRelayServerLabel: translate('ID/Relay Server'),
+                    ),
                     style: const TextStyle(fontSize: 11, color: Colors.red),
                     textAlign: TextAlign.center,
                   ),

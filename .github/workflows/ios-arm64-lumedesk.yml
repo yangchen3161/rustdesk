@@ -154,12 +154,36 @@ jobs:
           echo "Using CFBundleShortVersionString=${APP_VER}, CFBundleVersion=${BN}"
 
       - name: Prepare Flutter iOS project & CocoaPods
+        shell: bash
         working-directory: flutter
+        env:
+          LUMEDESK_ID_SERVER: ${{ secrets.LUMEDESK_ID_SERVER || vars.LUMEDESK_ID_SERVER }}
+          LUMEDESK_RELAY_SERVER: ${{ secrets.LUMEDESK_RELAY_SERVER || vars.LUMEDESK_RELAY_SERVER }}
+          LUMEDESK_SERVER_KEY: ${{ secrets.LUMEDESK_SERVER_KEY || vars.LUMEDESK_SERVER_KEY }}
+          LUMEDESK_API_SERVER: ${{ secrets.LUMEDESK_API_SERVER || vars.LUMEDESK_API_SERVER }}
+          LUMEDESK_MIGRATE_FROM_SERVERS: ${{ secrets.LUMEDESK_MIGRATE_FROM_SERVERS || vars.LUMEDESK_MIGRATE_FROM_SERVERS }}
         run: |
+          DART_DEFINES=()
+          if [[ -n "${LUMEDESK_ID_SERVER:-}" ]]; then
+            DART_DEFINES+=("--dart-define=LUMEDESK_ID_SERVER=${LUMEDESK_ID_SERVER}")
+          fi
+          if [[ -n "${LUMEDESK_RELAY_SERVER:-}" ]]; then
+            DART_DEFINES+=("--dart-define=LUMEDESK_RELAY_SERVER=${LUMEDESK_RELAY_SERVER}")
+          fi
+          if [[ -n "${LUMEDESK_SERVER_KEY:-}" ]]; then
+            DART_DEFINES+=("--dart-define=LUMEDESK_SERVER_KEY=${LUMEDESK_SERVER_KEY}")
+          fi
+          if [[ -n "${LUMEDESK_API_SERVER:-}" ]]; then
+            DART_DEFINES+=("--dart-define=LUMEDESK_API_SERVER=${LUMEDESK_API_SERVER}")
+          fi
+          if [[ -n "${LUMEDESK_MIGRATE_FROM_SERVERS:-}" ]]; then
+            DART_DEFINES+=("--dart-define=LUMEDESK_MIGRATE_FROM_SERVERS=${LUMEDESK_MIGRATE_FROM_SERVERS}")
+          fi
           flutter pub get
           flutter build ios --release --config-only --no-codesign \
             --build-name="${{ steps.meta.outputs.version }}" \
-            --build-number="${{ steps.meta.outputs.build_number }}"
+            --build-number="${{ steps.meta.outputs.build_number }}" \
+            ${DART_DEFINES[@]+"${DART_DEFINES[@]}"}
 
       - name: Archive & export signed IPA (or unsigned archive if signing secrets are not set)
         id: package
@@ -170,6 +194,11 @@ jobs:
           APPLE_PROVISIONING_PROFILE_B64: ${{ secrets.APPLE_PROVISIONING_PROFILE_B64 }}
           VERSION: ${{ steps.meta.outputs.version }}
           BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          LUMEDESK_ID_SERVER: ${{ secrets.LUMEDESK_ID_SERVER || vars.LUMEDESK_ID_SERVER }}
+          LUMEDESK_RELAY_SERVER: ${{ secrets.LUMEDESK_RELAY_SERVER || vars.LUMEDESK_RELAY_SERVER }}
+          LUMEDESK_SERVER_KEY: ${{ secrets.LUMEDESK_SERVER_KEY || vars.LUMEDESK_SERVER_KEY }}
+          LUMEDESK_API_SERVER: ${{ secrets.LUMEDESK_API_SERVER || vars.LUMEDESK_API_SERVER }}
+          LUMEDESK_MIGRATE_FROM_SERVERS: ${{ secrets.LUMEDESK_MIGRATE_FROM_SERVERS || vars.LUMEDESK_MIGRATE_FROM_SERVERS }}
         run: |
           set -euo pipefail
           if [[ -n "${APPLE_DIST_CERT_P12_B64}" && -n "${APPLE_DIST_CERT_PASSWORD}" && -n "${APPLE_PROVISIONING_PROFILE_B64}" ]]; then
@@ -259,10 +288,27 @@ jobs:
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
             echo "::notice::Apple signing secrets not configured yet; building unsigned xcarchive for verification."
+            DART_DEFINES=()
+            if [[ -n "${LUMEDESK_ID_SERVER:-}" ]]; then
+              DART_DEFINES+=("--dart-define=LUMEDESK_ID_SERVER=${LUMEDESK_ID_SERVER}")
+            fi
+            if [[ -n "${LUMEDESK_RELAY_SERVER:-}" ]]; then
+              DART_DEFINES+=("--dart-define=LUMEDESK_RELAY_SERVER=${LUMEDESK_RELAY_SERVER}")
+            fi
+            if [[ -n "${LUMEDESK_SERVER_KEY:-}" ]]; then
+              DART_DEFINES+=("--dart-define=LUMEDESK_SERVER_KEY=${LUMEDESK_SERVER_KEY}")
+            fi
+            if [[ -n "${LUMEDESK_API_SERVER:-}" ]]; then
+              DART_DEFINES+=("--dart-define=LUMEDESK_API_SERVER=${LUMEDESK_API_SERVER}")
+            fi
+            if [[ -n "${LUMEDESK_MIGRATE_FROM_SERVERS:-}" ]]; then
+              DART_DEFINES+=("--dart-define=LUMEDESK_MIGRATE_FROM_SERVERS=${LUMEDESK_MIGRATE_FROM_SERVERS}")
+            fi
             pushd flutter
             flutter build ipa --release --no-codesign \
               --build-name="${VERSION}" \
-              --build-number="${BUILD_NUMBER}"
+              --build-number="${BUILD_NUMBER}" \
+              ${DART_DEFINES[@]+"${DART_DEFINES[@]}"}
             popd
             FINAL_ZIP="${GITHUB_WORKSPACE}/lumedesk-${VERSION}-b${BUILD_NUMBER}-ios-unsigned.xcarchive.zip"
             ditto -c -k --sequesterRsrc --keepParent \

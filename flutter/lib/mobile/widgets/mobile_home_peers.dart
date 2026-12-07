@@ -1957,7 +1957,7 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
 
   Future<void> _loadSyncedAccountPeers({bool force = false}) async {
     final sessionKey = _currentSessionKey();
-    if (sessionKey.isEmpty || gFFI.userModel.networkError.isNotEmpty) return;
+    if (sessionKey.isEmpty || gFFI.userModel.networkError.value.isNotEmpty) return;
     while (_accountLoad != null) {
       await _accountLoad;
       if (!mounted || sessionKey != _currentSessionKey()) return;
@@ -2122,7 +2122,7 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
   Future<void> _handleRefresh() async {
     _importedPeers = MobileImportedPeersStore.load();
     final user = gFFI.userModel;
-    if (user.networkError.isNotEmpty &&
+    if (user.networkError.value.isNotEmpty &&
         (user.isLogin || bind.mainGetLocalOption(key: 'access_token').isNotEmpty)) {
       await user.refreshCurrentUser(refreshOtherModels: false);
       if (!mounted) return;

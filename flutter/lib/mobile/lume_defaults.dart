@@ -1,6 +1,9 @@
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 
+const kKapiDeskDefaultIdServerHost = 'uu.kapi.work';
+const kKapiDeskDefaultApiServer = 'https://kapidesk-api.kapi.work';
+
 /// Build-time server configuration injected via `--dart-define=...` by release
 /// scripts so server addresses/keys stay out of public git repositories.
 class LumeBuiltInServerConfig {
@@ -119,12 +122,47 @@ Uri? _idServerEndpoint(String raw) {
   return Uri(host: uri.host, port: uri.hasPort ? uri.port : 21116);
 }
 
+bool _isKapiDeskIdServer(String raw) {
+  final endpoint = _idServerEndpoint(raw);
+  return endpoint != null &&
+      endpoint.host.toLowerCase() == kKapiDeskDefaultIdServerHost;
+}
+
+/// Resolves the effective built-in API server URL for [builtIn] and
+/// [currentIdServer].
+///
+/// An explicit `--dart-define=LUMEDESK_API_SERVER` always takes precedence.
+/// Otherwise, KapiDesk's known ID server host (`uu.kapi.work`) resolves to
+/// [kKapiDeskDefaultApiServer], while third-party servers resolve to `''`.
+String resolveBuiltInApiServer({
+  required LumeBuiltInServerConfig builtIn,
+  String currentIdServer = '',
+}) {
+  final explicit = builtIn.apiServer.trim();
+  if (explicit.isNotEmpty) {
+    return explicit;
+  }
+  final effectiveId =
+      currentIdServer.trim().isNotEmpty ? currentIdServer : builtIn.idServer;
+  if (_isKapiDeskIdServer(effectiveId)) {
+    return kKapiDeskDefaultApiServer;
+  }
+  return '';
+}
+
 bool _canBootstrapApiServer(
     LumeBuiltInServerConfig builtIn, String currentIdServer) {
-  final target = _idServerEndpoint(builtIn.idServer);
-  return target != null &&
-      (currentIdServer.trim().isEmpty ||
-          _idServerEndpoint(currentIdServer) == target);
+  if (builtIn.apiServer.trim().isNotEmpty) {
+    final target = _idServerEndpoint(builtIn.idServer);
+    if (target != null) {
+      return currentIdServer.trim().isEmpty ||
+          _idServerEndpoint(currentIdServer) == target;
+    }
+    return _isKapiDeskIdServer(currentIdServer);
+  }
+  final effectiveId =
+      currentIdServer.trim().isNotEmpty ? currentIdServer : builtIn.idServer;
+  return _isKapiDeskIdServer(effectiveId);
 }
 
 bool lumeApiOriginChanged(
@@ -162,7 +200,10 @@ String? computeLumeApiServerBootstrapUpdate({
   required String currentIdServer,
   required String currentApiServer,
 }) {
-  final targetApi = builtIn.apiServer.trim();
+  final targetApi = resolveBuiltInApiServer(
+    builtIn: builtIn,
+    currentIdServer: currentIdServer,
+  );
   if (targetApi.isEmpty ||
       apiInitFlag.trim().isNotEmpty ||
       currentApiServer.trim().isNotEmpty ||
@@ -263,55 +304,66 @@ Future<void> ensureLumeDeskMobileDefaults({
 }) async {
   try {
     // 1. Built-in ID / Relay server & public key (one-time bootstrap or
-    //    one-time migration from a retired built-in server).
+    //    one-time migration from a retired built-in server), plus one-time
+    //    API server bootstrap (also runs when builtInServer.hasServer is false
+    //    so existing KapiDesk uu.kapi.work installs pick up the API server).
+    final currentId = bind.mainGetOptionSync(key: 'custom-rendezvous-server');
+    final currentApiServer = bind.mainGetOptionSync(key: 'api-server');
+    var updates = const <String, String>{};
+    var serverInitFlag = '';
+    var targetServerId = '';
     if (builtInServer.hasServer) {
-      final targetServerId = builtInServer.idServer.trim();
-      final serverInitFlag =
+      targetServerId = builtInServer.idServer.trim();
+      serverInitFlag =
           bind.mainGetLocalOption(key: kOptionLumeServerDefaultsInit);
-      final currentId = bind.mainGetOptionSync(key: 'custom-rendezvous-server');
-      final currentApiServer = bind.mainGetOptionSync(key: 'api-server');
-      final updates = computeLumeServerBootstrapUpdates(
+      updates = computeLumeServerBootstrapUpdates(
         builtIn: builtInServer,
         initFlag: serverInitFlag,
         currentIdServer: currentId,
       );
-      final nextId = updates['custom-rendezvous-server'] ?? currentId;
-      final targetApi = builtInServer.apiServer.trim();
-      final apiInitFlag =
-          bind.mainGetLocalOption(key: kOptionLumeApiServerDefaultsInit);
-      final evaluateApi = targetApi.isNotEmpty &&
-          apiInitFlag.trim().isEmpty &&
-          nextId.trim().isNotEmpty &&
-          _canBootstrapApiServer(builtInServer, nextId);
-      final apiUpdate = evaluateApi
-          ? computeLumeApiServerBootstrapUpdate(
-              builtIn: builtInServer,
-              apiInitFlag: apiInitFlag,
-              currentIdServer: nextId,
-              currentApiServer: currentApiServer,
-            )
-          : null;
-      final nextApi = apiUpdate ?? updates['api-server'] ?? currentApiServer;
-      if (lumeApiOriginChanged(currentId, currentApiServer, nextId, nextApi)) {
-        await bind.mainSetLocalOption(key: 'access_token', value: '');
-        await bind.mainSetLocalOption(key: 'user_info', value: '');
-        await bind.mainClearAb();
-        await bind.mainSaveGroup(json: '');
-      }
-      for (final entry in updates.entries) {
-        await bind.mainSetOption(key: entry.key, value: entry.value);
-      }
-      if (serverInitFlag != targetServerId) {
-        await bind.mainSetLocalOption(
-            key: kOptionLumeServerDefaultsInit, value: targetServerId);
-      }
-      if (apiUpdate != null) {
-        await bind.mainSetOption(key: 'api-server', value: apiUpdate);
-      }
-      if (evaluateApi) {
-        await bind.mainSetLocalOption(
-            key: kOptionLumeApiServerDefaultsInit, value: targetApi);
-      }
+    }
+    final nextId = updates['custom-rendezvous-server'] ?? currentId;
+    final targetApi = resolveBuiltInApiServer(
+      builtIn: builtInServer,
+      currentIdServer: nextId,
+    );
+    final apiInitFlag =
+        bind.mainGetLocalOption(key: kOptionLumeApiServerDefaultsInit);
+    final evaluateApi = targetApi.isNotEmpty &&
+        apiInitFlag.trim().isEmpty &&
+        nextId.trim().isNotEmpty &&
+        _canBootstrapApiServer(builtInServer, nextId);
+    final effectiveCurrentApi = updates['api-server'] ?? currentApiServer;
+    final apiUpdate = evaluateApi
+        ? computeLumeApiServerBootstrapUpdate(
+            builtIn: builtInServer,
+            apiInitFlag: apiInitFlag,
+            currentIdServer: nextId,
+            currentApiServer: effectiveCurrentApi,
+          )
+        : null;
+    final nextApi = apiUpdate ?? updates['api-server'] ?? currentApiServer;
+    if ((updates.isNotEmpty || apiUpdate != null) &&
+        lumeApiOriginChanged(currentId, currentApiServer, nextId, nextApi)) {
+      await bind.mainSetLocalOption(key: 'access_token', value: '');
+      await bind.mainSetLocalOption(key: 'user_info', value: '');
+      await bind.mainClearAb();
+      await bind.mainSaveGroup(json: '');
+    }
+    for (final entry in updates.entries) {
+      if (entry.key == 'api-server' && apiUpdate != null) continue;
+      await bind.mainSetOption(key: entry.key, value: entry.value);
+    }
+    if (builtInServer.hasServer && serverInitFlag != targetServerId) {
+      await bind.mainSetLocalOption(
+          key: kOptionLumeServerDefaultsInit, value: targetServerId);
+    }
+    if (apiUpdate != null) {
+      await bind.mainSetOption(key: 'api-server', value: apiUpdate);
+    }
+    if (evaluateApi) {
+      await bind.mainSetLocalOption(
+          key: kOptionLumeApiServerDefaultsInit, value: targetApi);
     }
 
     // 2. Network / P2P / display defaults (one-time if unset).
