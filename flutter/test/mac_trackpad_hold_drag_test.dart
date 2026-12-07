@@ -849,6 +849,79 @@ void main() {
         canvas.clear();
       }
 
+      void tapVirtualLeft() {
+        bus.acquireLeftHold(MacLeftHolder.virtualLeft, virtual);
+        bus.releaseLeftHold(MacLeftHolder.virtualLeft, virtual,
+            minHoldDuration: const Duration(milliseconds: 25));
+      }
+
+      testWidgets('rejected canvas cannot commit a canceled virtual press',
+          (tester) async {
+        await secondTapDown(tester);
+        canvas.canPosition = false;
+        controller.handlePointerMove(_move(2, end, 30));
+        await tester.pump();
+        controller.handlePointerMove(_move(2, const Offset(140, 100), 40));
+        bus.acquireLeftHold(MacLeftHolder.virtualLeft, virtual);
+        bus.forceReleaseLeftHold(MacLeftHolder.virtualLeft, virtual);
+        controller.handlePointerUp(_up(2, const Offset(140, 100), 40));
+        await tester.pump();
+        expect(canvas.cursorMovesTo, [origin]);
+        expect(canvas.mouseEvents, isEmpty);
+        expect(virtual.mouseEvents, isEmpty);
+      });
+
+      for (final liftBeforeRejection in [false, true]) {
+        testWidgets(
+            'two virtual taps complete before canvas lift (first lift before rejection: $liftBeforeRejection)',
+            (tester) async {
+          await secondTapDown(tester);
+          canvas.canPosition = false;
+          final positioning = canvas.absoluteGate = Completer<void>();
+          controller.handlePointerMove(_move(2, end, 30));
+          if (liftBeforeRejection) tapVirtualLeft();
+          positioning.complete();
+          await tester.pump();
+          if (!liftBeforeRejection) tapVirtualLeft();
+          await tester.pump(const Duration(milliseconds: 24));
+          expect(virtual.eventLog, ['down:left']);
+          await tester.pump(const Duration(milliseconds: 1));
+          expect(virtual.eventLog, ['down:left', 'up:left']);
+
+          controller.handlePointerMove(_move(2, const Offset(140, 100), 60));
+          await tester.pump(const Duration(milliseconds: 75));
+          tapVirtualLeft();
+          await tester.pump(const Duration(milliseconds: 25));
+          final clicks = ['down:left', 'up:left', 'down:left', 'up:left'];
+          expect(virtual.eventLog, clicks);
+          controller.handlePointerUp(_up(2, const Offset(140, 100), 160));
+          await tester.pump();
+          expect(virtual.eventLog, clicks);
+          expect(canvas.cursorMovesTo, [origin]);
+          expect(canvas.mouseEvents, isEmpty);
+        });
+      }
+
+      testWidgets('virtual-first release completes when the canvas origin fails',
+          (tester) async {
+        await secondTapDown(tester);
+        bus.acquireLeftHold(MacLeftHolder.virtualLeft, virtual);
+        await tester.pump(const Duration(milliseconds: 25));
+        canvas.canPosition = false;
+        final positioning = canvas.absoluteGate = Completer<void>();
+        controller.handlePointerMove(_move(2, end, 30));
+        bus.releaseLeftHold(MacLeftHolder.virtualLeft, virtual,
+            minHoldDuration: const Duration(milliseconds: 25));
+        expect(virtual.eventLog, ['down:left']);
+        positioning.complete();
+        await tester.pump();
+        expect(virtual.eventLog, ['down:left', 'up:left']);
+        controller.handlePointerUp(_up(2, end, 40));
+        await tester.pump();
+        expect(virtual.eventLog, ['down:left', 'up:left']);
+        expect(canvas.cursorMovesTo, [origin]);
+      });
+
       for (final release in ['virtual first', 'canvas first', 'teardown']) {
         testWidgets('virtual Left joins after rejection ($release)', (tester) async {
           await secondTapDown(tester);
