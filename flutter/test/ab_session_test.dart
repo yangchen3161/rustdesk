@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' show gFFI, initGlobalFFI, isTest;
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
@@ -50,6 +51,9 @@ class _PullBinding extends Fake implements RustdeskImpl {
   Future<bool> mainIsUsingPublicServer({dynamic hint}) async => false;
   @override
   Future<String> mainGetMyId({dynamic hint}) async => 'self';
+  @override
+  Future<String> mainHandleRelayId({required String id, dynamic hint}) async =>
+      id;
   @override
   Future<String> mainGetPeerOption(
           {required String id, required String key, dynamic hint}) async =>
@@ -200,11 +204,49 @@ void main() {
     Future<AbModel> restoreBooks() async {
       binding.readStatus = (uri) async => bookReply(uri, 'saved');
       await gFFI.abModel.pullAllBooksForCurrentSession(force: true, quiet: true);
+      final cache = binding.abCache;
       final restored = AbModel(WeakReference(gFFI));
       await restored.loadCache();
       expect(restored.current.name(), 'Team');
+      expect(binding.abCache, cache);
       return restored;
     }
+
+    test('shared profiles 503 keeps restored books and a normal pull retries',
+        () async {
+      final model = await restoreBooks();
+      final cache = binding.abCache;
+      var offline = true;
+      binding.requests.clear();
+      binding.readStatus = (uri) async {
+        if (uri.path == '/api/ab/shared/profiles') {
+          return offline
+              ? _reply({'error': 'Offline'}, status: 503)
+              : _page([{'guid': 'replacement', 'name': 'New team'}]);
+        }
+        return bookReply(uri, 'fresh');
+      };
+      await model.pullAllBooksForCurrentSession(force: false, quiet: true);
+      expect(model.listInitialized, isFalse);
+      expect(model.addressbooks['Team']!.peers.single.id, 'shared');
+      expect(model.addressbooks['My address book']!.sharedProfile()!.owner,
+          'account');
+      expect(binding.abCache, cache);
+      final restarted = AbModel(WeakReference(gFFI));
+      await restarted.loadCache();
+      expect(restarted.currentAbPeers.single.id, 'shared');
+      expect(restarted.addressbooks['My address book']!.peers.single.hash,
+          'saved');
+      expect(binding.abCache, cache);
+
+      offline = false;
+      await model.pullAllBooksForCurrentSession(force: false, quiet: true);
+      final paths = binding.requests.map((r) => r.$1.path);
+      expect(paths.where((p) => p == '/api/ab/shared/profiles'), hasLength(2));
+      expect(model.listInitialized, isTrue);
+      expect(model.addressbooks.containsKey('Team'), isFalse);
+      expect(model.addressbooks['New team']!.peers.single.hash, 'fresh');
+    });
 
     for (final refreshFirst in [false, true]) {
       final stage = refreshFirst ? 'after first refresh' : 'after cache restore';
@@ -407,6 +449,87 @@ void main() {
       final list = tester.widget<MobileHomeSectionsList>(
           find.byType(MobileHomeSectionsList));
       expect(list.sections.favorites.map((entry) => entry.peer.id), ['starred']);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('Home resume removes a revoked share and its connection password',
+        (tester) async {
+      final oldToken = binding.token;
+      final oldRecents = gFFI.recentPeersModel.peers;
+      binding.token = 'resume-session';
+      gFFI.recentPeersModel.peers = [Peer.fromJson({'id': 'shared'})];
+      var revoked = false;
+      var showedLoading = false;
+      binding.readStatus = (uri) async {
+        if (revoked &&
+            (gFFI.abModel.currentAbLoading.value ||
+                gFFI.groupModel.groupLoading.value)) {
+          showedLoading = true;
+        }
+        if (uri.path == '/api/ab/shared/profiles') {
+          return _page([
+            if (!revoked)
+              {
+                'guid': 'share:owner',
+                'name': 'Team',
+                'info': {'password': 'old'},
+              },
+          ]);
+        }
+        if (revoked && uri.path == '/api/peers') {
+          return _reply({'error': 'Offline'}, status: 503);
+        }
+        return uri.path.startsWith('/api/ab/') ? bookReply(uri, '') : _page([]);
+      };
+      const channel = MethodChannel('mixin.one/flutter_multi_window_channel');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final connections = <(String, String?, bool?)>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == kWindowConnect) {
+          final args = call.arguments['arguments'];
+          connections.add(
+              (args['id'], args['password'], args['isSharedPassword']));
+        }
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(channel, null);
+        gFFI.recentPeersModel.peers = oldRecents;
+        binding.token = oldToken;
+      });
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(body: MobileHomePeersBody(onTapNewConnection: () {})),
+      ));
+      await tester.pumpAndSettle();
+      final card = find.byKey(const Key('mobile_peer_card_shared'));
+      await tester.tap(card);
+      await tester.pump();
+      expect(connections, [('shared', 'old', true)]);
+
+      final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+      binding.requests.clear();
+      lifecycle(AppLifecycleState.inactive);
+      lifecycle(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(binding.requests, isEmpty);
+
+      lifecycle(AppLifecycleState.inactive);
+      lifecycle(AppLifecycleState.hidden);
+      lifecycle(AppLifecycleState.paused);
+      revoked = true;
+      lifecycle(AppLifecycleState.hidden);
+      lifecycle(AppLifecycleState.inactive);
+      lifecycle(AppLifecycleState.resumed);
+      lifecycle(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      final paths = binding.requests.map((r) => r.$1.path);
+      expect(paths.where((p) => p == '/api/ab/shared/profiles'), hasLength(1));
+      expect(paths.where((p) => p == '/api/peers'), hasLength(1));
+      expect(showedLoading, isFalse);
+      expect(find.byKey(const Key('mobile_home_section_shared')), findsNothing);
+      await tester.tap(card);
+      await tester.pump();
+      expect(connections, [('shared', 'old', true), ('shared', '', false)]);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 

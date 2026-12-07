@@ -1820,6 +1820,7 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
   Timer? _onlineTimer;
   Worker? _userNameWorker;
   Future<void>? _accountLoad;
+  DateTime? _lastAccountSync;
   List<String> _accountFavoriteIds = const [];
   String _syncedSessionKey = '';
   String _myId = '';
@@ -1888,8 +1889,16 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _isResumed = state == AppLifecycleState.resumed;
-    if (_isResumed && stateGlobal.isInMainPage) {
-      _loadAllPeers();
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      _lastAccountSync = null;
+    } else if (_isResumed && stateGlobal.isInMainPage) {
+      final now = DateTime.now();
+      final lastSync = _lastAccountSync;
+      if (lastSync == null ||
+          now.difference(lastSync) > const Duration(seconds: 5)) {
+        _lastAccountSync = now;
+        _loadAllPeers(force: true);
+      }
     }
   }
 
@@ -1955,6 +1964,7 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
       if (!force && _syncedSessionKey == sessionKey) return;
     }
     try {
+      if (_isResumed) _lastAccountSync = DateTime.now();
       _accountLoad = _pullAccountPeers(sessionKey, force: force);
       await _accountLoad;
     } finally {

@@ -70,6 +70,8 @@ class AbModel {
   var _syncFromRecentLock = false;
   var _timerCounter = 0;
   String? _cacheLoadToken;
+  // Personal peers can be loaded before the shared profile list is complete.
+  String _booksSessionKey = '';
   String _listSessionKey = '';
   bool get listInitialized => _listSessionKey.isNotEmpty &&
       _listSessionKey == gFFI.userModel.sessionKey;
@@ -103,6 +105,7 @@ class AbModel {
     addressbooks.clear();
     _currentName.value = '';
     _listPullError.value = '';
+    _booksSessionKey = '';
     _listSessionKey = '';
     await bind.mainClearAb();
   }
@@ -178,9 +181,10 @@ class AbModel {
     debugPrint("pullAb, force: $force, quiet: $quiet");
     if (!listInitialized || force == ForcePullAb.listAndCurrent) {
       try {
-        final sessionChanged = _listSessionKey.isNotEmpty
-            ? _listSessionKey != sessionKey
+        final sessionChanged = _booksSessionKey.isNotEmpty
+            ? _booksSessionKey != sessionKey
             : _cacheLoadToken != null && _cacheLoadToken != startToken;
+        _booksSessionKey = sessionKey;
         if (sessionChanged) {
           peersModel.peers.clear();
           addressbooks.clear();
@@ -200,18 +204,22 @@ class AbModel {
           await _getAbSettings(startToken, quiet: quiet);
           if (gFFI.userModel.sessionKey != sessionKey) return pulled;
         }
+        var listComplete = true;
         if (_personalAbGuid != null) {
           debugPrint("pull ab list");
           List<AbProfile> abProfiles = List.empty(growable: true);
           abProfiles.add(AbProfile(_personalAbGuid!, _personalAddressBookName,
               gFFI.userModel.userName.value, null, ShareRule.read.value, null));
           // get all address book name
-          await _getSharedAbProfiles(abProfiles, startToken, quiet: quiet);
+          final sharedProfilesOk =
+              await _getSharedAbProfiles(abProfiles, startToken, quiet: quiet);
           if (gFFI.userModel.sessionKey != sessionKey) return pulled;
-          addressbooks.removeWhere((key, value) =>
-              abProfiles.firstWhereOrNull((e) => e.name == key) == null);
-          for (int i = 0; i < abProfiles.length; i++) {
-            AbProfile p = abProfiles[i];
+          listComplete = sharedProfilesOk;
+          if (sharedProfilesOk) {
+            addressbooks.removeWhere((key, value) =>
+                abProfiles.firstWhereOrNull((e) => e.name == key) == null);
+          }
+          for (final p in sharedProfilesOk ? abProfiles : abProfiles.take(1)) {
             if (addressbooks.containsKey(p.name)) {
               addressbooks[p.name]?.setSharedProfile(p);
             } else {
@@ -228,13 +236,15 @@ class AbModel {
         }
         // set current address book name
         if (!listInitialized) {
-          _listSessionKey = sessionKey;
+          if (listComplete) _listSessionKey = sessionKey;
           trySetCurrentToLast();
         }
         if (!addressbooks.containsKey(_currentName.value)) {
-          setCurrentName(legacyMode.value
-              ? _legacyAddressBookName
-              : _personalAddressBookName);
+          setCurrentName(
+              legacyMode.value
+                  ? _legacyAddressBookName
+                  : _personalAddressBookName,
+              quiet: quiet);
         }
         // pull current address book
         pulled.add(current.name());
@@ -727,7 +737,12 @@ class AbModel {
 
   _deserializeCache(dynamic data) {
     if (data == null) return;
-    reset();
+    peersModel.peers.clear();
+    addressbooks.clear();
+    _currentName.value = '';
+    _listPullError.value = '';
+    _booksSessionKey = '';
+    _listSessionKey = '';
     final abEntries = data['ab_entries'];
     if (abEntries is List) {
       for (var i = 0; i < abEntries.length; i++) {
@@ -819,7 +834,7 @@ class AbModel {
     return _personalAddressBookName;
   }
 
-  Future<void> setCurrentName(String name) async {
+  Future<void> setCurrentName(String name, {bool quiet = false}) async {
     final startToken = bind.mainGetLocalOption(key: 'access_token');
     final oldName = _currentName.value;
     if (addressbooks.containsKey(name)) {
@@ -834,7 +849,7 @@ class AbModel {
       }
     }
     if (!current.initialized) {
-      await current.pullAb(quiet: false);
+      await current.pullAb(quiet: quiet);
     }
     if (!isCurrentUserToken(startToken)) return;
     _refreshTab();
