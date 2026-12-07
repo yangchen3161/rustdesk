@@ -415,6 +415,7 @@ class InputModel {
   var ctrl = false;
   var alt = false;
   var command = false;
+  Future<void> _macMapComboTail = Future<void>.value();
 
   final ToReleaseRawKeys toReleaseRawKeys = ToReleaseRawKeys();
   final ToReleaseKeys toReleaseKeys = ToReleaseKeys();
@@ -1445,6 +1446,24 @@ class InputModel {
   }) async {
     if (!keyboardPerm) return;
     if (isViewCamera) return;
+    final peerPlatform = parent.target?.ffiModel.pi.platform ?? '';
+    final mapSeq = resolveMacMapShortcutHidSequence(
+      peerPlatform: peerPlatform,
+      vkName: name,
+      alt: alt,
+      ctrl: ctrl,
+      shift: shift,
+      command: command,
+    );
+    if (mapSeq != null &&
+        (isAndroid || isIOS) &&
+        bind.sessionIsKeyboardModeSupported(
+            sessionId: sessionId, mode: kKeyMapMode)) {
+      final run = _macMapComboTail.then((_) => _sendMacMapKeySequence(mapSeq));
+      _macMapComboTail = run.catchError((_) {});
+      await run;
+      return;
+    }
     await bind.sessionInputKey(
       sessionId: sessionId,
       name: name,
@@ -1455,6 +1474,60 @@ class InputModel {
       shift: shift,
       command: command,
     );
+  }
+
+  Future<void> _sendMacMapKeySequence(List<(int, bool)> sequence) async {
+    final prevMode =
+        await bind.sessionGetKeyboardMode(sessionId: sessionId) ??
+            kKeyLegacyMode;
+    final switchedMode = prevMode != kKeyMapMode;
+    if (switchedMode) {
+      await bind.sessionSetKeyboardMode(
+          sessionId: sessionId, value: kKeyMapMode);
+    }
+    final sentDown = <int>[];
+    try {
+      for (var i = 0; i < sequence.length; i++) {
+        final (usbHid, down) = sequence[i];
+        await bind.sessionHandleFlutterKeyEvent(
+          sessionId: sessionId,
+          character: '',
+          usbHid: usbHid,
+          lockModes: 0,
+          downOrUp: down,
+        );
+        if (down) {
+          sentDown.add(usbHid);
+        } else {
+          sentDown.remove(usbHid);
+        }
+        if (i + 1 < sequence.length) {
+          final nextDown = sequence[i + 1].$2;
+          // Hold arrow key briefly after modifier settles so macOS WindowServer
+          // registers Spaces / Mission Control reliably.
+          final delayMs = down && !nextDown ? 30 : 20;
+          await Future<void>.delayed(Duration(milliseconds: delayMs));
+        }
+      }
+    } finally {
+      for (final usbHid in sentDown.reversed) {
+        try {
+          await bind.sessionHandleFlutterKeyEvent(
+            sessionId: sessionId,
+            character: '',
+            usbHid: usbHid,
+            lockModes: 0,
+            downOrUp: false,
+          );
+        } catch (_) {}
+      }
+      if (switchedMode) {
+        try {
+          await bind.sessionSetKeyboardMode(
+              sessionId: sessionId, value: prevMode);
+        } catch (_) {}
+      }
+    }
   }
 
   /// Reset key modifiers to false, including [shift], [ctrl], [alt] and [command].
@@ -2510,4 +2583,45 @@ class InputModel {
       await tapHidKey(PhysicalKeyboardKey.audioVolumeDown.usbHidUsage & 0xFFFF);
   Future<void> onMobilePower() async =>
       await tapHidKey(PhysicalKeyboardKey.power.usbHidUsage & 0xFFFF);
+}
+
+const Map<String, int> kMacMapArrowUsbHidCodes = {
+  'VK_LEFT': 0x50,
+  'VK_RIGHT': 0x4F,
+  'VK_UP': 0x52,
+  'VK_DOWN': 0x51,
+};
+const int kUsbHidControlLeft = 0xE0;
+const int kUsbHidShiftLeft = 0xE1;
+const int kUsbHidAltLeft = 0xE2;
+const int kUsbHidCommandLeft = 0xE3;
+
+/// Returns a `KeyboardMode::Map` USB HID sequence for macOS `Ctrl + Arrow`
+/// system shortcuts (Spaces / Mission Control / App Exposé) so the macOS host
+/// injects them through `rdev` preserving `SecondaryFn | NumericPad` flags
+/// instead of Legacy `enigo` mode wiping them out.
+List<(int, bool)>? resolveMacMapShortcutHidSequence({
+  required String peerPlatform,
+  required String vkName,
+  required bool alt,
+  required bool ctrl,
+  required bool shift,
+  required bool command,
+}) {
+  if (peerPlatform != kPeerPlatformMacOS || !ctrl) return null;
+  final keyHid = kMacMapArrowUsbHidCodes[vkName];
+  if (keyHid == null) return null;
+
+  final mods = <int>[
+    kUsbHidControlLeft,
+    if (alt) kUsbHidAltLeft,
+    if (shift) kUsbHidShiftLeft,
+    if (command) kUsbHidCommandLeft,
+  ];
+  return [
+    for (final m in mods) (m, true),
+    (keyHid, true),
+    (keyHid, false),
+    for (final m in mods.reversed) (m, false),
+  ];
 }

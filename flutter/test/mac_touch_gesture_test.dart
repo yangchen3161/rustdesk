@@ -2096,6 +2096,54 @@ void main() {
         await store.update(const MacGestureConfig());
       }
     });
+
+    test('resolveMacMapShortcutHidSequence routes macOS Ctrl+Arrow to Map HID sequence', () {
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_LEFT',
+          alt: false,
+          ctrl: true,
+          shift: false,
+          command: false,
+        ),
+        const [(0xE0, true), (0x50, true), (0x50, false), (0xE0, false)],
+      );
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_RIGHT',
+          alt: false,
+          ctrl: true,
+          shift: false,
+          command: false,
+        ),
+        const [(0xE0, true), (0x4F, true), (0x4F, false), (0xE0, false)],
+      );
+      // Non-macOS or non-Ctrl+Arrow combos keep the legacy path.
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformWindows,
+          vkName: 'VK_LEFT',
+          alt: false,
+          ctrl: true,
+          shift: false,
+          command: true,
+        ),
+        isNull,
+      );
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_C',
+          alt: false,
+          ctrl: false,
+          shift: false,
+          command: true,
+        ),
+        isNull,
+      );
+    });
   });
 }
 
