@@ -16,7 +16,7 @@ enum MacLeftHolder { canvasDrag, virtualLeft }
 
 class _LeftPress {
   MacGestureActionSink? sink;
-  final downReady = Completer<void>();
+  Completer<void> downReady = Completer<void>();
   bool downSent = false;
   bool cancelPress = false;
   bool virtualLeftHeld = false;
@@ -37,6 +37,10 @@ class _LeftPress {
 
   bool get requiresPress => virtualLeftHeld || hasCommittedHold;
 
+  void resetDownAttempt() {
+    downReady = Completer<void>();
+  }
+
   bool beginMove(int? canvasEpoch) {
     if (cancelPress || _canceledCanvasEpochs.contains(canvasEpoch)) return false;
     if (canvasEpoch != null) {
@@ -44,6 +48,19 @@ class _LeftPress {
       _startedCanvasEpochs.add(canvasEpoch);
     }
     return true;
+  }
+
+  Future<void> positionCanvasOrigin(
+      MacGestureActionSink target, Offset origin, int canvasEpoch) async {
+    if (cancelPress || _canceledCanvasEpochs.contains(canvasEpoch)) return;
+    final positioned = downSent && await target.moveCursorToLocal(origin);
+    if (!positioned ||
+        cancelPress ||
+        _canceledCanvasEpochs.contains(canvasEpoch)) {
+      _canceledCanvasEpochs.add(canvasEpoch);
+      return;
+    }
+    _startedCanvasEpochs.add(canvasEpoch);
   }
 
   Future<void> sendDown(Offset? dragOrigin, {int? canvasEpoch}) async {
@@ -60,7 +77,7 @@ class _LeftPress {
       }
       // Canvas cancellation can arrive while positioning is in flight.
       final originCanceled = _canceledCanvasEpochs.contains(canvasEpoch);
-      if (originCanceled) sink = virtualSink ?? sink;
+      if (originCanceled || canvasEpoch == null) sink = virtualSink ?? sink;
       final target = sink;
       if (target == null) return;
       downSent = true;
@@ -201,12 +218,20 @@ class MacTouchFeedbackBus extends ChangeNotifier {
         unawaited(queueLeftInput(
             () => press.sendDown(dragOrigin, canvasEpoch: canvasEpoch)));
       }
+    } else if (holder == MacLeftHolder.virtualLeft &&
+        !press.downSent &&
+        press.downReady.isCompleted) {
+      if (sink == null) {
+        press.sink = null;
+        press.downSent = true;
+        press._heldFor.start();
+      } else {
+        press.resetDownAttempt();
+        unawaited(queueLeftInput(() => press.sendDown(null)));
+      }
     } else if (canvasEpoch != null && dragOrigin != null && sink != null) {
-      unawaited(queueLeftInput(() async {
-        if (press.beginMove(canvasEpoch)) {
-          await sink.moveCursorToLocal(dragOrigin);
-        }
-      }));
+      unawaited(queueLeftInput(
+          () => press.positionCanvasOrigin(sink, dragOrigin, canvasEpoch)));
     }
     notifyListeners();
     return first;
