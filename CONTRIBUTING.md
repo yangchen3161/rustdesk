@@ -1,10 +1,10 @@
 # KapiDesk 移动端 (`rustdesk-touch`) 协作指南
 
-本仓库维护 KapiDesk 移动端（Android / iOS，基于 RustDesk 1.5.3），当前主开发分支为 `feat/android-mac-touch-gestures`。
+本仓库维护 KapiDesk 移动端（Android / iOS，基于 RustDesk 1.5.3），当前主开发分支为 `main`。
 
 ## 1. 分支与提交流程
 
-- `feat/android-mac-touch-gestures` 为受保护分支，禁止直接 push，所有改动均通过 **Merge Request (MR)** 合入。
+- `main` 为受保护分支，禁止直接 push，所有改动均通过 **Merge Request (MR)** 合入。
 - 首次拉取请同步初始化子模块：
   ```sh
   git clone https://gitlab.bj.sensetime.com/zhangyang10/rustdesk-touch.git
@@ -13,7 +13,7 @@
   ```
 - 每个需求从主分支切独立特性分支：
   ```sh
-  git checkout feat/android-mac-touch-gestures && git pull
+  git checkout main && git pull
   git checkout -b feat/your-feature-name   # 或 fix/your-bug-name
   ```
 - 建议 **1 个体验优化 1 个 MR**，MR 描述中写明改动点、影响平台（Android / iOS）以及自测结果，指派给 Maintainer（`zhangyang10`）评审。

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - feat/android-mac-touch-gestures
+      - main
 
 env:
   RUST_VERSION: "1.75"
