@@ -3621,12 +3621,35 @@ importConfig(List<TextEditingController>? controllers, List<RxString>? errMsgs,
   }
 }
 
+Future<void>? _setServerConfigQueue;
+
 Future<bool> setServerConfig(
   List<TextEditingController>? controllers,
   List<RxString>? errMsgs,
   ServerConfig config, {
   bool fromSettingsForm = false,
 }) async {
+  final previous = _setServerConfigQueue;
+  final done = Completer<void>();
+  _setServerConfigQueue = done.future;
+  try {
+    if (previous != null) await previous;
+    return await _saveServerConfig(
+        controllers, errMsgs, config, fromSettingsForm);
+  } finally {
+    if (identical(_setServerConfigQueue, done.future)) {
+      _setServerConfigQueue = null;
+    }
+    done.complete();
+  }
+}
+
+Future<bool> _saveServerConfig(
+  List<TextEditingController>? controllers,
+  List<RxString>? errMsgs,
+  ServerConfig config,
+  bool fromSettingsForm,
+) async {
   String removeEndSlash(String input) {
     if (input.endsWith('/')) {
       return input.substring(0, input.length - 1);
@@ -3677,7 +3700,8 @@ Future<bool> setServerConfig(
       ? bind.mainGetLocalOption(key: kOptionLumeApiServerAutoBoundId)
       : '';
   var releaseBinding = false;
-  if (autoBoundId.isNotEmpty) {
+  if (autoBoundId.isNotEmpty ||
+      (isMobile && !fromSettingsForm && submittedApiServer.isNotEmpty)) {
     final resolved = resolveApiServerAfterSettingsSave(
       autoBoundId: autoBoundId,
       automaticApi:

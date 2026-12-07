@@ -12,7 +12,7 @@ class LumeBuiltInServerConfig {
   final String key;
   final String apiServer;
 
-  /// Comma-separated list of previous built-in ID server hosts that should be
+  /// Comma-separated list of previous built-in ID server endpoints that should be
   /// automatically migrated once to [idServer] when existing users upgrade.
   final String migrateFromServers;
 
@@ -26,11 +26,9 @@ class LumeBuiltInServerConfig {
 
   bool get hasServer => idServer.trim().isNotEmpty;
 
-  Set<String> get migrateFromHosts => migrateFromServers
+  bool _retires(String server) => migrateFromServers
       .split(',')
-      .map(_normalizeServerHost)
-      .where((h) => h.isNotEmpty)
-      .toSet();
+      .any((entry) => _sameIdServer(entry, server));
 
   static const LumeBuiltInServerConfig fromEnvironment =
       LumeBuiltInServerConfig(
@@ -42,18 +40,8 @@ class LumeBuiltInServerConfig {
   );
 }
 
-String _normalizeServerHost(String raw) {
-  var value = raw.trim().toLowerCase();
-  if (value.isEmpty) return '';
-  // Strip optional :port suffix for IPv4/domain values (skip bracketed IPv6).
-  if (!value.startsWith('[')) {
-    final colon = value.lastIndexOf(':');
-    if (colon > 0 && value.indexOf(':') == colon) {
-      value = value.substring(0, colon);
-    }
-  }
-  return value;
-}
+String _normalizeServerHost(String host) =>
+    host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
 
 /// Computes which server options should be written on first launch or during a
 /// one-time migration from a retired built-in server.
@@ -63,9 +51,10 @@ String _normalizeServerHost(String raw) {
 /// - On clean install ([initFlag] empty and [currentIdServer] empty): writes
 ///   the built-in server config.
 /// - On upgrade from a retired built-in server ([currentIdServer] matches
-///   [LumeBuiltInServerConfig.migrateFromHosts] and [initFlag] != target host):
+///   an entry in [LumeBuiltInServerConfig.migrateFromServers] and [initFlag]
+///   differs from the target endpoint):
 ///   migrates automatically once to the new built-in server.
-/// - Never runs again once [initFlag] matches the target built-in server host
+/// - Never runs again once [initFlag] matches the target built-in server endpoint
 ///   (or legacy `'Y'` when [currentIdServer] is not a retired built-in host),
 ///   so user edits or clears in Settings -> ID/Relay Server are always respected.
 Map<String, String> computeLumeServerBootstrapUpdates({
@@ -81,36 +70,44 @@ Map<String, String> computeLumeServerBootstrapUpdates({
   }
 
   final id = builtIn.idServer.trim();
-  final targetHost = _normalizeServerHost(id);
-  final currentHost = _normalizeServerHost(currentIdServer);
   final flagNorm = initFlag.trim();
 
-  if (flagNorm == id || _normalizeServerHost(flagNorm) == targetHost) {
+  if (flagNorm == id || _sameIdServer(id, flagNorm)) {
     return const {};
   }
 
-  final isCleanInstall = flagNorm.isEmpty && currentHost.isEmpty;
-  final isRetiredBuiltIn = currentHost.isNotEmpty &&
-      currentHost != targetHost &&
-      builtIn.migrateFromHosts.contains(currentHost);
+  final isCleanInstall = flagNorm.isEmpty && currentIdServer.trim().isEmpty;
+  final atTarget = _sameIdServer(id, currentIdServer);
+  final isRetiredBuiltIn = !atTarget && builtIn._retires(currentIdServer);
+  final savedApi = currentApiServer.trim();
+  final previousApi = apiInitFlag.trim();
+  final destinationApi =
+      resolveBuiltInApiServer(builtIn: builtIn, currentIdServer: id);
+  final matchesAutomaticApi = savedApi.isNotEmpty && savedApi == previousApi;
+  // Manual APIs release the retired binding before the ID write. During a
+  // transfer the saved API can be on either side of its own write.
+  final apiWriteFinished = savedApi == destinationApi &&
+      (savedApi.isEmpty || (previousApi.isNotEmpty && previousApi != 'Y'));
+  final resuming = atTarget &&
+      !_sameIdServer(id, autoBoundId) &&
+      builtIn._retires(autoBoundId) &&
+      (matchesAutomaticApi || apiWriteFinished);
 
-  if (!isCleanInstall && !isRetiredBuiltIn) {
+  if (!isCleanInstall && !isRetiredBuiltIn && !resuming) {
     return const {};
   }
 
   final relay = builtIn.relayServer.trim();
   final key = builtIn.key.trim();
+  final canTransfer = (savedApi.isEmpty && previousApi.isEmpty) ||
+      (matchesAutomaticApi && _sameIdServer(autoBoundId, currentIdServer));
 
   return <String, String>{
-    'custom-rendezvous-server': id,
+    if (!resuming) 'custom-rendezvous-server': id,
     if (relay.isNotEmpty) 'relay-server': relay,
     if (key.isNotEmpty) 'key': key,
-    if (isRetiredBuiltIn &&
-        (currentApiServer.trim().isEmpty ||
-            (currentApiServer.trim() == apiInitFlag.trim() &&
-                _matchesBoundIdServer(autoBoundId, currentIdServer))))
-      'api-server':
-          resolveBuiltInApiServer(builtIn: builtIn, currentIdServer: id),
+    if (resuming || (isRetiredBuiltIn && canTransfer))
+      'api-server': destinationApi,
   };
 }
 
@@ -125,22 +122,26 @@ Uri? _idServerEndpoint(String raw) {
       uri.userInfo.isNotEmpty ||
       uri.hasQuery ||
       uri.hasFragment) return null;
-  return Uri(host: uri.host, port: uri.hasPort ? uri.port : 21116);
+  final host = _normalizeServerHost(uri.host);
+  if (host.isEmpty) return null;
+  try {
+    return Uri(host: host, port: uri.hasPort ? uri.port : 21116);
+  } on FormatException {
+    // Uri can defer parsing an oversized port until its getter is read.
+    return null;
+  }
 }
 
 bool _isKapiDeskIdServer(String raw) {
-  final host = _idServerEndpoint(raw)?.host;
-  return host == kKapiDeskDefaultIdServerHost ||
-      host == '$kKapiDeskDefaultIdServerHost.';
+  return _idServerEndpoint(raw)?.host == kKapiDeskDefaultIdServerHost;
 }
 
-bool _matchesBoundIdServer(String autoBoundId, String idServer) {
-  if (autoBoundId.trim().isEmpty) return false;
-  if (_isKapiDeskIdServer(autoBoundId) && _isKapiDeskIdServer(idServer)) {
-    return true;
-  }
-  final bound = _idServerEndpoint(autoBoundId);
-  return bound != null && bound == _idServerEndpoint(idServer);
+bool _sameIdServer(String first, String second) {
+  final a = _idServerEndpoint(first);
+  if (a == null) return false;
+  final b = _idServerEndpoint(second);
+  return a == b ||
+      (a.host == kKapiDeskDefaultIdServerHost && b?.host == a.host);
 }
 
 /// Resolves the effective built-in API server URL for [builtIn] and
@@ -192,26 +193,25 @@ bool _canBootstrapApiServer(
   required bool fromSettingsForm,
 }) {
   if (autoBoundId.isEmpty) {
-    return (apiServer: submittedApiServer, releaseBinding: false);
-  }
-  if (automaticApi.isEmpty ||
-      currentApiServer != automaticApi ||
-      submittedApiServer != currentApiServer ||
-      !_matchesBoundIdServer(autoBoundId, currentIdServer)) {
-    return (apiServer: submittedApiServer, releaseBinding: true);
-  }
-  if (!fromSettingsForm) {
     return (
       apiServer: submittedApiServer,
-      releaseBinding: nextIdServer != currentIdServer
+      releaseBinding: !fromSettingsForm && submittedApiServer.trim().isNotEmpty
     );
   }
-  if (!_matchesBoundIdServer(autoBoundId, nextIdServer)) {
+  if (!fromSettingsForm ||
+      automaticApi.isEmpty ||
+      currentApiServer != automaticApi ||
+      submittedApiServer != currentApiServer ||
+      !_sameIdServer(autoBoundId, currentIdServer)) {
+    return (apiServer: submittedApiServer, releaseBinding: true);
+  }
+  if (!_sameIdServer(autoBoundId, nextIdServer)) {
     return (apiServer: '', releaseBinding: true);
   }
   return (apiServer: submittedApiServer, releaseBinding: false);
 }
 
+/// Account sessions are scoped to the API base, including a gateway's tenant path.
 bool lumeApiOriginChanged(
     String currentId, String currentApi, String nextId, String nextApi,
     {({String current, String next})? resolved}) {
@@ -242,6 +242,7 @@ bool lumeApiOriginChanged(
     return Uri(
         scheme: uri.scheme,
         host: uri.host,
+        path: uri.path.replaceAll(RegExp(r'/+$'), ''),
         port: normalizeHttpsPort ? 443 : uri.port);
   }
 
@@ -411,23 +412,26 @@ Future<void> ensureLumeDeskMobileDefaults({
       await bind.mainClearAb();
       await bind.mainSaveGroup(json: '');
     }
+    Future<void> recordApiOwnership(String api) async {
+      await bind.mainSetLocalOption(
+          key: kOptionLumeApiServerDefaultsInit,
+          value: api.isEmpty ? 'Y' : api);
+      await bind.mainSetLocalOption(
+          key: kOptionLumeApiServerAutoBoundId,
+          value: api.isEmpty ? '' : nextId);
+    }
+
+    if (apiUpdate == null &&
+        (evaluateApi || (updates.isNotEmpty && autoBoundId.isNotEmpty))) {
+      await recordApiOwnership('');
+    }
     for (final entry in updates.entries) {
       if (entry.key == 'api-server') continue;
       await bind.mainSetOption(key: entry.key, value: entry.value);
     }
     if (apiUpdate != null) {
       await bind.mainSetOption(key: 'api-server', value: apiUpdate);
-    }
-    if (apiUpdate != null ||
-        evaluateApi ||
-        (updates.isNotEmpty && autoBoundId.isNotEmpty)) {
-      final ownedApi = apiUpdate ?? '';
-      await bind.mainSetLocalOption(
-          key: kOptionLumeApiServerDefaultsInit,
-          value: ownedApi.isEmpty ? 'Y' : ownedApi);
-      await bind.mainSetLocalOption(
-          key: kOptionLumeApiServerAutoBoundId,
-          value: ownedApi.isEmpty ? '' : nextId);
+      await recordApiOwnership(apiUpdate);
     }
     if (builtInServer.hasServer && serverInitFlag != targetServerId) {
       await bind.mainSetLocalOption(

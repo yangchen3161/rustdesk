@@ -28,6 +28,14 @@ class _BootstrapBinding extends Fake implements RustdeskImpl {
   bool cacheCleared = false;
   String groupCache = 'old-session';
   String allowHttps21114 = '';
+  String? interruptBefore;
+
+  void _checkWrite(String key) {
+    if (interruptBefore == key) {
+      interruptBefore = null;
+      throw StateError('Interrupted before writing $key');
+    }
+  }
 
   @override
   String mainGetBuildinOption({required String key, dynamic hint}) =>
@@ -44,12 +52,14 @@ class _BootstrapBinding extends Fake implements RustdeskImpl {
   @override
   Future<void> mainSetLocalOption(
       {required String key, required String value, dynamic hint}) async {
+    _checkWrite(key);
     local[key] = value;
   }
 
   @override
   Future<void> mainSetOption(
       {required String key, required String value, dynamic hint}) async {
+    _checkWrite(key);
     tokensAtServerWrite.add(local['access_token']!);
     options[key] = value;
   }
@@ -69,13 +79,18 @@ class _SettingsBinding extends _BootstrapBinding {
   final logoutResponse = Completer<String?>();
   final requests = <(String, String)>[];
   final signedInEndpoints = <String>[];
+  final apiReads = <String>[];
 
   String _resolve(String api, String id) =>
       api.isEmpty ? 'http://$id:21114' : api;
 
   @override
-  Future<String> mainGetApiServer({dynamic hint}) async =>
-      _resolve(options['api-server']!, options['custom-rendezvous-server']!);
+  Future<String> mainGetApiServer({dynamic hint}) async {
+    final api =
+        _resolve(options['api-server']!, options['custom-rendezvous-server']!);
+    apiReads.add(api);
+    return api;
+  }
 
   @override
   Future<void> mainSetOption(
@@ -565,6 +580,8 @@ void main() {
         (apiServer: automatic, releaseBinding: false));
     expect(save('home.lan', automatic, form: false),
         (apiServer: automatic, releaseBinding: true));
+    expect(save(kapi, automatic, bound: '', form: false),
+        (apiServer: automatic, releaseBinding: true));
     expect(save('tenant.test:31116', automatic, bound: 'tenant.test:21116'),
         (apiServer: '', releaseBinding: true));
   });
@@ -588,6 +605,9 @@ void main() {
               relayServer: '',
               key: '',
               apiServer: from == tenant ? explicit : ''));
+      if (from == kapi) {
+        binding.options['custom-rendezvous-server'] = 'UU.KAPI.WORK.:31116';
+      }
       binding.local['access_token'] = 'signed-in';
       await ensureLumeDeskMobileDefaults(
           builtInServer: LumeBuiltInServerConfig(
@@ -645,6 +665,84 @@ void main() {
     }
   });
 
+  group('retired-server migration', () {
+    const target = LumeBuiltInServerConfig(
+        idServer: 'uu.kapi.work',
+        relayServer: '',
+        key: '',
+        migrateFromServers: 'tenant.test:21116,old.test');
+    const oldApi = 'https://old-api.test';
+
+    _BootstrapBinding signedIn(String id) {
+      final binding = _BootstrapBinding();
+      platformFFI.setBindingForTesting(binding);
+      binding.options['custom-rendezvous-server'] = id;
+      binding.options['api-server'] = oldApi;
+      binding.local[kOptionLumeServerDefaultsInit] = id;
+      binding.local[kOptionLumeApiServerDefaultsInit] = oldApi;
+      binding.local[kOptionLumeApiServerAutoBoundId] = id;
+      return binding;
+    }
+
+    test(
+        'retiring the default port preserves the API and bearer on another port',
+        () async {
+      for (final retired in ['tenant.test:21116', 'tenant.test']) {
+        const id = 'tenant.test:31116';
+        final binding = signedIn(id);
+        await ensureLumeDeskMobileDefaults(
+            builtInServer: LumeBuiltInServerConfig(
+                idServer: target.idServer,
+                relayServer: '',
+                key: '',
+                migrateFromServers: retired));
+        expect(binding.options['custom-rendezvous-server'], id);
+        expect(binding.options['api-server'], oldApi);
+        expect(binding.local[kOptionLumeApiServerAutoBoundId], id);
+        expect(binding.local['access_token'], 'old-session');
+      }
+    });
+
+    test('a deliberate blank stays blank after migrating to KapiDesk',
+        () async {
+      final binding = signedIn('tenant.test');
+      binding.options['api-server'] = '';
+      binding.local[kOptionLumeApiServerDefaultsInit] = 'Y';
+      binding.local[kOptionLumeApiServerAutoBoundId] = '';
+      await ensureLumeDeskMobileDefaults(builtInServer: target);
+      expect(binding.options['custom-rendezvous-server'], target.idServer);
+      expect(binding.options['api-server'], '');
+      expect(binding.local[kOptionLumeApiServerDefaultsInit], 'Y');
+      expect(binding.local[kOptionLumeApiServerAutoBoundId], '');
+      expect(binding.local['access_token'], isEmpty);
+    });
+
+    test(
+        'restarting between writes finishes the API transfer before marking migration complete',
+        () async {
+      for (final key in [
+        'api-server',
+        kOptionLumeApiServerDefaultsInit,
+        kOptionLumeApiServerAutoBoundId
+      ]) {
+        const oldId = 'old.test';
+        final binding = signedIn(oldId)..interruptBefore = key;
+        await ensureLumeDeskMobileDefaults(builtInServer: target);
+        expect(binding.options['custom-rendezvous-server'], target.idServer);
+        expect(binding.local[kOptionLumeServerDefaultsInit], oldId);
+        expect(binding.local[kOptionLumeApiServerAutoBoundId], oldId);
+        if (key == 'api-server') expect(binding.options['api-server'], oldApi);
+
+        await ensureLumeDeskMobileDefaults(builtInServer: target);
+        expect(binding.options['api-server'], kKapiDeskDefaultApiServer);
+        expect(binding.local[kOptionLumeApiServerDefaultsInit],
+            kKapiDeskDefaultApiServer);
+        expect(binding.local[kOptionLumeApiServerAutoBoundId], target.idServer);
+        expect(binding.local[kOptionLumeServerDefaultsInit], target.idServer);
+      }
+    });
+  });
+
   group('setServerConfig', () {
     const kapi = 'uu.kapi.work';
     const api = kKapiDeskDefaultApiServer;
@@ -669,18 +767,74 @@ void main() {
       return binding;
     }
 
-    test('an import keeps its explicit API and releases the previous binding',
+    test('an identical import makes the API explicit for later ID-only edits',
         () async {
       final binding = await startSettings();
       expect(
           await setServerConfig(
-              null, null, ServerConfig(idServer: 'home.lan', apiServer: api)),
+              null, null, ServerConfig(idServer: kapi, apiServer: api)),
           isTrue);
       expect(binding.options['api-server'], api);
       expect(binding.local[kOptionLumeApiServerDefaultsInit], 'Y');
       expect(binding.local[kOptionLumeApiServerAutoBoundId], '');
+      await setServerConfig(
+          null, null, ServerConfig(idServer: 'home.lan', apiServer: api),
+          fromSettingsForm: true);
+      expect(binding.options['api-server'], api);
       expect(binding.local['access_token'], 'old-session');
       expect(binding.requests, isEmpty);
+    });
+
+    test('a DNS root dot preserves a tenant binding on the same port',
+        () async {
+      final binding = await startSettings();
+      const tenant = 'tenant.test:21116';
+      binding.options['custom-rendezvous-server'] = tenant;
+      binding.local[kOptionLumeApiServerAutoBoundId] = tenant;
+      await setServerConfig(null, null,
+          ServerConfig(idServer: 'tenant.test.:21116', apiServer: api),
+          fromSettingsForm: true);
+      expect(binding.options['api-server'], api);
+      expect(binding.local[kOptionLumeApiServerAutoBoundId], tenant);
+      expect(binding.local['access_token'], 'old-session');
+      expect(binding.requests, isEmpty);
+    });
+
+    testWidgets('switching tenant paths logs out before endpoint writes',
+        (tester) async {
+      final binding = await startSettings();
+      await tester.pumpWidget(
+          MaterialApp(navigatorKey: globalKey, home: const SizedBox()));
+      const first = 'https://gateway.test/tenant-a';
+      const second = 'https://gateway.test/tenant-b';
+      binding.options['api-server'] = first;
+      binding.local[kOptionLumeApiServerDefaultsInit] = first;
+      expect(lumeApiOriginChanged(kapi, first, kapi, second), isTrue);
+      expect(lumeApiOriginChanged(kapi, first, kapi, '$first///'), isFalse);
+      final save = setServerConfig(
+          null, null, ServerConfig(idServer: kapi, apiServer: second),
+          fromSettingsForm: true);
+      await tester.idle();
+      expect(binding.requests, [('$first/api/logout', 'Bearer old-session')]);
+      expect(binding.tokensAtServerWrite, isEmpty);
+      binding.logoutResponse
+          .complete('{"body":"","headers":{},"status_code":200}');
+      expect(await save, isTrue);
+      expect(binding.options['api-server'], second);
+      expect(binding.tokensAtServerWrite, everyElement(''));
+    });
+
+    test('a failed save reports its error and lets the next import finish',
+        () async {
+      final binding = await startSettings();
+      binding.interruptBefore = 'key';
+      final first = setServerConfig(
+          null, null, ServerConfig(idServer: kapi, apiServer: api));
+      final second = setServerConfig(null, null,
+          ServerConfig(idServer: kapi, apiServer: api, key: 'next'));
+      await expectLater(first, throwsStateError);
+      expect(await second, isTrue);
+      expect(binding.options['key'], 'next');
     });
 
     test(
@@ -698,7 +852,7 @@ void main() {
     });
 
     testWidgets(
-        'a pending logout keeps the old bearer out of concurrent refreshes',
+        'a pending logout isolates refreshes and queues the next import',
         (tester) async {
       final binding = await startSettings();
       await tester.pumpWidget(
@@ -710,11 +864,19 @@ void main() {
       expect(binding.requests, [('$api/api/logout', 'Bearer old-session')]);
       expect(binding.local['access_token'], isEmpty);
       await gFFI.userModel.refreshCurrentUser(refreshOtherModels: false);
+      final imported = setServerConfig(null, null,
+          ServerConfig(idServer: 'office.lan', apiServer: 'https://office.lan',
+              key: 'imported'));
+      await tester.idle();
+      expect(binding.apiReads, [api]);
       expect(binding.tokensAtServerWrite, isEmpty);
       binding.logoutResponse
           .complete('{"body":"","headers":{},"status_code":200}');
-      expect(await save, isTrue);
-      expect(binding.options['api-server'], '');
+      expect(await Future.wait([save, imported]), [true, true]);
+      expect(binding.apiReads, [api, 'http://home.lan:21114']);
+      expect(binding.options['custom-rendezvous-server'], 'office.lan');
+      expect(binding.options['api-server'], 'https://office.lan');
+      expect(binding.options['key'], 'imported');
       expect(binding.local['user_info'], isEmpty);
       expect(binding.cacheCleared, isTrue);
       expect(binding.groupCache, isEmpty);
