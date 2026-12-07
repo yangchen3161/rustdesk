@@ -2,12 +2,22 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
+import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 
 enum MacTouchRippleKind {
   leftTap,
   rightTap,
+}
+
+enum MacLeftHolder { canvasDrag, virtualLeft }
+
+class _HeldCursorMove {
+  final MacGestureActionSink sink;
+  Offset delta;
+  _HeldCursorMove(this.sink, this.delta);
 }
 
 class MacTouchRipple {
@@ -29,9 +39,7 @@ class MacTouchRipple {
 /// - On-demand iPadOS-style frosted dot reticle during precision-tuning,
 ///   capsule one-handed trackpad, or enhanced trackpad cursor motion
 class MacTouchFeedbackBus extends ChangeNotifier {
-  static final MacTouchFeedbackBus instance = MacTouchFeedbackBus._();
-
-  MacTouchFeedbackBus._();
+  static final MacTouchFeedbackBus instance = MacTouchFeedbackBus();
 
   static const Duration kRippleDuration = Duration(milliseconds: 220);
   static const Duration kReticleIdleFadeDelay = Duration(milliseconds: 1400);
@@ -44,7 +52,11 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   Offset? _precisionFingerPosition;
   bool _reticleVisible = false;
   bool _reticleSticky = false;
-  bool _virtualLeftButtonHeld = false;
+  final _leftHolders = <MacLeftHolder>{};
+  final _leftInput = MacInputQueue();
+  _HeldCursorMove? _pendingMove;
+  MacGestureActionSink? _movingSink;
+  MacGestureActionSink? _leftButtonSink;
 
   Timer? _reticleFadeTimer;
 
@@ -55,12 +67,78 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   Offset? get dragPosition => _dragPosition;
   Offset? get precisionFingerPosition => _precisionFingerPosition;
   bool get reticleVisible => _reticleVisible;
-  bool get virtualLeftButtonHeld => _virtualLeftButtonHeld;
+  bool get virtualLeftButtonHeld =>
+      _leftHolders.contains(MacLeftHolder.virtualLeft);
+  bool get canvasDragHeld => _leftHolders.contains(MacLeftHolder.canvasDrag);
+  bool get leftButtonHeld => _leftHolders.isNotEmpty;
+  bool get hasPendingLeftInput => _leftInput.isBusy;
+
+  bool acquireLeftHold(MacLeftHolder holder, [MacGestureActionSink? sink]) {
+    if (!_leftHolders.add(holder)) return false;
+    final first = _leftHolders.length == 1;
+    if (first && sink != null) {
+      _leftButtonSink = sink;
+      unawaited(queueLeftInput(() => sink.mouseDown(MouseButtons.left)));
+    }
+    notifyListeners();
+    return first;
+  }
+
+  bool releaseLeftHold(MacLeftHolder holder, [MacGestureActionSink? sink]) {
+    if (!_leftHolders.remove(holder)) return false;
+    final last = _leftHolders.isEmpty;
+    if (last) _releaseLeftButton(sink);
+    notifyListeners();
+    return last;
+  }
+
+  void _releaseLeftButton([MacGestureActionSink? releasingSink]) {
+    _flushHeldMotion();
+    final sink = _leftButtonSink ?? releasingSink;
+    _leftButtonSink = null;
+    if (sink != null) {
+      unawaited(queueLeftInput(() => sink.mouseUp(MouseButtons.left)));
+    }
+  }
+
+  // A final release (including disposal) may never get another display frame.
+  void _flushHeldMotion() {
+    final sink = _movingSink;
+    if (sink is FfiMacGestureActionSink) sink.flushCursorMoves();
+  }
+
+  Future<void> queueLeftInput(Future<void> Function() send) {
+    _pendingMove = null;
+    return _leftInput.run(send);
+  }
+
+  void moveHeldCursor(MacGestureActionSink sink, Offset delta) {
+    final pending = _pendingMove;
+    if (pending != null && identical(pending.sink, sink)) {
+      pending.delta += delta;
+      return;
+    }
+    final move = _HeldCursorMove(sink, delta);
+    _pendingMove = move;
+    unawaited(_leftInput.run(() async {
+      if (identical(_pendingMove, move)) _pendingMove = null;
+      _movingSink = sink;
+      try {
+        final moved = sink.moveCursorByDelta(move.delta, isTouchMode: false);
+        if (_leftHolders.isEmpty) _flushHeldMotion();
+        await moved;
+      } finally {
+        _movingSink = null;
+      }
+    }));
+  }
 
   void setVirtualLeftButtonHeld(bool held) {
-    if (_virtualLeftButtonHeld == held) return;
-    _virtualLeftButtonHeld = held;
-    notifyListeners();
+    if (held) {
+      acquireLeftHold(MacLeftHolder.virtualLeft);
+    } else {
+      releaseLeftHold(MacLeftHolder.virtualLeft);
+    }
   }
 
   bool get needsContinuousAnimation =>
@@ -159,7 +237,9 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     _precisionFingerPosition = null;
     _reticleVisible = false;
     _reticleSticky = false;
-    _virtualLeftButtonHeld = false;
+    // The canvas resets these visuals on disposal. Its sibling overlay can
+    // still own a real press and will release it on pointer up or disposal.
+    if (_leftButtonSink == null) _leftHolders.remove(MacLeftHolder.virtualLeft);
     notifyListeners();
   }
 }

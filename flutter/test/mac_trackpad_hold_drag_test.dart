@@ -1,19 +1,28 @@
+import 'dart:async';
+
 import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_controller.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_virtual_mouse_overlay.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _RecordingSink implements MacGestureActionSink {
+  _RecordingSink({List<String>? eventLog}) : eventLog = eventLog ?? [];
+
   @override
   bool isCanvasLocked = false;
+
+  Completer<void>? downGate;
+  Completer<void>? moveGate;
 
   final List<Offset> cursorMovesTo = [];
   final List<Offset> cursorDeltas = [];
   final List<(String, MouseButtons)> mouseEvents = [];
-  final List<String> eventLog = [];
+  final List<String> eventLog;
   final List<MacHapticType> haptics = [];
   final List<String?> hints = [];
 
@@ -40,6 +49,10 @@ class _RecordingSink implements MacGestureActionSink {
   }) async {
     cursorDeltas.add(delta);
     eventLog.add('moveDelta');
+    if (moveGate != null) {
+      await moveGate!.future;
+      eventLog.add('moveComplete');
+    }
   }
 
   @override
@@ -52,6 +65,10 @@ class _RecordingSink implements MacGestureActionSink {
   Future<void> mouseDown(MouseButtons button) async {
     mouseEvents.add(('down', button));
     eventLog.add('down:${button.name}');
+    if (downGate != null) {
+      await downGate!.future;
+      eventLog.add('downComplete');
+    }
   }
 
   @override
@@ -245,6 +262,7 @@ void main() {
           expect(bus.reticleVisible, isTrue);
           expect(sink.hints.last, '拖拽中');
           expect(sink.mouseEvents, [('down', MouseButtons.left)]);
+          await tester.pump();
           expect(sink.cursorDeltas, hasLength(1));
           // Accelerated gain (>= 0.75 * 1.2 = 0.9), NOT 0.35x precision damping.
           expect(
@@ -258,6 +276,7 @@ void main() {
           controller.handlePointerMove(_move(1, const Offset(226, 160), 512));
           expect(controller.phase, MacGesturePhase.dragging);
           expect(sink.mouseEvents, [('down', MouseButtons.left)]);
+          await tester.pump();
           expect(sink.cursorDeltas, hasLength(3));
           expect(
             sink.cursorDeltas[1].dx,
@@ -309,6 +328,7 @@ void main() {
         );
         try {
           // 1. Interrupted by handlePointerCancel
+          final canceledDown = sink.downGate = Completer<void>();
           controller.handlePointerDown(_down(1, const Offset(120, 120), 0));
           await tester.pump(const Duration(milliseconds: 450));
           controller.handlePointerMove(_move(1, const Offset(140, 120), 470));
@@ -321,6 +341,10 @@ void main() {
           expect(controller.isLeftButtonHeld, isFalse);
           expect(bus.dragPosition, isNull);
           expect(sink.hints.last, isNull);
+          expect(sink.eventLog, ['down:left']);
+          canceledDown.complete();
+          await tester.pump();
+          sink.downGate = null;
           expect(
             sink.mouseEvents,
             [('down', MouseButtons.left), ('up', MouseButtons.left)],
@@ -339,14 +363,16 @@ void main() {
           expect(controller.phase, MacGesturePhase.twoFingerUndecided);
           expect(bus.dragPosition, isNull);
           expect(sink.hints.last, isNull);
+          await tester.pump();
           expect(
             sink.mouseEvents,
             [('down', MouseButtons.left), ('up', MouseButtons.left)],
           );
 
           // Lifting both fingers after interruption does not emit stray clicks.
-          controller.handlePointerUp(_up(2, const Offset(145, 120), 1400));
-          controller.handlePointerUp(_up(3, const Offset(200, 120), 1410));
+          controller.handlePointerUp(_up(3, const Offset(200, 120), 1105));
+          controller.handlePointerMove(_move(2, const Offset(148, 120), 1120));
+          controller.handlePointerUp(_up(2, const Offset(148, 120), 1135));
           await tester.pump(const Duration(milliseconds: 50));
           expect(
             sink.mouseEvents,
@@ -355,6 +381,7 @@ void main() {
 
           // 3. Interrupted by dispose() while dragging
           sink.clear();
+          final lastMove = sink.moveGate = Completer<void>();
           controller.handlePointerDown(_down(4, const Offset(120, 120), 1600));
           await tester.pump(const Duration(milliseconds: 450));
           controller.handlePointerMove(_move(4, const Offset(145, 120), 2070));
@@ -362,6 +389,11 @@ void main() {
           expect(sink.mouseEvents, [('down', MouseButtons.left)]);
 
           controller.dispose();
+          await tester.pump();
+          expect(sink.eventLog, ['down:left', 'moveDelta']);
+          lastMove.complete();
+          await tester.pump();
+          sink.moveGate = null;
           expect(controller.isLeftButtonHeld, isFalse);
           expect(
             sink.mouseEvents,
@@ -406,6 +438,200 @@ void main() {
         }
       },
     );
+
+    for (final tapAndDrag in [false, true]) {
+      testWidgets(
+          'delayed down and move finish before ${tapAndDrag ? "tap-drag" : "hold-drag"} release',
+          (tester) async {
+        final sink = _RecordingSink();
+        final controller = MacTouchGestureController(
+          sink: sink,
+          configProvider: () =>
+              const MacGestureConfig(preset: MacGesturePreset.enhancedTrackpad),
+          clickPulseDuration: Duration.zero,
+        );
+        addTearDown(controller.dispose);
+        const start = Offset(100, 100);
+        if (tapAndDrag) {
+          controller.handlePointerDown(_down(1, start, 0));
+          controller.handlePointerUp(_up(1, start, 10));
+          await tester.pump();
+          sink.clear();
+        }
+        final down = sink.downGate = Completer<void>();
+        final move = sink.moveGate = Completer<void>();
+        controller.handlePointerDown(_down(2, start, 100));
+        final ms = tapAndDrag ? 110 : 550;
+        if (!tapAndDrag) await tester.pump(const Duration(milliseconds: 450));
+        controller.handlePointerMove(_move(2, const Offset(120, 100), ms));
+        controller.handlePointerMove(_move(2, const Offset(130, 110), ms + 1));
+        controller.handlePointerUp(_up(2, const Offset(130, 110), ms + 2));
+        await tester.pump();
+        expect(sink.eventLog, ['down:left']);
+
+        down.complete();
+        await tester.pump();
+        expect(sink.eventLog, ['down:left', 'downComplete', 'moveDelta']);
+        expect(sink.cursorDeltas.single.dx, greaterThan(20));
+        expect(sink.cursorDeltas.single.dy, greaterThan(0));
+
+        move.complete();
+        await tester.pump();
+        expect(sink.eventLog, [
+          'down:left',
+          'downComplete',
+          'moveDelta',
+          'moveComplete',
+          'up:left'
+        ]);
+      });
+    }
+
+    testWidgets('a preset switch takes effect on the next canvas gesture',
+        (tester) async {
+      var preset = MacGesturePreset.enhancedTrackpad;
+      final sink = _RecordingSink();
+      final controller = MacTouchGestureController(
+        sink: sink,
+        configProvider: () => MacGestureConfig(preset: preset),
+      );
+      addTearDown(controller.dispose);
+      const start = Offset(100, 100);
+      controller.handlePointerDown(_down(1, start, 0));
+      await tester.pump(const Duration(milliseconds: 450));
+      controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
+      await tester.pump();
+      preset = MacGesturePreset.directTouchScroll;
+      controller.handlePointerMove(_move(1, const Offset(121, 100), 470));
+      controller.handlePointerUp(_up(1, const Offset(121, 100), 480));
+      await tester.pump();
+      expect(sink.cursorDeltas, hasLength(2));
+      expect(sink.cursorMovesTo, isEmpty);
+      controller.handlePointerDown(_down(2, start, 600));
+      expect(sink.cursorMovesTo, [start]);
+      controller.handlePointerCancel(_cancel(2, start, 601));
+    });
+
+    testWidgets('a release flush waits for both the in-flight and final frame',
+        (tester) async {
+      final first = Completer<void>();
+      final last = Completer<void>();
+      final sent = <Offset>[];
+      final coalescer = MacPerFrameInputCoalescer(
+        onEmitDeltaMove: (delta, _) {
+          sent.add(delta);
+          return sent.length == 1 ? first.future : last.future;
+        },
+        onEmitTrackpadScroll: (_, __) {},
+      );
+      final firstMove =
+          coalescer.enqueueDeltaMove(const Offset(5, 0), isTouchMode: false);
+      await tester.pump();
+      final lastMove =
+          coalescer.enqueueDeltaMove(const Offset(0, 8), isTouchMode: false);
+      var released = false;
+      final release = coalescer.flush().then((_) => released = true);
+      await tester.pump();
+      expect(sent, [const Offset(5, 0)]);
+      expect(released, isFalse);
+      first.complete();
+      await firstMove;
+      await tester.pump();
+      expect(sent, [const Offset(5, 0), const Offset(0, 8)]);
+      expect(released, isFalse);
+      last.complete();
+      await lastMove;
+      await release;
+      expect(released, isTrue);
+    });
+
+    for (final order in [
+      'canvas up first',
+      'overlay up first',
+      'overlay down first'
+    ]) {
+      testWidgets('virtual Left and canvas share one native hold: $order',
+          (tester) async {
+        final sink = _RecordingSink();
+        final overlaySink = _RecordingSink(eventLog: sink.eventLog);
+        final bus = MacTouchFeedbackBus.instance..resetAll();
+        final store = MacGestureConfigStore.instance;
+        final saved = store.config;
+        await store.update(const MacGestureConfig(
+          preset: MacGesturePreset.enhancedTrackpad,
+          showVirtualMouseButtons: true,
+        ));
+        final controller = MacTouchGestureController(
+          sink: sink,
+          configProvider: () => store.config,
+          feedback: bus,
+        );
+        try {
+          await tester.pumpWidget(MaterialApp(
+              home: Stack(
+            fit: StackFit.expand,
+            children: [
+              Listener(
+                behavior: HitTestBehavior.opaque,
+                onPointerDown: controller.handlePointerDown,
+                onPointerMove: controller.handlePointerMove,
+                onPointerUp: controller.handlePointerUp,
+              ),
+              MacVirtualMouseOverlay(
+                  sink: overlaySink,
+                  feedback: bus,
+                  configStore: store,
+                  clickPulseDuration: Duration.zero),
+            ],
+          )));
+          final left = tester
+              .getCenter(find.byKey(const ValueKey('virtual-mouse-left-btn')));
+          final down = sink.downGate = overlaySink.downGate = Completer<void>();
+          final overlayFirst = order == 'overlay down first';
+          TestGesture? overlay;
+          if (overlayFirst) overlay = await tester.startGesture(left);
+          final canvas = await tester.startGesture(const Offset(100, 100));
+          await tester.pump(const Duration(milliseconds: 450));
+          await canvas.moveBy(const Offset(20, 0));
+          overlay ??= await tester.startGesture(left);
+          expect(bus.virtualLeftButtonHeld, isTrue);
+          expect(sink.eventLog, ['down:left']);
+
+          if (order == 'canvas up first') {
+            await canvas.up();
+            controller.dispose();
+            bus.resetAll();
+            expect(bus.virtualLeftButtonHeld, isTrue);
+          } else {
+            await overlay.up();
+          }
+          await tester.pump();
+          expect(sink.eventLog, ['down:left']);
+          down.complete();
+          await tester.pump();
+          if (overlayFirst) {
+            expect(sink.eventLog,
+                ['down:left', 'downComplete', 'moveDelta', 'up:left']);
+          } else {
+            expect(sink.eventLog, ['down:left', 'downComplete', 'moveDelta']);
+          }
+          if (order == 'canvas up first') {
+            await overlay.up();
+          } else {
+            await canvas.up();
+          }
+          await tester.pump();
+          expect(bus.virtualLeftButtonHeld, isFalse);
+          expect(sink.eventLog,
+              ['down:left', 'downComplete', 'moveDelta', 'up:left']);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          controller.dispose();
+          bus.resetAll();
+          await store.update(saved);
+        }
+      });
+    }
 
     testWidgets(
       'directTouchScroll preserves 0.35x precision cursor mode on long press and move',

@@ -119,10 +119,9 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
     _leftPointerId = event.pointer;
     _leftDownSent = true;
     _leftDownAt = DateTime.now();
-    _feedback.setVirtualLeftButtonHeld(true);
+    _feedback.acquireLeftHold(MacLeftHolder.virtualLeft, widget.sink);
     _feedback.showReticle(sticky: true);
     widget.sink.triggerHaptic(MacHapticType.light);
-    unawaited(widget.sink.mouseDown(MouseButtons.left));
     if (mounted) setState(() {});
   }
 
@@ -161,10 +160,9 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
     final wasDown = _leftDownSent;
     _leftDownSent = false;
     _leftDownAt = null;
-    _feedback.setVirtualLeftButtonHeld(false);
     if (wasDown) {
+      _feedback.releaseLeftHold(MacLeftHolder.virtualLeft);
       _feedback.hideReticle(delay: const Duration(milliseconds: 220));
-      unawaited(widget.sink.mouseUp(MouseButtons.left));
     }
     if (notifyUi && mounted) setState(() {});
   }
