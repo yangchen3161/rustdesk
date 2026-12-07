@@ -63,13 +63,13 @@ void showServerSettings(OverlayDialogManager dialogManager,
     print("Invalid server config: $e");
   }
   showServerSettingsWithValue(
-      ServerConfig.fromOptions(options), dialogManager, setState);
+      ServerConfig.fromOptions(options), dialogManager, setState,
+      fromSettingsForm: true);
 }
 
-void showServerSettingsWithValue(
-    ServerConfig serverConfig,
-    OverlayDialogManager dialogManager,
-    void Function(VoidCallback)? upSetState) async {
+void showServerSettingsWithValue(ServerConfig serverConfig,
+    OverlayDialogManager dialogManager, void Function(VoidCallback)? upSetState,
+    {bool fromSettingsForm = false}) async {
   const labelWidth = 120.0;
   const labelSpacing = 8.0;
   var isInProgress = false;
@@ -101,7 +101,8 @@ void showServerSettingsWithValue(
               idServer: idCtrl.text.trim(),
               relayServer: relayCtrl.text.trim(),
               apiServer: apiCtrl.text.trim(),
-              key: keyCtrl.text.trim()));
+              key: keyCtrl.text.trim()),
+          fromSettingsForm: fromSettingsForm);
       setState(() {
         isInProgress = false;
       });

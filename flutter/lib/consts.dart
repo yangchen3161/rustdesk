@@ -5,7 +5,8 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 
 export 'common/widgets/keyboard_shortcuts/shortcut_constants.dart';
-export 'mobile/lume_defaults.dart' show resolveApiServerAfterSettingsSave;
+export 'mobile/lume_defaults.dart'
+    show lumeApiOriginChanged, resolveApiServerAfterSettingsSave;
 
 const int kMaxVirtualDisplayCount = 4;
 const int kAllVirtualDisplay = -1;

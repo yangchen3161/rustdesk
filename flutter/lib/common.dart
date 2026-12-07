@@ -3624,8 +3624,9 @@ importConfig(List<TextEditingController>? controllers, List<RxString>? errMsgs,
 Future<bool> setServerConfig(
   List<TextEditingController>? controllers,
   List<RxString>? errMsgs,
-  ServerConfig config,
-) async {
+  ServerConfig config, {
+  bool fromSettingsForm = false,
+}) async {
   String removeEndSlash(String input) {
     if (input.endsWith('/')) {
       return input.substring(0, input.length - 1);
@@ -3670,6 +3671,8 @@ Future<bool> setServerConfig(
     }
   }
   final oldApiServer = await bind.mainGetApiServer();
+  final oldIdServer = bind.mainGetOptionSync(key: 'custom-rendezvous-server');
+  final oldRawApiServer = bind.mainGetOptionSync(key: 'api-server');
   final autoBoundId = isMobile
       ? bind.mainGetLocalOption(key: kOptionLumeApiServerAutoBoundId)
       : '';
@@ -3679,7 +3682,9 @@ Future<bool> setServerConfig(
       autoBoundId: autoBoundId,
       automaticApi:
           bind.mainGetLocalOption(key: kOptionLumeApiServerDefaultsInit),
-      currentApiServer: bind.mainGetOptionSync(key: 'api-server'),
+      currentApiServer: oldRawApiServer,
+      currentIdServer: oldIdServer,
+      fromSettingsForm: fromSettingsForm,
       submittedApiServer: submittedApiServer,
       nextIdServer: config.idServer,
     );
@@ -3692,11 +3697,42 @@ Future<bool> setServerConfig(
     releaseBinding = resolved.releaseBinding;
   }
 
+  var pinApiFirst = false;
+  if ((oldIdServer != config.idServer || oldRawApiServer != config.apiServer) &&
+      (gFFI.userModel.isLogin ||
+          bind.mainGetLocalOption(key: 'access_token').isNotEmpty)) {
+    final args = jsonEncode([config.apiServer, config.idServer]);
+    final preview = bind.mainGetCommonSync(key: 'resolve-api-server:$args');
+    final nextResolvedApi = jsonDecode(preview)['url'] as String;
+    if (lumeApiOriginChanged(
+        oldIdServer, oldRawApiServer, config.idServer, config.apiServer,
+        resolved: (current: oldApiServer, next: nextResolvedApi))) {
+      if (oldApiServer.isEmpty) {
+        await gFFI.userModel.reset(resetOther: true);
+      } else {
+        // With an explicit URL, logOut captures the old headers before its first await.
+        final logout = gFFI.userModel.logOut(apiServer: oldApiServer);
+        await bind.mainSetLocalOption(key: 'access_token', value: '');
+        await logout; // Includes clearing user info and both caches.
+      }
+    } else {
+      // Keep the live session on its old origin during the individual writes.
+      pinApiFirst = oldRawApiServer.isEmpty &&
+          config.apiServer.isNotEmpty &&
+          oldIdServer != config.idServer;
+    }
+  }
+
+  if (pinApiFirst) {
+    await bind.mainSetOption(key: 'api-server', value: config.apiServer);
+  }
   // should set one by one
   await bind.mainSetOption(
       key: 'custom-rendezvous-server', value: config.idServer);
   await bind.mainSetOption(key: 'relay-server', value: config.relayServer);
-  await bind.mainSetOption(key: 'api-server', value: config.apiServer);
+  if (!pinApiFirst) {
+    await bind.mainSetOption(key: 'api-server', value: config.apiServer);
+  }
   if (releaseBinding) {
     await bind.mainSetLocalOption(
         key: kOptionLumeApiServerDefaultsInit, value: 'Y');
@@ -3704,12 +3740,6 @@ Future<bool> setServerConfig(
         key: kOptionLumeApiServerAutoBoundId, value: '');
   }
   await bind.mainSetOption(key: 'key', value: config.key);
-  final newApiServer = await bind.mainGetApiServer();
-  if (oldApiServer.isNotEmpty &&
-      oldApiServer != newApiServer &&
-      gFFI.userModel.isLogin) {
-    gFFI.userModel.logOut(apiServer: oldApiServer);
-  }
   return true;
 }
 
