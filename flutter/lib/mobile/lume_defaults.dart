@@ -84,7 +84,7 @@ Map<String, String> computeLumeServerBootstrapUpdates({
   final destinationApi =
       resolveBuiltInApiServer(builtIn: builtIn, currentIdServer: id);
   final matchesAutomaticApi = savedApi.isNotEmpty && savedApi == previousApi;
-  // Older builds wrote the destination ID before transferring the API.
+  // The ID can already be committed when releasing an API or resuming an older build.
   final apiWriteFinished = savedApi == destinationApi &&
       (savedApi.isEmpty || (previousApi.isNotEmpty && previousApi != 'Y'));
   final resuming = atTarget &&
@@ -99,18 +99,21 @@ Map<String, String> computeLumeServerBootstrapUpdates({
   final relay = builtIn.relayServer.trim();
   final key = builtIn.key.trim();
   final transferRetiredApi = isRetiredBuiltIn &&
-      ((previousApi.isEmpty &&
-              (savedApi.isEmpty || savedApi == destinationApi)) ||
+      ((previousApi.isEmpty && savedApi.isEmpty) ||
           (matchesAutomaticApi && _sameIdServer(autoBoundId, currentIdServer)));
-  final pendingTransfer = destinationApi.isNotEmpty &&
-      _sameIdServer(autoBoundId, id) &&
+  final destinationOwner =
+      destinationApi.isNotEmpty && _sameIdServer(autoBoundId, id);
+  final pendingTransfer = isRetiredBuiltIn &&
+      destinationOwner &&
       (matchesAutomaticApi || savedApi == destinationApi);
+  final pendingInstall =
+      isCleanInstall && destinationOwner && savedApi == destinationApi;
 
   return <String, String>{
     if (!resuming) 'custom-rendezvous-server': id,
     if (relay.isNotEmpty) 'relay-server': relay,
     if (key.isNotEmpty) 'key': key,
-    if (resuming || transferRetiredApi || pendingTransfer)
+    if (resuming || transferRetiredApi || pendingTransfer || pendingInstall)
       'api-server': destinationApi,
   };
 }
@@ -228,28 +231,26 @@ bool lumeApiOriginChanged(
       (currentApi.trim().isNotEmpty || currentId == nextId)) return false;
 
   Uri? origin(String id, String api) {
-    if (api.trim().isEmpty) {
+    var raw = api.trim();
+    if (raw.isEmpty) {
       final server = _idServerEndpoint(id, preserveRootDot: true);
       if (server == null || server.port <= 2) return null;
       return Uri(scheme: 'http', host: server.host, port: server.port - 2);
     }
-    final uri = Uri.tryParse(api.trim());
+    // get_api_server applies its suffix rules to the full string before parsing.
+    if (!hasResolvedUrls) {
+      if (raw.endsWith('/')) raw = raw.substring(0, raw.length - 1);
+      if (raw.startsWith('https') &&
+          raw.endsWith(':21114') &&
+          bind.mainGetBuildinOption(key: 'allow-https-21114') != 'Y') {
+        raw = raw.replaceAll(':21114', '');
+      }
+    }
+    final uri = Uri.tryParse(raw);
     if (uri == null ||
         uri.host.isEmpty ||
         (uri.scheme != 'https' && uri.scheme != 'http')) return null;
-    final normalizeHttpsPort = (resolved == null || resolved.current.isEmpty) &&
-        uri.scheme == 'https' &&
-        uri.port == 21114 &&
-        bind.mainGetBuildinOption(key: 'allow-https-21114') != 'Y';
-    // Rust has already removed one trailing slash from resolved URLs.
-    final path = !hasResolvedUrls && uri.path.endsWith('/')
-        ? uri.path.substring(0, uri.path.length - 1)
-        : uri.path;
-    return Uri(
-        scheme: uri.scheme,
-        host: uri.host,
-        path: path,
-        port: normalizeHttpsPort ? 443 : uri.port);
+    return uri;
   }
 
   final next = origin(nextId, nextApi);
@@ -431,6 +432,12 @@ Future<void> ensureLumeDeskMobileDefaults({
       await bind.mainSetLocalOption(
           key: kOptionLumeApiServerAutoBoundId, value: nextId);
     }
+    // A blank API follows the saved ID immediately. Keep the explicit URL
+    // pinned until requests can derive their destination from the new ID.
+    if (idUpdate != null && apiUpdate == '') {
+      await bind.mainSetOption(
+          key: 'custom-rendezvous-server', value: idUpdate);
+    }
     if (apiUpdate != null) {
       await bind.mainSetOption(key: 'api-server', value: apiUpdate);
     }
@@ -447,7 +454,7 @@ Future<void> ensureLumeDeskMobileDefaults({
             value: api.isEmpty ? '' : nextId);
       }
     }
-    if (idUpdate != null) {
+    if (idUpdate != null && apiUpdate != '') {
       await bind.mainSetOption(
           key: 'custom-rendezvous-server', value: idUpdate);
     }

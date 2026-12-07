@@ -428,6 +428,26 @@ void main() {
       expect(binding.local['access_token'], 'active-session');
     });
 
+    test('an interrupted clean install keeps its recorded API owner', () async {
+      const target = LumeBuiltInServerConfig(
+          idServer: 'uu.kapi.work', relayServer: '', key: '');
+      for (final key in [
+        kOptionLumeApiServerDefaultsInit,
+        'custom-rendezvous-server'
+      ]) {
+        final binding = _BootstrapBinding()..interruptBefore = key;
+        platformFFI.setBindingForTesting(binding);
+        await ensureLumeDeskMobileDefaults(builtInServer: target);
+        expect(binding.interruptBefore, isNull);
+        expect(binding.options['api-server'], kKapiDeskDefaultApiServer);
+        await ensureLumeDeskMobileDefaults(builtInServer: target);
+        expect(binding.local[kOptionLumeApiServerDefaultsInit],
+            kKapiDeskDefaultApiServer);
+        expect(binding.local[kOptionLumeApiServerAutoBoundId], target.idServer);
+        expect(binding.options['custom-rendezvous-server'], target.idServer);
+      }
+    });
+
     test(
         'existing 1.5.3+215 uu.kapi.work install bootstraps API with or without dart-define',
         () async {
@@ -804,17 +824,72 @@ void main() {
       }
     });
 
-    test('finishes ownership when only the destination API was persisted',
+    test('a derived API keeps the bearer on its destination at every write',
         () async {
+      const oldId = 'old.test';
+      const api = 'http://new.test:21114';
+      const target = LumeBuiltInServerConfig(
+          idServer: 'new.test',
+          relayServer: 'new-relay.test',
+          key: 'new-key',
+          migrateFromServers: oldId);
+      for (final key in [
+        'relay-server',
+        'key',
+        'custom-rendezvous-server',
+        'api-server',
+        kOptionLumeApiServerDefaultsInit,
+        kOptionLumeApiServerAutoBoundId,
+        kOptionLumeServerDefaultsInit,
+      ]) {
+        final binding = _SettingsBinding()..interruptBefore = key;
+        platformFFI.setBindingForTesting(binding);
+        binding.options
+            .addAll({'custom-rendezvous-server': oldId, 'api-server': api});
+        binding.local.addAll({
+          kOptionLumeServerDefaultsInit: oldId,
+          kOptionLumeApiServerDefaultsInit: api,
+          kOptionLumeApiServerAutoBoundId: oldId
+        });
+
+        await ensureLumeDeskMobileDefaults(builtInServer: target);
+        expect(binding.interruptBefore, isNull, reason: key);
+        expect(binding.local[kOptionLumeServerDefaultsInit], oldId);
+        expect(await binding.mainGetApiServer(), api, reason: key);
+        expect(binding.local['access_token'], 'old-session');
+
+        await ensureLumeDeskMobileDefaults(builtInServer: target);
+        expect(binding.options, {
+          'custom-rendezvous-server': target.idServer,
+          'api-server': '',
+          'relay-server': target.relayServer,
+          'key': target.key
+        });
+        expect(binding.local[kOptionLumeApiServerDefaultsInit], 'Y');
+        expect(binding.local[kOptionLumeApiServerAutoBoundId], '');
+        expect(binding.local[kOptionLumeServerDefaultsInit], target.idServer);
+        expect(binding.signedInEndpoints, everyElement(api), reason: key);
+        expect(binding.local['access_token'], 'old-session');
+      }
+    });
+
+    test('bootstrap signs out when the API path before a query changes',
+        () async {
+      const before = 'https://gateway.test/t?route=';
+      const after = 'https://gateway.test/t/?route=';
       final binding = signedIn('old.test');
-      binding.options['api-server'] = kKapiDeskDefaultApiServer;
-      binding.local.remove(kOptionLumeApiServerAutoBoundId);
-      binding.local.remove(kOptionLumeApiServerDefaultsInit);
-      await ensureLumeDeskMobileDefaults(builtInServer: target);
-      expect(binding.options['custom-rendezvous-server'], target.idServer);
-      expect(binding.local[kOptionLumeApiServerDefaultsInit],
-          kKapiDeskDefaultApiServer);
-      expect(binding.local[kOptionLumeApiServerAutoBoundId], target.idServer);
+      binding.options['api-server'] = before;
+      binding.local[kOptionLumeApiServerDefaultsInit] = before;
+      await ensureLumeDeskMobileDefaults(
+          builtInServer: const LumeBuiltInServerConfig(
+              idServer: 'new.test',
+              relayServer: '',
+              key: '',
+              apiServer: after,
+              migrateFromServers: 'old.test'));
+      expect(binding.options['api-server'], after);
+      expect(binding.local['access_token'], isEmpty);
+      expect(binding.tokensAtServerWrite, everyElement(''));
     });
   });
 
@@ -877,6 +952,39 @@ void main() {
       await ensureLumeDeskMobileDefaults();
       expect(binding.options['api-server'], api);
       expect(binding.local[kOptionLumeApiServerAutoBoundId], kapi);
+    });
+
+    test('an imported destination API survives retirement and an ID-only edit',
+        () async {
+      final binding = await startSettings();
+      binding.local.remove(kOptionLumeApiServerDefaultsInit);
+      binding.local.remove(kOptionLumeApiServerAutoBoundId);
+      expect(
+          await setServerConfig(null, null,
+              ServerConfig.decode('{"host":"old.test","api":"$api"}')),
+          isTrue);
+      expect(binding.local[kOptionLumeApiServerDefaultsInit], isNull);
+      expect(binding.local[kOptionLumeApiServerAutoBoundId], isNull);
+      await ensureLumeDeskMobileDefaults(
+          builtInServer: const LumeBuiltInServerConfig(
+              idServer: kapi,
+              relayServer: '',
+              key: '',
+              migrateFromServers: 'old.test'));
+      expect(binding.options['custom-rendezvous-server'], kapi);
+      expect(binding.options['api-server'], api);
+      expect(binding.local[kOptionLumeApiServerDefaultsInit], 'Y');
+      expect(binding.local[kOptionLumeApiServerAutoBoundId], '');
+      expect(binding.local['access_token'], 'old-session');
+      expect(
+          await setServerConfig(
+              null, null, ServerConfig(idServer: 'home.lan', apiServer: api),
+              fromSettingsForm: true),
+          isTrue);
+      expect(binding.options['custom-rendezvous-server'], 'home.lan');
+      expect(binding.options['api-server'], api);
+      expect(binding.local['access_token'], 'old-session');
+      expect(binding.requests, isEmpty);
     });
 
     testWidgets('tapping Settings OK twice during validation submits once',
@@ -1116,6 +1224,30 @@ void main() {
             lumeApiOriginChanged(host, 'https://$host:21114/', host, defaultUrl);
         expect(changed, allow == 'Y');
       }
+    }
+  });
+
+  test('API comparison applies Rust suffix rules to the full URL', () {
+    platformFFI.setBindingForTesting(_BootstrapBinding());
+    const base = 'https://gateway.test/t';
+    for (final (before, after, changed) in [
+      ('$base?route=', '$base/?route=', true),
+      ('$base?route=a', '$base?route=b', true),
+      ('$base?route=a/', '$base?route=a', false),
+      ('$base?', base, true),
+      ('$base#one', '$base#two', true),
+      ('https://alice@gateway.test/t', 'https://bob@gateway.test/t', true),
+      (
+        'https://gateway.test:21114/tenant',
+        'https://gateway.test/tenant',
+        true
+      ),
+      ('https://gateway.test:21114/t?port=:21114/', '$base?port=', false),
+      ('https://GATEWAY.TEST:443/t', base, false),
+      ('$base//', '$base/', true),
+    ]) {
+      expect(lumeApiOriginChanged('', before, '', after), changed,
+          reason: '$before vs $after');
     }
   });
 
