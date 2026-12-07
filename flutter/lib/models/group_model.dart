@@ -8,6 +8,7 @@ import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 import 'dart:convert';
 import '../utils/http_service.dart' as http;
+import 'user_model.dart' show isCurrentUserToken;
 
 class GroupModel {
   final RxBool groupLoading = false.obs;
@@ -19,9 +20,12 @@ class GroupModel {
   final RxString selectedAccessibleItemName = ''.obs;
   final RxString searchAccessibleItemNameText = ''.obs;
   WeakReference<FFI> parent;
-  var initialized = false;
+  String _initializedSessionKey = '';
+  bool get initialized => _initializedSessionKey.isNotEmpty &&
+      _initializedSessionKey == gFFI.userModel.sessionKey;
+  Future<void>? _pendingPull;
   var _cacheLoadOnceFlag = false;
-  var _statusCode = 200;
+  int? _statusCode;
 
   final Map<String, VoidCallback> _peerIdUpdateListeners = {};
 
@@ -37,44 +41,63 @@ class GroupModel {
   }
 
   Future<void> pull({force = true, quiet = false}) async {
-    if (bind.isDisableGroupPanel()) return;
-    if (!gFFI.userModel.isLogin || groupLoading.value) return;
-    if (gFFI.userModel.networkError.isNotEmpty) return;
+    final startToken = bind.mainGetLocalOption(key: 'access_token');
+    if (startToken.isEmpty || bind.isDisableGroupPanel()) return;
+    if (!gFFI.userModel.isLogin || gFFI.userModel.networkError.isNotEmpty) return;
+    while (_pendingPull != null) {
+      await _pendingPull;
+      if (!isCurrentUserToken(startToken) || initialized) return;
+    }
     if (!force && initialized) return;
+    try {
+      _pendingPull = _pullForSession(startToken, quiet: quiet);
+      await _pendingPull;
+    } finally {
+      _pendingPull = null;
+    }
+  }
+
+  Future<void> _pullForSession(String startToken, {required bool quiet}) async {
+    final sessionKey = gFFI.userModel.sessionKeyForToken(startToken);
+    if (sessionKey.isEmpty) return;
     if (!quiet) {
       groupLoading.value = true;
       groupLoadError.value = "";
     }
     try {
-      await _pull();
-      _tryHandlePullError();
+      final success = await _pull(startToken, sessionKey);
+      if (gFFI.userModel.sessionKey != sessionKey) return;
+      if (_statusCode == 401) {
+        await gFFI.userModel.reset(resetOther: true);
+        return;
+      }
+      if (success) {
+        _initializedSessionKey = sessionKey;
+        await _saveCache(startToken);
+        _callbackPeerUpdate();
+      }
+      platformFFI.tryHandle({'name': LoadEvent.group});
     } catch (e) {
       print("pull accessibles error: $e");
-    }
-    groupLoading.value = false;
-    initialized = true;
-    platformFFI.tryHandle({'name': LoadEvent.group});
-    if (_statusCode == 401) {
-      gFFI.userModel.reset(resetOther: true);
-    } else {
-      _saveCache();
+    } finally {
+      groupLoading.value = false;
     }
   }
 
-  Future<void> _pull() async {
+  Future<bool> _pull(String startToken, String sessionKey) async {
     List<DeviceGroupPayload> tmpDeviceGroups = List.empty(growable: true);
-    if (!await _getDeviceGroups(tmpDeviceGroups)) {
-      // old hbbs doesn't support this api
-      // return;
-    }
+    if (!await _getDeviceGroups(tmpDeviceGroups, startToken) ||
+        !isCurrentUserToken(startToken)) return false;
     tmpDeviceGroups.sort((a, b) => a.name.compareTo(b.name));
     List<UserPayload> tmpUsers = List.empty(growable: true);
-    if (!await _getUsers(tmpUsers)) {
-      return;
+    if (!await _getUsers(tmpUsers, startToken) ||
+        !isCurrentUserToken(startToken)) {
+      return false;
     }
     List<Peer> tmpPeers = List.empty(growable: true);
-    if (!await _getPeers(tmpPeers)) {
-      return;
+    if (!await _getPeers(tmpPeers, startToken) ||
+        gFFI.userModel.sessionKey != sessionKey) {
+      return false;
     }
     deviceGroups.value = tmpDeviceGroups;
     // me first
@@ -97,11 +120,11 @@ class GroupModel {
         .map((e) => e.online = true)
         .toList();
     groupLoadError.value = '';
-    _callbackPeerUpdate();
+    return true;
   }
 
   Future<bool> _getDeviceGroups(
-      List<DeviceGroupPayload> tmpDeviceGroups) async {
+      List<DeviceGroupPayload> tmpDeviceGroups, String startToken) async {
     final api = "${await bind.mainGetApiServer()}/api/device-group/accessible";
     try {
       var uri0 = Uri.parse(api);
@@ -119,7 +142,10 @@ class GroupModel {
               'current': current.toString(),
               'pageSize': pageSize.toString(),
             });
+        if (!isCurrentUserToken(startToken)) return false;
+        _statusCode = null;
         final resp = await http.get(uri, headers: getHttpHeaders());
+        if (!isCurrentUserToken(startToken)) return false;
         _statusCode = resp.statusCode;
         Map<String, dynamic> json =
             _jsonDecodeResp(decode_http_response(resp), resp.statusCode);
@@ -149,15 +175,19 @@ class GroupModel {
       } while (current * pageSize < total);
       return true;
     } catch (err) {
+      if (!isCurrentUserToken(startToken)) return false;
       debugPrint('get accessible device groups: $err');
-      // old hbbs doesn't support this api
-      // groupLoadError.value =
-      //     '${translate('pull_group_failed_tip')}: ${translate(err.toString())}';
+      if (_isAccessibleDevicesDisabledError(err)) {
+        await _handleAccessiblePullError(err, startToken);
+        return false;
+      }
+      // Older servers do not provide device groups. Continue to users and peers.
+      final status = _statusCode;
+      return status != null && status != 401 && status < 500;
     }
-    return false;
   }
 
-  Future<bool> _getUsers(List<UserPayload> tmpUsers) async {
+  Future<bool> _getUsers(List<UserPayload> tmpUsers, String startToken) async {
     final api = "${await bind.mainGetApiServer()}/api/users";
     try {
       var uri0 = Uri.parse(api);
@@ -177,7 +207,10 @@ class GroupModel {
               'accessible': '',
               'status': '1',
             });
+        if (!isCurrentUserToken(startToken)) return false;
+        _statusCode = null;
         final resp = await http.get(uri, headers: getHttpHeaders());
+        if (!isCurrentUserToken(startToken)) return false;
         _statusCode = resp.statusCode;
         Map<String, dynamic> json =
             _jsonDecodeResp(decode_http_response(resp), resp.statusCode);
@@ -214,14 +247,14 @@ class GroupModel {
       } while (current * pageSize < total);
       return true;
     } catch (err) {
+      if (!isCurrentUserToken(startToken)) return false;
       debugPrint('get accessible users: $err');
-      groupLoadError.value =
-          '${translate('pull_group_failed_tip')}: ${translate(err.toString())}';
+      await _handleAccessiblePullError(err, startToken);
     }
     return false;
   }
 
-  Future<bool> _getPeers(List<Peer> tmpPeers) async {
+  Future<bool> _getPeers(List<Peer> tmpPeers, String startToken) async {
     try {
       final api = "${await bind.mainGetApiServer()}/api/peers";
       var uri0 = Uri.parse(api);
@@ -242,7 +275,10 @@ class GroupModel {
             path: uri0.path,
             port: uri0.port,
             queryParameters: queryParameters);
+        if (!isCurrentUserToken(startToken)) return false;
+        _statusCode = null;
         final resp = await http.get(uri, headers: getHttpHeaders());
+        if (!isCurrentUserToken(startToken)) return false;
         _statusCode = resp.statusCode;
 
         Map<String, dynamic> json =
@@ -274,9 +310,9 @@ class GroupModel {
       } while (current * pageSize < total);
       return true;
     } catch (err) {
+      if (!isCurrentUserToken(startToken)) return false;
       debugPrint('get accessible peers: $err');
-      groupLoadError.value =
-          '${translate('pull_group_failed_tip')}: ${translate(err.toString())}';
+      await _handleAccessiblePullError(err, startToken);
     }
     return false;
   }
@@ -294,15 +330,15 @@ class GroupModel {
     }
   }
 
-  void _saveCache() {
+  Future<void> _saveCache(String startToken) async {
     try {
       final map = (<String, dynamic>{
-        "access_token": bind.mainGetLocalOption(key: 'access_token'),
+        "access_token": startToken,
         "device_groups": deviceGroups.map((e) => e.toGroupCacheJson()).toList(),
         "users": users.map((e) => e.toGroupCacheJson()).toList(),
         'peers': peers.map((e) => e.toGroupCacheJson()).toList()
       });
-      bind.mainSaveGroup(json: jsonEncode(map));
+      await bind.mainSaveGroup(json: jsonEncode(map));
     } catch (e) {
       debugPrint('group save:$e');
     }
@@ -315,7 +351,9 @@ class GroupModel {
       final access_token = bind.mainGetLocalOption(key: 'access_token');
       if (access_token.isEmpty) return;
       final cache = await bind.mainLoadGroup();
-      if (groupLoading.value) return;
+      if (!isCurrentUserToken(access_token) || groupLoading.value || initialized) {
+        return;
+      }
       final data = jsonDecode(cache);
       if (data == null || data['access_token'] != access_token) return;
       deviceGroups.clear();
@@ -342,8 +380,8 @@ class GroupModel {
     }
   }
 
-  reset() async {
-    initialized = false;
+  Future<void> reset() async {
+    _initializedSessionKey = '';
     groupLoadError.value = '';
     deviceGroups.clear();
     users.clear();
@@ -366,13 +404,26 @@ class GroupModel {
     _peerIdUpdateListeners.remove(key);
   }
 
-  void _tryHandlePullError() {
-    String errorMessage = groupLoadError.value;
-    // The error message is "Retrieving accessible devices is disabled."
-    if (errorMessage.toLowerCase().contains('disabled')) {
+  bool _isAccessibleDevicesDisabledError(Object error) {
+    final status = _statusCode;
+    return status != null &&
+        status >= 400 &&
+        status < 500 &&
+        status != 401 &&
+        error is String &&
+        error.toLowerCase().contains('retrieving accessible devices is disabled');
+  }
+
+  Future<void> _handleAccessiblePullError(Object error, String startToken) async {
+    groupLoadError.value =
+        '${translate('pull_group_failed_tip')}: ${translate(error.toString())}';
+    if (_isAccessibleDevicesDisabledError(error) &&
+        isCurrentUserToken(startToken)) {
       users.clear();
       peers.clear();
       deviceGroups.clear();
+      await _saveCache(startToken);
+      _callbackPeerUpdate();
     }
   }
 }

@@ -124,6 +124,28 @@ void main() {
       expect(exported[3].alias, 'Android-手机A');
     });
 
+    test('exports pinned account peers without credentials or duplicates', () {
+      final shared = _makePeer('shared', alias: 'Team')
+        ..password = 'test-book-secret'
+        ..hash = 'test-hash';
+      final list = buildExportPeerList(
+        favPeers: [],
+        recentPeers: [_makePeer('local', alias: 'Local alias')],
+        favoriteIds: {'shared', 'local', 'absent'},
+        accountPeers: [shared, _makePeer('unpinned'), _makePeer('local'), shared],
+      );
+      expect(list.map((p) => p.id), ['shared', 'local']);
+      expect(list.every((p) => p.fav), isTrue);
+      expect(list.last.alias, 'Local alias');
+      final encoded = encodePeerTransferList(list);
+      final payload = jsonDecode(utf8.decode(
+          base64Decode(encoded.substring(kLumePeersSharePrefix.length))));
+      expect(payload['peers'].first, {
+        'id': 'shared', 'a': 'Team', 'u': 'user', 'h': 'host',
+        'p': 'Windows', 'f': 1,
+      });
+    });
+
     test('skips placeholder or empty self device ID', () {
       final exported = buildExportPeerList(
         favPeers: const [],

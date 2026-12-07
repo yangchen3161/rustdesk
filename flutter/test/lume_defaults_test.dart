@@ -1,6 +1,56 @@
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/mobile/lume_defaults.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+class _BootstrapBinding extends Fake implements RustdeskImpl {
+  final local = <String, String>{
+    'access_token': 'old-session',
+    'user_info': 'old-account',
+    kOptionLumeNetworkDefaultsInit: 'Y',
+  };
+  final options = <String, String>{};
+  final tokensAtServerWrite = <String>[];
+  bool cacheCleared = false;
+  String groupCache = 'old-session';
+  String allowHttps21114 = '';
+
+  @override
+  String mainGetBuildinOption({required String key, dynamic hint}) =>
+      key == 'allow-https-21114' ? allowHttps21114 : '';
+
+  @override
+  String mainGetOptionSync({required String key, dynamic hint}) =>
+      options[key] ?? '';
+
+  @override
+  String mainGetLocalOption({required String key, dynamic hint}) =>
+      local[key] ?? '';
+
+  @override
+  Future<void> mainSetLocalOption(
+      {required String key, required String value, dynamic hint}) async {
+    local[key] = value;
+  }
+
+  @override
+  Future<void> mainSetOption(
+      {required String key, required String value, dynamic hint}) async {
+    tokensAtServerWrite.add(local['access_token']!);
+    options[key] = value;
+  }
+
+  @override
+  Future<void> mainClearAb({dynamic hint}) async {
+    cacheCleared = true;
+  }
+
+  @override
+  Future<void> mainSaveGroup({required String json, dynamic hint}) async {
+    groupCache = json;
+  }
+}
 
 void main() {
   group('computeLumeServerBootstrapUpdates', () {
@@ -90,6 +140,173 @@ void main() {
       );
       expect(updates, isEmpty);
     });
+  });
+
+  group('computeLumeApiServerBootstrapUpdate', () {
+    const target = 'https://api.example.test';
+    const builtIn = LumeBuiltInServerConfig(
+      idServer: 'id.example.test',
+      relayServer: '',
+      key: '',
+      apiServer: ' $target ',
+      migrateFromServers: 'old.example.test',
+    );
+
+    String? update({String id = '', String api = '', String flag = ''}) =>
+        computeLumeApiServerBootstrapUpdate(
+          builtIn: builtIn,
+          apiInitFlag: flag,
+          currentIdServer: id,
+          currentApiServer: api,
+        );
+
+    test('backfills both clean installs and already initialized ID servers', () {
+      expect(update(), target);
+      final idUpdates = computeLumeServerBootstrapUpdates(
+        builtIn: builtIn,
+        initFlag: builtIn.idServer,
+        currentIdServer: builtIn.idServer,
+      );
+      expect(idUpdates, isEmpty);
+      expect(update(id: ' ID.EXAMPLE.TEST:21116 ', api: ' '), target);
+    });
+
+    test('preserves an explicit API during ID setup, migration and backfill', () {
+      for (final id in ['', 'old.example.test']) {
+        final updates = computeLumeServerBootstrapUpdates(
+          builtIn: builtIn,
+          initFlag: '',
+          currentIdServer: id,
+        );
+        expect(updates['custom-rendezvous-server'], builtIn.idServer);
+        expect(updates.containsKey('api-server'), isFalse);
+      }
+      expect(update(id: builtIn.idServer, api: 'https://private.test'), isNull);
+    });
+
+    test('leaves a third-party ID server untouched', () {
+      expect(update(id: 'third-party.test:21116'), isNull);
+      expect(update(id: 'id.example.test:31116'), isNull);
+      const customPort = LumeBuiltInServerConfig(
+        idServer: 'id.example.test:31116',
+        relayServer: '',
+        key: '',
+        apiServer: target,
+      );
+      for (final id in ['id.example.test', 'id.example.test:31116']) {
+        final api = computeLumeApiServerBootstrapUpdate(
+          builtIn: customPort,
+          apiInitFlag: '',
+          currentIdServer: id,
+          currentApiServer: '',
+        );
+        expect(api, id == customPort.idServer ? target : isNull);
+      }
+    });
+
+    test('preserves a manual clear even when the bundled URL changes', () {
+      expect(update(id: builtIn.idServer, flag: ' $target '), isNull);
+      expect(update(flag: target), isNull);
+      expect(update(id: builtIn.idServer, flag: 'https://old-api.test'), isNull);
+    });
+
+    test('an API-only build leaves an existing third-party server alone', () {
+      String? apiOnly(String api) => computeLumeApiServerBootstrapUpdate(
+            builtIn: LumeBuiltInServerConfig(
+                idServer: '', relayServer: '', key: '', apiServer: api),
+            apiInitFlag: '',
+            currentIdServer: 'existing.example.test',
+            currentApiServer: '',
+          );
+      expect(apiOnly(target), isNull);
+      expect(apiOnly('  '), isNull);
+    });
+  });
+
+  test('bootstrap invalidates the old session before changing endpoints', () async {
+    for (final api in ['', 'https://api.example.test']) {
+      final binding = _BootstrapBinding();
+      platformFFI.setBindingForTesting(binding);
+      final builtIn = LumeBuiltInServerConfig(
+        idServer: 'new.example.test',
+        migrateFromServers: 'old.example.test',
+        relayServer: '',
+        key: '',
+        apiServer: api,
+      );
+      binding.options['custom-rendezvous-server'] = 'third-party.test';
+      await ensureLumeDeskMobileDefaults(builtInServer: builtIn);
+      expect(binding.local[kOptionLumeApiServerDefaultsInit], isNull);
+      expect(binding.local['access_token'], 'old-session');
+
+      if (api.isEmpty) {
+        binding.local[kOptionLumeServerDefaultsInit] = 'old.example.test';
+        binding.options['custom-rendezvous-server'] = 'old.example.test';
+        binding.options['api-server'] = 'https://old-api.test';
+      } else {
+        binding.options['custom-rendezvous-server'] = builtIn.idServer;
+      }
+      await ensureLumeDeskMobileDefaults(builtInServer: builtIn);
+      expect(binding.options['api-server'], api);
+      expect(binding.tokensAtServerWrite, isNotEmpty);
+      expect(binding.tokensAtServerWrite, everyElement(''));
+      expect(binding.local['user_info'], isEmpty);
+      expect(binding.cacheCleared, isTrue);
+      expect(binding.groupCache, isEmpty);
+      if (api.isNotEmpty) {
+        expect(binding.local[kOptionLumeApiServerDefaultsInit], api);
+        binding.options['api-server'] = '';
+        binding.local['access_token'] = 'current-session';
+        await ensureLumeDeskMobileDefaults(
+          builtInServer: LumeBuiltInServerConfig(
+            idServer: builtIn.idServer,
+            relayServer: '',
+            key: '',
+            apiServer: 'https://later-api.test',
+          ),
+        );
+        expect(binding.options['api-server'], isEmpty);
+        expect(binding.local['access_token'], 'current-session');
+      }
+    }
+  });
+
+  test('backfilling the API keeps session data only for the derived HTTP origin',
+      () async {
+    for (final scheme in ['http', 'https']) {
+      final binding = _BootstrapBinding();
+      binding.options['custom-rendezvous-server'] = 'ID.EXAMPLE.TEST:21116';
+      platformFFI.setBindingForTesting(binding);
+      final api = '$scheme://id.example.test:21114/';
+      await ensureLumeDeskMobileDefaults(
+        builtInServer: LumeBuiltInServerConfig(
+          idServer: 'id.example.test',
+          relayServer: '',
+          key: '',
+          apiServer: api,
+        ),
+      );
+      expect(binding.options['api-server'], api);
+      final sameOrigin = scheme == 'http';
+      expect(binding.local['access_token'], sameOrigin ? 'old-session' : '');
+      expect(binding.local['user_info'], sameOrigin ? 'old-account' : '');
+      expect(binding.cacheCleared, !sameOrigin);
+      expect(binding.groupCache, sameOrigin ? 'old-session' : '');
+    }
+  });
+
+  test('HTTPS port 21114 uses the default port unless explicitly allowed', () {
+    const host = 'id.example.test';
+    final binding = _BootstrapBinding();
+    platformFFI.setBindingForTesting(binding);
+    for (final allow in ['', 'Y']) {
+      binding.allowHttps21114 = allow;
+      for (final defaultUrl in ['https://$host', 'https://$host:443']) {
+        final changed =
+            lumeApiOriginChanged(host, 'https://$host:21114/', host, defaultUrl);
+        expect(changed, allow == 'Y');
+      }
+    }
   });
 
   group('computeLumeNetworkBootstrapPlan', () {

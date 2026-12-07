@@ -100,8 +100,76 @@ Map<String, String> computeLumeServerBootstrapUpdates({
     'custom-rendezvous-server': id,
     if (relay.isNotEmpty) 'relay-server': relay,
     if (key.isNotEmpty) 'key': key,
-    if (api.isNotEmpty || isRetiredBuiltIn) 'api-server': api,
+    // Builds with an API default apply it separately, once.
+    if (api.isEmpty && isRetiredBuiltIn) 'api-server': '',
   };
+}
+
+Uri? _idServerEndpoint(String raw) {
+  final id = raw.trim();
+  final authority =
+      !id.startsWith('[') && ':'.allMatches(id).length > 1 ? '[$id]' : id;
+  final uri = Uri.tryParse('//$authority');
+  if (uri == null ||
+      uri.host.isEmpty ||
+      uri.path.isNotEmpty ||
+      uri.userInfo.isNotEmpty ||
+      uri.hasQuery ||
+      uri.hasFragment) return null;
+  return Uri(host: uri.host, port: uri.hasPort ? uri.port : 21116);
+}
+
+bool _canBootstrapApiServer(
+    LumeBuiltInServerConfig builtIn, String currentIdServer) {
+  final target = _idServerEndpoint(builtIn.idServer);
+  return target != null &&
+      (currentIdServer.trim().isEmpty ||
+          _idServerEndpoint(currentIdServer) == target);
+}
+
+bool lumeApiOriginChanged(
+    String currentId, String currentApi, String nextId, String nextApi) {
+  if (currentApi.trim() == nextApi.trim() &&
+      (currentApi.trim().isNotEmpty || currentId == nextId)) return false;
+
+  Uri? origin(String id, String api) {
+    if (api.trim().isEmpty) {
+      final server = _idServerEndpoint(id);
+      if (server == null || server.port <= 2) return null;
+      return Uri(scheme: 'http', host: server.host, port: server.port - 2);
+    }
+    final uri = Uri.tryParse(api.trim());
+    if (uri == null ||
+        uri.host.isEmpty ||
+        (uri.scheme != 'https' && uri.scheme != 'http')) return null;
+    final normalizeHttpsPort = uri.scheme == 'https' &&
+        uri.port == 21114 &&
+        bind.mainGetBuildinOption(key: 'allow-https-21114') != 'Y';
+    return Uri(
+        scheme: uri.scheme,
+        host: uri.host,
+        port: normalizeHttpsPort ? 443 : uri.port);
+  }
+
+  final next = origin(nextId, nextApi);
+  final previous = origin(currentId, currentApi);
+  return previous == null || previous != next;
+}
+
+String? computeLumeApiServerBootstrapUpdate({
+  required LumeBuiltInServerConfig builtIn,
+  required String apiInitFlag,
+  required String currentIdServer,
+  required String currentApiServer,
+}) {
+  final targetApi = builtIn.apiServer.trim();
+  if (targetApi.isEmpty ||
+      apiInitFlag.trim().isNotEmpty ||
+      currentApiServer.trim().isNotEmpty ||
+      !_canBootstrapApiServer(builtIn, currentIdServer)) {
+    return null;
+  }
+  return targetApi;
 }
 
 /// Planned one-time mobile default updates across local, global, and user
@@ -200,21 +268,49 @@ Future<void> ensureLumeDeskMobileDefaults({
       final targetServerId = builtInServer.idServer.trim();
       final serverInitFlag =
           bind.mainGetLocalOption(key: kOptionLumeServerDefaultsInit);
+      final currentId = bind.mainGetOptionSync(key: 'custom-rendezvous-server');
+      final currentApiServer = bind.mainGetOptionSync(key: 'api-server');
+      final updates = computeLumeServerBootstrapUpdates(
+        builtIn: builtInServer,
+        initFlag: serverInitFlag,
+        currentIdServer: currentId,
+      );
+      final nextId = updates['custom-rendezvous-server'] ?? currentId;
+      final targetApi = builtInServer.apiServer.trim();
+      final apiInitFlag =
+          bind.mainGetLocalOption(key: kOptionLumeApiServerDefaultsInit);
+      final evaluateApi = targetApi.isNotEmpty &&
+          apiInitFlag.trim().isEmpty &&
+          nextId.trim().isNotEmpty &&
+          _canBootstrapApiServer(builtInServer, nextId);
+      final apiUpdate = evaluateApi
+          ? computeLumeApiServerBootstrapUpdate(
+              builtIn: builtInServer,
+              apiInitFlag: apiInitFlag,
+              currentIdServer: nextId,
+              currentApiServer: currentApiServer,
+            )
+          : null;
+      final nextApi = apiUpdate ?? updates['api-server'] ?? currentApiServer;
+      if (lumeApiOriginChanged(currentId, currentApiServer, nextId, nextApi)) {
+        await bind.mainSetLocalOption(key: 'access_token', value: '');
+        await bind.mainSetLocalOption(key: 'user_info', value: '');
+        await bind.mainClearAb();
+        await bind.mainSaveGroup(json: '');
+      }
+      for (final entry in updates.entries) {
+        await bind.mainSetOption(key: entry.key, value: entry.value);
+      }
       if (serverInitFlag != targetServerId) {
-        final currentIdServer =
-            bind.mainGetOptionSync(key: 'custom-rendezvous-server');
-        final updates = computeLumeServerBootstrapUpdates(
-          builtIn: builtInServer,
-          initFlag: serverInitFlag,
-          currentIdServer: currentIdServer,
-        );
-        for (final entry in updates.entries) {
-          await bind.mainSetOption(key: entry.key, value: entry.value);
-        }
         await bind.mainSetLocalOption(
-          key: kOptionLumeServerDefaultsInit,
-          value: targetServerId,
-        );
+            key: kOptionLumeServerDefaultsInit, value: targetServerId);
+      }
+      if (apiUpdate != null) {
+        await bind.mainSetOption(key: 'api-server', value: apiUpdate);
+      }
+      if (evaluateApi) {
+        await bind.mainSetLocalOption(
+            key: kOptionLumeApiServerDefaultsInit, value: targetApi);
       }
     }
 

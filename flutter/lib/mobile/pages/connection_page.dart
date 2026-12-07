@@ -114,7 +114,23 @@ class ConnectionPageState extends State<ConnectionPage> {
             .startsWith('zh') ??
         (translate('Connect') == '连接');
     final selfPeer = await _buildSelfTransferPeer();
+    final favs = (await bind.mainGetFav()).toSet();
+    final ab = gFFI.abModel;
+    final group = gFFI.groupModel;
     final exportList = buildExportPeerList(
+      favoriteIds: favs,
+      accountPeers: [
+        if (gFFI.userModel.isLogin && !bind.isDisableAb() && ab.listInitialized)
+          for (final book in ab.addressbooks.values)
+            if (book.initialized) ...book.peers,
+        if (gFFI.userModel.isLogin &&
+            !bind.isDisableGroupPanel() &&
+            group.initialized)
+          for (final peer in group.peers)
+            if (peer.loginName.trim().isNotEmpty ||
+                peer.device_group_name.trim().isNotEmpty)
+              peer,
+      ],
       favPeers: gFFI.favoritePeersModel.peers,
       recentPeers: gFFI.recentPeersModel.peers,
       importedPeers: MobileImportedPeersStore.load(),

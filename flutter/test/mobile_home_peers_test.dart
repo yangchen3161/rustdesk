@@ -91,6 +91,125 @@ void main() {
     });
   });
 
+  group('synced mobile Home peers', () {
+    test('deduplicates five sections and keeps account details on local cards',
+        () {
+      final favorite =
+          _makePeer('fav', username: '', hostname: '', platform: '');
+      final sections = buildMobileHomeSections(
+        favPeers: [favorite],
+        lanPeers: [_makePeer('fav'), _makePeer('lan', alias: 'Local label')],
+        recentPeers: [
+          for (final id in ['fav', 'lan', 'mine', 'team', 'recent'])
+            _makePeer(id),
+        ],
+        personalAbPeers: [
+          _makePeer('mine'),
+          _makePeer('lan', alias: 'Account label', online: true),
+        ],
+        sharedPeers: [
+          MobileSharedPeerInput(
+            peer: _makePeer('fav', alias: 'Studio', online: true),
+            ownerLabel: 'Taylor',
+            sharedPassword: 'test-only',
+          ),
+          MobileSharedPeerInput(peer: _makePeer('team'), ownerLabel: 'First'),
+          MobileSharedPeerInput(peer: _makePeer('team'), ownerLabel: 'Second',
+              sharedPassword: 'second-book'),
+          MobileSharedPeerInput(peer: _makePeer('team'), ownerLabel: 'Third'),
+          MobileSharedPeerInput(peer: _makePeer('mine')),
+          MobileSharedPeerInput(
+            peer: _makePeer('lan'),
+            ownerLabel: 'Morgan',
+            sharedPassword: 'test-lan',
+          ),
+        ],
+        groupPeers: [
+          _makePeer('own-group')..loginName = 'alex',
+          _makePeer('other-group')..loginName = 'sam',
+          _makePeer('fav')..loginName = 'sam',
+          _makePeer('team', online: true)..loginName = 'sam',
+          _makePeer('group-only')
+            ..loginName = ' '
+            ..device_group_name = ' Operations ',
+          _makePeer('unassigned'),
+        ],
+        currentUserName: 'alex',
+        onlineOverrides: const {'own-group': true},
+      );
+      expect(sections.allPeerIds, [
+        'fav', 'lan', 'mine', 'own-group', 'team', 'other-group',
+        'group-only', 'recent',
+      ]);
+      final pinned = sections.favorites.single;
+      expect(pinned.peer.id, 'fav');
+      expect(pinned.isLan, isTrue);
+      expect(pinned.isShared, isTrue);
+      expect(pinned.isAccountOnly, isFalse);
+      expect(pinned.ownerLabel, 'Taylor');
+      expect(pinned.sharedPassword, 'test-only');
+      expect(pinned.online, isTrue);
+      expect(pinned.peer.alias, 'Studio');
+      expect(pinned.peer.username, 'user');
+      expect(pinned.peer.hostname, 'host');
+      expect(pinned.peer.platform, 'Windows');
+      expect(favorite.alias, isEmpty);
+
+      final lan = sections.lanDiscovered.single;
+      expect(lan.isSyncedPersonal, isTrue);
+      expect(lan.isAccountOnly, isFalse);
+      expect(lan.sourceTab, PeerTabIndex.lan);
+      expect(lan.isShared, isTrue);
+      expect(lan.ownerLabel, 'Morgan');
+      expect(lan.sharedPassword, 'test-lan');
+      expect(lan.peer.alias, 'Local label');
+      expect(lan.online, isTrue);
+      expect(sections.syncedPersonal.map((e) => e.peer.id),
+          ['mine', 'own-group']);
+      expect(sections.syncedPersonal.last.sourceTab, PeerTabIndex.group);
+      expect(sections.syncedPersonal.last.online, isTrue);
+      expect(sections.shared.map((e) => e.peer.id),
+          ['team', 'other-group', 'group-only']);
+      expect(sections.shared.first.ownerLabel, 'Second');
+      expect(sections.shared.first.sharedPassword, 'second-book');
+      expect(sections.shared.first.isAccountOnly, isFalse);
+      expect(sections.shared.first.sourceTab, PeerTabIndex.recent);
+      expect(sections.shared.last.isAccountOnly, isTrue);
+      expect(sections.shared.first.online, isTrue);
+      expect(sections.shared[1].ownerLabel, 'sam');
+      expect(sections.shared.last.ownerLabel, 'Operations');
+      expect(sections.shared.last.sharedPassword, isEmpty);
+      expect(sections.recent.single.peer.id, 'recent');
+    });
+
+    test('favorites an account device before its first connection', () {
+      MobileHomeSections build(List<String> favorites) =>
+          buildMobileHomeSections(
+            favPeers: const [],
+            lanPeers: const [],
+            recentPeers: const [],
+            sharedPeers: [
+              MobileSharedPeerInput(
+                peer: _makePeer('shared'),
+                ownerLabel: 'Team',
+                sharedPassword: 'test-only',
+              ),
+            ],
+            accountFavoriteIds: favorites,
+          );
+      final pinned = build(['shared', 'stale']);
+      expect(pinned.allPeerIds, ['shared']);
+      expect(pinned.favorites.single.isFavorite, isTrue);
+      expect(pinned.favorites.single.isAccountOnly, isTrue);
+      expect(pinned.favorites.single.sharedPassword, 'test-only');
+      expect(pinned.shared, isEmpty);
+      final unpinned = build([]);
+      expect(unpinned.isEmpty, isFalse);
+      expect(unpinned.favorites, isEmpty);
+      expect(unpinned.shared.single.ownerLabel, 'Team');
+    });
+  });
+
   group('MobileHomeSectionsList widget', () {
     Widget wrap(Widget child) {
       return MaterialApp(
@@ -198,6 +317,65 @@ void main() {
       expect(find.byKey(const Key('mobile_home_section_lan')), findsOneWidget);
       expect(find.byKey(const Key('mobile_peer_card_124562959')),
           findsOneWidget);
+    });
+
+    testWidgets('orders account headers and hides them and badges on logout',
+        (tester) async {
+      await tester.binding.setSurfaceSize(const Size(320, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const owner = 'A team with a long display name';
+      Future<void> show({required bool signedIn, required bool zh}) async {
+        final sections = buildMobileHomeSections(
+          favPeers: [_makePeer('pin', alias: 'A very long local device name')],
+          lanPeers: [_makePeer('pin'), _makePeer('lan')],
+          recentPeers: [_makePeer('recent')],
+          personalAbPeers: signedIn ? [_makePeer('mine')] : const [],
+          sharedPeers: signedIn
+              ? [
+                  MobileSharedPeerInput(peer: _makePeer('pin'), ownerLabel: owner),
+                  MobileSharedPeerInput(peer: _makePeer('shared'), ownerLabel: 'Studio'),
+                ]
+              : const [],
+        );
+        await tester.pumpWidget(wrap(MobileHomeSectionsList(
+          sections: sections,
+          forceZh: zh,
+          platformIconBuilder: (_) => const Icon(Icons.computer),
+          onTapPeer: (_) {},
+          onToggleFavorite: (_) {},
+          onOpenMenu: (_, __) {},
+        )));
+      }
+
+      Finder header(String section) =>
+          find.byKey(Key('mobile_home_section_$section'));
+      final pinBadge = find.byKey(const Key('mobile_peer_shared_badge_pin'));
+      await show(signedIn: true, zh: true);
+      expect(find.text('我的设备'), findsOneWidget);
+      expect(find.text('共享设备'), findsOneWidget);
+      expect(find.text('来自 $owner'), findsOneWidget);
+      expect(find.text('来自 Studio'), findsOneWidget);
+      expect(pinBadge, findsOneWidget);
+      expect(find.byKey(const Key('mobile_peer_lan_badge_pin')), findsOneWidget);
+      final ys = ['favorites', 'lan', 'synced_personal', 'shared', 'recent']
+          .map((s) => tester.getTopLeft(header(s)).dy)
+          .toList();
+      for (var i = 1; i < ys.length; i++) {
+        expect(ys[i - 1], lessThan(ys[i]));
+      }
+      expect(tester.takeException(), isNull);
+
+      await show(signedIn: true, zh: false);
+      expect(find.text('My Devices'), findsOneWidget);
+      expect(find.text('Shared with Me'), findsOneWidget);
+      expect(find.text('From $owner'), findsOneWidget);
+      await show(signedIn: false, zh: false);
+      expect(header('synced_personal'), findsNothing);
+      expect(header('shared'), findsNothing);
+      expect(pinBadge, findsNothing);
+      expect(find.byKey(const Key('mobile_peer_card_shared')), findsNothing);
+      expect(find.byKey(const Key('mobile_peer_card_mine')), findsNothing);
+      expect(find.byKey(const Key('mobile_peer_card_pin')), findsOneWidget);
     });
 
     testWidgets('shows empty state with CTA when no devices exist',

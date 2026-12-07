@@ -168,6 +168,8 @@ List<TransferPeer> buildExportPeerList({
   required List<Peer> recentPeers,
   List<TransferPeer> importedPeers = const [],
   TransferPeer? selfDevice,
+  Iterable<Peer> accountPeers = const [],
+  Set<String> favoriteIds = const {},
 }) {
   final importedById = <String, TransferPeer>{
     for (final p in importedPeers)
@@ -216,6 +218,18 @@ List<TransferPeer> buildExportPeerList({
       result.add(fromLivePeer(liveRecent, fav: true));
     } else {
       result.add(p.copyWith(id: id, fav: true));
+    }
+  }
+
+  for (final p in accountPeers) {
+    final id = normalizePeerId(p.id);
+    if (!favoriteIds.contains(id) || id.isEmpty || !seen.add(id)) continue;
+    final recent = recentById[id];
+    final imported = importedById[id];
+    if (recent == null && imported != null) {
+      result.add(imported.copyWith(id: id, fav: true));
+    } else {
+      result.add(fromLivePeer(recent ?? p, fav: true));
     }
   }
 

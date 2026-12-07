@@ -13,6 +13,19 @@ import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
+import 'package:get/get.dart' show Worker, ever;
+
+class MobileSharedPeerInput {
+  final Peer peer;
+  final String ownerLabel;
+  final String sharedPassword;
+
+  const MobileSharedPeerInput({
+    required this.peer,
+    this.ownerLabel = '',
+    this.sharedPassword = '',
+  });
+}
 
 /// A single peer item prepared for rendering in the unified mobile Home list.
 class MobileHomePeerEntry {
@@ -22,6 +35,11 @@ class MobileHomePeerEntry {
   final bool online;
   final PeerTabIndex sourceTab;
   final bool isImportedOnly;
+  final bool isAccountOnly;
+  final bool isSyncedPersonal;
+  final bool isShared;
+  final String ownerLabel;
+  final String sharedPassword;
 
   const MobileHomePeerEntry({
     required this.peer,
@@ -30,30 +48,42 @@ class MobileHomePeerEntry {
     required this.online,
     required this.sourceTab,
     this.isImportedOnly = false,
+    this.isAccountOnly = false,
+    this.isSyncedPersonal = false,
+    this.isShared = false,
+    this.ownerLabel = '',
+    this.sharedPassword = '',
   });
 }
 
-/// Partitioned and deduplicated mobile Home sections:
-/// 1. [favorites] (pinned at top; hidden entirely when empty)
-/// 2. [lanDiscovered] (inserted between favorites & recent; hidden when empty)
-/// 3. [recent] (remaining non-favorited, non-LAN recent peers; hidden when empty)
+/// Deduplicated mobile Home sections in display order.
 class MobileHomeSections {
   final List<MobileHomePeerEntry> favorites;
   final List<MobileHomePeerEntry> lanDiscovered;
+  final List<MobileHomePeerEntry> syncedPersonal;
+  final List<MobileHomePeerEntry> shared;
   final List<MobileHomePeerEntry> recent;
 
   const MobileHomeSections({
     required this.favorites,
     required this.lanDiscovered,
+    this.syncedPersonal = const [],
+    this.shared = const [],
     required this.recent,
   });
 
   bool get isEmpty =>
-      favorites.isEmpty && lanDiscovered.isEmpty && recent.isEmpty;
+      favorites.isEmpty &&
+      lanDiscovered.isEmpty &&
+      syncedPersonal.isEmpty &&
+      shared.isEmpty &&
+      recent.isEmpty;
 
   List<String> get allPeerIds => [
         for (final e in favorites) e.peer.id,
         for (final e in lanDiscovered) e.peer.id,
+        for (final e in syncedPersonal) e.peer.id,
+        for (final e in shared) e.peer.id,
         for (final e in recent) e.peer.id,
       ];
 }
@@ -67,7 +97,7 @@ class MobileHomeSections {
 /// - Imported peers (before first connection) seamlessly fill Favorites or
 ///   Recent and deduplicate automatically once Rust creates a live PeerConfig.
 /// - LAN discovered peers exclude any peer already shown in Favorites.
-/// - Recent peers exclude any peer already shown in Favorites or LAN.
+/// - Personal and shared devices follow LAN. Recent contains the remaining IDs.
 /// - Online status is merged across all sources and [onlineOverrides] so
 ///   pinning/unpinning never causes a peer's online dot to flicker offline.
 MobileHomeSections buildMobileHomeSections({
@@ -76,6 +106,11 @@ MobileHomeSections buildMobileHomeSections({
   required List<Peer> recentPeers,
   List<TransferPeer> importedPeers = const [],
   Map<String, bool> onlineOverrides = const {},
+  List<Peer> personalAbPeers = const [],
+  List<MobileSharedPeerInput> sharedPeers = const [],
+  List<Peer> groupPeers = const [],
+  String currentUserName = '',
+  List<String> accountFavoriteIds = const [],
 }) {
   final onlineById = <String, bool>{};
   for (final entry in onlineOverrides.entries) {
@@ -83,7 +118,14 @@ MobileHomeSections buildMobileHomeSections({
       onlineById[entry.key] = entry.value;
     }
   }
-  for (final list in [favPeers, lanPeers, recentPeers]) {
+  for (final list in <Iterable<Peer>>[
+    favPeers,
+    lanPeers,
+    recentPeers,
+    personalAbPeers,
+    sharedPeers.map((input) => input.peer),
+    groupPeers,
+  ]) {
     for (final p in list) {
       if (p.id.isEmpty) continue;
       if (p.online) {
@@ -193,10 +235,128 @@ MobileHomeSections buildMobileHomeSections({
     ));
   }
 
+  if (personalAbPeers.isEmpty && sharedPeers.isEmpty && groupPeers.isEmpty) {
+    return MobileHomeSections(
+      favorites: favorites,
+      lanDiscovered: lanDiscovered,
+      recent: recent,
+    );
+  }
+
+  final personalAbById = <String, Peer>{
+    for (final peer in personalAbPeers)
+      if (peer.id.isNotEmpty) peer.id: peer,
+  };
+  final personalById = {...personalAbById};
+  final sharedById = <String, MobileSharedPeerInput>{};
+  for (final input in sharedPeers) {
+    if (input.peer.id.isNotEmpty) {
+      final existing = sharedById[input.peer.id];
+      if (existing == null ||
+          (existing.sharedPassword.isEmpty && input.sharedPassword.isNotEmpty)) {
+        sharedById[input.peer.id] = input;
+      }
+    }
+  }
+  final sharedAbIds = sharedById.keys.toSet();
+  final groupById = <String, Peer>{};
+  for (final peer in groupPeers) {
+    final login = peer.loginName.trim();
+    final owner = login.isEmpty ? peer.device_group_name.trim() : login;
+    if (peer.id.isEmpty || owner.isEmpty) continue;
+    groupById[peer.id] = peer;
+    if (login.isNotEmpty && login == currentUserName) {
+      personalById.putIfAbsent(peer.id, () => peer);
+    } else {
+      sharedById.putIfAbsent(peer.id,
+          () => MobileSharedPeerInput(peer: peer, ownerLabel: owner));
+    }
+  }
+
+  final localById = {
+    for (final entry in [...recent, ...lanDiscovered, ...favorites])
+      entry.peer.id: entry,
+  };
+
+  final liveTabs = {
+    for (final peer in recentPeers) peer.id: PeerTabIndex.recent,
+    for (final peer in lanPeers) peer.id: PeerTabIndex.lan,
+    for (final peer in favPeers) peer.id: PeerTabIndex.fav,
+  };
+  MobileHomePeerEntry entryFor(Peer accountPeer, PeerTabIndex tab) {
+    final id = accountPeer.id;
+    final local = localById[id];
+    final peer = local?.peer ?? accountPeer;
+    final personal = personalById[id];
+    final shared = sharedById[id];
+    var display = peer;
+    for (final fallback in [personal, shared?.peer, groupById[id]]) {
+      if (fallback == null || identical(fallback, peer)) continue;
+      if (identical(display, peer)) display = Peer.copy(peer);
+      if (display.alias.trim().isEmpty) display.alias = fallback.alias;
+      if (display.hostname.trim().isEmpty) display.hostname = fallback.hostname;
+      if (display.username.trim().isEmpty) display.username = fallback.username;
+      if (display.platform.trim().isEmpty) display.platform = fallback.platform;
+    }
+    return MobileHomePeerEntry(
+      peer: display,
+      isFavorite: tab == PeerTabIndex.fav,
+      isLan: lanIds.contains(id),
+      online: onlineById[id] ?? peer.online,
+      sourceTab: liveTabs[id] ?? local?.sourceTab ?? tab,
+      isImportedOnly: local?.isImportedOnly == true && !liveTabs.containsKey(id),
+      isAccountOnly: local == null,
+      isSyncedPersonal: personal != null,
+      isShared: shared != null,
+      ownerLabel: shared?.ownerLabel ?? '',
+      sharedPassword: shared?.sharedPassword ?? '',
+    );
+  }
+
+  MobileHomePeerEntry withAccountDetails(MobileHomePeerEntry entry) {
+    final id = entry.peer.id;
+    if (!personalById.containsKey(id) && !sharedById.containsKey(id)) {
+      return entry;
+    }
+    return entryFor(entry.peer, entry.sourceTab);
+  }
+
+  final seen = {...favIds};
+  final pinned = favorites.map(withAccountDetails).toList();
+  // Rust only materializes favorites with a local PeerConfig or LAN record.
+  for (final id in accountFavoriteIds) {
+    final peer = personalById[id] ?? sharedById[id]?.peer;
+    if (peer != null && seen.add(id)) {
+      pinned.add(entryFor(peer, PeerTabIndex.fav));
+    }
+  }
+  final discovered = [
+    for (final entry in lanDiscovered)
+      if (seen.add(entry.peer.id)) withAccountDetails(entry),
+  ];
+  final syncedPersonal = <MobileHomePeerEntry>[];
+  for (final peer in personalById.values) {
+    if (!seen.add(peer.id)) continue;
+    final tab = personalAbById.containsKey(peer.id)
+        ? PeerTabIndex.ab
+        : PeerTabIndex.group;
+    syncedPersonal.add(entryFor(peer, tab));
+  }
+  final shared = <MobileHomePeerEntry>[];
+  for (final input in sharedById.values) {
+    if (!seen.add(input.peer.id)) continue;
+    final tab = sharedAbIds.contains(input.peer.id)
+        ? PeerTabIndex.ab
+        : PeerTabIndex.group;
+    shared.add(entryFor(input.peer, tab));
+  }
+
   return MobileHomeSections(
-    favorites: favorites,
-    lanDiscovered: lanDiscovered,
-    recent: recent,
+    favorites: pinned,
+    lanDiscovered: discovered,
+    syncedPersonal: syncedPersonal,
+    shared: shared,
+    recent: recent.where((entry) => !seen.contains(entry.peer.id)).toList(),
   );
 }
 
@@ -212,7 +372,7 @@ bool _useChineseLabels(BuildContext context) {
   }
 }
 
-/// Pure presentation widget for the unified 3-section mobile Home peer list.
+/// Pure presentation widget for the unified mobile Home peer list.
 class MobileHomeSectionsList extends StatelessWidget {
   final MobileHomeSections sections;
   final void Function(MobileHomePeerEntry entry) onTapPeer;
@@ -271,6 +431,34 @@ class MobileHomeSectionsList extends StatelessWidget {
           count: sections.lanDiscovered.length,
         ));
         for (final entry in sections.lanDiscovered) {
+          children.add(_buildCard(context, entry, isZh));
+        }
+      }
+
+      if (sections.syncedPersonal.isNotEmpty) {
+        if (children.isNotEmpty) children.add(const SizedBox(height: 12));
+        children.add(_SectionHeader(
+          key: const Key('mobile_home_section_synced_personal'),
+          title: isZh ? '我的设备' : 'My Devices',
+          icon: Icons.cloud_done_rounded,
+          iconColor: Theme.of(context).colorScheme.primary,
+          count: sections.syncedPersonal.length,
+        ));
+        for (final entry in sections.syncedPersonal) {
+          children.add(_buildCard(context, entry, isZh));
+        }
+      }
+
+      if (sections.shared.isNotEmpty) {
+        if (children.isNotEmpty) children.add(const SizedBox(height: 12));
+        children.add(_SectionHeader(
+          key: const Key('mobile_home_section_shared'),
+          title: isZh ? '共享设备' : 'Shared with Me',
+          icon: Icons.people_alt_rounded,
+          iconColor: const Color(0xFF6366F1),
+          count: sections.shared.length,
+        ));
+        for (final entry in sections.shared) {
           children.add(_buildCard(context, entry, isZh));
         }
       }
@@ -465,6 +653,31 @@ class MobileHomeSectionsList extends StatelessWidget {
                                   fontSize: 10.5,
                                   fontWeight: FontWeight.w600,
                                   color: Color(0xFF10B981),
+                                ),
+                              ),
+                            ),
+                          ],
+                          if (entry.isShared && entry.ownerLabel.isNotEmpty) ...[
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: Container(
+                                key: Key('mobile_peer_shared_badge_${peer.id}'),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 5, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: theme.colorScheme.secondaryContainer,
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  isZh
+                                      ? '来自 ${entry.ownerLabel}'
+                                      : 'From ${entry.ownerLabel}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    color: theme.colorScheme.onSecondaryContainer,
+                                  ),
                                 ),
                               ),
                             ),
@@ -1601,22 +1814,45 @@ class MobileHomePeersBody extends StatefulWidget {
 class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     with WidgetsBindingObserver {
   static const String _onlineHandlerName = 'mobile_home_imported_onlines';
+  static const _abListenerKey = 'mobile_home_address_books';
+  static const _groupListenerKey = 'mobile_home_groups';
 
   Timer? _onlineTimer;
+  Worker? _userNameWorker;
+  Future<void>? _accountLoad;
+  List<String> _accountFavoriteIds = const [];
+  String _syncedSessionKey = '';
+  String _myId = '';
   Set<String> _lastQueriedIds = {};
   bool _isResumed = true;
   List<TransferPeer> _importedPeers = const [];
   final Map<String, bool> _onlineOverrides = {};
   final Set<String> _syncedAliases = {};
 
+  String _currentSessionKey() => gFFI.userModel.sessionKey;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _importedPeers = MobileImportedPeersStore.load();
-    gFFI.favoritePeersModel.addListener(_onPeersChanged);
+    gFFI.favoritePeersModel.addListener(_onFavoritesChanged);
     gFFI.lanPeersModel.addListener(_onPeersChanged);
     gFFI.recentPeersModel.addListener(_onPeersChanged);
+    _userNameWorker = ever(gFFI.userModel.userName, (String name) {
+      if (!mounted) return;
+      _syncedSessionKey = '';
+      _accountFavoriteIds = const [];
+      _lastQueriedIds = _currentSections().allPeerIds.toSet();
+      setState(() {});
+      if (name.isEmpty) return;
+      _loadSyncedAccountPeers(force: true);
+    });
+    gFFI.abModel.addPeerUpdateListener(_abListenerKey, _onAccountPeersChanged);
+    gFFI.groupModel
+        .addPeerUpdateListener(_groupListenerKey, _onAccountPeersChanged);
+    gFFI.abModel.peersModel.addListener(_onPeersChanged);
+    gFFI.groupModel.peersModel.addListener(_onPeersChanged);
     mobileImportedPeersRevision.addListener(_onImportedChanged);
     platformFFI.registerEventHandler(
       'callback_query_onlines',
@@ -1632,9 +1868,14 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    gFFI.favoritePeersModel.removeListener(_onPeersChanged);
+    gFFI.favoritePeersModel.removeListener(_onFavoritesChanged);
     gFFI.lanPeersModel.removeListener(_onPeersChanged);
     gFFI.recentPeersModel.removeListener(_onPeersChanged);
+    _userNameWorker?.dispose();
+    gFFI.abModel.removePeerUpdateListener(_abListenerKey);
+    gFFI.groupModel.removePeerUpdateListener(_groupListenerKey);
+    gFFI.abModel.peersModel.removeListener(_onPeersChanged);
+    gFFI.groupModel.peersModel.removeListener(_onPeersChanged);
     mobileImportedPeersRevision.removeListener(_onImportedChanged);
     platformFFI.unregisterEventHandler(
       'callback_query_onlines',
@@ -1673,11 +1914,77 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     }
   }
 
-  Future<void> _loadAllPeers() async {
+  Future<void> _loadAllPeers({bool force = false}) async {
     bind.mainLoadFavPeers();
     bind.mainLoadLanPeers();
     bind.mainDiscover();
     bind.mainLoadRecentPeers();
+    if (!isIOS) {
+      final myId = normalizePeerId(await bind.mainGetMyId());
+      if (!mounted) return;
+      if (myId != _myId) setState(() => _myId = myId);
+    }
+    await _loadSyncedAccountPeers(force: force);
+  }
+
+  void _onAccountPeersChanged() {
+    final sessionKey = _currentSessionKey();
+    if (_syncedSessionKey != sessionKey) {
+      _syncedSessionKey = '';
+      _accountFavoriteIds = const [];
+    }
+    _onPeersChanged();
+    // Password login can publish the username before persisting the token.
+    if (mounted &&
+        sessionKey.isNotEmpty &&
+        _accountLoad == null &&
+        (_syncedSessionKey != sessionKey ||
+            (!bind.isDisableAb() &&
+                gFFI.abModel.listInitialized &&
+                gFFI.abModel.addressbooks.values.any((ab) => !ab.initialized)))) {
+      _loadSyncedAccountPeers();
+    }
+  }
+
+  Future<void> _loadSyncedAccountPeers({bool force = false}) async {
+    final sessionKey = _currentSessionKey();
+    if (sessionKey.isEmpty || gFFI.userModel.networkError.isNotEmpty) return;
+    while (_accountLoad != null) {
+      await _accountLoad;
+      if (!mounted || sessionKey != _currentSessionKey()) return;
+      if (!force && _syncedSessionKey == sessionKey) return;
+    }
+    try {
+      _accountLoad = _pullAccountPeers(sessionKey, force: force);
+      await _accountLoad;
+    } finally {
+      _accountLoad = null;
+    }
+  }
+
+  Future<void> _pullAccountPeers(String sessionKey, {required bool force}) async {
+    bool stillCurrent() => mounted && sessionKey == _currentSessionKey();
+    final abModel = gFFI.abModel;
+    await Future.wait([
+      if (!bind.isDisableAb())
+        abModel.pullAllBooksForCurrentSession(force: force, quiet: true),
+      if (!bind.isDisableGroupPanel())
+        gFFI.groupModel.pull(force: force, quiet: true),
+    ]);
+    if (!stillCurrent()) return;
+    final booksReady = !bind.isDisableAb() &&
+        abModel.listInitialized &&
+        abModel.addressbooks.values.any((ab) => ab.initialized);
+    final groupsReady =
+        !bind.isDisableGroupPanel() && gFFI.groupModel.initialized;
+    if (!booksReady && !groupsReady) return;
+    final favs = await bind.mainGetFav();
+    if (!stillCurrent()) return;
+    setState(() {
+      _accountFavoriteIds = favs;
+      _syncedSessionKey = sessionKey;
+    });
+    _queryAllOnlines();
   }
 
   void _startOnlinePolling() async {
@@ -1694,12 +2001,53 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
   }
 
   MobileHomeSections _currentSections() {
+    List<Peer> personal = const [];
+    final shared = <MobileSharedPeerInput>[];
+    List<Peer> groups = const [];
+    final user = gFFI.userModel;
+    final synced = _syncedSessionKey.isNotEmpty &&
+        _syncedSessionKey == _currentSessionKey();
+    if (synced) {
+      final abModel = gFFI.abModel;
+      bool otherDevice(Peer peer) => isIOS || _myId.isEmpty || peer.id != _myId;
+      if (!bind.isDisableAb() && abModel.listInitialized) {
+        for (final ab in abModel.addressbooks.values) {
+          if (!ab.initialized) continue;
+          if (ab.isPersonal()) {
+            if (ab.isLegacy() == abModel.legacyMode.value) {
+              personal = ab.peers.where(otherDevice).toList();
+            }
+            continue;
+          }
+          final profile = ab.sharedProfile();
+          final owner = profile?.owner.trim() ?? '';
+          final info = profile?.info;
+          final rawPw = info is Map ? info['password'] : null;
+          final password = rawPw is String && rawPw.isNotEmpty ? rawPw : '';
+          for (final peer in ab.peers.where(otherDevice)) {
+            shared.add(MobileSharedPeerInput(
+              peer: peer,
+              ownerLabel: owner.isEmpty ? ab.name() : owner,
+              sharedPassword: peer.password.isEmpty ? password : peer.password,
+            ));
+          }
+        }
+      }
+      if (!bind.isDisableGroupPanel() && gFFI.groupModel.initialized) {
+        groups = gFFI.groupModel.peers.where(otherDevice).toList();
+      }
+    }
     return buildMobileHomeSections(
       favPeers: gFFI.favoritePeersModel.peers,
       lanPeers: gFFI.lanPeersModel.peers,
       recentPeers: gFFI.recentPeersModel.peers,
       importedPeers: _importedPeers,
       onlineOverrides: _onlineOverrides,
+      personalAbPeers: personal,
+      sharedPeers: shared,
+      groupPeers: groups,
+      currentUserName: user.userName.value,
+      accountFavoriteIds: synced ? _accountFavoriteIds : const [],
     );
   }
 
@@ -1734,6 +2082,18 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     }
   }
 
+  void _onFavoritesChanged() async {
+    _onPeersChanged();
+    final sessionKey = _syncedSessionKey;
+    if (sessionKey.isEmpty || sessionKey != _currentSessionKey() ||
+        gFFI.favoritePeersModel.event != UpdateEvent.load) return;
+    final favs = await bind.mainGetFav();
+    if (mounted && sessionKey == _currentSessionKey() &&
+        !listEquals(favs, _accountFavoriteIds)) {
+      setState(() => _accountFavoriteIds = favs);
+    }
+  }
+
   void _onPeersChanged() {
     if (!mounted) return;
     _syncImportedAliasesToRust();
@@ -1751,14 +2111,30 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
 
   Future<void> _handleRefresh() async {
     _importedPeers = MobileImportedPeersStore.load();
-    await _loadAllPeers();
+    final user = gFFI.userModel;
+    if (user.networkError.isNotEmpty &&
+        (user.isLogin || bind.mainGetLocalOption(key: 'access_token').isNotEmpty)) {
+      await user.refreshCurrentUser(refreshOtherModels: false);
+      if (!mounted) return;
+    }
+    await _loadAllPeers(force: true);
+    if (!mounted) return;
     _queryAllOnlines(force: true);
     await Future.delayed(const Duration(milliseconds: 300));
   }
 
-  Future<void> _handleToggleFavorite(MobileHomePeerEntry entry) async {
+  bool _canUseEntry(MobileHomePeerEntry entry, String sessionKey) =>
+      mounted &&
+      (!(entry.isShared || entry.isSyncedPersonal) ||
+          (sessionKey.isNotEmpty &&
+              sessionKey == _syncedSessionKey &&
+              sessionKey == _currentSessionKey()));
+
+  Future<void> _handleToggleFavorite(
+      MobileHomePeerEntry entry, String sessionKey) async {
     final favs = (await bind.mainGetFav()).toList();
-    final isZh = mounted ? _useChineseLabels(context) : false;
+    if (!_canUseEntry(entry, sessionKey)) return;
+    final isZh = _useChineseLabels(context);
     if (entry.isFavorite) {
       if (favs.remove(entry.peer.id)) {
         await bind.mainStoreFav(favs: favs);
@@ -1775,30 +2151,81 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     }
     bind.mainLoadFavPeers();
     bind.mainLoadRecentPeers();
+    if (mounted && sessionKey.isNotEmpty && sessionKey == _currentSessionKey()) {
+      setState(() => _accountFavoriteIds = favs);
+    }
   }
 
-  void _handleTapPeer(MobileHomePeerEntry entry) {
-    connectInPeerTab(context, entry.peer, entry.sourceTab);
+  Future<void> _handleTapPeer(MobileHomePeerEntry entry, String sessionKey,
+      {bool isFileTransfer = false}) async {
+    if (entry.isShared || entry.isSyncedPersonal) {
+      return _accountPeerConnect(entry, sessionKey)(
+          isFileTransfer: isFileTransfer);
+    }
+    if (!_canUseEntry(entry, sessionKey)) return;
+    connectInPeerTab(context, entry.peer, entry.sourceTab,
+        isFileTransfer: isFileTransfer);
+  }
+
+  PeerCardConnect _accountPeerConnect(
+      MobileHomePeerEntry entry, String sessionKey) {
+    return ({
+      bool isFileTransfer = false,
+      bool isViewCamera = false,
+      bool isTcpTunneling = false,
+      bool isRDP = false,
+      bool isTerminal = false,
+      bool isTerminalRunAsAdmin = false,
+      String loginMethod = '',
+    }) async {
+      if (!_canUseEntry(entry, sessionKey)) return;
+      final peer = entry.peer;
+      if (peer.alias.isNotEmpty &&
+          (await bind.mainGetPeerOption(id: peer.id, key: 'alias')).isEmpty) {
+        if (!_canUseEntry(entry, sessionKey)) return;
+        await bind.mainSetPeerAlias(id: peer.id, alias: peer.alias);
+      }
+      if (!_canUseEntry(entry, sessionKey)) return;
+      if (isTerminalRunAsAdmin) setEnvTerminalAdmin();
+      connect(context, peer.id,
+          password: entry.isShared ? entry.sharedPassword : null,
+          isSharedPassword:
+              entry.isShared ? entry.sharedPassword.isNotEmpty : null,
+          isFileTransfer: isFileTransfer,
+          isViewCamera: isViewCamera,
+          isTcpTunneling: isTcpTunneling,
+          isRDP: isRDP,
+          isTerminal: isTerminal,
+          loginMethod: loginMethod);
+    };
   }
 
   Future<void> _handleOpenMenu(
-      MobileHomePeerEntry entry, Offset globalPos) async {
-    if (entry.isImportedOnly) {
-      await _showImportedPeerMenu(entry, globalPos);
+      MobileHomePeerEntry entry, Offset globalPos, String sessionKey) async {
+    if (!_canUseEntry(entry, sessionKey)) return;
+    if (entry.isAccountOnly) {
+      await _showSyncedPeerMenu(entry, globalPos, sessionKey);
       return;
     }
+    if (entry.isImportedOnly) {
+      await _showImportedPeerMenu(entry, globalPos, sessionKey);
+      return;
+    }
+    final onConnect = entry.isShared || entry.isSyncedPersonal
+        ? _accountPeerConnect(entry, sessionKey)
+        : null;
     final BasePeerCard card;
     switch (entry.sourceTab) {
       case PeerTabIndex.fav:
-        card = FavoritePeerCard(peer: entry.peer);
+        card = FavoritePeerCard(peer: entry.peer, onConnect: onConnect);
         break;
       case PeerTabIndex.lan:
-        card = DiscoveredPeerCard(peer: entry.peer);
+        card = DiscoveredPeerCard(peer: entry.peer, onConnect: onConnect);
         break;
       case PeerTabIndex.recent:
       case PeerTabIndex.ab:
       case PeerTabIndex.group:
-        card = RecentPeerCard(peer: entry.peer);
+        card = RecentPeerCard(peer: entry.peer, onConnect: onConnect);
         break;
     }
     final items = await card.buildPopupMenuEntries(context);
@@ -1816,8 +2243,40 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     );
   }
 
+  Future<void> _showSyncedPeerMenu(
+      MobileHomePeerEntry entry, Offset globalPos, String sessionKey) async {
+    final isZh = _useChineseLabels(context);
+    final action = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromLTRB(
+          globalPos.dx, globalPos.dy, globalPos.dx, globalPos.dy),
+      items: [
+        PopupMenuItem(value: 'connect', child: Text(translate('Connect'))),
+        PopupMenuItem(value: 'file', child: Text(translate('Transfer file'))),
+        PopupMenuItem(
+          value: 'fav',
+          child: Text(entry.isFavorite
+              ? (isZh ? '取消收藏' : translate('Remove from Favorites'))
+              : (isZh ? '加入收藏' : translate('Add to Favorites'))),
+        ),
+      ],
+    );
+    if (!_canUseEntry(entry, sessionKey)) return;
+    switch (action) {
+      case 'connect':
+        await _handleTapPeer(entry, sessionKey);
+        break;
+      case 'file':
+        await _handleTapPeer(entry, sessionKey, isFileTransfer: true);
+        break;
+      case 'fav':
+        await _handleToggleFavorite(entry, sessionKey);
+        break;
+    }
+  }
+
   Future<void> _showImportedPeerMenu(
-      MobileHomePeerEntry entry, Offset globalPos) async {
+      MobileHomePeerEntry entry, Offset globalPos, String sessionKey) async {
     final peer = entry.peer;
     final isZh = _useChineseLabels(context);
     final selected = await showMenu<String>(
@@ -1860,13 +2319,13 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
         ),
       ],
     );
-    if (!mounted || selected == null) return;
+    if (!_canUseEntry(entry, sessionKey) || selected == null) return;
     switch (selected) {
       case 'connect':
-        connectInPeerTab(context, peer, entry.sourceTab);
+        await _handleTapPeer(entry, sessionKey);
         break;
       case 'file':
-        connectInPeerTab(context, peer, entry.sourceTab, isFileTransfer: true);
+        await _handleTapPeer(entry, sessionKey, isFileTransfer: true);
         break;
       case 'rename':
         renameDialog(
@@ -1878,7 +2337,7 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
         );
         break;
       case 'fav':
-        await _handleToggleFavorite(entry);
+        await _handleToggleFavorite(entry, sessionKey);
         break;
       case 'delete':
         deleteConfirmDialog(() async {
@@ -1896,12 +2355,13 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
 
   @override
   Widget build(BuildContext context) {
+    final sessionKey = _syncedSessionKey;
     final sections = _currentSections();
     return MobileHomeSectionsList(
       sections: sections,
-      onTapPeer: _handleTapPeer,
-      onToggleFavorite: _handleToggleFavorite,
-      onOpenMenu: _handleOpenMenu,
+      onTapPeer: (entry) => _handleTapPeer(entry, sessionKey),
+      onToggleFavorite: (entry) => _handleToggleFavorite(entry, sessionKey),
+      onOpenMenu: (entry, pos) => _handleOpenMenu(entry, pos, sessionKey),
       onTapNewConnection: widget.onTapNewConnection,
       onRefresh: _handleRefresh,
     );

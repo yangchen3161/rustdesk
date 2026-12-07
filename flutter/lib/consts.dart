@@ -238,6 +238,7 @@ const String kOptionShowMobileAction = "showMobileActions";
 const String kOptionMobileManualRemoteIdDraft = "mobile-manual-remote-id-draft";
 const String kOptionMobileImportedPeers = "mobile-imported-peers-v1";
 const String kOptionLumeServerDefaultsInit = "lume-server-defaults-init-v1";
+const kOptionLumeApiServerDefaultsInit = 'lume-api-server-defaults-init';
 const String kOptionLumeNetworkDefaultsInit = "lume-network-defaults-init-v1";
 
 const String kUrlActionClose = "close";

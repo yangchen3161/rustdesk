@@ -538,13 +538,28 @@ class _PeerCardState extends State<_PeerCard>
   bool get wantKeepAlive => true;
 }
 
+typedef PeerCardConnect = Future<void> Function({
+  bool isFileTransfer,
+  bool isViewCamera,
+  bool isTcpTunneling,
+  bool isRDP,
+  bool isTerminal,
+  bool isTerminalRunAsAdmin,
+  String loginMethod,
+});
+
 abstract class BasePeerCard extends StatelessWidget {
   final Peer peer;
   final PeerTabIndex tab;
   final EdgeInsets? menuPadding;
+  final PeerCardConnect? onConnect;
 
   BasePeerCard(
-      {required this.peer, required this.tab, this.menuPadding, Key? key})
+      {required this.peer,
+      required this.tab,
+      this.menuPadding,
+      this.onConnect,
+      Key? key})
       : super(key: key);
 
   @override
@@ -620,6 +635,18 @@ abstract class BasePeerCard extends StatelessWidget {
     return MenuEntryButton<String>(
       childBuilder: (TextStyle? style) => Text(title, style: style),
       proc: () {
+        if (onConnect != null) {
+          onConnect!(
+            isFileTransfer: isFileTransfer,
+            isViewCamera: isViewCamera,
+            isTcpTunneling: isTcpTunneling,
+            isRDP: isRDP,
+            isTerminal: isTerminal || isTerminalRunAsAdmin,
+            isTerminalRunAsAdmin: isTerminalRunAsAdmin,
+            loginMethod: loginMethod,
+          );
+          return;
+        }
         if (isTerminalRunAsAdmin) {
           setEnvTerminalAdmin();
         }
@@ -1072,7 +1099,8 @@ abstract class BasePeerCard extends StatelessWidget {
 }
 
 class RecentPeerCard extends BasePeerCard {
-  RecentPeerCard({required Peer peer, EdgeInsets? menuPadding, Key? key})
+  RecentPeerCard(
+      {required Peer peer, EdgeInsets? menuPadding, super.onConnect, Key? key})
       : super(
             peer: peer,
             tab: PeerTabIndex.recent,
@@ -1122,7 +1150,8 @@ class RecentPeerCard extends BasePeerCard {
 }
 
 class FavoritePeerCard extends BasePeerCard {
-  FavoritePeerCard({required Peer peer, EdgeInsets? menuPadding, Key? key})
+  FavoritePeerCard(
+      {required Peer peer, EdgeInsets? menuPadding, super.onConnect, Key? key})
       : super(
             peer: peer,
             tab: PeerTabIndex.fav,
@@ -1165,7 +1194,8 @@ class FavoritePeerCard extends BasePeerCard {
 }
 
 class DiscoveredPeerCard extends BasePeerCard {
-  DiscoveredPeerCard({required Peer peer, EdgeInsets? menuPadding, Key? key})
+  DiscoveredPeerCard(
+      {required Peer peer, EdgeInsets? menuPadding, super.onConnect, Key? key})
       : super(
             peer: peer,
             tab: PeerTabIndex.lan,

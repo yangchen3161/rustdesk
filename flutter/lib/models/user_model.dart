@@ -12,7 +12,8 @@ import '../utils/http_service.dart' as http;
 import 'model.dart';
 import 'platform_model.dart';
 
-bool refreshingUser = false;
+bool isCurrentUserToken(String token) =>
+    token.isNotEmpty && bind.mainGetLocalOption(key: 'access_token') == token;
 
 class UserModel {
   final RxString userName = ''.obs;
@@ -24,6 +25,13 @@ class UserModel {
   // connectivity failure; netWorkErrorWidget hides the network tip then.
   final RxBool networkErrorFromServer = false.obs;
   bool get isLogin => userName.isNotEmpty;
+
+  String sessionKeyForToken(String token) =>
+      isLogin && token.isNotEmpty ? '$token|${userName.value}' : '';
+
+  String get sessionKey =>
+      sessionKeyForToken(bind.mainGetLocalOption(key: 'access_token'));
+
   String get displayNameOrUserName =>
       displayName.value.trim().isEmpty ? userName.value : displayName.value;
   String get accountLabelWithHandle {
@@ -50,40 +58,56 @@ class UserModel {
     });
   }
 
-  void refreshCurrentUser() async {
+  Future<void>? _refresh;
+  String _refreshToken = '';
+
+  Future<void> refreshCurrentUser({bool refreshOtherModels = true}) async {
     if (bind.isDisableAccount()) return;
-    networkError.value = '';
-    networkErrorFromServer.value = false;
     final token = bind.mainGetLocalOption(key: 'access_token');
-    if (token == '') {
-      await updateOtherModels();
+    if (token.isEmpty) {
+      networkError.value = '';
+      networkErrorFromServer.value = false;
       return;
     }
+    while (_refresh != null) {
+      final sameRequest = _refreshToken == token;
+      await _refresh;
+      if (sameRequest || !isCurrentUserToken(token)) return;
+    }
+    try {
+      _refreshToken = token;
+      _refresh = _refreshCurrentUser(token);
+      await _refresh;
+    } finally {
+      _refresh = null;
+      _refreshToken = '';
+    }
+    if (refreshOtherModels && isCurrentUserToken(token)) {
+      await updateOtherModels();
+    }
+  }
+
+  Future<void> _refreshCurrentUser(String token) async {
+    networkError.value = '';
+    networkErrorFromServer.value = false;
     _updateLocalUserInfo();
     final url = await bind.mainGetApiServer();
     final body = {
       'id': await bind.mainGetMyId(),
       'uuid': await bind.mainGetUuid()
     };
-    if (refreshingUser) return;
+    if (!isCurrentUserToken(token)) return;
     try {
-      refreshingUser = true;
-      final http.Response response;
-      try {
-        response = await http.post(Uri.parse('$url/api/currentUser'),
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer $token'
-            },
-            body: json.encode(body));
-      } catch (e) {
-        networkError.value = e.toString();
-        rethrow;
-      }
-      refreshingUser = false;
+      final response = await http.post(Uri.parse('$url/api/currentUser'),
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer $token'
+          },
+          body: json.encode(body));
+      if (!isCurrentUserToken(token)) return;
       final status = response.statusCode;
       if (status == 401 || status == 400) {
-        reset(resetOther: status == 401);
+        await reset(resetOther: true);
         return;
       }
       final data = json.decode(decode_http_response(response));
@@ -99,6 +123,7 @@ class UserModel {
       final user = UserPayload.fromJson(data);
       _parseAndUpdateUser(user);
     } catch (e) {
+      if (!isCurrentUserToken(token)) return;
       debugPrint('Failed to refreshCurrentUser: $e');
       // Surface failures in the address book / group tabs, which offer a
       // retry. Anything not flagged above -- transport errors, non-JSON or
@@ -107,9 +132,6 @@ class UserModel {
       if (networkError.value.isEmpty) {
         networkError.value = e.toString();
       }
-    } finally {
-      refreshingUser = false;
-      await updateOtherModels();
     }
   }
 
@@ -138,13 +160,13 @@ class UserModel {
   Future<void> reset({bool resetOther = false}) async {
     await bind.mainSetLocalOption(key: 'access_token', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
+    userName.value = '';
+    displayName.value = '';
+    avatar.value = '';
     if (resetOther) {
       await gFFI.abModel.reset();
       await gFFI.groupModel.reset();
     }
-    userName.value = '';
-    displayName.value = '';
-    avatar.value = '';
   }
 
   _parseAndUpdateUser(UserPayload user) {
