@@ -2241,6 +2241,15 @@ void main() {
       expect(shell, findsNothing);
     });
 
+    testWidgets('flinging the portrait Security title dismisses the drawer',
+        (tester) async {
+      await openDrawer(tester, const Size(390, 800));
+      await tapDrawerControl(tester, 'drawer-entry-security');
+      await tester.fling(find.text('安全'), const Offset(0, 60), 600);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('mac-action-drawer-shell')), findsNothing);
+    });
+
     for (final size in [const Size(844, 390), const Size(390, 844)]) {
       testWidgets('open Security keeps its edits across rotation from $size',
           (tester) async {

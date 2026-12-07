@@ -2534,7 +2534,7 @@ Future<void> showMacActionDrawer({
 
             return _PortraitDrawerSheet(
               maxHeight: maxHeight,
-              children: [
+              headerChildren: [
                 if (activePage != MacActionDrawerPage.root)
                   Container(
                     padding: const EdgeInsets.fromLTRB(6, 4, 14, 6),
@@ -2564,14 +2564,12 @@ Future<void> showMacActionDrawer({
                       ],
                     ),
                   ),
-                Flexible(
-                  child: _MacDrawerScrollViewport(
-                    pageKey: activePage,
-                    padding: const EdgeInsets.fromLTRB(14, 10, 14, 16),
-                    child: buildAnimatedBody(monitorSnap),
-                  ),
-                ),
               ],
+              body: _MacDrawerScrollViewport(
+                pageKey: activePage,
+                padding: const EdgeInsets.fromLTRB(14, 10, 14, 16),
+                child: buildAnimatedBody(monitorSnap),
+              ),
             );
           }
 
@@ -2629,10 +2627,15 @@ Future<void> showMacActionDrawer({
 }
 
 class _PortraitDrawerSheet extends StatefulWidget {
-  const _PortraitDrawerSheet({required this.maxHeight, required this.children});
+  const _PortraitDrawerSheet({
+    required this.maxHeight,
+    required this.headerChildren,
+    required this.body,
+  });
 
   final double maxHeight;
-  final List<Widget> children;
+  final List<Widget> headerChildren;
+  final Widget body;
 
   @override
   State<_PortraitDrawerSheet> createState() => _PortraitDrawerSheetState();
@@ -2673,6 +2676,7 @@ class _PortraitDrawerSheetState extends State<_PortraitDrawerSheet> {
             mainAxisSize: MainAxisSize.min,
             children: [
               GestureDetector(
+                behavior: HitTestBehavior.translucent,
                 dragStartBehavior: DragStartBehavior.down,
                 onVerticalDragUpdate: (details) => setState(() {
                   _dragOffset = (_dragOffset + details.delta.dy)
@@ -2685,22 +2689,28 @@ class _PortraitDrawerSheetState extends State<_PortraitDrawerSheet> {
                 child: Listener(
                   behavior: HitTestBehavior.opaque,
                   onPointerCancel: (_) => _resetDrag(),
-                  child: Container(
-                    width: double.infinity,
-                    alignment: Alignment.center,
-                    padding: const EdgeInsets.only(top: 8),
-                    child: Container(
-                      width: 36,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: Colors.white.withOpacity(0.24),
-                        borderRadius: BorderRadius.circular(2),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: double.infinity,
+                        alignment: Alignment.center,
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Container(
+                          width: 36,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: Colors.white.withOpacity(0.24),
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
                       ),
-                    ),
+                      ...widget.headerChildren,
+                    ],
                   ),
                 ),
               ),
-              ...widget.children,
+              Flexible(child: widget.body),
             ],
           ),
         ),
