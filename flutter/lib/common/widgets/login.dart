@@ -16,7 +16,9 @@ import '../../utils/http_service.dart'
         ClientException,
         HttpTransportException,
         extractHttpTransportReason,
-        isRustHttpTransportError;
+        formatSafeUrlEndpoint,
+        isRustHttpTransportError,
+        redactUrlSecrets;
 import './dialog.dart';
 import './oidc_auth_status.dart';
 
@@ -231,7 +233,8 @@ class _OidcAuthController {
     try {
       await bind.mainAccountAuthCancel();
     } catch (error, stackTrace) {
-      debugPrint('Failed to cancel account authentication $error');
+      debugPrint(
+          redactUrlSecrets('Failed to cancel account authentication $error'));
       debugPrintStack(stackTrace: stackTrace);
     }
   }
@@ -373,7 +376,7 @@ class _WidgetOPState extends State<WidgetOP> {
     Object error,
     String operation,
   ) async {
-    debugPrint('Failed to $operation $error');
+    debugPrint(redactUrlSecrets('Failed to $operation $error'));
     if (!_isCurrentAuthAttempt(authAttempt)) {
       return;
     }
@@ -385,7 +388,8 @@ class _WidgetOPState extends State<WidgetOP> {
         return;
       }
     } catch (cancelError, stackTrace) {
-      debugPrint('Failed to cancel account authentication $cancelError');
+      debugPrint(redactUrlSecrets(
+          'Failed to cancel account authentication $cancelError'));
       debugPrintStack(stackTrace: stackTrace);
       return;
     }
@@ -717,13 +721,10 @@ String formatLoginOptionsError(
     return 'Connection timed out. $settingsHint';
   }
   if (error is ClientException) {
-    final uri = error.uri;
-    final endpoint = uri != null && uri.hasAuthority && uri.scheme.isNotEmpty
-        ? '${uri.scheme}://${uri.authority}'
-        : null;
+    final endpoint = formatSafeUrlEndpoint(error.uri);
     final reason = isRustHttpTransportError(error.message)
         ? extractHttpTransportReason(error.message)
-        : error.message.trim();
+        : redactUrlSecrets(error.message.trim());
     final base = endpoint != null
         ? (reason.isNotEmpty
             ? 'Failed to connect to $endpoint ($reason)'
@@ -734,21 +735,19 @@ String formatLoginOptionsError(
     return '$base. $settingsHint';
   }
   if (error is RequestException) {
-    final cause = error.cause.trim();
+    final cause = redactUrlSecrets(error.cause.trim());
     if (error.statusCode > 0 && cause.isNotEmpty) {
       return 'HTTP ${error.statusCode}: $cause';
     }
     if (error.statusCode > 0) {
       return 'HTTP ${error.statusCode}';
     }
-    return cause.isNotEmpty ? cause : error.toString();
+    return cause.isNotEmpty ? cause : redactUrlSecrets(error.toString());
   }
-  final raw = error.toString();
-  if (isRustHttpTransportError(raw)) {
-    final reason = extractHttpTransportReason(raw);
-    return 'Failed to connect to $apiServerLabel ($reason). $settingsHint';
+  if (error is FormatException) {
+    return 'Invalid response from $apiServerLabel. $settingsHint';
   }
-  return raw;
+  return redactUrlSecrets(error.toString());
 }
 
 Future<bool?>? _activeLoginDialog;
@@ -799,7 +798,8 @@ Future<bool?> _openLoginDialog() async {
       if (e is HttpTransportException) {
         debugPrint("queryOidcLoginOptions failed: $e\n${e.detail}");
       } else {
-        debugPrint("queryOidcLoginOptions failed: $e");
+        debugPrint(
+            "queryOidcLoginOptions failed: ${formatLoginOptionsError(e)}");
       }
       loginOptionsError.value = e;
     } finally {
@@ -978,8 +978,7 @@ Future<bool?> _openLoginDialog() async {
                       resp =
                           gFFI.userModel.getLoginResponseFromAuthBody(authBody);
                     } catch (e) {
-                      debugPrint(
-                          'Failed to parse oidc login body: "$authBody"');
+                      debugPrint('Failed to parse OIDC login body');
                     }
                     close(true);
 

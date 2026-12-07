@@ -8,26 +8,43 @@ export 'package:http/http.dart' show ClientException, Response;
 
 enum HttpMethod { get, post, put, delete }
 
+String? formatSafeUrlEndpoint(Uri? uri) {
+  if (uri == null || uri.scheme.isEmpty || uri.host.isEmpty) return null;
+  final host = uri.host.contains(':') ? '[${uri.host}]' : uri.host;
+  try {
+    final port = uri.hasPort ? ':${uri.port}' : '';
+    return '${uri.scheme}://$host$port';
+  } on FormatException {
+    // Dart can defer parsing an oversized port until uri.port is read.
+    return null;
+  }
+}
+
+final _diagnosticUrl = RegExp(r'https?://[^\s"<>]+', caseSensitive: false);
+
+String redactUrlSecrets(String text) =>
+    text.replaceAllMapped(_diagnosticUrl, (m) {
+      final uri = Uri.tryParse(m[0]!);
+      final endpoint = formatSafeUrlEndpoint(uri);
+      if (endpoint == null) return '<redacted>';
+      return uri!.userInfo.isEmpty
+          ? endpoint
+          : endpoint.replaceFirst('://', '://<redacted>@');
+    });
+
 class HttpTransportException implements Exception {
   final Uri? url;
   final String detail;
   final String? reason;
 
-  const HttpTransportException({
+  HttpTransportException({
     this.url,
-    required this.detail,
-    this.reason,
-  });
+    required String detail,
+    String? reason,
+  })  : detail = redactUrlSecrets(detail),
+        reason = reason == null ? null : redactUrlSecrets(reason);
 
-  String? get target {
-    final uri = url;
-    if (uri == null) return null;
-    if (uri.hasAuthority && uri.scheme.isNotEmpty) {
-      return '${uri.scheme}://${uri.authority}';
-    }
-    final text = uri.toString().trim();
-    return text.isEmpty ? null : text;
-  }
+  String? get target => formatSafeUrlEndpoint(url);
 
   @override
   String toString() {
@@ -52,6 +69,8 @@ bool isRustHttpTransportError(String raw) {
   final lower = trimmed.toLowerCase();
   return lower.contains('reqwest::error') ||
       lower.contains('hyper::error') ||
+      lower.contains('hyper_util::') ||
+      lower.contains('error decoding response body') ||
       lower.contains('connecterror(') ||
       lower.contains('tcp connect error') ||
       lower.contains('connectionrefused') ||
@@ -78,6 +97,9 @@ bool isRustHttpTransportError(String raw) {
 
 String extractHttpTransportReason(String raw) {
   final lower = raw.toLowerCase();
+  if (lower.contains('error decoding response body')) {
+    return 'Connection interrupted while reading response';
+  }
   if (lower.contains('connectionrefused') ||
       lower.contains('connection refused')) {
     return 'Connection refused';
@@ -123,18 +145,19 @@ http.Response parseRustHttpResponse(String responseJson, {Uri? url}) {
   Object? decoded;
   try {
     decoded = jsonDecode(responseJson);
-  } catch (e) {
+  } on FormatException catch (e) {
     if (isRustHttpTransportError(responseJson)) {
-      debugPrint(
-          'HTTP transport error${url != null ? ' ($url)' : ''}:\n$responseJson');
-      throw HttpTransportException(
+      final error = HttpTransportException(
         url: url,
         detail: responseJson,
         reason: extractHttpTransportReason(responseJson),
       );
+      debugPrint('$error\n${error.detail}');
+      throw error;
     }
-    debugPrint('Failed to parse response\n$responseJson\nError:\n$e');
-    throw Exception('Failed to parse response.\n$responseJson');
+    final detail = redactUrlSecrets(responseJson);
+    debugPrint('Failed to parse response\n$detail\nError:\n${e.message}');
+    throw Exception('Failed to parse response.\n$detail');
   }
 
   try {
@@ -153,8 +176,10 @@ http.Response parseRustHttpResponse(String responseJson, {Uri? url}) {
     }
     return http.Response(body, statusCode, headers: headers);
   } catch (e) {
-    debugPrint('Failed to parse response\n$responseJson\nError:\n$e');
-    throw Exception('Failed to parse response.\n$responseJson');
+    final detail = redactUrlSecrets(responseJson);
+    debugPrint(
+        'Failed to parse response\n$detail\nError:\n${redactUrlSecrets(e.toString())}');
+    throw Exception('Failed to parse response.\n$detail');
   }
 }
 

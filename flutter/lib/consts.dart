@@ -5,6 +5,7 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 
 export 'common/widgets/keyboard_shortcuts/shortcut_constants.dart';
+export 'mobile/lume_defaults.dart' show resolveApiServerAfterSettingsSave;
 
 const int kMaxVirtualDisplayCount = 4;
 const int kAllVirtualDisplay = -1;
@@ -239,6 +240,7 @@ const String kOptionMobileManualRemoteIdDraft = "mobile-manual-remote-id-draft";
 const String kOptionMobileImportedPeers = "mobile-imported-peers-v1";
 const String kOptionLumeServerDefaultsInit = "lume-server-defaults-init-v1";
 const kOptionLumeApiServerDefaultsInit = 'lume-api-server-defaults-init';
+const kOptionLumeApiServerAutoBoundId = 'lume-api-server-auto-bound-id';
 const String kOptionLumeNetworkDefaultsInit = "lume-network-defaults-init-v1";
 
 const String kUrlActionClose = "close";

@@ -164,21 +164,17 @@ jobs:
           LUMEDESK_MIGRATE_FROM_SERVERS: ${{ secrets.LUMEDESK_MIGRATE_FROM_SERVERS || vars.LUMEDESK_MIGRATE_FROM_SERVERS }}
         run: |
           DART_DEFINES=()
-          if [[ -n "${LUMEDESK_ID_SERVER:-}" ]]; then
-            DART_DEFINES+=("--dart-define=LUMEDESK_ID_SERVER=${LUMEDESK_ID_SERVER}")
-          fi
-          if [[ -n "${LUMEDESK_RELAY_SERVER:-}" ]]; then
-            DART_DEFINES+=("--dart-define=LUMEDESK_RELAY_SERVER=${LUMEDESK_RELAY_SERVER}")
-          fi
-          if [[ -n "${LUMEDESK_SERVER_KEY:-}" ]]; then
-            DART_DEFINES+=("--dart-define=LUMEDESK_SERVER_KEY=${LUMEDESK_SERVER_KEY}")
-          fi
-          if [[ -n "${LUMEDESK_API_SERVER:-}" ]]; then
-            DART_DEFINES+=("--dart-define=LUMEDESK_API_SERVER=${LUMEDESK_API_SERVER}")
-          fi
-          if [[ -n "${LUMEDESK_MIGRATE_FROM_SERVERS:-}" ]]; then
-            DART_DEFINES+=("--dart-define=LUMEDESK_MIGRATE_FROM_SERVERS=${LUMEDESK_MIGRATE_FROM_SERVERS}")
-          fi
+          for key in LUMEDESK_ID_SERVER LUMEDESK_RELAY_SERVER LUMEDESK_SERVER_KEY \
+                     LUMEDESK_API_SERVER LUMEDESK_MIGRATE_FROM_SERVERS; do
+            val="${!key:-}"
+            [[ -n "${val}" ]] || continue
+            if [[ "${key}" == LUMEDESK_SERVER_KEY ]]; then
+              printf '::add-mask::%s\n' "${val}"
+            fi
+            b64="$(printf '%s' "${key}=${val}" | base64 | tr -d '\n')"
+            printf '::add-mask::%s\n' "${b64}"
+            DART_DEFINES+=("--dart-define=${key}=${val}")
+          done
           flutter pub get
           flutter build ios --release --config-only --no-codesign \
             --build-name="${{ steps.meta.outputs.version }}" \
@@ -201,6 +197,18 @@ jobs:
           LUMEDESK_MIGRATE_FROM_SERVERS: ${{ secrets.LUMEDESK_MIGRATE_FROM_SERVERS || vars.LUMEDESK_MIGRATE_FROM_SERVERS }}
         run: |
           set -euo pipefail
+          DART_DEFINES=()
+          for key in LUMEDESK_ID_SERVER LUMEDESK_RELAY_SERVER LUMEDESK_SERVER_KEY \
+                     LUMEDESK_API_SERVER LUMEDESK_MIGRATE_FROM_SERVERS; do
+            val="${!key:-}"
+            [[ -n "${val}" ]] || continue
+            if [[ "${key}" == LUMEDESK_SERVER_KEY ]]; then
+              printf '::add-mask::%s\n' "${val}"
+            fi
+            b64="$(printf '%s' "${key}=${val}" | base64 | tr -d '\n')"
+            printf '::add-mask::%s\n' "${b64}"
+            DART_DEFINES+=("--dart-define=${key}=${val}")
+          done
           if [[ -n "${APPLE_DIST_CERT_P12_B64}" && -n "${APPLE_DIST_CERT_PASSWORD}" && -n "${APPLE_PROVISIONING_PROFILE_B64}" ]]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
             KEYCHAIN_PATH="${RUNNER_TEMP}/lumedesk-signing.keychain-db"
@@ -261,7 +269,7 @@ jobs:
             } >> "${RELEASE_XCCONFIG}"
 
             pushd flutter/ios
-            xcodebuild \
+            xcodebuild -quiet \
               -workspace Runner.xcworkspace \
               -scheme Runner \
               -configuration Release \
@@ -269,7 +277,7 @@ jobs:
               -archivePath "${GITHUB_WORKSPACE}/flutter/build/ios/archive/Runner.xcarchive" \
               archive
 
-            xcodebuild \
+            xcodebuild -quiet \
               -exportArchive \
               -archivePath "${GITHUB_WORKSPACE}/flutter/build/ios/archive/Runner.xcarchive" \
               -exportOptionsPlist "${EXPORT_PLIST}" \
@@ -288,22 +296,6 @@ jobs:
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
             echo "::notice::Apple signing secrets not configured yet; building unsigned xcarchive for verification."
-            DART_DEFINES=()
-            if [[ -n "${LUMEDESK_ID_SERVER:-}" ]]; then
-              DART_DEFINES+=("--dart-define=LUMEDESK_ID_SERVER=${LUMEDESK_ID_SERVER}")
-            fi
-            if [[ -n "${LUMEDESK_RELAY_SERVER:-}" ]]; then
-              DART_DEFINES+=("--dart-define=LUMEDESK_RELAY_SERVER=${LUMEDESK_RELAY_SERVER}")
-            fi
-            if [[ -n "${LUMEDESK_SERVER_KEY:-}" ]]; then
-              DART_DEFINES+=("--dart-define=LUMEDESK_SERVER_KEY=${LUMEDESK_SERVER_KEY}")
-            fi
-            if [[ -n "${LUMEDESK_API_SERVER:-}" ]]; then
-              DART_DEFINES+=("--dart-define=LUMEDESK_API_SERVER=${LUMEDESK_API_SERVER}")
-            fi
-            if [[ -n "${LUMEDESK_MIGRATE_FROM_SERVERS:-}" ]]; then
-              DART_DEFINES+=("--dart-define=LUMEDESK_MIGRATE_FROM_SERVERS=${LUMEDESK_MIGRATE_FROM_SERVERS}")
-            fi
             pushd flutter
             flutter build ipa --release --no-codesign \
               --build-name="${VERSION}" \

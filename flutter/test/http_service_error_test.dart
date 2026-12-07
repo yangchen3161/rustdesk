@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/utils/http_service.dart';
@@ -61,6 +62,9 @@ void main() {
             'DNS lookup failed',
         'reqwest::Error { kind: Request, source: rustls invalid certificate }':
             'TLS handshake failed',
+        'error decoding response body':
+            'Connection interrupted while reading response',
+        'hyper_util::client::legacy::Error': 'Network request failed',
       };
 
       for (final entry in cases.entries) {
@@ -95,6 +99,65 @@ void main() {
   });
 
   group('formatLoginOptionsError', () {
+    test(
+        'a successful HTTP response with an invalid login body reports an invalid response',
+        () {
+      final response = parseRustHttpResponse(jsonEncode({
+        'status_code': 200,
+        'headers': {},
+        'body': '<html>Connection refused by upstream</html>',
+      }));
+      expect(
+          () => jsonDecode(response.body),
+          throwsA(isA<FormatException>().having(
+              formatLoginOptionsError,
+              'login message',
+              'Invalid response from API Server. Check ID/Relay Server -> API Server.')));
+    });
+
+    test(
+        'credentials, query and fragment never reach login or transport diagnostics',
+        () {
+      final logs = <String>[];
+      final originalPrint = debugPrint;
+      debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+      addTearDown(() => debugPrint = originalPrint);
+      for (final host in ['api.example.test', '[2001:db8::1]']) {
+        final url = Uri.parse(
+            'https://demo:example@$host:8443/api/login-options?token=secret123#fragmentSecret');
+        final raw = 'error sending request for url ($url)';
+        try {
+          parseRustHttpResponse(raw, url: url);
+          fail('Expected a transport exception');
+        } on HttpTransportException catch (err) {
+          final endpoint = 'https://$host:8443';
+          expect(err.target, endpoint);
+          final clientMessage = formatLoginOptionsError(
+              ClientException('Request to $url failed', url));
+          expect(clientMessage, contains(endpoint));
+          expect(logs, isNotEmpty);
+          for (final output in [
+            err.toString(),
+            err.detail,
+            formatLoginOptionsError(err),
+            clientMessage,
+            ...logs
+          ]) {
+            final outsideHostname = output.replaceAll(host, '');
+            for (final secret in [
+              'demo',
+              'example',
+              'secret123',
+              'fragmentSecret'
+            ]) {
+              expect(outsideHostname, isNot(contains(secret)));
+            }
+          }
+          logs.clear();
+        }
+      }
+    });
+
     test('formats HttpTransportException concisely with settings hint', () {
       final err = HttpTransportException(
         url: Uri.parse('http://uu.kapi.work:21114/api/login-options'),

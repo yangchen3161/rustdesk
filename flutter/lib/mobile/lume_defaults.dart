@@ -72,6 +72,8 @@ Map<String, String> computeLumeServerBootstrapUpdates({
   required LumeBuiltInServerConfig builtIn,
   required String initFlag,
   required String currentIdServer,
+  required String currentApiServer,
+  String apiInitFlag = '',
 }) {
   if (!builtIn.hasServer) {
     return const {};
@@ -104,7 +106,11 @@ Map<String, String> computeLumeServerBootstrapUpdates({
     if (relay.isNotEmpty) 'relay-server': relay,
     if (key.isNotEmpty) 'key': key,
     // Builds with an API default apply it separately, once.
-    if (api.isEmpty && isRetiredBuiltIn) 'api-server': '',
+    if (api.isEmpty &&
+        isRetiredBuiltIn &&
+        (currentApiServer.trim().isEmpty ||
+            currentApiServer.trim() == apiInitFlag.trim()))
+      'api-server': '',
   };
 }
 
@@ -123,9 +129,9 @@ Uri? _idServerEndpoint(String raw) {
 }
 
 bool _isKapiDeskIdServer(String raw) {
-  final endpoint = _idServerEndpoint(raw);
-  return endpoint != null &&
-      endpoint.host.toLowerCase() == kKapiDeskDefaultIdServerHost;
+  final host = _idServerEndpoint(raw)?.host;
+  return host == kKapiDeskDefaultIdServerHost ||
+      host == '$kKapiDeskDefaultIdServerHost.';
 }
 
 /// Resolves the effective built-in API server URL for [builtIn] and
@@ -152,17 +158,42 @@ String resolveBuiltInApiServer({
 
 bool _canBootstrapApiServer(
     LumeBuiltInServerConfig builtIn, String currentIdServer) {
+  if ((!builtIn.hasServer || _isKapiDeskIdServer(builtIn.idServer)) &&
+      _isKapiDeskIdServer(currentIdServer)) return true;
   if (builtIn.apiServer.trim().isNotEmpty) {
     final target = _idServerEndpoint(builtIn.idServer);
     if (target != null) {
       return currentIdServer.trim().isEmpty ||
           _idServerEndpoint(currentIdServer) == target;
     }
-    return _isKapiDeskIdServer(currentIdServer);
+    return false;
   }
   final effectiveId =
       currentIdServer.trim().isNotEmpty ? currentIdServer : builtIn.idServer;
   return _isKapiDeskIdServer(effectiveId);
+}
+
+({String apiServer, bool releaseBinding}) resolveApiServerAfterSettingsSave({
+  required String autoBoundId,
+  required String automaticApi,
+  required String currentApiServer,
+  required String submittedApiServer,
+  required String nextIdServer,
+}) {
+  if (autoBoundId.isEmpty) {
+    return (apiServer: submittedApiServer, releaseBinding: false);
+  }
+  if (automaticApi.isEmpty ||
+      currentApiServer != automaticApi ||
+      submittedApiServer != currentApiServer) {
+    return (apiServer: submittedApiServer, releaseBinding: true);
+  }
+  String? host(String id) =>
+      _idServerEndpoint(id)?.host.replaceFirst(RegExp(r'\.$'), '');
+  if (host(nextIdServer) != host(autoBoundId)) {
+    return (apiServer: '', releaseBinding: true);
+  }
+  return (apiServer: submittedApiServer, releaseBinding: false);
 }
 
 bool lumeApiOriginChanged(
@@ -309,6 +340,8 @@ Future<void> ensureLumeDeskMobileDefaults({
     //    so existing KapiDesk uu.kapi.work installs pick up the API server).
     final currentId = bind.mainGetOptionSync(key: 'custom-rendezvous-server');
     final currentApiServer = bind.mainGetOptionSync(key: 'api-server');
+    final apiInitFlag =
+        bind.mainGetLocalOption(key: kOptionLumeApiServerDefaultsInit);
     var updates = const <String, String>{};
     var serverInitFlag = '';
     var targetServerId = '';
@@ -320,6 +353,8 @@ Future<void> ensureLumeDeskMobileDefaults({
         builtIn: builtInServer,
         initFlag: serverInitFlag,
         currentIdServer: currentId,
+        currentApiServer: currentApiServer,
+        apiInitFlag: apiInitFlag,
       );
     }
     final nextId = updates['custom-rendezvous-server'] ?? currentId;
@@ -327,19 +362,16 @@ Future<void> ensureLumeDeskMobileDefaults({
       builtIn: builtInServer,
       currentIdServer: nextId,
     );
-    final apiInitFlag =
-        bind.mainGetLocalOption(key: kOptionLumeApiServerDefaultsInit);
     final evaluateApi = targetApi.isNotEmpty &&
         apiInitFlag.trim().isEmpty &&
         nextId.trim().isNotEmpty &&
         _canBootstrapApiServer(builtInServer, nextId);
-    final effectiveCurrentApi = updates['api-server'] ?? currentApiServer;
     final apiUpdate = evaluateApi
         ? computeLumeApiServerBootstrapUpdate(
             builtIn: builtInServer,
             apiInitFlag: apiInitFlag,
             currentIdServer: nextId,
-            currentApiServer: effectiveCurrentApi,
+            currentApiServer: currentApiServer,
           )
         : null;
     final nextApi = apiUpdate ?? updates['api-server'] ?? currentApiServer;
@@ -360,10 +392,19 @@ Future<void> ensureLumeDeskMobileDefaults({
     }
     if (apiUpdate != null) {
       await bind.mainSetOption(key: 'api-server', value: apiUpdate);
+      await bind.mainSetLocalOption(
+          key: kOptionLumeApiServerAutoBoundId, value: nextId);
+    } else if (updates.containsKey('custom-rendezvous-server') &&
+        bind
+            .mainGetLocalOption(key: kOptionLumeApiServerAutoBoundId)
+            .isNotEmpty) {
+      await bind.mainSetLocalOption(
+          key: kOptionLumeApiServerAutoBoundId, value: '');
     }
     if (evaluateApi) {
+      // A pre-existing URL consumes the one-time default without claiming it.
       await bind.mainSetLocalOption(
-          key: kOptionLumeApiServerDefaultsInit, value: targetApi);
+          key: kOptionLumeApiServerDefaultsInit, value: apiUpdate ?? 'Y');
     }
 
     // 2. Network / P2P / display defaults (one-time if unset).

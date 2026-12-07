@@ -65,6 +65,7 @@ void main() {
         builtIn: builtIn,
         initFlag: '',
         currentIdServer: '',
+        currentApiServer: '',
       );
       expect(updates, {
         'custom-rendezvous-server': 'freeuu.cc.cd',
@@ -78,6 +79,7 @@ void main() {
         builtIn: builtIn,
         initFlag: '',
         currentIdServer: 'my-custom.example.com',
+        currentApiServer: '',
       );
       expect(updates, isEmpty);
     });
@@ -87,6 +89,7 @@ void main() {
         builtIn: builtIn,
         initFlag: 'Y',
         currentIdServer: '',
+        currentApiServer: '',
       );
       expect(updates, isEmpty);
     });
@@ -103,6 +106,7 @@ void main() {
         builtIn: migratedBuiltIn,
         initFlag: 'Y',
         currentIdServer: 'freeuu.cc.cd:21116',
+        currentApiServer: '',
       );
       expect(updates, {
         'custom-rendezvous-server': 'uu.kapi.work',
@@ -116,6 +120,7 @@ void main() {
         builtIn: migratedBuiltIn,
         initFlag: 'uu.kapi.work',
         currentIdServer: 'freeuu.cc.cd',
+        currentApiServer: '',
       );
       expect(afterMigration, isEmpty);
 
@@ -124,6 +129,7 @@ void main() {
         builtIn: migratedBuiltIn,
         initFlag: 'Y',
         currentIdServer: 'my-own.example.com',
+        currentApiServer: '',
       );
       expect(thirdParty, isEmpty);
     });
@@ -137,6 +143,7 @@ void main() {
         ),
         initFlag: '',
         currentIdServer: '',
+        currentApiServer: '',
       );
       expect(updates, isEmpty);
     });
@@ -166,6 +173,7 @@ void main() {
         builtIn: builtIn,
         initFlag: builtIn.idServer,
         currentIdServer: builtIn.idServer,
+        currentApiServer: '',
       );
       expect(idUpdates, isEmpty);
       expect(update(id: ' ID.EXAMPLE.TEST:21116 ', api: ' '), target);
@@ -177,6 +185,7 @@ void main() {
           builtIn: builtIn,
           initFlag: '',
           currentIdServer: id,
+          currentApiServer: 'https://private.test',
         );
         expect(updates['custom-rendezvous-server'], builtIn.idServer);
         expect(updates.containsKey('api-server'), isFalse);
@@ -295,6 +304,7 @@ void main() {
       expect(binding.options['api-server'], kKapiDeskDefaultApiServer);
       expect(binding.local[kOptionLumeApiServerDefaultsInit],
           kKapiDeskDefaultApiServer);
+      expect(binding.local[kOptionLumeApiServerAutoBoundId], 'uu.kapi.work');
       expect(binding.tokensAtServerWrite, everyElement(''));
 
       // User manually clears api-server -> respected on subsequent launches.
@@ -370,6 +380,26 @@ void main() {
           'https://custom.api.test');
     });
 
+    test(
+        'explicit API accepts the KapiDesk host on a custom port or with a DNS root dot',
+        () {
+      const builtIn = LumeBuiltInServerConfig(
+          idServer: 'uu.kapi.work',
+          relayServer: '',
+          key: '',
+          apiServer: 'https://override.test');
+      for (final id in ['uu.kapi.work:31116', 'UU.KAPI.WORK.:31116']) {
+        expect(
+            computeLumeApiServerBootstrapUpdate(
+              builtIn: builtIn,
+              apiInitFlag: '',
+              currentIdServer: id,
+              currentApiServer: '',
+            ),
+            'https://override.test');
+      }
+    });
+
     test('non-KapiDesk ID servers without explicit API never get kapidesk-api',
         () async {
       for (final host in ['id.example.test', '192.168.1.10']) {
@@ -393,6 +423,70 @@ void main() {
     });
   });
 
+  test(
+      'retired ID migration preserves a custom API and its live session in both directions',
+      () async {
+    const kapi = 'uu.kapi.work';
+    const other = 'old.example.test';
+    for (final (from, to) in [(other, kapi), (kapi, other)]) {
+      final binding = _BootstrapBinding();
+      platformFFI.setBindingForTesting(binding);
+      binding.options['custom-rendezvous-server'] = from;
+      binding.options['api-server'] = 'https://user-api.test';
+      binding.local[kOptionLumeServerDefaultsInit] = from;
+      if (from == kapi) {
+        binding.local[kOptionLumeApiServerDefaultsInit] =
+            kKapiDeskDefaultApiServer;
+        binding.local[kOptionLumeApiServerAutoBoundId] = from;
+      }
+      await ensureLumeDeskMobileDefaults(
+          builtInServer: LumeBuiltInServerConfig(
+              idServer: to,
+              relayServer: to,
+              key: '',
+              migrateFromServers: from));
+
+      expect(binding.options['custom-rendezvous-server'], to);
+      expect(binding.options['api-server'], 'https://user-api.test');
+      expect(binding.local['access_token'], 'old-session');
+      expect(binding.local['user_info'], 'old-account');
+      expect(binding.cacheCleared, isFalse);
+      expect(binding.groupCache, 'old-session');
+      expect(binding.local[kOptionLumeApiServerAutoBoundId] ?? '', isEmpty);
+    }
+  });
+
+  test('Settings releases the untouched automatic API when leaving its ID host',
+      () {
+    const kapi = 'uu.kapi.work';
+    const automatic = kKapiDeskDefaultApiServer;
+    const custom = 'https://user-api.test';
+    ({String apiServer, bool releaseBinding}) save(
+            String nextId, String submitted,
+            {String bound = kapi, String saved = automatic}) =>
+        resolveApiServerAfterSettingsSave(
+            autoBoundId: bound,
+            automaticApi: automatic,
+            currentApiServer: saved,
+            submittedApiServer: submitted,
+            nextIdServer: nextId);
+
+    final leaving = save('home.lan', automatic);
+    expect(leaving, (apiServer: '', releaseBinding: true));
+    expect(lumeApiOriginChanged(kapi, automatic, 'home.lan', leaving.apiServer),
+        isTrue);
+    expect(save('UU.KAPI.WORK.:31116', automatic),
+        (apiServer: automatic, releaseBinding: false));
+    expect(save('home.lan', custom), (apiServer: custom, releaseBinding: true));
+    expect(save('home.lan', '$automatic/'),
+        (apiServer: '$automatic/', releaseBinding: true));
+    expect(save(kapi, custom), (apiServer: custom, releaseBinding: true));
+    expect(save('home.lan', automatic, saved: custom),
+        (apiServer: automatic, releaseBinding: true));
+    expect(save('home.lan', automatic, bound: ''),
+        (apiServer: automatic, releaseBinding: false));
+  });
+
   test('bootstrap invalidates the old session before changing endpoints', () async {
     for (final api in ['', 'https://api.example.test']) {
       final binding = _BootstrapBinding();
@@ -411,6 +505,8 @@ void main() {
 
       if (api.isEmpty) {
         binding.local[kOptionLumeServerDefaultsInit] = 'old.example.test';
+        binding.local[kOptionLumeApiServerDefaultsInit] =
+            'https://old-api.test';
         binding.options['custom-rendezvous-server'] = 'old.example.test';
         binding.options['api-server'] = 'https://old-api.test';
       } else {

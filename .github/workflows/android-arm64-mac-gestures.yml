@@ -265,21 +265,17 @@ jobs:
           cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/
           cp ./target/aarch64-linux-android/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
           DART_DEFINES=()
-          if [[ -n "${LUMEDESK_ID_SERVER:-}" ]]; then
-            DART_DEFINES+=("--dart-define=LUMEDESK_ID_SERVER=${LUMEDESK_ID_SERVER}")
-          fi
-          if [[ -n "${LUMEDESK_RELAY_SERVER:-}" ]]; then
-            DART_DEFINES+=("--dart-define=LUMEDESK_RELAY_SERVER=${LUMEDESK_RELAY_SERVER}")
-          fi
-          if [[ -n "${LUMEDESK_SERVER_KEY:-}" ]]; then
-            DART_DEFINES+=("--dart-define=LUMEDESK_SERVER_KEY=${LUMEDESK_SERVER_KEY}")
-          fi
-          if [[ -n "${LUMEDESK_API_SERVER:-}" ]]; then
-            DART_DEFINES+=("--dart-define=LUMEDESK_API_SERVER=${LUMEDESK_API_SERVER}")
-          fi
-          if [[ -n "${LUMEDESK_MIGRATE_FROM_SERVERS:-}" ]]; then
-            DART_DEFINES+=("--dart-define=LUMEDESK_MIGRATE_FROM_SERVERS=${LUMEDESK_MIGRATE_FROM_SERVERS}")
-          fi
+          for key in LUMEDESK_ID_SERVER LUMEDESK_RELAY_SERVER LUMEDESK_SERVER_KEY \
+                     LUMEDESK_API_SERVER LUMEDESK_MIGRATE_FROM_SERVERS; do
+            val="${!key:-}"
+            [[ -n "${val}" ]] || continue
+            if [[ "${key}" == LUMEDESK_SERVER_KEY ]]; then
+              printf '::add-mask::%s\n' "${val}"
+            fi
+            b64="$(printf '%s' "${key}=${val}" | base64 | tr -d '\n')"
+            printf '::add-mask::%s\n' "${b64}"
+            DART_DEFINES+=("--dart-define=${key}=${val}")
+          done
           pushd flutter
           flutter build apk --release --target-platform android-arm64 --split-per-abi \
             --build-name="${APP_VERSION}" \

@@ -3635,7 +3635,8 @@ Future<bool> setServerConfig(
 
   config.idServer = removeEndSlash(config.idServer.trim());
   config.relayServer = removeEndSlash(config.relayServer.trim());
-  config.apiServer = removeEndSlash(config.apiServer.trim());
+  final submittedApiServer = config.apiServer.trim();
+  config.apiServer = removeEndSlash(submittedApiServer);
   config.key = config.key.trim();
   if (controllers != null) {
     controllers[0].text = config.idServer;
@@ -3669,12 +3670,39 @@ Future<bool> setServerConfig(
     }
   }
   final oldApiServer = await bind.mainGetApiServer();
+  final autoBoundId = isMobile
+      ? bind.mainGetLocalOption(key: kOptionLumeApiServerAutoBoundId)
+      : '';
+  var releaseBinding = false;
+  if (autoBoundId.isNotEmpty) {
+    final resolved = resolveApiServerAfterSettingsSave(
+      autoBoundId: autoBoundId,
+      automaticApi:
+          bind.mainGetLocalOption(key: kOptionLumeApiServerDefaultsInit),
+      currentApiServer: bind.mainGetOptionSync(key: 'api-server'),
+      submittedApiServer: submittedApiServer,
+      nextIdServer: config.idServer,
+    );
+    config.apiServer = resolved.releaseBinding
+        ? removeEndSlash(resolved.apiServer)
+        : resolved.apiServer;
+    if (controllers != null && controllers[2].text != config.apiServer) {
+      controllers[2].text = config.apiServer;
+    }
+    releaseBinding = resolved.releaseBinding;
+  }
 
   // should set one by one
   await bind.mainSetOption(
       key: 'custom-rendezvous-server', value: config.idServer);
   await bind.mainSetOption(key: 'relay-server', value: config.relayServer);
   await bind.mainSetOption(key: 'api-server', value: config.apiServer);
+  if (releaseBinding) {
+    await bind.mainSetLocalOption(
+        key: kOptionLumeApiServerDefaultsInit, value: 'Y');
+    await bind.mainSetLocalOption(
+        key: kOptionLumeApiServerAutoBoundId, value: '');
+  }
   await bind.mainSetOption(key: 'key', value: config.key);
   final newApiServer = await bind.mainGetApiServer();
   if (oldApiServer.isNotEmpty &&
