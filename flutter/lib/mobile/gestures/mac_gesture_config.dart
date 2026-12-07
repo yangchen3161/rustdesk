@@ -583,17 +583,45 @@ double computeKeyboardAvoidanceOffsetY({
   return (label: label, isDirect: isDirect);
 }
 
+/// Extra manual upward pan allowance in IME mode to uncover up to 2 under-reported
+/// third-party IME toolbar/candidate rows (e.g. WeChat IME).
+const double kMobileImeBottomOverscrollPortrait = 88.0;
+const double kMobileImeBottomOverscrollLandscape = 72.0;
+
+/// Resolves the allowed vertical bottom overscroll for the current keyboard state.
+///
+/// Only active when the unified keyboard panel is open on the system IME tab;
+/// returns `0.0` when closed or in virtual PC keyboard mode so no black gap appears.
+double mobileKeyboardBottomOverscroll({
+  required bool isKeyboardPanelOpen,
+  required bool isImeTab,
+  required bool isLandscape,
+}) {
+  if (!isKeyboardPanelOpen || !isImeTab) {
+    return 0.0;
+  }
+  return isLandscape
+      ? kMobileImeBottomOverscrollLandscape
+      : kMobileImeBottomOverscrollPortrait;
+}
+
 /// Computes the clamped canvas offset after single-finger panning by [delta].
 ///
 /// - Zoomed axes (`scaledDisplay > viewport`) pan freely within
-///   `[viewport - scaledDisplay, 0]` so the remote screen never drifts into empty space.
-/// - Unzoomed axes (`scaledDisplay <= viewport`) stay locked in place.
+///   `[viewport - scaledDisplay, 0]` (extended downward by [bottomOverscroll]
+///   on Y when positive) so the remote screen never drifts into empty space.
+/// - Unzoomed axes (`scaledDisplay <= viewport`) stay locked in place unless
+///   [bottomOverscroll] > 0 on Y (IME mode), in which case vertical panning
+///   unlocks within `[min(0, viewportH - scaledH - bottomOverscroll), max(0, viewportH - scaledH)]`.
 Offset clampCanvasPanOffset({
   required Offset currentOffset,
   required Offset delta,
   required Size viewportSize,
   required Size scaledDisplaySize,
+  double bottomOverscroll = 0.0,
 }) {
+  final overscroll =
+      bottomOverscroll > 0 && bottomOverscroll.isFinite ? bottomOverscroll : 0.0;
   var nextX = currentOffset.dx;
   if (scaledDisplaySize.width > viewportSize.width + 0.5) {
     final minX = viewportSize.width - scaledDisplaySize.width;
@@ -601,9 +629,59 @@ Offset clampCanvasPanOffset({
   }
   var nextY = currentOffset.dy;
   if (scaledDisplaySize.height > viewportSize.height + 0.5) {
-    final minY = viewportSize.height - scaledDisplaySize.height;
+    final minY = viewportSize.height - scaledDisplaySize.height - overscroll;
     nextY = (currentOffset.dy + delta.dy).clamp(minY, 0.0).toDouble();
+  } else if (overscroll > 0) {
+    final minY = math.min(
+      0.0,
+      viewportSize.height - scaledDisplaySize.height - overscroll,
+    );
+    final maxY = math.max(0.0, viewportSize.height - scaledDisplaySize.height);
+    nextY = (currentOffset.dy + delta.dy).clamp(minY, maxY).toDouble();
   }
+  return Offset(nextX, nextY);
+}
+
+/// Clamps an existing mobile canvas offset to [viewportSize], honoring
+/// [bottomOverscroll] when positive and snapping back cleanly when `0.0`.
+Offset clampMobileCanvasOffset({
+  required Offset currentOffset,
+  required Size viewportSize,
+  required Size scaledDisplaySize,
+  double bottomOverscroll = 0.0,
+  bool recenterUnzoomed = false,
+}) {
+  final overscroll =
+      bottomOverscroll > 0 && bottomOverscroll.isFinite ? bottomOverscroll : 0.0;
+
+  final double nextX;
+  if (scaledDisplaySize.width > viewportSize.width + 0.5) {
+    final minX = viewportSize.width - scaledDisplaySize.width;
+    nextX = currentOffset.dx.clamp(minX, 0.0).toDouble();
+  } else {
+    nextX = recenterUnzoomed
+        ? (viewportSize.width - scaledDisplaySize.width) / 2.0
+        : currentOffset.dx;
+  }
+
+  final double nextY;
+  if (scaledDisplaySize.height > viewportSize.height + 0.5) {
+    final minY = viewportSize.height - scaledDisplaySize.height - overscroll;
+    nextY = currentOffset.dy.clamp(minY, 0.0).toDouble();
+  } else if (overscroll > 0) {
+    final minY = math.min(
+      0.0,
+      viewportSize.height - scaledDisplaySize.height - overscroll,
+    );
+    final maxY = math.max(0.0, viewportSize.height - scaledDisplaySize.height);
+    nextY = currentOffset.dy.clamp(minY, maxY).toDouble();
+  } else if (recenterUnzoomed) {
+    nextY = (viewportSize.height - scaledDisplaySize.height) / 2.0;
+  } else {
+    final maxY = math.max(0.0, viewportSize.height - scaledDisplaySize.height);
+    nextY = currentOffset.dy.clamp(0.0, maxY).toDouble();
+  }
+
   return Offset(nextX, nextY);
 }
 
@@ -614,24 +692,15 @@ Offset clampCanvasAfterScale({
   required Offset currentOffset,
   required Size viewportSize,
   required Size scaledDisplaySize,
+  double bottomOverscroll = 0.0,
 }) {
-  final double nextX;
-  if (scaledDisplaySize.width > viewportSize.width + 0.5) {
-    final minX = viewportSize.width - scaledDisplaySize.width;
-    nextX = currentOffset.dx.clamp(minX, 0.0).toDouble();
-  } else {
-    nextX = (viewportSize.width - scaledDisplaySize.width) / 2.0;
-  }
-
-  final double nextY;
-  if (scaledDisplaySize.height > viewportSize.height + 0.5) {
-    final minY = viewportSize.height - scaledDisplaySize.height;
-    nextY = currentOffset.dy.clamp(minY, 0.0).toDouble();
-  } else {
-    nextY = (viewportSize.height - scaledDisplaySize.height) / 2.0;
-  }
-
-  return Offset(nextX, nextY);
+  return clampMobileCanvasOffset(
+    currentOffset: currentOffset,
+    viewportSize: viewportSize,
+    scaledDisplaySize: scaledDisplaySize,
+    bottomOverscroll: bottomOverscroll,
+    recenterUnzoomed: true,
+  );
 }
 
 /// Returns whether the mobile app should initialize the global user-default

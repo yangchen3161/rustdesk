@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -950,225 +951,287 @@ Future<void> showMacActionDrawer({
   var localCurrentDisplay = sessionState.monitors.currentDisplay;
   String? pendingResolutionKey;
 
-  return showModalBottomSheet<void>(
-    context: context,
-    backgroundColor: Colors.transparent,
-    isScrollControlled: true,
-    builder: (sheetCtx) {
-
-      String qualityLabel(String q) {
-        switch (q) {
-          case kRemoteImageQualityBest:
-            return '最佳画质';
-          case kRemoteImageQualityLow:
-            return '流畅优先';
-          case kRemoteImageQualityCustom:
-            return '自定义';
-          default:
-            return '平衡';
-        }
+  Widget buildDrawerRouteBody(
+    BuildContext sheetCtx, {
+    required bool isLandscapeSideDrawer,
+  }) {
+    String qualityLabel(String q) {
+      switch (q) {
+        case kRemoteImageQualityBest:
+          return '最佳画质';
+        case kRemoteImageQualityLow:
+          return '流畅优先';
+        case kRemoteImageQualityCustom:
+          return '自定义';
+        default:
+          return '平衡';
       }
+    }
 
-      String cursorLabel(MacCursorVisibilityMode mode) {
-        switch (mode) {
-          case MacCursorVisibilityMode.alwaysHidden:
-            return '纯隐身';
-          case MacCursorVisibilityMode.alwaysVisible:
-            return '经典箭头';
-          case MacCursorVisibilityMode.smartAuto:
-            return '智能隐身';
-        }
+    String cursorLabel(MacCursorVisibilityMode mode) {
+      switch (mode) {
+        case MacCursorVisibilityMode.alwaysHidden:
+          return '纯隐身';
+        case MacCursorVisibilityMode.alwaysVisible:
+          return '经典箭头';
+        case MacCursorVisibilityMode.smartAuto:
+          return '智能隐身';
       }
+    }
 
-      String pageTitle(MacActionDrawerPage page) {
-        switch (page) {
-          case MacActionDrawerPage.monitors:
-            return '显示器分辨率';
-          case MacActionDrawerPage.display:
-            return '显示';
-          case MacActionDrawerPage.security:
-            return '安全';
-          case MacActionDrawerPage.shortcuts:
-            return '系统快捷操作';
-          case MacActionDrawerPage.more:
-            return '更多';
-          case MacActionDrawerPage.root:
-            return '操作';
-        }
+    String pageTitle(MacActionDrawerPage page) {
+      switch (page) {
+        case MacActionDrawerPage.monitors:
+          return '显示器分辨率';
+        case MacActionDrawerPage.display:
+          return '显示';
+        case MacActionDrawerPage.security:
+          return '安全';
+        case MacActionDrawerPage.shortcuts:
+          return '系统快捷操作';
+        case MacActionDrawerPage.more:
+          return '更多';
+        case MacActionDrawerPage.root:
+          return '操作';
       }
+    }
 
-      return StatefulBuilder(
-        builder: (ctx, setSheetState) {
-          final cfg = store.config;
-          final isDirect = cfg.preset == MacGesturePreset.directTouchScroll;
-          final isLocked = sink.isCanvasLocked;
-          final maxHeight = MediaQuery.sizeOf(ctx).height * 0.72;
+    return StatefulBuilder(
+      builder: (ctx, setSheetState) {
+        final cfg = store.config;
+        final isDirect = cfg.preset == MacGesturePreset.directTouchScroll;
+        final isLocked = sink.isCanvasLocked;
+        final mediaSize = MediaQuery.sizeOf(ctx);
+        final maxHeight = mediaSize.height * 0.50;
 
-          Future<void> editOsPassword({
-            bool enableAutoUnlockAfterSave = false,
-            bool unlockImmediatelyAfterSave = false,
-          }) async {
-            final res = await _showOsPasswordModal(
-              ctx,
-              initialPassword: localOsPassword,
-              onLocalTextInputActiveChanged: onLocalTextInputActiveChanged,
-            );
-            if (res == null || !ctx.mounted) return;
-            if (res.cleared) {
-              localOsPassword = '';
-              localAutoUnlock = false;
-              onSaveOsPassword?.call('');
-              onSetAutoUnlock?.call(false);
-              setSheetState(() {});
-              return;
-            }
-            if (res.password.isEmpty) return;
-            localOsPassword = res.password;
-            onSaveOsPassword?.call(res.password);
-            if (enableAutoUnlockAfterSave) {
-              localAutoUnlock = true;
-              onSetAutoUnlock?.call(true);
-            }
-            if (unlockImmediatelyAfterSave) {
-              if (sheetCtx.mounted) {
-                Navigator.of(sheetCtx).pop();
-              }
-              onUnlockNow?.call(res.password);
-              return;
-            }
+        Future<void> editOsPassword({
+          bool enableAutoUnlockAfterSave = false,
+          bool unlockImmediatelyAfterSave = false,
+        }) async {
+          final res = await _showOsPasswordModal(
+            ctx,
+            initialPassword: localOsPassword,
+            onLocalTextInputActiveChanged: onLocalTextInputActiveChanged,
+          );
+          if (res == null || !ctx.mounted) return;
+          if (res.cleared) {
+            localOsPassword = '';
+            localAutoUnlock = false;
+            onSaveOsPassword?.call('');
+            onSetAutoUnlock?.call(false);
             setSheetState(() {});
+            return;
           }
+          if (res.password.isEmpty) return;
+          localOsPassword = res.password;
+          onSaveOsPassword?.call(res.password);
+          if (enableAutoUnlockAfterSave) {
+            localAutoUnlock = true;
+            onSetAutoUnlock?.call(true);
+          }
+          if (unlockImmediatelyAfterSave) {
+            if (sheetCtx.mounted) {
+              Navigator.of(sheetCtx).pop();
+            }
+            onUnlockNow?.call(res.password);
+            return;
+          }
+          setSheetState(() {});
+        }
 
-          Widget buildRootContent(MacActionDrawerMonitorSnapshot monitorSnap) {
-            final securitySummary = formatSecurityDrawerSummary(
-              autoUnlock: localAutoUnlock,
-              autoLock: localAutoLock,
-            );
-            final securityActive = localAutoUnlock || localAutoLock;
-            final displaySummary =
-                '${qualityLabel(localQuality)} · ${cursorLabel(cfg.cursorVisibility)}';
-            final hasMultiDisplays =
-                monitorSnap.displays.length > 1 && monitorSnap.canSwitchDisplay;
-            final activeDispIdx =
-                (monitorSnap.currentDisplay >= 0 &&
-                        monitorSnap.currentDisplay < monitorSnap.displays.length)
-                    ? monitorSnap.currentDisplay
-                    : (localCurrentDisplay >= 0 &&
-                            localCurrentDisplay < monitorSnap.displays.length
-                        ? localCurrentDisplay
-                        : 0);
-            final monitorCardLabel = hasMultiDisplays
-                ? '显示器 ${activeDispIdx + 1}/${monitorSnap.displays.length}'
-                : '显示器分辨率';
+        Widget buildRootContent(MacActionDrawerMonitorSnapshot monitorSnap) {
+          final securitySummary = formatSecurityDrawerSummary(
+            autoUnlock: localAutoUnlock,
+            autoLock: localAutoLock,
+          );
+          final securityActive = localAutoUnlock || localAutoLock;
+          final displaySummary =
+              '${qualityLabel(localQuality)} · ${cursorLabel(cfg.cursorVisibility)}';
+          final hasMultiDisplays =
+              monitorSnap.displays.length > 1 && monitorSnap.canSwitchDisplay;
+          final activeDispIdx =
+              (monitorSnap.currentDisplay >= 0 &&
+                      monitorSnap.currentDisplay < monitorSnap.displays.length)
+                  ? monitorSnap.currentDisplay
+                  : (localCurrentDisplay >= 0 &&
+                          localCurrentDisplay < monitorSnap.displays.length
+                      ? localCurrentDisplay
+                      : 0);
+          final monitorCardLabel = hasMultiDisplays
+              ? '显示器 ${activeDispIdx + 1}/${monitorSnap.displays.length}'
+              : '显示器分辨率';
 
-            return Column(
-              key: const ValueKey('drawer-page-root'),
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // Row 1: 5 compact instant action cards (fit cleanly in one row).
-                Row(
-                  children: [
-                    _compactActionCard(
-                      icon: localMuted
-                          ? Icons.volume_off_rounded
-                          : Icons.volume_up_rounded,
-                      label: localMuted ? '已静音' : '声音',
-                      active: !localMuted,
-                      onTap: () {
-                        onToggleMute();
-                        setSheetState(() => localMuted = !localMuted);
-                      },
+          return Column(
+            key: const ValueKey('drawer-page-root'),
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Tier 1: 5 compact instant action cards + compact control mode toggle.
+              Row(
+                children: [
+                  _compactActionCard(
+                    icon: localMuted
+                        ? Icons.volume_off_rounded
+                        : Icons.volume_up_rounded,
+                    label: localMuted ? '已静音' : '声音',
+                    active: !localMuted,
+                    onTap: () {
+                      onToggleMute();
+                      setSheetState(() => localMuted = !localMuted);
+                    },
+                  ),
+                  const SizedBox(width: 6),
+                  _compactActionCard(
+                    icon: isLocked
+                        ? Icons.lock_rounded
+                        : Icons.lock_open_rounded,
+                    label: isLocked ? '已锁画布' : '锁画布',
+                    active: isLocked,
+                    onTap: () {
+                      sink.setCanvasLocked(!isLocked);
+                      setSheetState(() {});
+                    },
+                  ),
+                  const SizedBox(width: 6),
+                  _compactActionCard(
+                    icon: Icons.center_focus_strong_rounded,
+                    label: '复位视野',
+                    onTap: () {
+                      sink.resetCanvas();
+                      Navigator.of(sheetCtx).pop();
+                    },
+                  ),
+                  const SizedBox(width: 6),
+                  _compactActionCard(
+                    key: const ValueKey('drawer-quick-monitors'),
+                    iconWidget: const MultiDisplayIcon(
+                      size: 19,
+                      color: Colors.white,
                     ),
-                    const SizedBox(width: 6),
-                    _compactActionCard(
-                      icon: isLocked
-                          ? Icons.lock_rounded
-                          : Icons.lock_open_rounded,
-                      label: isLocked ? '已锁画布' : '锁画布',
-                      active: isLocked,
+                    label: monitorCardLabel,
+                    active: hasMultiDisplays,
+                    onTap: () => setSheetState(
+                        () => activePage = MacActionDrawerPage.monitors),
+                  ),
+                  const SizedBox(width: 6),
+                  _compactActionCard(
+                    icon: Icons.desktop_mac_outlined,
+                    label: '显示桌面',
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      unawaited(shortcuts.showDesktop());
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              _sectionTitle('操控模式'),
+              const SizedBox(height: 6),
+              Container(
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF2A2D36),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                  children: [
+                    _segmentTab(
+                      label: '直觉触屏',
+                      selected: isDirect,
+                      verticalPadding: 7.0,
                       onTap: () {
-                        sink.setCanvasLocked(!isLocked);
+                        unawaited(store.update(cfg.copyWith(
+                            preset: MacGesturePreset.directTouchScroll)));
                         setSheetState(() {});
                       },
                     ),
-                    const SizedBox(width: 6),
-                    _compactActionCard(
-                      icon: Icons.center_focus_strong_rounded,
-                      label: '复位视野',
+                    _segmentTab(
+                      label: '增强妙控板',
+                      selected: !isDirect,
+                      verticalPadding: 7.0,
                       onTap: () {
-                        sink.resetCanvas();
-                        Navigator.of(sheetCtx).pop();
-                      },
-                    ),
-                    const SizedBox(width: 6),
-                    _compactActionCard(
-                      key: const ValueKey('drawer-quick-monitors'),
-                      iconWidget: const MultiDisplayIcon(
-                        size: 20,
-                        color: Colors.white,
-                      ),
-                      label: monitorCardLabel,
-                      active: hasMultiDisplays,
-                      onTap: () => setSheetState(
-                          () => activePage = MacActionDrawerPage.monitors),
-                    ),
-                    const SizedBox(width: 6),
-                    _compactActionCard(
-                      icon: Icons.desktop_mac_outlined,
-                      label: '显示桌面',
-                      onTap: () {
-                        Navigator.of(sheetCtx).pop();
-                        unawaited(shortcuts.showDesktop());
+                        unawaited(store.update(cfg.copyWith(
+                            preset: MacGesturePreset.enhancedTrackpad)));
+                        setSheetState(() {});
                       },
                     ),
                   ],
                 ),
-                if (hasMultiDisplays) ...[
-                  const SizedBox(height: 12),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      _sectionTitle('切换显示器'),
-                      Text(
-                        '当前显示器 ${activeDispIdx + 1}/${monitorSnap.displays.length}',
-                        style: const TextStyle(
-                          color: Color(0xFF60A5FA),
-                          fontSize: 11,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Container(
-                    key: const ValueKey('drawer-root-monitor-switcher'),
-                    padding: const EdgeInsets.all(3),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF2A2D36),
-                      borderRadius: BorderRadius.circular(10),
+              ),
+              const SizedBox(height: 10),
+              // Tier 2: 2x2 Level-2 category card grid fitting cleanly within 50% height.
+              Row(
+                children: [
+                  Expanded(
+                    child: _categoryGridCard(
+                      key: const ValueKey('drawer-entry-display'),
+                      icon: Icons.tv_rounded,
+                      title: '显示',
+                      subtitle: displaySummary,
+                      onTap: () => setSheetState(
+                          () => activePage = MacActionDrawerPage.display),
                     ),
-                    child: Row(
-                      children: [
-                        for (var i = 0; i < monitorSnap.displays.length; i++)
-                          _segmentTab(
-                            label: '显示器 ${i + 1}',
-                            selected: i == activeDispIdx,
-                            onTap: () {
-                              if (i == activeDispIdx) return;
-                              setSheetState(() {
-                                localCurrentDisplay = i;
-                                pendingResolutionKey = null;
-                              });
-                              onSwitchDisplay?.call(i);
-                            },
-                          ),
-                      ],
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _categoryGridCard(
+                      key: const ValueKey('drawer-entry-security'),
+                      icon: Icons.shield_outlined,
+                      title: '安全',
+                      subtitle: securitySummary,
+                      highlightSubtitle: securityActive,
+                      onTap: () => setSheetState(
+                          () => activePage = MacActionDrawerPage.security),
                     ),
                   ),
                 ],
-                const SizedBox(height: 14),
-                _sectionTitle('操控模式'),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: _categoryGridCard(
+                      key: const ValueKey('drawer-entry-shortcuts'),
+                      icon: Icons.bolt_rounded,
+                      title: '系统快捷操作',
+                      subtitle: '窗口 · 剪贴板 · 重启',
+                      onTap: () => setSheetState(
+                          () => activePage = MacActionDrawerPage.shortcuts),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _categoryGridCard(
+                      key: const ValueKey('drawer-entry-more'),
+                      icon: Icons.tune_rounded,
+                      title: '更多',
+                      subtitle: '触控手势 · 聊天 · 录像',
+                      onTap: () => setSheetState(
+                          () => activePage = MacActionDrawerPage.more),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              // Tier 3: Scrollable fine-tuning section peeking below Tier 2.
+              _sectionTitle('操控微调'),
+              if (hasMultiDisplays) ...[
                 const SizedBox(height: 8),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    _sectionTitle('切换显示器'),
+                    Text(
+                      '当前显示器 ${activeDispIdx + 1}/${monitorSnap.displays.length}',
+                      style: const TextStyle(
+                        color: Color(0xFF60A5FA),
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
                 Container(
+                  key: const ValueKey('drawer-root-monitor-switcher'),
                   padding: const EdgeInsets.all(3),
                   decoration: BoxDecoration(
                     color: const Color(0xFF2A2D36),
@@ -1176,156 +1239,107 @@ Future<void> showMacActionDrawer({
                   ),
                   child: Row(
                     children: [
+                      for (var i = 0; i < monitorSnap.displays.length; i++)
+                        _segmentTab(
+                          label: '显示器 ${i + 1}',
+                          selected: i == activeDispIdx,
+                          verticalPadding: 7.0,
+                          onTap: () {
+                            if (i == activeDispIdx) return;
+                            setSheetState(() {
+                              localCurrentDisplay = i;
+                              pendingResolutionKey = null;
+                            });
+                            onSwitchDisplay?.call(i);
+                          },
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+              if (isDirect) ...[
+                const SizedBox(height: 8),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    _sectionTitle('触屏滑动方式'),
+                    const Text(
+                      '双指捏合始终为纯缩放',
+                      style: TextStyle(
+                        color: Color(0xFF60A5FA),
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Container(
+                  key: const ValueKey('direct-touch-layout-row'),
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF2A2D36),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: const Color(0xFF3378FF).withOpacity(0.45),
+                      width: 0.9,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
                       _segmentTab(
-                        label: '直觉触屏',
-                        selected: isDirect,
+                        label: '单指移屏 · 双指滚动',
+                        selected: cfg.directTouchLayout ==
+                            DirectTouchScrollLayout
+                                .singleFingerPanTwoFingerScroll,
+                        verticalPadding: 7.0,
                         onTap: () {
                           unawaited(store.update(cfg.copyWith(
-                              preset: MacGesturePreset.directTouchScroll)));
+                            directTouchLayout: DirectTouchScrollLayout
+                                .singleFingerPanTwoFingerScroll,
+                          )));
                           setSheetState(() {});
                         },
                       ),
                       _segmentTab(
-                        label: '增强妙控板',
-                        selected: !isDirect,
+                        label: '单指滚动 · 双指移屏',
+                        selected: cfg.directTouchLayout ==
+                            DirectTouchScrollLayout
+                                .singleFingerScrollTwoFingerPan,
+                        verticalPadding: 7.0,
                         onTap: () {
                           unawaited(store.update(cfg.copyWith(
-                              preset: MacGesturePreset.enhancedTrackpad)));
+                            directTouchLayout: DirectTouchScrollLayout
+                                .singleFingerScrollTwoFingerPan,
+                          )));
                           setSheetState(() {});
                         },
-                      ),
-                    ],
-                  ),
-                ),
-                if (isDirect) ...[
-                  const SizedBox(height: 10),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      _sectionTitle('触屏滑动方式'),
-                      const Text(
-                        '双指捏合始终为纯缩放',
-                        style: TextStyle(
-                          color: Color(0xFF60A5FA),
-                          fontSize: 11,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Container(
-                    key: const ValueKey('direct-touch-layout-row'),
-                    padding: const EdgeInsets.all(3),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF2A2D36),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: const Color(0xFF3378FF).withOpacity(0.45),
-                        width: 0.9,
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        _segmentTab(
-                          label: '单指移屏 · 双指滚动',
-                          selected: cfg.directTouchLayout ==
-                              DirectTouchScrollLayout
-                                  .singleFingerPanTwoFingerScroll,
-                          onTap: () {
-                            unawaited(store.update(cfg.copyWith(
-                              directTouchLayout: DirectTouchScrollLayout
-                                  .singleFingerPanTwoFingerScroll,
-                            )));
-                            setSheetState(() {});
-                          },
-                        ),
-                        _segmentTab(
-                          label: '单指滚动 · 双指移屏',
-                          selected: cfg.directTouchLayout ==
-                              DirectTouchScrollLayout
-                                  .singleFingerScrollTwoFingerPan,
-                          onTap: () {
-                            unawaited(store.update(cfg.copyWith(
-                              directTouchLayout: DirectTouchScrollLayout
-                                  .singleFingerScrollTwoFingerPan,
-                            )));
-                            setSheetState(() {});
-                          },
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 12),
-                Container(
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF23262F),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: _switchTile(
-                    switchKey: const ValueKey('switch-virtual-mouse-buttons'),
-                    title: '悬浮虚拟鼠标键',
-                    subtitle: '独立左/右键，支持按住左键拖拽选字',
-                    value: cfg.showVirtualMouseButtons,
-                    onChanged: (v) {
-                      unawaited(store.update(
-                        cfg.copyWith(showVirtualMouseButtons: v),
-                      ));
-                      setSheetState(() {});
-                    },
-                  ),
-                ),
-                const SizedBox(height: 14),
-                // 4 clean single-row Level-2 menu entries.
-                Container(
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF23262F),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Column(
-                    children: [
-                      _submenuRow(
-                        key: const ValueKey('drawer-entry-display'),
-                        icon: Icons.tv_rounded,
-                        title: '显示',
-                        trailingText: displaySummary,
-                        onTap: () => setSheetState(
-                            () => activePage = MacActionDrawerPage.display),
-                      ),
-                      _divider(),
-                      _submenuRow(
-                        key: const ValueKey('drawer-entry-security'),
-                        icon: Icons.shield_outlined,
-                        title: '安全',
-                        trailingText: securitySummary,
-                        highlightTrailing: securityActive,
-                        onTap: () => setSheetState(
-                            () => activePage = MacActionDrawerPage.security),
-                      ),
-                      _divider(),
-                      _submenuRow(
-                        key: const ValueKey('drawer-entry-shortcuts'),
-                        icon: Icons.bolt_rounded,
-                        title: '系统快捷操作',
-                        trailingText: '窗口 · 剪贴板 · 重启',
-                        onTap: () => setSheetState(
-                            () => activePage = MacActionDrawerPage.shortcuts),
-                      ),
-                      _divider(),
-                      _submenuRow(
-                        key: const ValueKey('drawer-entry-more'),
-                        icon: Icons.tune_rounded,
-                        title: '更多',
-                        trailingText: '触控手势 · 聊天 · 录像',
-                        onTap: () => setSheetState(
-                            () => activePage = MacActionDrawerPage.more),
                       ),
                     ],
                   ),
                 ),
               ],
-            );
-          }
+              const SizedBox(height: 10),
+              Container(
+                decoration: BoxDecoration(
+                  color: const Color(0xFF23262F),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: _switchTile(
+                  switchKey: const ValueKey('switch-virtual-mouse-buttons'),
+                  title: '悬浮虚拟鼠标键',
+                  subtitle: '独立左/右键，支持按住左键拖拽选字',
+                  value: cfg.showVirtualMouseButtons,
+                  onChanged: (v) {
+                    unawaited(store.update(
+                      cfg.copyWith(showVirtualMouseButtons: v),
+                    ));
+                    setSheetState(() {});
+                  },
+                ),
+              ),
+            ],
+          );
+        }
 
           Widget buildDisplaySubpage() {
             return Column(
@@ -2388,8 +2402,133 @@ Future<void> showMacActionDrawer({
             }
           }
 
+          Widget buildAnimatedBody(MacActionDrawerMonitorSnapshot monitorSnap) {
+            return AnimatedSwitcher(
+              duration: const Duration(milliseconds: 180),
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              transitionBuilder: (child, anim) {
+                return FadeTransition(
+                  opacity: anim,
+                  child: child,
+                );
+              },
+              child: buildActiveBody(monitorSnap),
+            );
+          }
+
+          Widget buildBackButton() {
+            return InkWell(
+              key: const ValueKey('drawer-back-btn'),
+              borderRadius: BorderRadius.circular(8),
+              onTap: () =>
+                  setSheetState(() => activePage = MacActionDrawerPage.root),
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.chevron_left_rounded,
+                      color: Color(0xFF60A5FA),
+                      size: 20,
+                    ),
+                    Text(
+                      '返回',
+                      style: TextStyle(
+                        color: Color(0xFF60A5FA),
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }
+
           Widget buildSheetShell(MacActionDrawerMonitorSnapshot monitorSnap) {
+            if (isLandscapeSideDrawer) {
+              final maxWidth = mediaSize.width * 0.50;
+              final minWidth = math.min(280.0, maxWidth);
+              final drawerWidth =
+                  (mediaSize.width * 0.46).clamp(minWidth, maxWidth).toDouble();
+              return Container(
+                key: const ValueKey('mac-action-drawer-shell'),
+                width: drawerWidth,
+                height: double.infinity,
+                decoration: const BoxDecoration(
+                  color: Color(0xFF181A20),
+                  borderRadius:
+                      BorderRadius.horizontal(left: Radius.circular(18)),
+                ),
+                child: SafeArea(
+                  left: false,
+                  child: Column(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
+                        decoration: BoxDecoration(
+                          border: Border(
+                            bottom: BorderSide(
+                              color: Colors.white.withOpacity(0.08),
+                              width: 0.6,
+                            ),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            if (activePage != MacActionDrawerPage.root)
+                              buildBackButton()
+                            else
+                              const SizedBox(width: 40),
+                            Expanded(
+                              child: Text(
+                                pageTitle(activePage),
+                                textAlign: TextAlign.center,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            InkWell(
+                              key: const ValueKey('drawer-close-btn'),
+                              borderRadius: BorderRadius.circular(8),
+                              onTap: () => Navigator.of(sheetCtx).pop(),
+                              child: SizedBox(
+                                width: 40,
+                                height: 30,
+                                child: Center(
+                                  child: Icon(
+                                    Icons.close_rounded,
+                                    color: Colors.white.withOpacity(0.76),
+                                    size: 19,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        child: _MacDrawerScrollViewport(
+                          pageKey: activePage,
+                          padding: const EdgeInsets.fromLTRB(14, 10, 14, 16),
+                          child: buildAnimatedBody(monitorSnap),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+
             return Container(
+              key: const ValueKey('mac-action-drawer-shell'),
               constraints: BoxConstraints(maxHeight: maxHeight),
               decoration: const BoxDecoration(
                 color: Color(0xFF181A20),
@@ -2422,34 +2561,7 @@ Future<void> showMacActionDrawer({
                         ),
                         child: Row(
                           children: [
-                            InkWell(
-                              key: const ValueKey('drawer-back-btn'),
-                              borderRadius: BorderRadius.circular(8),
-                              onTap: () => setSheetState(
-                                  () => activePage = MacActionDrawerPage.root),
-                              child: const Padding(
-                                padding: EdgeInsets.symmetric(
-                                    horizontal: 6, vertical: 5),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
-                                      Icons.chevron_left_rounded,
-                                      color: Color(0xFF60A5FA),
-                                      size: 20,
-                                    ),
-                                    Text(
-                                      '返回',
-                                      style: TextStyle(
-                                        color: Color(0xFF60A5FA),
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w500,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
+                            buildBackButton(),
                             Expanded(
                               child: Text(
                                 pageTitle(activePage),
@@ -2466,20 +2578,10 @@ Future<void> showMacActionDrawer({
                         ),
                       ),
                     Flexible(
-                      child: SingleChildScrollView(
-                        padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
-                        child: AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 180),
-                          switchInCurve: Curves.easeOutCubic,
-                          switchOutCurve: Curves.easeInCubic,
-                          transitionBuilder: (child, anim) {
-                            return FadeTransition(
-                              opacity: anim,
-                              child: child,
-                            );
-                          },
-                          child: buildActiveBody(monitorSnap),
-                        ),
+                      child: _MacDrawerScrollViewport(
+                        pageKey: activePage,
+                        padding: const EdgeInsets.fromLTRB(14, 10, 14, 16),
+                        child: buildAnimatedBody(monitorSnap),
                       ),
                     ),
                   ],
@@ -2497,10 +2599,188 @@ Future<void> showMacActionDrawer({
           }
           return buildSheetShell(
               readMonitorSnapshot?.call() ?? sessionState.monitors);
-        },
-      );
-    },
+      },
+    );
+  }
+
+  if (MediaQuery.orientationOf(context) == Orientation.landscape) {
+    return showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: Localizations.of<MaterialLocalizations>(
+              context, MaterialLocalizations)
+          ?.modalBarrierDismissLabel ??
+          'Dismiss',
+      barrierColor: Colors.black54,
+      transitionDuration: const Duration(milliseconds: 220),
+      pageBuilder: (sheetCtx, _, __) => Align(
+        alignment: Alignment.centerRight,
+        child: Material(
+          color: Colors.transparent,
+          child: buildDrawerRouteBody(
+            sheetCtx,
+            isLandscapeSideDrawer: true,
+          ),
+        ),
+      ),
+      transitionBuilder: (_, animation, __, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        );
+        return SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(1.0, 0.0),
+            end: Offset.zero,
+          ).animate(curved),
+          child: child,
+        );
+      },
+    );
+  }
+
+  return showModalBottomSheet<void>(
+    context: context,
+    backgroundColor: Colors.transparent,
+    isScrollControlled: true,
+    builder: (sheetCtx) => buildDrawerRouteBody(
+      sheetCtx,
+      isLandscapeSideDrawer: false,
+    ),
   );
+}
+
+class _MacDrawerScrollViewport extends StatefulWidget {
+  final Object pageKey;
+  final EdgeInsetsGeometry padding;
+  final Widget child;
+
+  const _MacDrawerScrollViewport({
+    required this.pageKey,
+    required this.padding,
+    required this.child,
+  });
+
+  @override
+  State<_MacDrawerScrollViewport> createState() =>
+      _MacDrawerScrollViewportState();
+}
+
+class _MacDrawerScrollViewportState extends State<_MacDrawerScrollViewport> {
+  late final ScrollController _scrollController;
+  bool _hasMoreBelow = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _scrollController = ScrollController();
+    _scheduleOverflowCheck();
+  }
+
+  @override
+  void didUpdateWidget(covariant _MacDrawerScrollViewport oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.pageKey != widget.pageKey && _scrollController.hasClients) {
+      _scrollController.jumpTo(0);
+    }
+    _scheduleOverflowCheck();
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _scheduleOverflowCheck() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollController.hasClients) return;
+      _updateFromMetrics(_scrollController.position);
+    });
+  }
+
+  void _updateFromMetrics(ScrollMetrics metrics) {
+    final remaining = metrics.maxScrollExtent - metrics.pixels;
+    final next = metrics.maxScrollExtent > 0 && remaining > 8.0;
+    if (next != _hasMoreBelow && mounted) {
+      setState(() => _hasMoreBelow = next);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      children: [
+        NotificationListener<ScrollNotification>(
+          onNotification: (notification) {
+            if (notification.depth == 0) {
+              _updateFromMetrics(notification.metrics);
+            }
+            return false;
+          },
+          child: NotificationListener<ScrollMetricsNotification>(
+            onNotification: (notification) {
+              if (notification.depth == 0) {
+                _updateFromMetrics(notification.metrics);
+              }
+              return false;
+            },
+            child: SingleChildScrollView(
+              controller: _scrollController,
+              padding: widget.padding,
+              child: widget.child,
+            ),
+          ),
+        ),
+        if (_hasMoreBelow)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: IgnorePointer(
+              child: Container(
+                key: const ValueKey('drawer-scroll-more-hint'),
+                height: 36,
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      const Color(0xFF181A20).withOpacity(0.0),
+                      const Color(0xFF181A20).withOpacity(0.88),
+                      const Color(0xFF181A20),
+                    ],
+                    stops: const [0.0, 0.55, 1.0],
+                  ),
+                ),
+                alignment: Alignment.bottomCenter,
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      size: 14,
+                      color: Colors.white.withOpacity(0.52),
+                    ),
+                    const SizedBox(width: 2),
+                    Text(
+                      '下滑查看更多',
+                      style: TextStyle(
+                        color: Colors.white.withOpacity(0.52),
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w400,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
 }
 
 Future<_OsPasswordModalResult?> _showOsPasswordModal(
@@ -2811,6 +3091,71 @@ Widget _choicePill({
   );
 }
 
+Widget _categoryGridCard({
+  Key? key,
+  required IconData icon,
+  required String title,
+  required String subtitle,
+  required VoidCallback onTap,
+  bool highlightSubtitle = false,
+}) {
+  return Material(
+    key: key,
+    color: const Color(0xFF23262F),
+    borderRadius: BorderRadius.circular(12),
+    child: InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Icon(icon, color: Colors.white.withOpacity(0.86), size: 17),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  color: Colors.white.withOpacity(0.38),
+                  size: 16,
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              subtitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: highlightSubtitle
+                    ? const Color(0xFF60A5FA)
+                    : Colors.white.withOpacity(0.48),
+                fontSize: 11,
+                fontWeight:
+                    highlightSubtitle ? FontWeight.w500 : FontWeight.w400,
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
 Widget _submenuRow({
   Key? key,
   IconData? icon,
@@ -2996,12 +3341,12 @@ Widget _compactActionCard({
         onTap: onTap,
         borderRadius: BorderRadius.circular(12),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              iconWidget ?? Icon(icon, color: fg, size: 20),
-              const SizedBox(height: 5),
+              iconWidget ?? Icon(icon, color: fg, size: 19),
+              const SizedBox(height: 4),
               FittedBox(
                 fit: BoxFit.scaleDown,
                 child: Text(
@@ -3026,13 +3371,14 @@ Widget _segmentTab({
   required String label,
   required bool selected,
   required VoidCallback onTap,
+  double verticalPadding = 9.0,
 }) {
   return Expanded(
     child: GestureDetector(
       onTap: onTap,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 140),
-        padding: const EdgeInsets.symmetric(vertical: 9),
+        padding: EdgeInsets.symmetric(vertical: verticalPadding),
         decoration: BoxDecoration(
           color: selected ? const Color(0xFF3378FF) : Colors.transparent,
           borderRadius: BorderRadius.circular(8),
@@ -3040,6 +3386,8 @@ Widget _segmentTab({
         alignment: Alignment.center,
         child: Text(
           label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             color: selected ? Colors.white : Colors.white.withOpacity(0.72),
             fontSize: 12.5,

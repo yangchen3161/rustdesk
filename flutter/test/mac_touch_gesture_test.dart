@@ -1079,12 +1079,101 @@ void main() {
       final panelRect = tester.getRect(find.byType(MacKeyboardPanel));
       // Panel bottom must align flush with the top edge of the 340px IME (844 - 340 = 504).
       expect(panelRect.bottom, closeTo(504, 0.5));
-      expect(panelRect.height, closeTo(MacKeyboardPanel.kHeaderHeight, 0.5));
-      expect(MacKeyboardPanel.kHeaderHeight, lessThanOrEqualTo(30.0));
+      expect(panelRect.height, closeTo(36.0, 0.5));
+      expect(MacKeyboardPanel.kHeaderHeight, 36.0);
+      expect(MacKeyboardPanel.headerHeightFor(Orientation.portrait), 36.0);
+      expect(MacKeyboardPanel.headerHeightFor(Orientation.landscape), 32.0);
+      expect(find.byIcon(Icons.keyboard_hide_rounded), findsOneWidget);
+      expect(find.byIcon(Icons.close_rounded), findsNothing);
+      final tabText = tester.widget<Text>(find.text('输入法'));
+      expect(tabText.style?.fontSize, 14.0);
       final closeRect =
           tester.getRect(find.byKey(const ValueKey('mac-keyboard-close-btn')));
-      expect(closeRect.height, lessThanOrEqualTo(30.0));
-      expect(closeRect.width, lessThanOrEqualTo(24.0));
+      expect(closeRect.height, closeTo(36.0, 0.5));
+      expect(closeRect.width, closeTo(40.0, 0.5));
+    });
+
+    testWidgets(
+        'MacKeyboardPanel in landscape spans full width edge-to-edge with 32pt header and single bottom inset',
+        (tester) async {
+      tester.view.physicalSize = const Size(844, 390);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final sink = _RecordingSink();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(844, 390),
+              padding: EdgeInsets.only(left: 59, right: 59, bottom: 21),
+              viewPadding: EdgeInsets.only(left: 59, right: 59, bottom: 21),
+            ),
+            child: Scaffold(
+              resizeToAvoidBottomInset: false,
+              body: Column(
+                children: [
+                  const Expanded(child: SizedBox.expand()),
+                  MacKeyboardPanel(
+                    activeTab: MacKeyboardTab.ime,
+                    sink: sink,
+                    onSelectTab: (_) {},
+                    onClose: () {},
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final imeRect = tester.getRect(find.byType(MacKeyboardPanel));
+      // Full-width edge-to-edge (not clipped by 59pt landscape notch) & 0 bottom inset in IME tab.
+      expect(imeRect.left, closeTo(0.0, 0.5));
+      expect(imeRect.right, closeTo(844.0, 0.5));
+      expect(imeRect.height, closeTo(32.0, 0.5));
+      final closeRect =
+          tester.getRect(find.byKey(const ValueKey('mac-keyboard-close-btn')));
+      expect(closeRect.width, closeTo(40.0, 0.5));
+      expect(closeRect.height, closeTo(32.0, 0.5));
+      // Close button is inset inside the 59pt right notch safe area.
+      expect(closeRect.right, lessThanOrEqualTo(844.0 - 59.0));
+
+      // PC keyboard tab spans full width and applies 21pt bottom safe area exactly once.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(844, 390),
+              padding: EdgeInsets.only(left: 59, right: 59, bottom: 21),
+              viewPadding: EdgeInsets.only(left: 59, right: 59, bottom: 21),
+            ),
+            child: Scaffold(
+              resizeToAvoidBottomInset: false,
+              body: Column(
+                children: [
+                  const Expanded(child: SizedBox.expand()),
+                  MacKeyboardPanel(
+                    activeTab: MacKeyboardTab.pcKeyboard,
+                    sink: sink,
+                    onSelectTab: (_) {},
+                    onClose: () {},
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final pcRect = tester.getRect(find.byType(MacKeyboardPanel));
+      expect(pcRect.left, closeTo(0.0, 0.5));
+      expect(pcRect.right, closeTo(844.0, 0.5));
+      // 32 (header) + 186 (landscape PC body) + 21 (single bottom inset) = 239.
+      expect(pcRect.height, closeTo(239.0, 0.5));
     });
 
     testWidgets(
@@ -1261,6 +1350,122 @@ void main() {
           currentOffset: const Offset(-120, -40),
           viewportSize: const Size(390, 760),
           scaledDisplaySize: const Size(390, 244),
+        ),
+        const Offset(0, 258),
+      );
+    });
+
+    test(
+        'mobileKeyboardBottomOverscroll and IME bottomOverscroll unlock bounded pan and snap back cleanly',
+        () {
+      // Overscroll is strictly 0 when keyboard is closed or in PC keyboard mode.
+      expect(
+        mobileKeyboardBottomOverscroll(
+          isKeyboardPanelOpen: false,
+          isImeTab: true,
+          isLandscape: false,
+        ),
+        0.0,
+      );
+      expect(
+        mobileKeyboardBottomOverscroll(
+          isKeyboardPanelOpen: true,
+          isImeTab: false,
+          isLandscape: false,
+        ),
+        0.0,
+      );
+      expect(
+        mobileKeyboardBottomOverscroll(
+          isKeyboardPanelOpen: true,
+          isImeTab: true,
+          isLandscape: false,
+        ),
+        88.0,
+      );
+      expect(
+        mobileKeyboardBottomOverscroll(
+          isKeyboardPanelOpen: true,
+          isImeTab: true,
+          isLandscape: true,
+        ),
+        72.0,
+      );
+
+      // Zoomed portrait IME: allows up to 88px extra upward pull beyond normal -180 bound.
+      expect(
+        clampCanvasPanOffset(
+          currentOffset: const Offset(-100, -180),
+          delta: const Offset(0, -120),
+          viewportSize: const Size(390, 420),
+          scaledDisplaySize: const Size(780, 600),
+          bottomOverscroll: 88.0,
+        ),
+        const Offset(-100, -268),
+      );
+
+      // Zoomed landscape IME: allows up to 72px extra upward pull.
+      expect(
+        clampCanvasPanOffset(
+          currentOffset: const Offset(0, -250),
+          delta: const Offset(0, -100),
+          viewportSize: const Size(750, 140),
+          scaledDisplaySize: const Size(620, 390),
+          bottomOverscroll: 72.0,
+        ),
+        const Offset(0, -322),
+      );
+
+      // Unzoomed near-fit frame unlocks vertical panning into overscroll band [-48, 40].
+      expect(
+        clampCanvasPanOffset(
+          currentOffset: const Offset(0, 40),
+          delta: const Offset(0, -120),
+          viewportSize: const Size(390, 420),
+          scaledDisplaySize: const Size(390, 380),
+          bottomOverscroll: 88.0,
+        ),
+        const Offset(0, -48),
+      );
+
+      // Unzoomed small portrait frame unlocks smooth upward lift without jumping.
+      expect(
+        clampCanvasPanOffset(
+          currentOffset: const Offset(0, 216),
+          delta: const Offset(0, -60),
+          viewportSize: const Size(390, 460),
+          scaledDisplaySize: const Size(390, 244),
+          bottomOverscroll: 88.0,
+        ),
+        const Offset(0, 156),
+      );
+
+      // Switching IME -> PC keyboard or closing keyboard snaps overscroll cleanly back to 0 void.
+      expect(
+        clampMobileCanvasOffset(
+          currentOffset: const Offset(-100, -268),
+          viewportSize: const Size(390, 420),
+          scaledDisplaySize: const Size(780, 600),
+          bottomOverscroll: 0.0,
+        ),
+        const Offset(-100, -180),
+      );
+      expect(
+        clampMobileCanvasOffset(
+          currentOffset: const Offset(0, -48),
+          viewportSize: const Size(390, 420),
+          scaledDisplaySize: const Size(390, 380),
+          bottomOverscroll: 0.0,
+        ),
+        const Offset(0, 0),
+      );
+      expect(
+        clampMobileCanvasOffset(
+          currentOffset: const Offset(0, -48),
+          viewportSize: const Size(390, 760),
+          scaledDisplaySize: const Size(390, 244),
+          bottomOverscroll: 0.0,
+          recenterUnzoomed: true,
         ),
         const Offset(0, 258),
       );
@@ -1555,14 +1760,43 @@ void main() {
       expect(find.text('退出远控'), findsNothing);
       expect(find.text('旋转屏幕'), findsNothing);
       expect(find.text('已静音'), findsOneWidget);
+      expect(find.text('操控微调'), findsOneWidget);
       expect(find.byKey(const ValueKey('drawer-entry-display')), findsOneWidget);
       expect(find.byKey(const ValueKey('drawer-entry-security')), findsOneWidget);
       expect(
           find.byKey(const ValueKey('drawer-entry-shortcuts')), findsOneWidget);
       expect(find.byKey(const ValueKey('drawer-entry-more')), findsOneWidget);
 
-      // In direct touch mode, second-tier sub-row is visible.
-      expect(find.byKey(const ValueKey('direct-touch-layout-row')), findsOneWidget);
+      // Portrait drawer height is strictly capped at <= 50% of screen height (860 * 0.50 = 430).
+      final rootShellRect =
+          tester.getRect(find.byKey(const ValueKey('mac-action-drawer-shell')));
+      expect(rootShellRect.height, lessThanOrEqualTo(430.5));
+
+      // All 4 category cards are laid out as a 2x2 grid fully visible without scrolling.
+      final dispRect =
+          tester.getRect(find.byKey(const ValueKey('drawer-entry-display')));
+      final secRect =
+          tester.getRect(find.byKey(const ValueKey('drawer-entry-security')));
+      final shortRect =
+          tester.getRect(find.byKey(const ValueKey('drawer-entry-shortcuts')));
+      final moreRect =
+          tester.getRect(find.byKey(const ValueKey('drawer-entry-more')));
+      expect(dispRect.top, closeTo(secRect.top, 1.0));
+      expect(dispRect.right, lessThan(secRect.left));
+      expect(shortRect.top, greaterThan(dispRect.bottom));
+      expect(shortRect.top, closeTo(moreRect.top, 1.0));
+      expect(moreRect.bottom, lessThanOrEqualTo(rootShellRect.bottom));
+
+      // Scroll-more hint appears when root content overflows 50% cap.
+      expect(find.byKey(const ValueKey('drawer-scroll-more-hint')), findsOneWidget);
+      expect(find.text('下滑查看更多'), findsOneWidget);
+
+      // In direct touch mode, second-tier sub-row is visible/scrollable under 操控微调.
+      final directTouchRow =
+          find.byKey(const ValueKey('direct-touch-layout-row'));
+      expect(directTouchRow, findsOneWidget);
+      await tester.ensureVisible(directTouchRow);
+      await tester.pumpAndSettle();
       expect(find.text('单指移屏 · 双指滚动'), findsOneWidget);
       expect(find.text('单指滚动 · 双指移屏'), findsOneWidget);
 
@@ -1575,13 +1809,26 @@ void main() {
       );
 
       // Switching to enhanced trackpad hides the direct-touch sub-row.
-      await tester.tap(find.text('增强妙控板'));
-      await tester.pump();
+      final trackpadTab = find.text('增强妙控板');
+      await tester.ensureVisible(trackpadTab);
+      await tester.pumpAndSettle();
+      await tester.tap(trackpadTab);
+      await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('direct-touch-layout-row')), findsNothing);
 
-      // Navigate into "安全" Level-2 subpage and verify decoupled auto-unlock & auto-lock.
-      await tester.tap(find.byKey(const ValueKey('drawer-entry-security')));
+      // Navigate into "安全" Level-2 subpage and verify decoupled auto-unlock & auto-lock
+      // while remaining strictly within the 50% portrait height cap.
+      final securityEntry = find.byKey(const ValueKey('drawer-entry-security'));
+      await tester.ensureVisible(securityEntry);
       await tester.pumpAndSettle();
+      await tester.tap(securityEntry);
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .getRect(find.byKey(const ValueKey('mac-action-drawer-shell')))
+            .height,
+        lessThanOrEqualTo(430.5),
+      );
       expect(find.text('远程开始，自动解锁'), findsOneWidget);
       expect(find.text('远程结束，自动锁屏'), findsOneWidget);
 
@@ -1626,6 +1873,134 @@ void main() {
 
       // Reset store to defaults so other tests are unaffected.
       await store.update(const MacGestureConfig());
+    });
+
+    testWidgets(
+        'showMacActionDrawer opens right-side half-screen drawer in landscape and hides scroll hint at bottom',
+        (tester) async {
+      tester.view.physicalSize = const Size(844, 390);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final sink = _RecordingSink();
+      final store = MacGestureConfigStore.instance;
+      await store.update(const MacGestureConfig());
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () => showMacActionDrawer(
+                  context: ctx,
+                  sink: sink,
+                  sessionState: const MacActionDrawerSessionState(
+                    peerPlatform: kPeerPlatformMacOS,
+                    peerVersion: '1.5.3',
+                  ),
+                  onToggleMute: () {},
+                  onToggleLandscapeHandleSide: () {},
+                  onOpenDisplayOptions: () {},
+                  onOpenMoreActions: () {},
+                  configStore: store,
+                ),
+                child: const Text('OpenLandscape'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('OpenLandscape'));
+      await tester.pumpAndSettle();
+
+      // Right-aligned half-screen drawer: width <= 50% (422), >= 280, full height 390.
+      final shellRect =
+          tester.getRect(find.byKey(const ValueKey('mac-action-drawer-shell')));
+      expect(shellRect.right, closeTo(844.0, 0.5));
+      expect(shellRect.height, closeTo(390.0, 0.5));
+      expect(shellRect.width, greaterThanOrEqualTo(280.0));
+      expect(shellRect.width, lessThanOrEqualTo(844.0 * 0.50 + 0.5));
+      expect(find.byKey(const ValueKey('drawer-close-btn')), findsOneWidget);
+
+      // Root overflows 390pt height, so scroll-more hint shows; scrolling to bottom hides it.
+      expect(find.byKey(const ValueKey('drawer-scroll-more-hint')), findsOneWidget);
+      final virtualMouseSwitch =
+          find.byKey(const ValueKey('switch-virtual-mouse-buttons'));
+      await tester.ensureVisible(virtualMouseSwitch);
+      await tester.pumpAndSettle();
+      // Scroll all the way to bottom to confirm hint disappears when remaining <= 8.
+      await tester.drag(
+        find.byType(SingleChildScrollView),
+        const Offset(0, -300),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('drawer-scroll-more-hint')), findsNothing);
+
+      // Subpage navigation shows back button and keeps landscape side-drawer width.
+      await tester.drag(
+        find.byType(SingleChildScrollView),
+        const Offset(0, 300),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('drawer-entry-display')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('drawer-page-display')), findsOneWidget);
+      expect(find.byKey(const ValueKey('drawer-back-btn')), findsOneWidget);
+
+      // Close button dismisses the landscape drawer cleanly.
+      await tester.tap(find.byKey(const ValueKey('drawer-close-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('mac-action-drawer-shell')), findsNothing);
+    });
+
+    testWidgets(
+        'showMacActionDrawer in portrait shrink-wraps non-overflowing subpages and hides scroll hint',
+        (tester) async {
+      // Tall portrait viewport (50% = 600pt) where short subpage fits without overflow.
+      tester.view.physicalSize = const Size(400, 1200);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final sink = _RecordingSink();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () => showMacActionDrawer(
+                  context: ctx,
+                  sink: sink,
+                  initialPage: MacActionDrawerPage.security,
+                  sessionState: const MacActionDrawerSessionState(
+                    peerPlatform: kPeerPlatformMacOS,
+                    peerVersion: '1.5.3',
+                  ),
+                  onToggleMute: () {},
+                  onToggleLandscapeHandleSide: () {},
+                  onOpenDisplayOptions: () {},
+                  onOpenMoreActions: () {},
+                ),
+                child: const Text('OpenShort'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('OpenShort'));
+      await tester.pumpAndSettle();
+
+      final shellRect =
+          tester.getRect(find.byKey(const ValueKey('mac-action-drawer-shell')));
+      expect(shellRect.height, lessThan(600.0));
+      expect(find.byKey(const ValueKey('drawer-scroll-more-hint')), findsNothing);
     });
 
     test('security helper detects safe OSLogin peers and formats summaries',
