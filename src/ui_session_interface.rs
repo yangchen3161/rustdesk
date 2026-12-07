@@ -2080,8 +2080,16 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
         crate::port_forward::wait_for_tunnel_close_reasons().await;
         return;
     }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let (peer, session_id) = {
+        let lc = handler.lc.read().unwrap();
+        (lc.get_id().to_owned(), lc.session_id)
+    };
     let mut remote = Remote::new(handler, receiver, sender);
-    remote.io_loop(&key, &token, round).await;
+    let io = remote.io_loop(&key, &token, round);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let io = crate::client::reconnect_fast::mobile::track_session(&peer, session_id, round, io);
+    io.await;
     let _ = remote.sync_jobs_status_to_local().await;
 }
 

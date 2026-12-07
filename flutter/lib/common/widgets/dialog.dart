@@ -16,6 +16,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
 
 import '../../common.dart';
+import '../../mobile/android_session_keepalive.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import 'address_book.dart';
@@ -1635,6 +1636,11 @@ Future<bool> desktopTryShowTabAuditDialogCloseCancelled(
 //  false: go on
 Future<bool> showConnEndAuditDialogCloseCanceled(
     {required FFI ffi, String? type, String? title, String? text}) async {
+  if (isAndroid &&
+      AndroidSessionKeepalive.shouldEndOnAuditDialog(type: type, title: title)) {
+    unawaited(AndroidSessionKeepalive.endSessionsForSessionId(
+        ffi.sessionId.toString()));
+  }
   final res = await _showConnEndAuditDialogCloseCanceled(
       ffi: ffi, type: type, title: title, text: text);
   if (res == true) {

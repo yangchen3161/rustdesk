@@ -28,6 +28,7 @@ import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
 import '../../utils/image.dart';
+import '../android_session_keepalive.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
 
@@ -99,6 +100,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   String _value = '';
   Orientation? _currentOrientation;
   final _uniqueKey = UniqueKey();
+  late final String _keepaliveToken = AndroidSessionKeepalive.nextToken();
   Timer? _iosKeyboardWorkaroundTimer;
 
   final _blockableOverlayState = BlockableOverlayState();
@@ -156,6 +158,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       }
     });
     WakelockManager.enable(_uniqueKey);
+    unawaited(AndroidSessionKeepalive.beginSession(_keepaliveToken,
+        sessionId: sessionId.toString()));
     _physicalFocusNode.requestFocus();
     HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
     gFFI.inputModel.listenToMouse(true);
@@ -221,6 +225,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Future<void> dispose() async {
+    unawaited(AndroidSessionKeepalive.endSession(_keepaliveToken));
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
     MacGestureConfigStore.instance.removeListener(_onMacGestureConfigChanged);

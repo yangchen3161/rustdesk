@@ -43,10 +43,12 @@ import kotlin.concurrent.thread
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicLong
 
 
 class MainActivity : FlutterActivity() {
     companion object {
+        private val nextEngineId = AtomicLong()
         var flutterMethodChannel: MethodChannel? = null
         private var _rdClipboardManager: RdClipboardManager? = null
         val rdClipboardManager: RdClipboardManager?
@@ -56,6 +58,8 @@ class MainActivity : FlutterActivity() {
     private val channelTag = "mChannel"
     private val logTag = "mMainActivity"
     private var mainService: MainService? = null
+    private var outgoingKeepaliveEnginePrefix: String? = null
+    private var outgoingSessionChannel: MethodChannel? = null
     private sealed class PendingPicker {
         data class ImportFiles(val result: MethodChannel.Result) : PendingPicker()
         data class ExportFile(val source: File, val result: MethodChannel.Result) : PendingPicker()
@@ -82,6 +86,30 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        val prefix = "e${nextEngineId.incrementAndGet()}:"
+        outgoingKeepaliveEnginePrefix = prefix
+        outgoingSessionChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger, "com.orbilume.lumedesk/android_session_keepalive"
+        ).apply {
+            setMethodCallHandler { call, result ->
+                val token = call.argument<String>("sessionId").orEmpty()
+                if (outgoingKeepaliveEnginePrefix != prefix || token.isEmpty()) {
+                    result.success(if (call.method == "beginSession") false else null)
+                    return@setMethodCallHandler
+                }
+                val id = "$prefix$token"
+                when (call.method) {
+                    "beginSession" -> OutgoingSessionService.beginSession(applicationContext, id) { started ->
+                        result.success(started)
+                    }
+                    "endSession" -> {
+                        OutgoingSessionService.endSession(applicationContext, id)
+                        result.success(null)
+                    }
+                    else -> return@setMethodCallHandler result.notImplemented()
+                }
+            }
+        }
         videoTextureManager?.disposeAll()
         videoTextureManager = LumeVideoTextureManager(
             flutterEngine.renderer,
@@ -105,6 +133,14 @@ class MainActivity : FlutterActivity() {
                 Log.e("MainActivity", "Failed to setCodecInfo: ${e.message}", e)
             }
         }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        outgoingKeepaliveEnginePrefix?.let { OutgoingSessionService.endByPrefix(applicationContext, it) }
+        outgoingKeepaliveEnginePrefix = null
+        outgoingSessionChannel?.setMethodCallHandler(null)
+        outgoingSessionChannel = null
+        super.cleanUpFlutterEngine(flutterEngine)
     }
 
     override fun onResume() {
@@ -274,6 +310,7 @@ class MainActivity : FlutterActivity() {
         // for recreation (configuration change, "don't keep activities"),
         // which must not tear down a live session.
         if (isFinishing) {
+            OutgoingSessionService.stopAll(applicationContext)
             FFI.closeAllSessions()
         }
         mainService?.let {

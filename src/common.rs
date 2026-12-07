@@ -2,7 +2,10 @@ use std::{
     collections::HashMap,
     future::Future,
     net::SocketAddr,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
     task::Poll,
 };
 
@@ -90,6 +93,12 @@ pub mod input {
     pub const MOUSE_BUTTON_BACK: i32 = 0x08;
     pub const MOUSE_BUTTON_FORWARD: i32 = 0x10;
 }
+
+mod nat_test;
+
+static NAT_TEST_EPOCH: AtomicU64 = AtomicU64::new(0);
+static NAT_TEST: nat_test::NatTestWorker<'static> = nat_test::NatTestWorker::new(&NAT_TEST_EPOCH);
+static IPV6_PROBE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 lazy_static::lazy_static! {
     pub static ref SOFTWARE_UPDATE_URL: Arc<Mutex<String>> = Default::default();
@@ -693,58 +702,60 @@ impl Drop for CheckTestNatType {
 }
 
 pub fn reset_network_caches_and_retest() {
-    *PUBLIC_IPV6_ADDR.lock().unwrap() = (None, None);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    crate::client::reconnect_fast::mobile::on_cache_reset_requested();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    reset_network_caches();
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn reset_network_caches() {
+    clear_ipv6_probe_cache();
     if Config::get_socks().is_none() && !config::use_ws() {
-        Config::set_nat_type(0);
+        NAT_TEST.invalidate(|| Config::set_nat_type(0));
     }
     test_rendezvous_server();
     test_nat_type();
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) fn clear_network_caches_for_connect(retest_nat: bool) {
+    clear_ipv6_probe_cache();
+    if retest_nat && Config::get_socks().is_none() && !config::use_ws() {
+        NAT_TEST.invalidate(|| Config::set_nat_type(0));
+        test_rendezvous_server();
+        test_nat_only();
+    }
+}
+
 pub fn test_nat_type() {
     test_ipv6_sync();
-    use std::sync::atomic::{AtomicBool, Ordering};
-    std::thread::spawn(move || {
-        static IS_RUNNING: AtomicBool = AtomicBool::new(false);
-        if IS_RUNNING.load(Ordering::SeqCst) {
-            return;
-        }
-        IS_RUNNING.store(true, Ordering::SeqCst);
+    test_nat_only();
+}
 
+fn test_nat_only() {
+    if !NAT_TEST.try_start() {
+        return;
+    }
+    std::thread::spawn(|| {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         crate::ipc::get_socks_ws();
-        let is_direct = Config::get_socks().is_none() && !config::use_ws();
-        if !is_direct {
-            Config::set_nat_type(NatType::SYMMETRIC as _);
-            IS_RUNNING.store(false, Ordering::SeqCst);
-            return;
-        }
-
-        let mut i = 0;
-        loop {
-            match test_nat_type_() {
-                Ok(true) => break,
-                Err(err) => {
-                    log::error!("test nat: {}", err);
-                }
+        NAT_TEST.run(|epoch| {
+            if Config::get_socks().is_some() || config::use_ws() {
+                return NAT_TEST.publish(epoch, || Config::set_nat_type(NatType::SYMMETRIC as _));
+            }
+            match test_nat_type_(epoch) {
+                Ok(true) => return true,
+                Err(err) => log::error!("test nat: {}", err),
                 _ => {}
             }
-            if Config::get_nat_type() != 0 {
-                break;
-            }
-            i = i * 2 + 1;
-            if i > 300 {
-                i = 300;
-            }
-            std::thread::sleep(std::time::Duration::from_secs(i));
-        }
-
-        IS_RUNNING.store(false, Ordering::SeqCst);
+            Config::get_nat_type() != 0
+        });
     });
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn test_nat_type_() -> ResultType<bool> {
+async fn test_nat_type_(epoch: u64) -> ResultType<bool> {
     log::info!("Testing nat ...");
     let start = std::time::Instant::now();
     let server1 = Config::get_rendezvous_server();
@@ -765,10 +776,14 @@ async fn test_nat_type_() -> ResultType<bool> {
         if i == 0 {
             // reuse the local addr is required for nat test
             local_addr = Some(socket.local_addr());
-            Config::set_option(
-                "local-ip-addr".to_owned(),
-                socket.local_addr().ip().to_string(),
-            );
+            if !NAT_TEST.publish(epoch, || {
+                Config::set_option(
+                    "local-ip-addr".to_owned(),
+                    socket.local_addr().ip().to_string(),
+                );
+            }) {
+                return Ok(false);
+            }
         }
         socket.send(&msg_out).await?;
         if let Some(msg_in) = get_next_nonkeyexchange_msg(&mut socket, None).await {
@@ -791,7 +806,9 @@ async fn test_nat_type_() -> ResultType<bool> {
         } else {
             NatType::SYMMETRIC
         };
-        Config::set_nat_type(t as _);
+        if !NAT_TEST.publish(epoch, || Config::set_nat_type(t as _)) {
+            return Ok(false);
+        }
         log::info!("Tested nat type: {:?} in {:?}", t, start.elapsed());
     }
     Ok(ok)
@@ -2801,7 +2818,7 @@ async fn stun_ipv6_test(stun_server: String) -> ResultType<(SocketAddr, String)>
 
 /// A global address to ask the kernel for a route to; libwebrtc's QueryDefaultLocalAddress asks
 /// for the same one. Nothing is ever sent to it.
-const IPV6_ROUTE_PROBE: std::net::Ipv6Addr =
+pub(crate) const IPV6_ROUTE_PROBE: std::net::Ipv6Addr =
     std::net::Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888);
 /// The public IPv6 address the STUN servers report is looked for in the background, and for no
 /// longer than this: a probe that outlived the minute could write an earlier network's address
@@ -2821,8 +2838,23 @@ async fn test_bind_ipv6() -> ResultType<SocketAddr> {
     Ok(socket.local_addr()?)
 }
 
+fn clear_ipv6_probe_cache() {
+    let mut cached = PUBLIC_IPV6_ADDR.lock().unwrap();
+    IPV6_PROBE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    *cached = (None, None);
+}
+
+fn store_ipv6_probe_result(epoch: u64, addr: SocketAddr) -> bool {
+    let mut cached = PUBLIC_IPV6_ADDR.lock().unwrap();
+    if IPV6_PROBE_EPOCH.load(Ordering::SeqCst) != epoch {
+        return false;
+    }
+    cached.0 = Some(addr);
+    true
+}
+
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
-    {
+    let epoch = {
         // One look and one claim of the minute, under one lock: two connections arriving
         // together would otherwise both find it over and both probe.
         let mut cached = PUBLIC_IPV6_ADDR.lock().unwrap();
@@ -2834,7 +2866,8 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
             return None;
         }
         cached.1 = Some(Instant::now());
-    }
+        IPV6_PROBE_EPOCH.load(Ordering::SeqCst)
+    };
 
     match test_bind_ipv6().await {
         Ok(mut addr) => {
@@ -2845,8 +2878,9 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
                     && (ip.segments()[0] & 0xe000) == 0x2000
                 {
                     addr.set_port(0);
-                    PUBLIC_IPV6_ADDR.lock().unwrap().0 = Some(addr);
-                    log::debug!("Found public IPv6 address locally: {}", addr);
+                    if store_ipv6_probe_result(epoch, addr) {
+                        log::debug!("Found public IPv6 address locally: {}", addr);
+                    }
                 }
             }
         }
@@ -2884,7 +2918,7 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
     });
     */
 
-    Some(tokio::spawn(async {
+    Some(tokio::spawn(async move {
         use hbb_common::futures::future::{select_ok, FutureExt};
         let stun_servers = vec![
             "uu.kapi.work:21116".to_owned(),
@@ -2901,12 +2935,13 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
             Ok(Ok(res)) => {
                 let mut addr = res.0 .0;
                 addr.set_port(0); // Set port to 0 to avoid conflicts
-                PUBLIC_IPV6_ADDR.lock().unwrap().0 = Some(addr);
-                log::debug!(
-                    "Found public IPv6 address via STUN server {}: {}",
-                    res.0 .1,
-                    addr
-                );
+                if store_ipv6_probe_result(epoch, addr) {
+                    log::debug!(
+                        "Found public IPv6 address via STUN server {}: {}",
+                        res.0 .1,
+                        addr
+                    );
+                }
             }
             Ok(Err(e)) => {
                 log::error!("Failed to get public IPv6 address: {}", e);
@@ -3129,6 +3164,23 @@ mod tests {
         self,
         time::{interval, interval_at, sleep, Duration, Instant, Interval},
     };
+
+    #[test]
+    fn pre_handoff_ipv6_probe_cannot_replace_the_new_address() {
+        let old_addr: SocketAddr = "[2001:db8::1]:0".parse().unwrap();
+        let new_addr: SocketAddr = "[2001:db8::2]:0".parse().unwrap();
+        let old_epoch = IPV6_PROBE_EPOCH.load(Ordering::SeqCst);
+        assert!(store_ipv6_probe_result(old_epoch, old_addr));
+        clear_ipv6_probe_cache();
+
+        assert!(!store_ipv6_probe_result(old_epoch, old_addr));
+        assert!(PUBLIC_IPV6_ADDR.lock().unwrap().0.is_none());
+        let new_epoch = IPV6_PROBE_EPOCH.load(Ordering::SeqCst);
+        assert!(store_ipv6_probe_result(new_epoch, new_addr));
+        assert!(!store_ipv6_probe_result(old_epoch, old_addr));
+        assert_eq!(PUBLIC_IPV6_ADDR.lock().unwrap().0, Some(new_addr));
+        clear_ipv6_probe_cache();
+    }
 
     #[test]
     fn relay_uuid_rejects_control_bytes_but_not_other_id_formats() {

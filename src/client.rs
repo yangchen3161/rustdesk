@@ -97,6 +97,12 @@ use crate::ui_session_interface::SessionPermissionConfig;
 pub use super::lang::*;
 
 mod login_method;
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(crate) mod reconnect_fast;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use reconnect_fast::mobile::RaceDelay;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+type RaceDelay<'a> = u64;
 
 #[cfg(not(target_os = "linux"))]
 mod audio_playback;
@@ -223,12 +229,17 @@ impl Drop for OffererGuard {
 /// that can also end in a relay — is held for `window_ms` to give the other side a chance.
 ///
 /// `others` must be non-empty (`select_ok` requires it).
-async fn race_transports_prefer_webrtc<'a, T: 'a>(
+async fn race_transports_prefer_webrtc<'a, 'w, T: 'a>(
     webrtc_fut: BoxFuture<'a, ResultType<T>>,
     others: Vec<BoxFuture<'a, ResultType<T>>>,
-    window_ms: u64,
+    #[cfg(any(target_os = "android", target_os = "ios"))] delay: impl Into<RaceDelay<'w>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))] window_ms: u64,
     is_p2p: impl Fn(&T) -> bool,
 ) -> ResultType<T> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let delay = delay.into();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let mut window_ms = delay.verified().await;
     let mut webrtc_fut = Some(webrtc_fut);
     let mut others_fut = Some(select_ok(others));
     let mut held: Option<T> = None;
@@ -333,6 +344,16 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
                 }
             }
             _ = &mut window, if window_started => {
+                // The outer race includes rendezvous negotiation. Its first relay may
+                // arrive on a different route long after this race was entered.
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if window_ms < delay.base_ms && delay.verified().await == delay.base_ms {
+                    let deadline = window.deadline()
+                        + Duration::from_millis(delay.base_ms - window_ms);
+                    window.as_mut().reset(deadline);
+                    window_ms = delay.base_ms;
+                    continue;
+                }
                 if let Some(conn) = held.take() {
                     return Ok(conn);
                 }
@@ -469,6 +490,18 @@ impl Client {
             ));
         }
 
+        let relay_delay_ms = Self::relay_fallback_delay_ms();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let attempt = if interface.is_force_relay() {
+            None
+        } else {
+            reconnect_fast::mobile::Attempt::prepare(relay_delay_ms).await
+        };
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let relay_delay_ms = RaceDelay {
+            base_ms: relay_delay_ms,
+            attempt: attempt.as_ref(),
+        };
         let other_server = interface.get_lch().read().unwrap().other_server.clone();
         let (peer, other_server, key, token) = if let Some((a, b, c)) = other_server.as_ref() {
             (a.as_ref(), b.as_ref(), c.as_ref(), "")
@@ -557,6 +590,7 @@ impl Client {
             rendezvous_server.clone(),
             servers.clone(),
             contained,
+            relay_delay_ms,
         );
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
@@ -565,7 +599,12 @@ impl Client {
             || (udp.0.is_none() && !has_webrtc_offerer)
             || !tcp_punch_allowed()
         {
-            return fut.await;
+            let result = fut.await?;
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            if let Some(attempt) = attempt {
+                attempt.record_connected(result.0 .1);
+            }
+            return Ok(result);
         }
         let preferred_fut = fut.boxed();
         // This is deliberately a pure TCP punch request: its WebRTC argument must stay `None`.
@@ -585,17 +624,23 @@ impl Client {
             rendezvous_server,
             servers,
             contained,
+            relay_delay_ms,
         )
         .boxed();
         // Always prefer a direct P2P win over a relay fallback (even when WebRTC is off),
         // so an instant TCP RST -> Relay never cancels an in-flight UDP/IPv6 punch.
-        race_transports_prefer_webrtc(
+        let result = race_transports_prefer_webrtc(
             preferred_fut,
             vec![fallback_fut],
-            Self::relay_fallback_delay_ms(),
+            relay_delay_ms,
             |result| result.0 .1,
         )
-        .await
+        .await?;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if let Some(attempt) = attempt {
+            attempt.record_connected(result.0 .1);
+        }
+        Ok(result)
     }
 
     fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {
@@ -812,6 +857,7 @@ impl Client {
         mut rendezvous_server: String,
         servers: Vec<String>,
         contained: bool,
+        relay_delay_ms: RaceDelay<'_>,
     ) -> ResultType<(
         (
             Stream,
@@ -1189,7 +1235,7 @@ impl Client {
                                 race_transports_prefer_webrtc(
                                     webrtc_fut,
                                     connect_futures,
-                                    Self::relay_fallback_delay_ms(),
+                                    relay_delay_ms,
                                     |result| result.3,
                                 )
                                 .await
@@ -1200,7 +1246,7 @@ impl Client {
                             race_transports_prefer_webrtc(
                                 ipv6_direct,
                                 connect_futures,
-                                Self::relay_fallback_delay_ms(),
+                                relay_delay_ms,
                                 |result| result.3,
                             )
                             .await
@@ -1410,6 +1456,7 @@ impl Client {
                 webrtc_bridge_stop,
                 allow_tcp_punch,
                 &punch_type,
+                relay_delay_ms,
             )
             .await?,
             (feedback, rendezvous_server),
@@ -1439,6 +1486,7 @@ impl Client {
         webrtc_bridge_stop: Option<oneshot::Sender<()>>,
         allow_tcp_punch: bool,
         punch_type: &str,
+        relay_delay_ms: RaceDelay<'_>,
     ) -> ResultType<(
         Stream,
         bool,
@@ -1551,7 +1599,7 @@ impl Client {
                 race_transports_prefer_webrtc(
                     webrtc_fut,
                     direct_futures,
-                    Self::relay_fallback_delay_ms(),
+                    relay_delay_ms,
                     |r| r.3,
                 )
                 .await
