@@ -222,7 +222,7 @@ class MacTouchGestureController {
     if (!kTouchBasedDeviceKinds.contains(event.kind)) return;
     _pointers.remove(event.pointer);
     _cancelLongPressTimer();
-    _releaseLeftButtonIfHeld();
+    _releaseLeftButtonIfHeld(interrupted: true);
     if (_pointers.isEmpty) {
       sink.showStatusHint(null);
       _resetGestureCycle();
@@ -433,8 +433,11 @@ class MacTouchGestureController {
         _phase = MacGesturePhase.settled;
         return;
       }
-      _leftButtonHeld = true;
-      unawaited(_startDirectDragAsync(track));
+      // A normal lift can arrive before the previous tap's native up completes.
+      _acquireCanvasDrag(origin: track.downPosition);
+      if (sink.isInRemoteRect(track.position)) {
+        _leftHold.moveHeldCursorToLocal(sink, track.position);
+      }
     } else {
       _acquireCanvasDrag();
       _moveCursorAccelerated(
@@ -444,25 +447,14 @@ class MacTouchGestureController {
     }
   }
 
-  void _acquireCanvasDrag() {
+  void _acquireCanvasDrag({Offset? origin}) {
     _leftButtonHeld = true;
-    _leftHold.acquireLeftHold(MacLeftHolder.canvasDrag, sink);
+    _leftHold.acquireLeftHold(MacLeftHolder.canvasDrag, sink,
+        dragOrigin: origin);
   }
 
   Future<bool> _moveDirectCursor(Offset position) =>
       _leftHold.queueLeftInput(() => sink.moveCursorToLocal(position));
-
-  Future<void> _startDirectDragAsync(_ActivePointer track) async {
-    final moved = await _moveDirectCursor(track.downPosition);
-    if (!moved || !_leftButtonHeld || !identical(_pointers[track.pointer], track)) {
-      return;
-    }
-    _acquireCanvasDrag();
-    final position = track.position;
-    if (sink.isInRemoteRect(position)) {
-      _leftHold.moveHeldCursorToLocal(sink, position);
-    }
-  }
 
   void _onSingleFingerUp(_ActivePointer track, PointerUpEvent event) {
     _cancelLongPressTimer();
@@ -490,7 +482,11 @@ class MacTouchGestureController {
           kind: MacTouchRippleKind.rightTap,
         );
         sink.showStatusHint('右键');
-        unawaited(_performPulsedClick(MouseButtons.right));
+        if (_effectivePreset == MacGesturePreset.directTouchScroll) {
+          unawaited(_performDirectRightTap());
+        } else {
+          unawaited(_performPulsedClick(MouseButtons.right));
+        }
         break;
       case MacGesturePhase.precisionCursor:
         feedback?.updatePrecisionFinger(null);
@@ -561,7 +557,7 @@ class MacTouchGestureController {
   void _onSecondFingerDown(PointerDownEvent event) {
     _suppressTwoFingerTap = _phase != MacGesturePhase.singlePending;
     _cancelLongPressTimer();
-    _releaseLeftButtonIfHeld();
+    _releaseLeftButtonIfHeld(interrupted: true);
     feedback?.clearHold();
     feedback?.updateDrag(null);
     feedback?.updatePrecisionFinger(null);
@@ -703,14 +699,16 @@ class MacTouchGestureController {
     }
   }
 
-  Future<void> _performDirectRightTap(Offset localPosition) async {
-    final moved = await _moveDirectCursor(localPosition);
-    if (!moved) return;
-    if (clickPulseDuration > Duration.zero) {
-      await Future<void>.delayed(const Duration(milliseconds: 12));
-    }
-    await _performPulsedClick(MouseButtons.right);
-  }
+  Future<void> _performDirectRightTap([Offset? localPosition]) =>
+      _leftHold.queueLeftInput(() async {
+        if (localPosition != null) {
+          if (!await sink.moveCursorToLocal(localPosition)) return;
+          if (clickPulseDuration > Duration.zero) {
+            await Future<void>.delayed(const Duration(milliseconds: 12));
+          }
+        }
+        await _performPulsedClick(MouseButtons.right);
+      });
 
   // --- Three-finger handling ---
 
@@ -915,10 +913,15 @@ class MacTouchGestureController {
     _longPressTimer = null;
   }
 
-  void _releaseLeftButtonIfHeld() {
+  void _releaseLeftButtonIfHeld({bool interrupted = false}) {
     if (_leftButtonHeld) {
       _leftButtonHeld = false;
-      _leftHold.releaseLeftHold(MacLeftHolder.canvasDrag, sink);
+      _leftHold.releaseLeftHold(
+        MacLeftHolder.canvasDrag,
+        sink,
+        cancelUnstarted:
+            interrupted && _effectivePreset == MacGesturePreset.directTouchScroll,
+      );
     }
   }
 
