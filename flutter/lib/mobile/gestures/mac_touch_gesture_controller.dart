@@ -26,6 +26,13 @@ enum MacGesturePhase {
   settled,
 }
 
+enum _ScrollAxisLock {
+  none,
+  horizontal,
+  vertical,
+  free,
+}
+
 class _ActivePointer {
   final int pointer;
   final Offset downPosition;
@@ -53,7 +60,7 @@ class MacTouchGestureController {
   // Matches Android's natural thumb tap tolerance so tiny finger-pad jitter
   // on tap doesn't accidentally trigger scrolling and drop the click.
   static const double kTouchSlop = 16.0;
-  static const double kPrecisionMoveSlop = 6.0;
+  static const double kPrecisionMoveSlop = 12.0;
   static const double kTwoFingerTapSlop = 14.0;
   static const double kDoubleTapDistanceSlop = 36.0;
   static const Duration kTapDragWindow = Duration(milliseconds: 280);
@@ -63,7 +70,8 @@ class MacTouchGestureController {
   static const double kThreeFingerTriggerDistance = 48.0;
   static const double kRemoteZoomStepRatio = 0.14;
   static const double kAxisLockRatio = 2.0;
-  static const double kAxisNoiseThreshold = 1.5;
+  static const double kScrollAxisLockDistance = 14.0;
+  static const double kScrollAxisLockCommitRatio = 1.5;
   static const double kMinFlingSpeedPxPerSec = 140.0;
   static const double kFlingDecayPerFrame = 0.94;
   static const double kFlingStopThresholdPx = 0.45;
@@ -89,12 +97,16 @@ class MacTouchGestureController {
   bool _gestureBlocked = false;
 
   Timer? _longPressTimer;
+  Offset? _longPressArmedPos;
   Duration? _lastSingleTapUpTs;
   Offset? _lastSingleTapUpPos;
 
-  // Scroll fractional remainder & inertial fling state.
+  // Scroll fractional remainder, axis lock & inertial fling state.
   double _scrollRemX = 0.0;
   double _scrollRemY = 0.0;
+  _ScrollAxisLock _scrollAxisLock = _ScrollAxisLock.none;
+  double _scrollAccumX = 0.0;
+  double _scrollAccumY = 0.0;
   Timer? _flingTimer;
   double _flingStepX = 0.0;
   double _flingStepY = 0.0;
@@ -236,6 +248,12 @@ class MacTouchGestureController {
       return;
     }
 
+    if (feedback?.virtualLeftButtonHeld == true) {
+      _phase = MacGesturePhase.cursorMoving;
+      feedback?.showReticle(sticky: true);
+      return;
+    }
+
     _phase = MacGesturePhase.singlePending;
     _isSecondTapCandidate = _lastSingleTapUpTs != null &&
         _lastSingleTapUpPos != null &&
@@ -245,7 +263,7 @@ class MacTouchGestureController {
 
     if (!_isSecondTapCandidate) {
       feedback?.beginHold(event.localPosition);
-      _startLongPressTimer(event.localPosition);
+      _startLongPressTimer();
     }
 
     // Pre-hover on finger down in direct-touch mode so macOS/Electron apps
@@ -256,7 +274,7 @@ class MacTouchGestureController {
     }
   }
 
-  void _startLongPressTimer(Offset downPos) {
+  void _startLongPressTimer() {
     _cancelLongPressTimer();
     _longPressTimer = Timer(kLongPressTimeout, () {
       if (_phase != MacGesturePhase.singlePending ||
@@ -264,13 +282,15 @@ class MacTouchGestureController {
           _maxPointersInGesture != 1) {
         return;
       }
+      final armedPos = _pointers.values.first.position;
+      _longPressArmedPos = armedPos;
       _phase = MacGesturePhase.longPressArmed;
       feedback?.markHoldArmed();
       sink.triggerHaptic(MacHapticType.medium);
       sink.showStatusHint('松手右键 · 移动微调光标', transient: false);
       if (_config.preset == MacGesturePreset.directTouchScroll &&
-          sink.isInRemoteRect(downPos)) {
-        unawaited(sink.moveCursorToLocal(downPos));
+          sink.isInRemoteRect(armedPos)) {
+        unawaited(sink.moveCursorToLocal(armedPos));
       }
     });
   }
@@ -292,8 +312,7 @@ class MacTouchGestureController {
         if (_config.directTouchLayout ==
             DirectTouchScrollLayout.singleFingerScrollTwoFingerPan) {
           _phase = MacGesturePhase.scrolling;
-          _scrollRemX = 0.0;
-          _scrollRemY = 0.0;
+          _resetScrollAxisState();
           _emitTrackpadScroll(track.position - track.downPosition);
         } else if (sink.isCanvasLocked) {
           _phase = MacGesturePhase.settled;
@@ -319,7 +338,10 @@ class MacTouchGestureController {
         }
         break;
       case MacGesturePhase.longPressArmed:
-        if (totalDistance >= kPrecisionMoveSlop) {
+        final armedDist = (track.position -
+                (_longPressArmedPos ?? track.downPosition))
+            .distance;
+        if (armedDist >= kPrecisionMoveSlop) {
           _phase = MacGesturePhase.precisionCursor;
           feedback?.clearHold();
           feedback?.showReticle(sticky: true);
@@ -450,7 +472,7 @@ class MacTouchGestureController {
           kind: MacTouchRippleKind.rightTap,
         );
         sink.showStatusHint('右键');
-        unawaited(sink.tapMouse(MouseButtons.right));
+        unawaited(_performPulsedClick(MouseButtons.right));
         break;
       case MacGesturePhase.precisionCursor:
         feedback?.updatePrecisionFinger(null);
@@ -532,8 +554,7 @@ class MacTouchGestureController {
     _twoFingerInitialSpan = _computeTwoFingerSpan();
     _twoFingerLastSpan = _twoFingerInitialSpan;
     _remoteZoomAccum = 0.0;
-    _scrollRemX = 0.0;
-    _scrollRemY = 0.0;
+    _resetScrollAxisState();
     _twoFingerStartPos
       ..clear()
       ..addEntries(_pointers.entries.map((e) => MapEntry(e.key, e.value.position)));
@@ -647,7 +668,7 @@ class MacTouchGestureController {
             unawaited(_performDirectRightTap(_twoFingerInitialFocal));
           }
         } else {
-          unawaited(sink.tapMouse(MouseButtons.right));
+          unawaited(_performPulsedClick(MouseButtons.right));
         }
       }
     } else if (_phase == MacGesturePhase.twoFingerScroll) {
@@ -657,9 +678,11 @@ class MacTouchGestureController {
 
   Future<void> _performDirectRightTap(Offset localPosition) async {
     final moved = await sink.moveCursorToLocal(localPosition);
-    if (moved) {
-      await sink.tapMouse(MouseButtons.right);
+    if (!moved) return;
+    if (clickPulseDuration > Duration.zero) {
+      await Future<void>.delayed(const Duration(milliseconds: 12));
     }
+    await _performPulsedClick(MouseButtons.right);
   }
 
   // --- Three-finger handling ---
@@ -725,19 +748,52 @@ class MacTouchGestureController {
     unawaited(sink.moveCursorByDelta(scaled, isTouchMode: false));
   }
 
-  Offset _filterScrollAxis(Offset delta) {
-    final absX = delta.dx.abs();
-    final absY = delta.dy.abs();
-    if (absX < kAxisNoiseThreshold && absY < kAxisNoiseThreshold) {
-      return delta;
+  void _resetScrollAxisState() {
+    _scrollRemX = 0.0;
+    _scrollRemY = 0.0;
+    _scrollAxisLock = _ScrollAxisLock.none;
+    _scrollAccumX = 0.0;
+    _scrollAccumY = 0.0;
+  }
+
+  Offset _filterScrollAxis(Offset delta, {bool updateLock = true}) {
+    if (updateLock && _scrollAxisLock == _ScrollAxisLock.none) {
+      _scrollAccumX += delta.dx;
+      _scrollAccumY += delta.dy;
+      final ax = _scrollAccumX.abs();
+      final ay = _scrollAccumY.abs();
+      final total = math.sqrt(ax * ax + ay * ay);
+      if (total >= kScrollAxisLockDistance) {
+        if (ay >= ax * kScrollAxisLockCommitRatio) {
+          _scrollAxisLock = _ScrollAxisLock.vertical;
+          _scrollRemX = 0.0;
+        } else if (ax >= ay * kScrollAxisLockCommitRatio) {
+          _scrollAxisLock = _ScrollAxisLock.horizontal;
+          _scrollRemY = 0.0;
+        } else {
+          _scrollAxisLock = _ScrollAxisLock.free;
+        }
+      }
     }
-    if (absY >= absX * kAxisLockRatio) {
-      return Offset(0, delta.dy);
+
+    switch (_scrollAxisLock) {
+      case _ScrollAxisLock.vertical:
+        return Offset(0, delta.dy);
+      case _ScrollAxisLock.horizontal:
+        return Offset(delta.dx, 0);
+      case _ScrollAxisLock.free:
+        return delta;
+      case _ScrollAxisLock.none:
+        final absX = delta.dx.abs();
+        final absY = delta.dy.abs();
+        if (absY >= absX * kAxisLockRatio) {
+          return Offset(0, delta.dy);
+        }
+        if (absX >= absY * kAxisLockRatio) {
+          return Offset(delta.dx, 0);
+        }
+        return delta;
     }
-    if (absX >= absY * kAxisLockRatio) {
-      return Offset(delta.dx, 0);
-    }
-    return delta;
   }
 
   void _emitTrackpadScroll(Offset rawDelta) {
@@ -765,7 +821,7 @@ class MacTouchGestureController {
     final v = tracker.getVelocity().pixelsPerSecond;
     if (v.distance < kMinFlingSpeedPxPerSec) return;
 
-    final filteredV = _filterScrollAxis(v);
+    final filteredV = _filterScrollAxis(v, updateLock: false);
     final sign = _config.naturalScroll ? 1.0 : -1.0;
     final baseScale = _config.scrollSensitivity * sign;
     final platformScale = scrollScaleForPlatform(_peerPlatform);
@@ -846,5 +902,9 @@ class MacTouchGestureController {
     _twoFingerStartPos.clear();
     _twoFingerFocalVelocity = null;
     _threeFingerTriggered = false;
+    _longPressArmedPos = null;
+    _scrollAxisLock = _ScrollAxisLock.none;
+    _scrollAccumX = 0.0;
+    _scrollAccumY = 0.0;
   }
 }

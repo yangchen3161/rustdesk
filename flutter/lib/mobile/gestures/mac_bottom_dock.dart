@@ -1256,6 +1256,25 @@ Future<void> showMacActionDrawer({
                     ),
                   ),
                 ],
+                const SizedBox(height: 12),
+                Container(
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF23262F),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: _switchTile(
+                    switchKey: const ValueKey('switch-virtual-mouse-buttons'),
+                    title: '悬浮虚拟鼠标键',
+                    subtitle: '独立左/右键，支持按住左键拖拽选字',
+                    value: cfg.showVirtualMouseButtons,
+                    onChanged: (v) {
+                      unawaited(store.update(
+                        cfg.copyWith(showVirtualMouseButtons: v),
+                      ));
+                      setSheetState(() {});
+                    },
+                  ),
+                ),
                 const SizedBox(height: 14),
                 // 4 clean single-row Level-2 menu entries.
                 Container(

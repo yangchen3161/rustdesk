@@ -96,8 +96,11 @@ TwoFingerIntent classifyTwoFingerIntent({
   // Guard against one-finger head start: wait for the second finger unless
   // this is an unmistakable anchored-finger wide pinch or large drag.
   if (minLen < 6.0) {
-    if (spanDiff >= 28.0 &&
-        spanRatio >= 0.20 &&
+    final slowerFingerSameDirection = minLen >= 2.0 &&
+        ((d1.dx * d2.dx + d1.dy * d2.dy) / (len1 * len2)) > 0.30;
+    if (!slowerFingerSameDirection &&
+        spanDiff >= 32.0 &&
+        spanRatio >= 0.24 &&
         spanDiff >= totalFocalDist * 1.45) {
       return TwoFingerIntent.pinch;
     }
@@ -117,6 +120,14 @@ TwoFingerIntent classifyTwoFingerIntent({
     return TwoFingerIntent.parallelDrag;
   }
 
+  // Same-direction differential-speed drag (angle <= ~45 deg): prevents false
+  // pinch on horizontal two-finger swipes when one finger leads faster.
+  if (cosTheta >= 0.70 &&
+      totalFocalDist >= 16.0 &&
+      spanDiff <= totalFocalDist * 1.35) {
+    return TwoFingerIntent.parallelDrag;
+  }
+
   // Clear opposing/divergent two-finger pinch (angle >= ~75 deg).
   if (minLen >= 8.0 &&
       cosTheta <= 0.25 &&
@@ -131,7 +142,8 @@ TwoFingerIntent classifyTwoFingerIntent({
       spanDiff < totalFocalDist * 0.75) {
     return TwoFingerIntent.parallelDrag;
   }
-  if (spanDiff >= 24.0 &&
+  if (cosTheta <= 0.30 &&
+      spanDiff >= 24.0 &&
       spanRatio >= 0.16 &&
       spanDiff >= totalFocalDist * 1.15) {
     return TwoFingerIntent.pinch;
@@ -169,6 +181,8 @@ class MacGestureConfig {
   final bool enableThreeFingerSwipeUp;
   // Disabled by default on Android to avoid colliding with OEM 3-finger screenshot gestures.
   final bool enableThreeFingerSwipeDown;
+  // Optional floating Left/Right virtual mouse buttons (default off).
+  final bool showVirtualMouseButtons;
 
   const MacGestureConfig({
     this.enabledOverride,
@@ -187,6 +201,7 @@ class MacGestureConfig {
     this.enableThreeFingerHorizontal = true,
     this.enableThreeFingerSwipeUp = true,
     this.enableThreeFingerSwipeDown = false,
+    this.showVirtualMouseButtons = false,
   });
 
   /// Human-readable summary of the active control mode for Settings/Drawer UI.
@@ -231,6 +246,7 @@ class MacGestureConfig {
     bool? enableThreeFingerHorizontal,
     bool? enableThreeFingerSwipeUp,
     bool? enableThreeFingerSwipeDown,
+    bool? showVirtualMouseButtons,
   }) {
     return MacGestureConfig(
       enabledOverride: clearEnabledOverride
@@ -261,6 +277,8 @@ class MacGestureConfig {
           enableThreeFingerSwipeUp ?? this.enableThreeFingerSwipeUp,
       enableThreeFingerSwipeDown:
           enableThreeFingerSwipeDown ?? this.enableThreeFingerSwipeDown,
+      showVirtualMouseButtons:
+          showVirtualMouseButtons ?? this.showVirtualMouseButtons,
     );
   }
 
@@ -280,6 +298,7 @@ class MacGestureConfig {
         'enableThreeFingerHorizontal': enableThreeFingerHorizontal,
         'enableThreeFingerSwipeUp': enableThreeFingerSwipeUp,
         'enableThreeFingerSwipeDown': enableThreeFingerSwipeDown,
+        'showVirtualMouseButtons': showVirtualMouseButtons,
       };
 
   static MacGestureConfig fromJson(Map<String, dynamic> json) {
@@ -334,6 +353,9 @@ class MacGestureConfig {
       enableThreeFingerSwipeDown: json['enableThreeFingerSwipeDown'] is bool
           ? json['enableThreeFingerSwipeDown'] as bool
           : false,
+      showVirtualMouseButtons: json['showVirtualMouseButtons'] is bool
+          ? json['showVirtualMouseButtons'] as bool
+          : false,
     );
   }
 
@@ -376,7 +398,8 @@ class MacGestureConfig {
             other.showFloatingCapsule == showFloatingCapsule &&
             other.enableThreeFingerHorizontal == enableThreeFingerHorizontal &&
             other.enableThreeFingerSwipeUp == enableThreeFingerSwipeUp &&
-            other.enableThreeFingerSwipeDown == enableThreeFingerSwipeDown);
+            other.enableThreeFingerSwipeDown == enableThreeFingerSwipeDown &&
+            other.showVirtualMouseButtons == showVirtualMouseButtons);
   }
 
   @override
@@ -396,6 +419,7 @@ class MacGestureConfig {
         enableThreeFingerHorizontal,
         enableThreeFingerSwipeUp,
         enableThreeFingerSwipeDown,
+        showVirtualMouseButtons,
       );
 }
 

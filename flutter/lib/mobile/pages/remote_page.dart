@@ -9,6 +9,7 @@ import 'package:flutter_hbb/mobile/gestures/mac_bottom_dock.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_keyboard_panel.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_virtual_mouse_overlay.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
 import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
@@ -1147,6 +1148,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                             })
                           ],
                         )),
+                        if (unifiedNow &&
+                            gFFI.ffiModel.pi.isSet.isTrue &&
+                            gFFI.ffiModel.waitForFirstImage.isFalse &&
+                            !gFFI.ffiModel.viewOnly)
+                          MacVirtualMouseOverlay(sink: _macDockSink),
                         if (showLandscapeHandle)
                           SafeArea(
                             child: Stack(

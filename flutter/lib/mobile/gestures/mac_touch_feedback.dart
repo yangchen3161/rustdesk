@@ -44,6 +44,7 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   Offset? _precisionFingerPosition;
   bool _reticleVisible = false;
   bool _reticleSticky = false;
+  bool _virtualLeftButtonHeld = false;
 
   Timer? _reticleFadeTimer;
 
@@ -54,6 +55,13 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   Offset? get dragPosition => _dragPosition;
   Offset? get precisionFingerPosition => _precisionFingerPosition;
   bool get reticleVisible => _reticleVisible;
+  bool get virtualLeftButtonHeld => _virtualLeftButtonHeld;
+
+  void setVirtualLeftButtonHeld(bool held) {
+    if (_virtualLeftButtonHeld == held) return;
+    _virtualLeftButtonHeld = held;
+    notifyListeners();
+  }
 
   bool get needsContinuousAnimation =>
       _ripples.isNotEmpty || _holdOrigin != null;
@@ -151,6 +159,7 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     _precisionFingerPosition = null;
     _reticleVisible = false;
     _reticleSticky = false;
+    _virtualLeftButtonHeld = false;
     notifyListeners();
   }
 }

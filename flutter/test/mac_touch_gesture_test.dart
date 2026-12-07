@@ -8,6 +8,7 @@ import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_keyboard_panel.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_controller.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_virtual_mouse_overlay.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/utils/image.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -346,12 +347,16 @@ void main() {
         ),
       );
       try {
-        // Long press -> lift => right click
+        // Long press -> slight 9px thumb shift on lift still triggers pulsed right click
         controller.handlePointerDown(_down(1, const Offset(150, 150), 0));
         await tester.pump(const Duration(milliseconds: 450));
-        controller.handlePointerUp(_up(1, const Offset(150, 150), 460));
-        await tester.pump();
-        expect(sink.mouseEvents, [('tap', MouseButtons.right)]);
+        controller.handlePointerMove(_move(1, const Offset(159, 150), 455));
+        controller.handlePointerUp(_up(1, const Offset(159, 150), 460));
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(
+          sink.mouseEvents,
+          [('down', MouseButtons.right), ('up', MouseButtons.right)],
+        );
 
         sink.mouseEvents.clear();
         sink.cursorDeltas.clear();
@@ -435,9 +440,12 @@ void main() {
         controller.handlePointerDown(_down(2, const Offset(160, 200), 15));
         controller.handlePointerUp(_up(1, const Offset(100, 200), 80));
         controller.handlePointerUp(_up(2, const Offset(160, 200), 90));
-        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
 
-        expect(sink.mouseEvents, [('tap', MouseButtons.right)]);
+        expect(
+          sink.mouseEvents,
+          [('down', MouseButtons.right), ('up', MouseButtons.right)],
+        );
       } finally {
         controller.dispose();
       }
@@ -1350,6 +1358,84 @@ void main() {
         ),
         TwoFingerIntent.pinch,
       );
+
+      // 5. Same-direction horizontal swipe with speed difference must never false-pinch.
+      expect(
+        classifyTwoFingerIntent(
+          d1: const Offset(8, 0),
+          d2: const Offset(34, 0),
+          initialSpan: 80,
+          currentSpan: 106,
+          totalFocalDist: 21,
+        ),
+        TwoFingerIntent.parallelDrag,
+      );
+
+      // 6. One-finger-lead same-direction swipe (slower finger also moving +X) stays undecided, not pinch.
+      expect(
+        classifyTwoFingerIntent(
+          d1: const Offset(3, 0),
+          d2: const Offset(35, 0),
+          initialSpan: 80,
+          currentSpan: 112,
+          totalFocalDist: 19,
+        ),
+        TwoFingerIntent.undecided,
+      );
+    });
+
+    testWidgets(
+        'two-finger differential horizontal swipe and 120Hz vertical scroll lock scroll axis without false zoom',
+        (tester) async {
+      final sink = _RecordingSink();
+      final controller = MacTouchGestureController(
+        sink: sink,
+        configProvider: () => const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+        ),
+      );
+      try {
+        // Horizontal two-finger swipe with speed difference & slight Y drift.
+        controller.handlePointerDown(_down(1, const Offset(100, 300), 0));
+        controller.handlePointerDown(_down(2, const Offset(180, 300), 8));
+        controller.handlePointerMove(_move(1, const Offset(108, 303), 24));
+        controller.handlePointerMove(_move(2, const Offset(214, 304), 24));
+        controller.handlePointerMove(_move(1, const Offset(130, 308), 40));
+        controller.handlePointerMove(_move(2, const Offset(240, 310), 40));
+        controller.handlePointerUp(_up(1, const Offset(130, 308), 48));
+        controller.handlePointerUp(_up(2, const Offset(240, 310), 52));
+        await tester.pump(const Duration(milliseconds: 64));
+
+        expect(sink.canvasScales, isEmpty);
+        expect(sink.trackpadScrolls, isNotEmpty);
+        expect(sink.trackpadScrolls.every((e) => e.$1 > 0 && e.$2 == 0), isTrue);
+        controller.stopFling();
+
+        // 120Hz micro-delta vertical scroll with diagonal jitter stays locked to Y.
+        sink.trackpadScrolls.clear();
+        sink.canvasScales.clear();
+        controller.handlePointerDown(_down(3, const Offset(150, 400), 200));
+        controller.handlePointerDown(_down(4, const Offset(230, 400), 208));
+        var x1 = 150.0;
+        var x2 = 230.0;
+        var y = 400.0;
+        for (var i = 1; i <= 25; i++) {
+          x1 += 0.4;
+          x2 += 0.4;
+          y -= 1.2;
+          controller.handlePointerMove(_move(3, Offset(x1, y), 208 + i * 8));
+          controller.handlePointerMove(_move(4, Offset(x2, y), 208 + i * 8));
+        }
+        controller.handlePointerUp(_up(3, Offset(x1, y), 420));
+        controller.handlePointerUp(_up(4, Offset(x2, y), 424));
+        await tester.pump(const Duration(milliseconds: 64));
+
+        expect(sink.canvasScales, isEmpty);
+        expect(sink.trackpadScrolls, isNotEmpty);
+        expect(sink.trackpadScrolls.every((e) => e.$1 == 0 && e.$2 < 0), isTrue);
+      } finally {
+        controller.dispose();
+      }
     });
 
     testWidgets(
@@ -1916,6 +2002,99 @@ void main() {
       await tester.tap(res1280);
       await tester.pumpAndSettle();
       expect(changedRes, (0, 1280, 800));
+    });
+  });
+
+  group('Optional floating virtual mouse buttons', () {
+    testWidgets(
+        'hidden by default, supports left-hold drag selection and force-releases on toggle-off',
+        (tester) async {
+      final sink = _RecordingSink();
+      final store = MacGestureConfigStore.instance;
+      final bus = MacTouchFeedbackBus.instance..resetAll();
+      await store.update(const MacGestureConfig());
+      final controller = MacTouchGestureController(
+        sink: sink,
+        configProvider: () => store.config,
+        feedback: bus,
+      );
+
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 400,
+                height: 700,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    MacVirtualMouseOverlay(
+                      sink: sink,
+                      configStore: store,
+                      feedback: bus,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // Off by default.
+        expect(find.byKey(const ValueKey('virtual-mouse-overlay')), findsNothing);
+
+        // Turn on virtual mouse buttons.
+        await store.update(
+          store.config.copyWith(showVirtualMouseButtons: true),
+        );
+        await tester.pump();
+        expect(find.byKey(const ValueKey('virtual-mouse-overlay')), findsOneWidget);
+
+        // Right button tap sends pulsed right click (down + up).
+        final rightBtn = find.byKey(const ValueKey('virtual-mouse-right-btn'));
+        await tester.tap(rightBtn);
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(
+          sink.mouseEvents,
+          [('down', MouseButtons.right), ('up', MouseButtons.right)],
+        );
+        sink.mouseEvents.clear();
+
+        // Hold virtual Left button while dragging canvas in directTouchScroll mode:
+        // cursor glides relatively without panning or jumping.
+        final leftBtn = find.byKey(const ValueKey('virtual-mouse-left-btn'));
+        final leftGesture = await tester.startGesture(tester.getCenter(leftBtn));
+        await tester.pump();
+        expect(bus.virtualLeftButtonHeld, isTrue);
+        expect(sink.mouseEvents, [('down', MouseButtons.left)]);
+
+        controller.handlePointerDown(_down(10, const Offset(100, 200), 0));
+        controller.handlePointerMove(_move(10, const Offset(140, 200), 16));
+        controller.handlePointerUp(_up(10, const Offset(140, 200), 32));
+        expect(sink.cursorMovesTo, isEmpty);
+        expect(sink.canvasPans, isEmpty);
+        expect(sink.cursorDeltas, isNotEmpty);
+
+        // Toggling off while held must force-release left button cleanly.
+        await store.update(
+          store.config.copyWith(showVirtualMouseButtons: false),
+        );
+        await tester.pump();
+        expect(bus.virtualLeftButtonHeld, isFalse);
+        expect(
+          sink.mouseEvents,
+          [('down', MouseButtons.left), ('up', MouseButtons.left)],
+        );
+        expect(find.byKey(const ValueKey('virtual-mouse-overlay')), findsNothing);
+
+        await leftGesture.up();
+        await tester.pump();
+      } finally {
+        controller.dispose();
+        bus.resetAll();
+        await store.update(const MacGestureConfig());
+      }
     });
   });
 }
