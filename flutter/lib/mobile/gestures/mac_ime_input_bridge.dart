@@ -311,7 +311,8 @@ class MacImeInputBridge {
 
   // Includes diffs already handed to the FIFO, even if an FFI call is in flight.
   String _lastSentText = '';
-  MacImeModifiers _editModifiers = _noModifiers;
+  String? _preservedMarkedSpan;
+  MacImeModifiers _pendingStreamingModifiers = _noModifiers;
   Timer? _settleTimer;
   bool _discardFailedBackspace = false;
   bool _reentrantReset = false;
@@ -374,7 +375,8 @@ class MacImeInputBridge {
     _settleTimer?.cancel();
     _settleTimer = null;
     _lastSentText = '';
-    _editModifiers = _noModifiers;
+    _preservedMarkedSpan = null;
+    _pendingStreamingModifiers = _noModifiers;
     _discardFailedBackspace = false;
     engine.reset();
     _applySentinelValue();
@@ -382,12 +384,12 @@ class MacImeInputBridge {
   }
 
   void _send(MacImeInputDiff diff, String target,
-      {bool asText = false, MacImeModifiers? modifiers}) {
+      {bool asText = false, required MacImeModifiers modifiers}) {
     unawaited(queue.enqueueDiff(
       deleteCount: diff.deleteCount,
       insertText: diff.insertText,
       asText: asText,
-      modifiers: modifiers ?? _editModifiers,
+      modifiers: modifiers,
     ));
     _lastSentText = target;
   }
@@ -402,7 +404,7 @@ class MacImeInputBridge {
     _settleTimer!.cancel();
     _settleTimer = null;
     _send(MacImeInputDiff.between(_lastSentText, committedText), committedText,
-        asText: true);
+        asText: true, modifiers: _pendingStreamingModifiers);
     _finishUpdate();
   }
 
@@ -414,12 +416,19 @@ class MacImeInputBridge {
   /// Claims a FIFO position before later controller edits can be enqueued.
   /// Returns false when the caller can dispatch synchronously.
   bool enqueueRemoteAfterPendingIme(FutureOr<void> Function() action,
-      {bool resetBaseline = false, bool alwaysRunWhileLive = false}) {
+      {bool resetBaseline = false,
+      bool alwaysRunWhileLive = false,
+      bool serializeEvenWhenIdle = false}) {
     if (_disposed) return true;
     if (resetBaseline) _discardFailedBackspace = false;
+    final reserveIdleSlot = serializeEvenWhenIdle &&
+        isInputActive?.call() != false &&
+        focusNode?.hasFocus != false &&
+        queue.isAllowed?.call() != false;
     if (!hasPendingStreamingInput &&
         queue.pendingCount == 0 &&
-        (!resetBaseline || controller.text == kMacImeSentinel)) {
+        (!resetBaseline || controller.text == kMacImeSentinel) &&
+        !reserveIdleSlot) {
       return false;
     }
     unawaited(enqueueRemoteAction(action,
@@ -473,20 +482,27 @@ class MacImeInputBridge {
     final previous = committedText;
     final edit = engine.processValue(controller.value);
     if (edit == null) return;
-    final previousModifiers = _editModifiers;
-    _editModifiers = captureModifiers?.call() ?? _noModifiers;
+    final modifiers = captureModifiers?.call() ?? _noModifiers;
     final sentinelBackspace =
         previous.isEmpty && controller.text.isEmpty && edit.deleteCount == 1;
     final discardBackspace = _discardFailedBackspace;
     final composing = engine.composingText.isNotEmpty;
+    if (!composing) _preservedMarkedSpan = null;
     if (sentinelBackspace || committedText.isNotEmpty || composing) {
       _discardFailedBackspace = false;
     }
     final inserted = edit.insertText;
     final endsWithBoundary = inserted.endsWith('\n') || inserted.endsWith(' ');
+    final selection = controller.selection;
+    final caretBeforeEnd = selection.isValid &&
+        selection.isCollapsed &&
+        selection.extentOffset < controller.text.length;
+    final boundary = endsWithBoundary ? inserted[inserted.length - 1] : '';
     final retainedBoundary = endsWithBoundary &&
-        edit.deleteCount > 0 &&
-        previous.endsWith(inserted[inserted.length - 1]);
+        (caretBeforeEnd ||
+            (edit.deleteCount > 0 &&
+                (previous.endsWith(boundary) ||
+                    _lastSentText.endsWith(boundary))));
     final beforeBoundary =
         endsWithBoundary ? inserted.substring(0, inserted.length - 1) : '';
     final streamingBoundary = hasPendingStreamingInput &&
@@ -502,15 +518,10 @@ class MacImeInputBridge {
     final oldTail = previous.characters.takeLast(edit.deleteCount);
     final inlineInsertion = edit.deleteCount > 0 &&
         edit.insertText.isNotEmpty &&
-        controller.selection.isCollapsed &&
-        controller.selection.extentOffset < controller.text.length &&
+        caretBeforeEnd &&
         inserted.characters.skip(1) == oldTail;
-    final inlineDeletion = edit.deleteCount > 1 &&
-        inserted.isNotEmpty &&
-        controller.selection.isCollapsed &&
-        controller.selection.extentOffset ==
-            controller.text.length - inserted.length &&
-        oldTail.skip(1) == inserted.characters;
+    final inlineDeletion =
+        !composing && caretBeforeEnd && _deletedGraphemeAtCaret(previous);
     if (!composing &&
         !wasComposing &&
         !sentinelBackspace &&
@@ -518,6 +529,7 @@ class MacImeInputBridge {
         !delimiter &&
         (hasPendingStreamingInput ||
             (edit.startsStreaming && !inlineInsertion && !inlineDeletion))) {
+      _pendingStreamingModifiers = modifiers;
       _settleTimer?.cancel();
       _settleTimer = Timer(settleDelay, flushPending);
       final pending = MacImeInputDiff.between(_lastSentText, committedText);
@@ -527,16 +539,15 @@ class MacImeInputBridge {
 
     if (hasPendingStreamingInput && edit.isAutoPair && !composing) {
       _send(MacImeInputDiff.between(_lastSentText, previous), previous,
-          modifiers: previousModifiers);
+          modifiers: _pendingStreamingModifiers);
     }
     _settleTimer?.cancel();
     _settleTimer = null;
     if (streamingBoundary) {
       final target = committedText.substring(0, committedText.length - 1);
       _send(MacImeInputDiff.between(_lastSentText, target), target,
-          asText: true);
-      _send(MacImeInputDiff(0, inserted.substring(inserted.length - 1)),
-          committedText);
+          asText: true, modifiers: _pendingStreamingModifiers);
+      _send(MacImeInputDiff(0, boundary), committedText, modifiers: modifiers);
     } else {
       final target = composing ? _hostTargetWhileComposing() : committedText;
       final diff = MacImeInputDiff.between(_lastSentText, target);
@@ -544,12 +555,27 @@ class MacImeInputBridge {
       final replayedBoundary =
           (diff.insertText == ' ' || diff.insertText == '\n') &&
               diff.insertText != inserted;
-      _send(diff, target, asText: retainedBoundary || replayedBoundary);
+      _send(diff, target,
+          asText: retainedBoundary || replayedBoundary, modifiers: modifiers);
     }
     if (sentinelBackspace && !discardBackspace) {
-      unawaited(queue.enqueueKey('VK_BACK', modifiers: _editModifiers));
+      unawaited(queue.enqueueKey('VK_BACK', modifiers: modifiers));
     }
     _finishUpdate(autoPair: !composing && edit.isAutoPair);
+  }
+
+  bool _deletedGraphemeAtCaret(String previous) {
+    if (previous.length <= committedText.length) return false;
+    // A common-prefix diff can place a deletion after the wrong repeated letter.
+    final prefix = stripMacImeSentinel(
+        controller.text.substring(0, controller.selection.extentOffset));
+    final suffix = committedText.substring(prefix.length);
+    if (suffix.isEmpty) return false;
+    final removed =
+        previous.substring(prefix.length, previous.length - suffix.length);
+    return previous.startsWith(prefix) &&
+        previous.endsWith(suffix) &&
+        removed.characters.length == 1;
   }
 
   // Re-marking a word already on the host must not erase it. A newly
@@ -558,8 +584,12 @@ class MacImeInputBridge {
     final value = controller.value;
     final prefix = stripMacImeSentinel(value.composing.textBefore(value.text));
     final suffix = stripMacImeSentinel(value.composing.textAfter(value.text));
-    final markedPrefix = prefix + engine.composingText;
-    if (_lastSentText.startsWith(markedPrefix)) return markedPrefix + suffix;
+    if (_preservedMarkedSpan == null &&
+        _lastSentText == prefix + engine.composingText + suffix) {
+      _preservedMarkedSpan = engine.composingText;
+    }
+    final span = _preservedMarkedSpan;
+    if (span != null) return prefix + span + suffix;
     if (_lastSentText.length >= prefix.length + suffix.length &&
         _lastSentText.startsWith(prefix) &&
         _lastSentText.endsWith(suffix)) {

@@ -335,23 +335,43 @@ class ToReleaseKeys {
 
 class InputModel {
   MacImeInputBridge? mobileIme;
+  final _pointerSequenceSlot = Object();
   MacImeModifiers get imeModifiers =>
       (alt: alt, ctrl: ctrl, shift: shift, command: command);
 
   bool enqueueRemoteAfterPendingIme(FutureOr<void> Function() action,
-          {bool resetBaseline = false, bool alwaysRunWhileLive = false}) =>
+          {bool resetBaseline = false,
+          bool alwaysRunWhileLive = false,
+          bool serializeEvenWhenIdle = false}) =>
       mobileIme?.enqueueRemoteAfterPendingIme(action,
           resetBaseline: resetBaseline,
-          alwaysRunWhileLive: alwaysRunWhileLive) ??
+          alwaysRunWhileLive: alwaysRunWhileLive,
+          serializeEvenWhenIdle: serializeEvenWhenIdle) ??
       false;
 
   Future<void> _sendAfterIme(Future<void> Function() send,
-      {bool resetBaseline = false, bool alwaysRunWhileLive = false}) {
+      {bool resetBaseline = false,
+      bool alwaysRunWhileLive = false,
+      bool serializeEvenWhenIdle = false}) {
     if (enqueueRemoteAfterPendingIme(send,
-        resetBaseline: resetBaseline, alwaysRunWhileLive: alwaysRunWhileLive)) {
+        resetBaseline: resetBaseline,
+        alwaysRunWhileLive: alwaysRunWhileLive,
+        serializeEvenWhenIdle: serializeEvenWhenIdle)) {
       return mobileIme!.queue.idle;
     }
     return send();
+  }
+
+  Future<void> runRemotePointerSequence(Future<void> Function() action) {
+    final ime = mobileIme;
+    if (ime != null &&
+        ime.enqueueRemoteAfterPendingIme(
+            () => runZoned(action, zoneValues: {_pointerSequenceSlot: ime}),
+            resetBaseline: true,
+            serializeEvenWhenIdle: true)) {
+      return ime.queue.idle;
+    }
+    return action();
   }
 
   // Side mouse button support for Linux.
@@ -1653,13 +1673,23 @@ class InputModel {
 
   Future<void> _dispatchMouseInput(String type, Future<void> Function() send) {
     final ime = mobileIme;
+    // Only mouse sends originating inside this tap own its FIFO slot, even
+    // across the gesture's move and button-hold delays.
+    final slot = Zone.current[_pointerSequenceSlot];
+    if (slot is MacImeInputBridge) {
+      if (slot != ime || slot.queue.isDisposed) return Future<void>.value();
+      return send();
+    }
     final down = type == kMouseEventTypeDown;
     final up = type == kMouseEventTypeUp;
     if (ime == null ||
         (!down && !up && _lastButtons == 0 && ime.queue.pendingCount == 0)) {
       return send();
     }
-    return _sendAfterIme(send, resetBaseline: down, alwaysRunWhileLive: up);
+    return _sendAfterIme(send,
+        resetBaseline: down,
+        alwaysRunWhileLive: up,
+        serializeEvenWhenIdle: down);
   }
 
   /// Send mouse press event.

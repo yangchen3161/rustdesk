@@ -43,6 +43,7 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface> {
     );
     _controller = MacTouchGestureController(
       sink: _sink,
+      runTapSequence: widget.ffi.inputModel.runRemotePointerSequence,
       configProvider: () => _store.config,
       peerPlatformProvider: () => widget.ffi.ffiModel.pi.platform,
       feedback: MacTouchFeedbackBus.instance,

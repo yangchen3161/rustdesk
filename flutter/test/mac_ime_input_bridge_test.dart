@@ -9,6 +9,7 @@ import 'package:flutter_hbb/common/widgets/remote_input.dart';
 import 'package:flutter_hbb/main.dart' show kWindowId;
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
 import 'package:flutter_hbb/mobile/gestures/mac_ime_input_bridge.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_surface.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -39,8 +40,8 @@ class _RecordingImeSink {
 }
 
 class _InputBinding extends Fake implements RustdeskImpl {
-  _InputBinding(this.events, {this.failMouseDown = false});
-  final bool failMouseDown;
+  _InputBinding(this.events, {this.mouseDown});
+  final Future<void> Function()? mouseDown;
   final List<String> events;
 
   @override
@@ -77,9 +78,7 @@ class _InputBinding extends Fake implements RustdeskImpl {
     }
     if (event.containsKey('buttons')) {
       events.add(event['type'] == '' ? 'mouse:move' : 'mouse:${event["type"]}');
-      if (failMouseDown && event['type'] == 'down') {
-        throw StateError('click failed');
-      }
+      if (event['type'] == 'down') await mouseDown?.call();
     }
   }
 
@@ -1004,9 +1003,10 @@ void main() {
       expect(sink.events, ['str:first\nsecond']);
     });
 
-    InputModel connect(_InputSession session, {bool failMouseDown = false}) {
+    InputModel connect(_InputSession session,
+        {Future<void> Function()? mouseDown}) {
       platformFFI.setBindingForTesting(
-          _InputBinding(sink.events, failMouseDown: failMouseDown));
+          _InputBinding(sink.events, mouseDown: mouseDown));
       final input = InputModel(WeakReference(session))..mobileIme = bridge;
       session.inputModel = input;
       addTearDown(() {
@@ -1076,6 +1076,66 @@ void main() {
       await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
     });
 
+    testWidgets(
+        'enhanced touch tap keeps its move and pulsed click ahead of typing',
+        (tester) async {
+      final delivery = Completer<void>();
+      attach(sendString: (text) async {
+        await delivery.future;
+        await sink.sendString(text);
+      });
+      final session = _InputSession();
+      connect(session);
+      await tester.pumpWidget(MaterialApp(
+          home: MacTouchGestureSurface(
+        ffi: session,
+        child: const ColoredBox(color: Colors.white),
+      )));
+      final finger = await tester.startGesture(const Offset(100, 100));
+      await tester.pump();
+      expect(sink.events, ['mouse:move']); // Pre-hover on finger down.
+      sink.events.clear();
+      edit('今天');
+      bridge.flushPending();
+      await tester.pump();
+      await finger.moveBy(const Offset(4, 0));
+      await finger.up();
+      edit('x');
+      await tester.pump();
+      expect(sink.events, isEmpty);
+      delivery.complete();
+      await tester.pump();
+      expect(sink.events, ['str:今天', 'mouse:move']);
+      await tester.pump(const Duration(milliseconds: 12));
+      expect(sink.events.last, 'mouse:down');
+      await tester.pump(const Duration(milliseconds: 25));
+      expect(sink.events,
+          ['str:今天', 'mouse:move', 'mouse:down', 'mouse:up', 'key:x']);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    test('buffered correction and trailing Enter retain their own modifiers',
+        () async {
+      var ctrl = false;
+      attach(
+        captureModifiers: () =>
+            (alt: false, ctrl: ctrl, shift: false, command: false),
+        sendKey: (key, mods) async => sink.events.add('$key ctrl=${mods.ctrl}'),
+      );
+      edit('abcd');
+      await bridge.flushPendingAndDrain();
+      edit('wxyz');
+      ctrl = true;
+      edit('wxyz\n');
+      await bridge.queue.idle;
+      expect(sink.events, [
+        'str:abcd',
+        ...List.filled(4, 'VK_BACK ctrl=false'),
+        'str:wxyz',
+        'VK_RETURN ctrl=true'
+      ]);
+    });
+
     for (final boundary in ['\n', ' ']) {
       test(
           'a correction before retained ${boundary == '\n' ? 'newline' : 'space'} stays text',
@@ -1094,33 +1154,72 @@ void main() {
         expect(sink.events.last,
             boundary == '\n' ? 'key:VK_RETURN' : 'key:VK_SPACE');
       });
+
+      test(
+          'a buffered suffix rewrite retains the ${boundary == '\n' ? 'newline' : 'space'} as text',
+          () async {
+        attach();
+        // Exercise both signals together, then the host boundary and caret alone.
+        for (final (hostSuffix, cursor) in [('', 6), ('', 7), ('ab', 6)]) {
+          bridge.reset();
+          final host = 'first$boundary$hostSuffix';
+          edit(host);
+          await bridge.flushPendingAndDrain();
+          sink.events.clear();
+          edit('${host}xx');
+          edit('First$boundary', cursor: cursor);
+          await bridge.flushPendingAndDrain();
+          expect(sink.events, [
+            ...List.filled(host.length, 'key:VK_BACK'),
+            'str:First$boundary'
+          ]);
+        }
+      });
     }
 
-    testWidgets('a suffix appended to re-marked text survives blur',
+    for (final appendSuffix in [false, true]) {
+      testWidgets(
+          're-marked host span survives blur after ${appendSuffix ? "suffix insertion" : "shortening"}',
+          (tester) async {
+        final focus = FocusNode();
+        addTearDown(focus.dispose);
+        attach(focusNode: focus);
+        await tester.pumpWidget(MaterialApp(
+            home: Material(
+                child: TextFormField(
+          focusNode: focus,
+          controller: controller,
+          autofocus: true,
+        ))));
+        await tester.showKeyboard(find.byType(TextFormField));
+        edit('ni');
+        await tester.pump(kMacImeStreamingSettleDelay);
+        const marked = TextRange(start: 1, end: 3);
+        edit('ni', composing: marked);
+        if (appendSuffix) {
+          edit('ni!', composing: marked);
+        } else {
+          edit('n', composing: const TextRange(start: 1, end: 2));
+        }
+        await tester.pump();
+        expect(bridge.previewText.value.text, appendSuffix ? 'ni' : 'n');
+        focus.unfocus();
+        await tester.pump();
+        expect(sink.events, ['str:ni', if (appendSuffix) 'key:!']);
+        expect(controller.text, kMacImeSentinel);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
+    testWidgets(
+        'Backspace between repeated letters uses the actual caret at 0ms',
         (tester) async {
-      final focus = FocusNode();
-      addTearDown(focus.dispose);
-      attach(focusNode: focus);
-      await tester.pumpWidget(MaterialApp(
-          home: Material(
-              child: TextFormField(
-        focusNode: focus,
-        controller: controller,
-        autofocus: true,
-      ))));
-      await tester.showKeyboard(find.byType(TextFormField));
-      edit('ni');
+      attach();
+      edit('book', cursor: 3);
       await tester.pump(kMacImeStreamingSettleDelay);
-      const marked = TextRange(start: 1, end: 3);
-      edit('ni', composing: marked);
-      edit('ni!', composing: marked);
+      edit('bok', cursor: 2);
       await tester.pump();
-      expect(bridge.previewText.value.text, 'ni');
-      focus.unfocus();
-      await tester.pump();
-      expect(sink.events, ['str:ni', 'key:!']);
-      expect(controller.text, kMacImeSentinel);
-      await tester.pumpWidget(const SizedBox.shrink());
+      expect(sink.events, ['str:book', 'key:VK_BACK', 'key:VK_BACK', 'key:k']);
     });
 
     testWidgets(
@@ -1163,45 +1262,56 @@ void main() {
       expect(sink.events, ['failed', 'key:VK_BACK']);
     });
 
-    testWidgets(
-        'failed relative click cancels field B typing and releases the button',
-        (tester) async {
-      final delivery = Completer<void>();
-      attach(
-          sendString: (text) async {
-            await delivery.future;
-            await sink.sendString(text);
-          },
-          onSendError: (_, __) => sink.events.add('failed'));
-      final input = connect(_InputSession(), failMouseDown: true);
-      // Hold the desktop pointer-lock frame lookup while exercising the mobile FIFO.
-      const channel = MethodChannel('mixin.one/flutter_multi_window');
-      final frame = Completer<Map<String, double>>();
-      final messenger = tester.binding.defaultBinaryMessenger;
-      final previousWindow = kWindowId;
-      kWindowId = 1;
-      messenger.setMockMethodCallHandler(channel, (_) => frame.future);
-      addTearDown(() {
-        kWindowId = previousWindow;
-        messenger.setMockMethodCallHandler(channel, null);
+    for (final idle in [false, true]) {
+      testWidgets(
+          'failed relative click cancels typing and releases the button with IME initially ${idle ? "idle" : "busy"}',
+          (tester) async {
+        final delivery = Completer<void>();
+        final click = Completer<void>();
+        attach(
+            sendString: (text) async {
+              await delivery.future;
+              await sink.sendString(text);
+            },
+            onSendError: (_, __) => sink.events.add('failed'));
+        final input = connect(_InputSession(), mouseDown: () => click.future);
+        // Hold the desktop pointer-lock frame lookup while exercising the mobile FIFO.
+        const channel = MethodChannel('mixin.one/flutter_multi_window');
+        final frame = Completer<Map<String, double>>();
+        final messenger = tester.binding.defaultBinaryMessenger;
+        final previousWindow = kWindowId;
+        kWindowId = 1;
+        messenger.setMockMethodCallHandler(channel, (_) => frame.future);
+        addTearDown(() {
+          kWindowId = previousWindow;
+          messenger.setMockMethodCallHandler(channel, null);
+        });
+        input.relativeMouseMode.value = true;
+        if (!idle) {
+          edit('今天');
+          bridge.flushPending();
+          await tester.pump();
+        }
+        input.onPointDownImage(
+            const PointerDownEvent(kind: PointerDeviceKind.mouse));
+        await tester.pump();
+        edit('x');
+        input.onPointUpImage(
+            const PointerUpEvent(kind: PointerDeviceKind.mouse));
+        await tester.pump();
+        expect(sink.events, [if (idle) 'mouse:down']);
+        delivery.complete();
+        await tester.pump();
+        click.completeError(StateError('click failed'));
+        await tester.pump();
+        expect(sink.events,
+            [if (!idle) 'str:今天', 'mouse:down', 'failed', 'mouse:up']);
+        expect(input.relativeMouseMode.value, isFalse);
+        expect(controller.text, kMacImeSentinel);
+        frame.complete({'x': 0, 'y': 0, 'width': 0, 'height': 0});
+        await tester.pump();
       });
-      input.relativeMouseMode.value = true;
-      edit('今天');
-      bridge.flushPending();
-      await tester.pump();
-      input.onPointDownImage(
-          const PointerDownEvent(kind: PointerDeviceKind.mouse));
-      edit('x');
-      input.onPointUpImage(const PointerUpEvent(kind: PointerDeviceKind.mouse));
-      expect(sink.events, isEmpty);
-      delivery.complete();
-      await tester.pump();
-      expect(sink.events, ['str:今天', 'mouse:down', 'failed', 'mouse:up']);
-      expect(input.relativeMouseMode.value, isFalse);
-      expect(controller.text, kMacImeSentinel);
-      frame.complete({'x': 0, 'y': 0, 'width': 0, 'height': 0});
-      await tester.pump();
-    });
+    }
 
     for (final fieldA in ['今天', 'teh']) {
       test('Tab separates $fieldA from edits and corrections in the next field',

@@ -78,6 +78,7 @@ class MacTouchGestureController {
   static const Duration kFlingFrameDuration = Duration(milliseconds: 16);
 
   final MacGestureActionSink sink;
+  final Future<void> Function(Future<void> Function()) runTapSequence;
   final MacGestureConfig Function() configProvider;
   final String Function()? peerPlatformProvider;
   final MacTouchFeedbackBus? feedback;
@@ -130,10 +131,13 @@ class MacTouchGestureController {
   MacTouchGestureController({
     required this.sink,
     required this.configProvider,
+    this.runTapSequence = _runTapImmediately,
     this.peerPlatformProvider,
     this.feedback,
     this.clickPulseDuration = kDefaultClickPulse,
   });
+
+  static Future<void> _runTapImmediately(Future<void> Function() tap) => tap();
 
   MacGesturePhase get phase => _phase;
   bool get isFlingActive => _flingTimer != null;
@@ -458,12 +462,14 @@ class MacTouchGestureController {
           if (sink.isInRemoteRect(tapPos)) {
             _recordTapForPotentialDoubleTap(tapPos, event.timeStamp);
             feedback?.emitRipple(tapPos, kind: MacTouchRippleKind.leftTap);
-            unawaited(_performDirectTap(tapPos, downPos: track.downPosition));
+            unawaited(runTapSequence(
+                () => _performDirectTap(tapPos, downPos: track.downPosition)));
           }
         } else {
           _recordTapForPotentialDoubleTap(tapPos, event.timeStamp);
           feedback?.showReticle(sticky: false);
-          unawaited(_performPulsedClick(MouseButtons.left));
+          unawaited(
+              runTapSequence(() => _performPulsedClick(MouseButtons.left)));
         }
         break;
       case MacGesturePhase.longPressArmed:
