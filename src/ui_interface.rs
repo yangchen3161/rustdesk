@@ -509,7 +509,7 @@ pub fn set_option(key: String, value: String) {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         let _nat = crate::CheckTestNatType::new();
-        Config::set_option(key, value);
+        crate::client::adaptive_connect::set_mobile_option_serialized(key, value);
     }
 }
 

@@ -378,11 +378,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           gFFI.dialogManager.existing('$sessionId-on-foreground-elevated'),
       performSilentReconnect: () async {
         if (!isStillActive() || gFFI.closed) return;
+        gFFI.imageModel.advanceDecodeEpoch();
         gFFI.inputModel.setRelativeMouseMode(false);
         await bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
       },
       onInputGuardChanged: (guarded) {
         if (!mounted || !_ownsStart) return;
+        if (guarded) {
+          inputModel.resetModifiers();
+        }
         inputModel.adaptiveHandoffInputGuarded = guarded;
         inputModel.keyboardInputAllowed = !guarded;
         _adaptiveP2pInputGuarded.value = guarded;
@@ -404,6 +408,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       getRenderedFrameSeq: () => gFFI.imageModel.renderedFrameSeq,
       onHandoffTimedOutWithoutFrame: () {
         if (!isStillActive() || gFFI.closed) return;
+        gFFI.imageModel.advanceDecodeEpoch();
         _adaptiveP2pUpgrade?.onReconnectStarted();
         gFFI.imageModel.clearImage();
         _connectStopwatch
@@ -437,10 +442,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       final round = int.tryParse(evt['round']?.toString().trim() ?? '');
       if (round != null &&
           round > 0 &&
-          round != _adaptiveP2pUpgrade?.activeRound &&
-          _adaptiveP2pUpgrade?.isUpgrading != true &&
-          model.waitForFirstImage.isTrue) {
-        if (_firstFrameRecovery?.phase == FirstFrameRecoveryPhase.completed) {
+          round != _adaptiveP2pUpgrade?.activeRound) {
+        gFFI.imageModel.advanceDecodeEpoch();
+        if (_adaptiveP2pUpgrade?.isUpgrading != true &&
+            model.waitForFirstImage.isTrue &&
+            _firstFrameRecovery?.phase == FirstFrameRecoveryPhase.completed) {
           _firstFrameRecovery?.resetForNewRound();
         }
       }
@@ -449,6 +455,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     model.onAdaptiveP2pUpgradeReady = (evt) {
       if (!isStillActive()) return;
       _adaptiveP2pUpgrade?.handleUpgradeReadyEvent(evt);
+    };
+    model.onSilentReconnectStarted = () {
+      if (!isStillActive()) return;
+      gFFI.imageModel.advanceDecodeEpoch();
+      _adaptiveP2pUpgrade?.onReconnectStarted();
     };
     _adaptiveImageListener = () {
       if (!isStillActive()) return;
@@ -477,6 +488,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         if (!waiting) {
           _firstFrameRecovery?.onFirstFrameArrived();
         } else {
+          gFFI.imageModel.advanceDecodeEpoch();
           _adaptiveP2pUpgrade?.onReconnectStarted();
           if (_firstFrameRecovery?.phase == FirstFrameRecoveryPhase.completed) {
             _firstFrameRecovery?.resetForNewRound();
@@ -595,6 +607,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       gFFI.ffiModel.onAdaptiveConnectTimingStages = null;
       gFFI.ffiModel.onAdaptiveP2pUpgradeReady = null;
       gFFI.ffiModel.isFirstFrameDiagnosticActive = null;
+      gFFI.ffiModel.onSilentReconnectStarted = null;
     }
     final restore = keepalive.detachSession(_keepaliveToken,
         closed: gFFI.closed || !_ownsStart);

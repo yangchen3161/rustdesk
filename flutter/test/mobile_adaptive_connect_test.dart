@@ -246,6 +246,13 @@ class _AdaptiveFakeBinding extends Fake implements RustdeskImpl {
   }
 
   @override
+  void sessionNextRgba({
+    required UuidValue sessionId,
+    required int display,
+    dynamic hint,
+  }) {}
+
+  @override
   int versionToNumber({required String v, dynamic hint}) {
     final parts = v.split('.');
     var n = 0;
@@ -1572,6 +1579,149 @@ void main() {
         isTrue,
       );
       expect(reconnects, 1);
+    });
+
+    testWidgets(
+        'Bluetooth modifier KeyUp during handoff guard clears cached ctrl so post-unlock tap is not Ctrl-click',
+        (tester) async {
+      final fake = _AdaptiveFakeBinding();
+      platformFFI.setBindingForTesting(fake);
+      final ffi = FFI(null);
+      final input = ffi.inputModel;
+
+      // Press Control while unguarded.
+      input.ctrl = true;
+      input.adaptiveHandoffInputGuarded = true;
+
+      // Releasing Control during handoff must clear cached ctrl without sending key event.
+      final res = input.handleKeyEvent(
+        const KeyUpEvent(
+          physicalKey: PhysicalKeyboardKey.controlLeft,
+          logicalKey: LogicalKeyboardKey.controlLeft,
+          timeStamp: Duration(milliseconds: 50),
+        ),
+      );
+      expect(res, KeyEventResult.handled);
+      expect(input.ctrl, isFalse);
+      expect(fake.sentKeyEvents, 0);
+
+      // Same cleanup for RawKeyUpEvent path.
+      input.alt = true;
+      input.handleKeyEvent(
+        const KeyUpEvent(
+          physicalKey: PhysicalKeyboardKey.altLeft,
+          logicalKey: LogicalKeyboardKey.altLeft,
+          timeStamp: Duration(milliseconds: 60),
+        ),
+      );
+      expect(input.alt, isFalse);
+    });
+
+    testWidgets(
+        'remote-restart silent reconnect triggers onSilentReconnectStarted and cancels active handoff guard timer',
+        (tester) async {
+      final fake = _AdaptiveFakeBinding();
+      platformFFI.setBindingForTesting(fake);
+      final ffi = FFI(null);
+      var timeoutFired = 0;
+      var reconnects = 0;
+      final coordinator = AdaptiveP2pUpgradeCoordinator(
+        peerId: 'mac-123',
+        guardTimeout: const Duration(seconds: 4),
+        isSessionActive: () => true,
+        isForceRelay: () => false,
+        isForegrounded: () => true,
+        hasFrame: () => true,
+        hasActiveTransferOrVoice: () => false,
+        hasOpenDialog: () => false,
+        performSilentReconnect: () async => reconnects++,
+        onInputGuardChanged: (_) {},
+        onHandoffTimedOutWithoutFrame: () => timeoutFired++,
+      );
+      addTearDown(coordinator.dispose);
+
+      ffi.ffiModel.onSilentReconnectStarted = () {
+        ffi.imageModel.advanceDecodeEpoch();
+        coordinator.onReconnectStarted();
+      };
+
+      // Start an active handoff in Round 1.
+      coordinator.onConnectionReady(direct: false, round: 1);
+      expect(
+        coordinator.handleUpgradeReadyEvent({
+          'peer': 'mac-123',
+          'direct_rtt_ms': '10',
+          'relay_rtt_ms': '45',
+          'transport': 'WebRTC',
+          'round': '1',
+        }),
+        isTrue,
+      );
+      expect(coordinator.isUpgrading, isTrue);
+
+      // Remote host sends a silent 'restarting' control event (model.dart:940).
+      ffi.ffiModel.handleMsgBox(
+        {
+          'type': 'restarting',
+          'title': 'Restarting',
+          'text': 'Connection in progress',
+          'link': '',
+        },
+        ffi.sessionId,
+        'mac-123',
+      );
+
+      // Active handoff must be cancelled immediately (no 4s frame-clearing timeout!)
+      // and queued round-1 upgrade must be rejected.
+      expect(coordinator.isUpgrading, isFalse);
+      ffi.ffiModel.resetRestartReconnectState();
+      await tester.pump(const Duration(seconds: 5));
+      expect(timeoutFired, 0);
+      expect(
+        coordinator.handleUpgradeReadyEvent({
+          'peer': 'mac-123',
+          'direct_rtt_ms': '10',
+          'relay_rtt_ms': '45',
+          'transport': 'WebRTC',
+          'round': '1',
+        }),
+        isFalse,
+      );
+    });
+
+    testWidgets(
+        'ImageModel.advanceDecodeEpoch discards in-flight RGBA decode from departing round',
+        (tester) async {
+      final fake = _AdaptiveFakeBinding();
+      platformFFI.setBindingForTesting(fake);
+      final ffi = FFI(null);
+      ffi.id = 'mac-123';
+      ffi.ffiModel.pi.displays.add(
+        Display()
+          ..width = 2
+          ..height = 2,
+      );
+      final seqBefore = ffi.imageModel.renderedFrameSeq;
+      final pixels = Uint8List(2 * 2 * 4);
+
+      // Start an async RGBA decode for round 1 via onRgba inside runAsync, then
+      // immediately advance decode epoch while decodeImageFromPixels is in flight
+      // (as happens when a silent reconnect / new round begins before decode finishes).
+      await tester.runAsync(() async {
+        final decodeFut = ffi.imageModel.onRgba(0, pixels);
+        ffi.imageModel.advanceDecodeEpoch();
+        await decodeFut;
+      });
+
+      expect(ffi.imageModel.renderedFrameSeq, seqBefore);
+      expect(ffi.imageModel.hasFrame, isFalse);
+
+      // A subsequent decode in the new epoch succeeds and advances renderedFrameSeq.
+      await tester.runAsync(() async {
+        await ffi.imageModel.onRgba(0, pixels);
+      });
+      expect(ffi.imageModel.renderedFrameSeq, greaterThan(seqBefore));
+      expect(ffi.imageModel.hasFrame, isTrue);
     });
   });
 }

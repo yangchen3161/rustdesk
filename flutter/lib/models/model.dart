@@ -944,6 +944,7 @@ class FfiModel with ChangeNotifier {
       if (_restartReconnectDelayTimer == null) {
         parent.target?.inputModel.setRelativeMouseMode(false);
         _cancelPendingMonitorRestore();
+        onSilentReconnectStarted?.call();
         bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
         clearPermissions();
         // Retry once more after the silent window so restart reconnect attempts
@@ -1845,6 +1846,7 @@ class FfiModel with ChangeNotifier {
   void Function(OverlayDialogManager dialogManager, SessionID sessionId)?
       onWaitingForImageShown;
   bool Function()? isFirstFrameDiagnosticActive;
+  VoidCallback? onSilentReconnectStarted;
 
   handleFollowCurrentDisplay(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) async {
@@ -2023,9 +2025,12 @@ class ImageModel with ChangeNotifier {
 
   late final SessionID sessionId;
 
+  static const Object _decodeEpochZoneKey = Object();
+
   bool _useTextureRender = false;
   bool _inFrameLayoutNotify = false;
   int _renderedFrameSeq = 0;
+  int _decodeEpoch = 0;
   ui.Image? _lastNotifiedImage;
 
   WeakReference<FFI> parent;
@@ -2038,6 +2043,9 @@ class ImageModel with ChangeNotifier {
 
   get useTextureRender => _useTextureRender;
   int get renderedFrameSeq => _renderedFrameSeq;
+  void advanceDecodeEpoch() {
+    _decodeEpoch++;
+  }
 
   addCallbackOnFirstImage(Function(String) cb) => callbacksOnFirstImage.add(cb);
 
@@ -2093,7 +2101,10 @@ class ImageModel with ChangeNotifier {
       while (_webRgbaList.isNotEmpty) {
         final rgba2 = _webRgbaList.last;
         _webRgbaList.clear();
-        await decodeAndUpdate(display, rgba2);
+        await runZoned(
+          () => decodeAndUpdate(display, rgba2),
+          zoneValues: {_decodeEpochZoneKey: _decodeEpoch},
+        );
       }
     } catch (e) {
       debugPrint('onRgba error: $e');
@@ -2104,7 +2115,10 @@ class ImageModel with ChangeNotifier {
   onRgba(int display, Uint8List rgba) async {
     final sw = Stopwatch()..start();
     try {
-      await decodeAndUpdate(display, rgba);
+      await runZoned(
+        () => decodeAndUpdate(display, rgba),
+        zoneValues: {_decodeEpochZoneKey: _decodeEpoch},
+      );
     } catch (e) {
       debugPrint('onRgba error: $e');
     } finally {
@@ -2159,7 +2173,13 @@ class ImageModel with ChangeNotifier {
   }
 
   bool _disposeIfStale(ui.Image? image, bool Function()? isCurrentSession) {
-    if (image == null || isCurrentSession == null) return false;
+    if (image == null) return false;
+    final decodeEpoch = Zone.current[_decodeEpochZoneKey];
+    if (decodeEpoch is int && decodeEpoch != _decodeEpoch) {
+      image.dispose();
+      return true;
+    }
+    if (isCurrentSession == null) return false;
     if (isCurrentSession()) return false;
     image.dispose();
     return true;

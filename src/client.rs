@@ -700,6 +700,16 @@ impl Client {
         let (ipv6, udp, webrtc_offerer) = tokio::join!(ipv6_prep, udp_prep, webrtc_prep);
         let prep_ms = total_start.elapsed().as_millis() as u64;
         let has_webrtc_offerer = webrtc_offerer.is_some();
+        let prefer_wss_relay = {
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            {
+                std::mem::take(&mut interface.get_lch().write().unwrap().transient_wss_relay_failover)
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios", test)))]
+            {
+                false
+            }
+        };
         let fut = Self::_start_inner(
             peer.to_owned(),
             key.to_owned(),
@@ -716,6 +726,7 @@ impl Client {
             relay_delay_ms,
             effective_force_relay,
             effective_policy_relay,
+            prefer_wss_relay,
         );
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
@@ -747,6 +758,7 @@ impl Client {
                 relay_delay_ms,
                 effective_force_relay,
                 effective_policy_relay,
+                prefer_wss_relay,
             )
             .boxed();
             // Always prefer a direct P2P win over a relay fallback (even when WebRTC is off),
@@ -1021,6 +1033,7 @@ impl Client {
         relay_delay_ms: RaceDelay<'_>,
         effective_force_relay: bool,
         effective_policy_relay: bool,
+        prefer_wss_relay: bool,
     ) -> ResultType<(
         (
             Stream,
@@ -1149,22 +1162,24 @@ impl Client {
                             }
                         }
                         if !exchanged {
+                            if adaptive_connect::is_rendezvous_auth_error_msg(&format!("{:#}", err))
+                            {
+                                return Err(err);
+                            }
                             log::warn!(
                                 "WebRTC signalling to {} cannot be encrypted, punching without WebRTC: {}",
                                 rendezvous_server,
                                 err
                             );
                             webrtc_offerer = None;
-                            let (new_socket, new_used_wss) = connect_tcp_with_mobile_wss_fallback(
-                                &*rendezvous_server,
-                                CONNECT_TIMEOUT,
-                                false,
-                                rendezvous_used_wss,
-                            )
-                            .await?;
-                            socket = new_socket;
-                            rendezvous_used_wss = new_used_wss;
-                            punch_force_relay = effective_force_relay || rendezvous_used_wss;
+                            // Reconnect using native TCP only: never fall back to WSS-443 here
+                            // (a failed WSS failover above or a non-WSS-eligible error must not
+                            // dial /ws/id a second time).
+                            socket =
+                                connect_tcp_happy_eyeballs(&*rendezvous_server, CONNECT_TIMEOUT)
+                                    .await?;
+                            rendezvous_used_wss = false;
+                            punch_force_relay = effective_force_relay;
                             my_addr = socket.local_addr();
                         }
                     }
@@ -1472,10 +1487,28 @@ impl Client {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
                             if addr.port() > 0 {
                                 if s.connect(addr).await.is_ok() {
+                                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                                    let rr_ipv6_budget = if !effective_force_relay
+                                        && !rr.relay_server.is_empty()
+                                    {
+                                        let win = relay_delay_ms.verified().await;
+                                        adaptive_connect::mobile_udp_nat_connect_total_budget_ms(
+                                            win, true,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                    let rr_ipv6_budget: Option<u64> = None;
                                     ipv6_fut = Some(
                                         async move {
-                                            let (conn, kcp, typ) =
-                                                udp_nat_connect(s, "IPv6", CONNECT_TIMEOUT).await?;
+                                            let (conn, kcp, typ) = udp_nat_connect_with_budget(
+                                                s,
+                                                "IPv6",
+                                                CONNECT_TIMEOUT,
+                                                rr_ipv6_budget,
+                                            )
+                                            .await?;
                                             Ok((conn, kcp, typ, true))
                                         }
                                         .boxed(),
@@ -1543,7 +1576,7 @@ impl Client {
                             &key,
                             conn_type,
                             my_addr.is_ipv4(),
-                            rendezvous_used_wss,
+                            rendezvous_used_wss || prefer_wss_relay,
                         );
                         connect_futures.push(
                             async move {
@@ -1682,9 +1715,9 @@ impl Client {
                                     e
                                 );
                                 drop(webrtc_guard.take());
-                                let (mut relay_conn, used_wss) = Self::request_relay(
+                                let (mut relay_conn, mut used_wss) = Self::request_relay(
                                     &peer,
-                                    relay_server_rr,
+                                    relay_server_rr.clone(),
                                     &rendezvous_server,
                                     !signed_id_pk.is_empty(),
                                     &key,
@@ -1692,6 +1725,7 @@ impl Client {
                                     conn_type,
                                     &interface.get_switch_code(),
                                     rendezvous_used_wss,
+                                    prefer_wss_relay,
                                 )
                                 .await
                                 .map_err(|relay_e| {
@@ -1701,13 +1735,100 @@ impl Client {
                                         relay_e
                                     )
                                 })?;
-                                let pk = Self::secure_connection(
+                                let relay_typ = if used_wss {
+                                    "WSS-443"
+                                } else if use_ws() {
+                                    "WebSocket"
+                                } else {
+                                    "Relay"
+                                };
+                                #[cfg(any(target_os = "android", target_os = "ios"))]
+                                let fallback_sec_res = if relay_typ == "Relay"
+                                    && adaptive_connect::wss_443_fallback_url(
+                                        &relay_server_rr,
+                                        true,
+                                        &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                                        use_ws(),
+                                        Config::is_proxy(),
+                                    )
+                                    .is_some()
+                                {
+                                    match timeout(
+                                        adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS,
+                                        Self::secure_connection(
+                                            &peer,
+                                            signed_id_pk.clone(),
+                                            &key,
+                                            &mut relay_conn,
+                                        ),
+                                    )
+                                    .await
+                                    {
+                                        Ok(res) => res,
+                                        Err(_) => {
+                                            Err(anyhow!("relay secure_connection timed out"))
+                                        }
+                                    }
+                                } else {
+                                    Self::secure_connection(
+                                        &peer,
+                                        signed_id_pk.clone(),
+                                        &key,
+                                        &mut relay_conn,
+                                    )
+                                    .await
+                                };
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                let fallback_sec_res = Self::secure_connection(
                                     &peer,
-                                    signed_id_pk,
+                                    signed_id_pk.clone(),
                                     &key,
                                     &mut relay_conn,
                                 )
-                                .await?;
+                                .await;
+                                let pk = match fallback_sec_res {
+                                    Ok(pk) => pk,
+                                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                                    Err(relay_sec_e)
+                                        if adaptive_connect::should_failover_relay_data_to_wss(
+                                            relay_typ,
+                                            &relay_server_rr,
+                                            &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                                            use_ws(),
+                                            Config::is_proxy(),
+                                            &format!("{:#}", relay_sec_e),
+                                        ) =>
+                                    {
+                                        log::info!(
+                                            "WebRTC fallback native relay handshake failed ({}); trying 1-shot WSS-443 /ws/relay failover",
+                                            relay_sec_e
+                                        );
+                                        let (mut ws_conn, ws_used) = Self::request_relay(
+                                            &peer,
+                                            relay_server_rr,
+                                            &rendezvous_server,
+                                            !signed_id_pk.is_empty(),
+                                            &key,
+                                            &token,
+                                            conn_type,
+                                            &interface.get_switch_code(),
+                                            rendezvous_used_wss,
+                                            true,
+                                        )
+                                        .await?;
+                                        let pk = Self::secure_connection(
+                                            &peer,
+                                            signed_id_pk,
+                                            &key,
+                                            &mut ws_conn,
+                                        )
+                                        .await?;
+                                        relay_conn = ws_conn;
+                                        used_wss = ws_used;
+                                        pk
+                                    }
+                                    Err(relay_sec_e) => return Err(relay_sec_e),
+                                };
                                 conn = relay_conn;
                                 typ = if used_wss {
                                     "WSS-443"
@@ -1746,6 +1867,7 @@ impl Client {
                                     &token,
                                     conn_type,
                                     &interface.get_switch_code(),
+                                    rendezvous_used_wss,
                                     true,
                                 )
                                 .await
@@ -1961,6 +2083,7 @@ impl Client {
             relay_delay_ms,
             punch_force_relay,
             rendezvous_used_wss,
+            prefer_wss_relay,
         )
         .await?;
         let transport_ms = transport_start.elapsed().as_millis() as u64;
@@ -2000,7 +2123,8 @@ impl Client {
         punch_type: &str,
         relay_delay_ms: RaceDelay<'_>,
         effective_force_relay: bool,
-        prefer_wss: bool,
+        prefer_wss_rendezvous: bool,
+        prefer_wss_relay: bool,
     ) -> ResultType<(
         Stream,
         bool,
@@ -2183,7 +2307,8 @@ impl Client {
                     token,
                     conn_type,
                     &switch_code,
-                    prefer_wss,
+                    prefer_wss_rendezvous,
+                    prefer_wss_relay,
                 )
                 .await
                 {
@@ -2257,14 +2382,62 @@ impl Client {
                     token,
                     conn_type,
                     &interface.get_switch_code(),
-                    prefer_wss,
+                    prefer_wss_rendezvous,
+                    prefer_wss_relay,
                 )
                 .await
                 {
-                    Ok((mut relay_conn, used_wss)) => {
-                        match Self::secure_connection(peer_id, signed_id_pk, key, &mut relay_conn)
-                            .await
+                    Ok((mut relay_conn, mut used_wss)) => {
+                        let relay_typ = if used_wss {
+                            "WSS-443"
+                        } else if use_ws() {
+                            "WebSocket"
+                        } else {
+                            "Relay"
+                        };
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                        let fallback_sec_res = if relay_typ == "Relay"
+                            && adaptive_connect::wss_443_fallback_url(
+                                relay_server,
+                                true,
+                                &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                                use_ws(),
+                                Config::is_proxy(),
+                            )
+                            .is_some()
                         {
+                            match timeout(
+                                adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS,
+                                Self::secure_connection(
+                                    peer_id,
+                                    signed_id_pk.clone(),
+                                    key,
+                                    &mut relay_conn,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => Err(anyhow!("relay secure_connection timed out")),
+                            }
+                        } else {
+                            Self::secure_connection(
+                                peer_id,
+                                signed_id_pk.clone(),
+                                key,
+                                &mut relay_conn,
+                            )
+                            .await
+                        };
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        let fallback_sec_res = Self::secure_connection(
+                            peer_id,
+                            signed_id_pk.clone(),
+                            key,
+                            &mut relay_conn,
+                        )
+                        .await;
+                        match fallback_sec_res {
                             Ok(pk) => {
                                 conn = relay_conn;
                                 typ = if used_wss {
@@ -2276,6 +2449,73 @@ impl Client {
                                 };
                                 direct = false;
                                 pk
+                            }
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
+                            Err(relay_sec_e)
+                                if adaptive_connect::should_failover_relay_data_to_wss(
+                                    relay_typ,
+                                    relay_server,
+                                    &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                                    use_ws(),
+                                    Config::is_proxy(),
+                                    &format!("{:#}", relay_sec_e),
+                                ) =>
+                            {
+                                log::info!(
+                                    "WebRTC fallback native relay handshake failed ({}); trying 1-shot WSS-443 /ws/relay failover",
+                                    relay_sec_e
+                                );
+                                match Self::request_relay(
+                                    peer_id,
+                                    relay_server.to_owned(),
+                                    rendezvous_server,
+                                    !signed_id_pk.is_empty(),
+                                    key,
+                                    token,
+                                    conn_type,
+                                    &interface.get_switch_code(),
+                                    prefer_wss_rendezvous,
+                                    true,
+                                )
+                                .await
+                                {
+                                    Ok((mut ws_conn, ws_used)) => {
+                                        match Self::secure_connection(
+                                            peer_id,
+                                            signed_id_pk,
+                                            key,
+                                            &mut ws_conn,
+                                        )
+                                        .await
+                                        {
+                                            Ok(pk) => {
+                                                used_wss = ws_used;
+                                                conn = ws_conn;
+                                                typ = if used_wss {
+                                                    "WSS-443"
+                                                } else if use_ws() {
+                                                    "WebSocket"
+                                                } else {
+                                                    "Relay"
+                                                };
+                                                direct = false;
+                                                pk
+                                            }
+                                            Err(ws_sec_e) => {
+                                                interface.update_direct(Some(false));
+                                                bail!(ws_sec_e);
+                                            }
+                                        }
+                                    }
+                                    Err(ws_relay_e) => {
+                                        interface.update_direct(Some(false));
+                                        bail!(
+                                            "WebRTC fallback relay secure failed ({}); WSS-443 relay failover also failed: {}",
+                                            relay_sec_e,
+                                            ws_relay_e
+                                        );
+                                    }
+                                }
                             }
                             Err(e) => {
                                 interface.update_direct(Some(false));
@@ -2317,6 +2557,7 @@ impl Client {
                     token,
                     conn_type,
                     &interface.get_switch_code(),
+                    prefer_wss_rendezvous,
                     true,
                 )
                 .await
@@ -2563,13 +2804,14 @@ impl Client {
         token: &str,
         conn_type: ConnType,
         switch_code: &str,
-        prefer_wss: bool,
+        prefer_wss_rendezvous: bool,
+        prefer_wss_relay: bool,
     ) -> ResultType<(Stream, bool)> {
         let mut succeed = false;
         let mut uuid = "".to_owned();
         let mut ipv4 = true;
         let mut preconnected_relay: Option<ResultType<(Stream, bool)>> = None;
-        let mut used_wss_for_rendezvous = prefer_wss;
+        let mut used_wss_for_rendezvous = prefer_wss_rendezvous;
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let wss_fallback_available = adaptive_connect::wss_443_fallback_url(
             rendezvous_server,
@@ -2580,7 +2822,7 @@ impl Client {
         )
         .is_some();
         #[cfg(any(target_os = "android", target_os = "ios"))]
-        let mut wss_failover_used = prefer_wss;
+        let mut wss_failover_used = prefer_wss_rendezvous;
         #[cfg_attr(
             not(any(target_os = "android", target_os = "ios")),
             allow(unused_mut)
@@ -2699,11 +2941,12 @@ impl Client {
 
             // Pre-connect the relay TCP/WSS stream to hbbr in parallel while waiting for
             // hbbs RelayResponse; dropping the future cancels cleanly with zero leaked sockets.
+            let relay_prefer_wss = prefer_wss_relay || used_wss_for_rendezvous;
             let mut preconnect_fut = Box::pin(Self::connect_relay_stream(
                 &relay_server,
                 ipv4,
                 attempt_timeout_ms,
-                used_wss_for_rendezvous,
+                relay_prefer_wss,
             ));
             let mut resp_fut = Box::pin(crate::get_next_nonkeyexchange_msg(
                 &mut socket,
@@ -2749,6 +2992,7 @@ impl Client {
         if !succeed {
             bail!("Timeout");
         }
+        let relay_prefer_wss = prefer_wss_relay || used_wss_for_rendezvous;
         #[cfg_attr(
             not(any(target_os = "android", target_os = "ios")),
             allow(unused_mut)
@@ -2760,7 +3004,7 @@ impl Client {
                     &relay_server,
                     ipv4,
                     CONNECT_TIMEOUT,
-                    used_wss_for_rendezvous,
+                    relay_prefer_wss,
                 )
                 .await?
             }
@@ -2772,7 +3016,7 @@ impl Client {
             Ok(c) => c,
             Err(err)
                 if !used_wss
-                    && !prefer_wss
+                    && !relay_prefer_wss
                     && adaptive_connect::wss_443_fallback_url(
                         &relay_server,
                         true,
@@ -4296,6 +4540,10 @@ pub struct LoginConfigHandler {
     pub(crate) last_connect_telemetry: Option<adaptive_connect::ConnectStageTelemetry>,
     #[cfg(any(target_os = "android", target_os = "ios", test))]
     pub(crate) transient_recovery_relay: bool,
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    pub(crate) transient_wss_relay_failover: bool,
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    pub(crate) wss_relay_failover_tried: bool,
 }
 
 impl Deref for LoginConfigHandler {
@@ -4455,6 +4703,8 @@ impl LoginConfigHandler {
         #[cfg(any(target_os = "android", target_os = "ios", test))]
         {
             self.transient_recovery_relay = false;
+            self.transient_wss_relay_failover = false;
+            self.wss_relay_failover_tried = false;
         }
 
         // `std::env::remove_var("IS_TERMINAL_ADMIN");` is called in `session_add_sync()` - `flutter_ffi.rs`.

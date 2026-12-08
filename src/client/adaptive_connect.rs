@@ -742,6 +742,23 @@ pub(crate) fn should_skip_webrtc_due_to_locked_turn(
 #[cfg(any(target_os = "android", target_os = "ios"))]
 lazy_static::lazy_static! {
     static ref MOBILE_ICE_CONFIG_LOCK: TokioMutex<()> = TokioMutex::new(());
+    static ref MOBILE_ICE_OPTION_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+}
+
+/// Serializes mobile `Config::set_option` writes against `MobileIceServersRestoreGuard`
+/// so a concurrent UI settings edit to `ice-servers` can never race between the guard's
+/// read and restore and get overwritten.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) fn set_mobile_option_serialized(key: String, value: String) {
+    if key == keys::OPTION_ICE_SERVERS {
+        let _write_lock = MOBILE_ICE_OPTION_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Config::set_option(key, value);
+        LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), String::new());
+    } else {
+        Config::set_option(key, value);
+    }
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -754,6 +771,9 @@ struct MobileIceServersRestoreGuard {
 impl Drop for MobileIceServersRestoreGuard {
     fn drop(&mut self) {
         if let Some(original) = self.original.take() {
+            let _write_lock = MOBILE_ICE_OPTION_WRITE_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let current = Config::get_option(keys::OPTION_ICE_SERVERS);
             if should_restore_ice_servers_on_drop(&current, &self.written_filtered) {
                 Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), original);
@@ -766,8 +786,9 @@ impl Drop for MobileIceServersRestoreGuard {
 /// Creates a `WebRTCStream` on mobile while strictly preventing TURN relay port allocation
 /// on healthy networks and Phase 1 direct P2P probes (`allow_turn == false`).
 ///
-/// Serialized under `MOBILE_ICE_CONFIG_LOCK` with a crash-safe backup and RAII restore guard
-/// so concurrent connects/probes never race, concurrent user/sync edits are preserved on
+/// Serialized under `MOBILE_ICE_CONFIG_LOCK` + synchronous `MOBILE_ICE_OPTION_WRITE_LOCK`
+/// with a crash-safe backup and RAII restore guard so concurrent connects/probes and
+/// mobile UI settings edits never race, concurrent user/sync edits are preserved on
 /// drop, and managed `OVERWRITE_SETTINGS` TURN locks cleanly return `Ok(None)` when
 /// `allow_turn == false` instead of silently allocating TURN ports on healthy Wi-Fi.
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -777,34 +798,41 @@ pub(crate) async fn create_mobile_webrtc_stream(
     timeout_ms: u64,
 ) -> ResultType<Option<WebRTCStream>> {
     let _lock = MOBILE_ICE_CONFIG_LOCK.lock().await;
-    let backup_raw = LocalConfig::get_option(MOBILE_ICE_SERVERS_BACKUP_KEY);
-    let current = Config::get_option(keys::OPTION_ICE_SERVERS);
-    let (recovered, clear_backup) = recover_ice_servers_from_backup_if_needed(&current, &backup_raw);
-    if clear_backup {
-        if recovered != current {
-            Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), recovered);
+    let (_restore_guard, effective) = {
+        let _write_lock = MOBILE_ICE_OPTION_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let backup_raw = LocalConfig::get_option(MOBILE_ICE_SERVERS_BACKUP_KEY);
+        let current = Config::get_option(keys::OPTION_ICE_SERVERS);
+        let (recovered, clear_backup) =
+            recover_ice_servers_from_backup_if_needed(&current, &backup_raw);
+        if clear_backup {
+            if recovered != current {
+                Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), recovered);
+            }
+            LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), String::new());
         }
-        LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), String::new());
-    }
-    crate::ensure_domestic_ice_servers();
-    let original = Config::get_option(keys::OPTION_ICE_SERVERS);
-    let _restore_guard = if !allow_turn && contains_turn_ice_server(&original) {
-        let stun_only = strip_turn_ice_servers(&original);
-        if let Ok(json) = serde_json::to_string(&IceServersBackup {
-            full: original.clone(),
-            temp_stun_only: stun_only.clone(),
-        }) {
-            LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), json);
-        }
-        Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), stun_only.clone());
-        Some(MobileIceServersRestoreGuard {
-            original: Some(original),
-            written_filtered: stun_only,
-        })
-    } else {
-        None
+        crate::ensure_domestic_ice_servers();
+        let original = Config::get_option(keys::OPTION_ICE_SERVERS);
+        let restore_guard = if !allow_turn && contains_turn_ice_server(&original) {
+            let stun_only = strip_turn_ice_servers(&original);
+            if let Ok(json) = serde_json::to_string(&IceServersBackup {
+                full: original.clone(),
+                temp_stun_only: stun_only.clone(),
+            }) {
+                LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), json);
+            }
+            Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), stun_only.clone());
+            Some(MobileIceServersRestoreGuard {
+                original: Some(original),
+                written_filtered: stun_only,
+            })
+        } else {
+            None
+        };
+        let effective = Config::get_option(keys::OPTION_ICE_SERVERS);
+        (restore_guard, effective)
     };
-    let effective = Config::get_option(keys::OPTION_ICE_SERVERS);
     if should_skip_webrtc_due_to_locked_turn(allow_turn, &effective) {
         hbb_common::log::debug!(
             "Skipping WebRTC offerer on healthy/probe path because managed ICE servers lock TURN"

@@ -499,6 +499,16 @@ impl<T: InvokeUiSession> Remote<T> {
                                 ..Default::default()
                             });
                             #[cfg(any(target_os = "android", target_os = "ios"))]
+                            if self.maybe_failover_silent_keyless_relay(
+                                conn_type,
+                                stream_type,
+                                received,
+                                &rendezvous_server,
+                                last_recv_time.elapsed(),
+                            ) {
+                                break;
+                            }
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
                             self.poll_mobile_adaptive_probe().await;
                         }
                     }
@@ -859,6 +869,56 @@ impl<T: InvokeUiSession> Remote<T> {
             connected_direct,
             has_verified_network,
         }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn maybe_failover_silent_keyless_relay(
+        &self,
+        conn_type: ConnType,
+        stream_type: &str,
+        received: bool,
+        rendezvous_server: &str,
+        silent_for: Duration,
+    ) -> bool {
+        if conn_type != ConnType::DEFAULT_CONN
+            || received
+            || stream_type != "Relay"
+            || silent_for
+                < Duration::from_millis(client::adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS)
+        {
+            return false;
+        }
+        let configured_relay = hbb_common::config::Config::get_option(keys::OPTION_RELAY_SERVER);
+        let target_host = if configured_relay.trim().is_empty() {
+            rendezvous_server
+        } else {
+            configured_relay.as_str()
+        };
+        if client::adaptive_connect::wss_443_fallback_url(
+            target_host,
+            true,
+            &hbb_common::config::Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+            hbb_common::config::use_ws(),
+            hbb_common::config::Config::is_proxy(),
+        )
+        .is_none()
+        {
+            return false;
+        }
+        {
+            let mut lc = self.handler.lc.write().unwrap();
+            if lc.wss_relay_failover_tried {
+                return false;
+            }
+            lc.wss_relay_failover_tried = true;
+            lc.transient_wss_relay_failover = true;
+        }
+        log::info!(
+            "Keyless native TCP relay received zero bytes for {:?}; triggering 1-shot WSS-443 /ws/relay reconnect failover",
+            silent_for
+        );
+        self.handler.reconnect(false);
+        true
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
