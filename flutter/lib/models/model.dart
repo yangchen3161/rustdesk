@@ -889,8 +889,7 @@ class FfiModel with ChangeNotifier {
     }
     if (_silentResumeExpectedDisplay == display &&
         _pi.currentDisplay == display &&
-        !_silentResumeSwitchConfirmed &&
-        defaultTargetPlatform == TargetPlatform.android) {
+        !_silentResumeSwitchConfirmed) {
       _silentResumeSwitchConfirmed = true;
       await parent.target?.textureModel.requestFreshMobileGpuFrame(display);
     }
@@ -1181,15 +1180,10 @@ class FfiModel with ChangeNotifier {
     if (_silentResumeRetryPolicy.hasPendingAttempt) return true;
     final expected = _silentResumeExpectedDisplay;
     if (expected == null) return false;
+    if (!_silentResumeSwitchConfirmed) return true;
     if (frame is EventToUI_Texture) {
-      // Android's GPU callback can identify the shared surface as slot 0.
-      // Only a new texture notification after the peer confirms the switch counts.
-      if (defaultTargetPlatform == TargetPlatform.android) {
-        return !_silentResumeSwitchConfirmed ||
-            !frame.field1 ||
-            (frame.field0 != 0 && frame.field0 != expected);
-      }
-      return frame.field0 != expected;
+      return frame.field0 != expected ||
+          (defaultTargetPlatform == TargetPlatform.android && !frame.field1);
     }
     return frame is EventToUI_Rgba && frame.field0 != expected;
   }
@@ -2276,16 +2270,20 @@ class ImageModel with ChangeNotifier {
     _hasTextureFrame = false;
   }
 
-  Future<void> onTextureFrame(int display, {required bool gpuTexture}) async {
-    final active = isIOS || gpuTexture;
-    final wasReady = hasFrame;
-    if (_hasTextureFrame != active) {
-      _hasTextureFrame = active;
+  Future<bool> onMobileTextureEvent(EventToUI_Texture frame) async {
+    // Android sends a renderer change, without a video frame, on GPU fallback.
+    final active = isIOS || frame.field1;
+    final ffi = parent.target;
+    if (ffi == null || (active && ffi.ffiModel._ignoreResumeFrame(frame))) {
+      return false;
     }
-    if (active && !wasReady && parent.target != null) {
-      await initializeCursorAndCanvas(parent.target!);
+    final wasReady = hasFrame;
+    _hasTextureFrame = active;
+    if (active && !wasReady) {
+      await initializeCursorAndCanvas(ffi);
     }
     notifyListeners();
+    return active;
   }
 
   void notifyFrameLayoutChanged() {
@@ -2369,7 +2367,12 @@ class ImageModel with ChangeNotifier {
     if (_disposeIfStale(image, isCurrentSession)) return;
     _image?.dispose();
     _image = image;
-    if (image != null) notifyListeners();
+    if (image != null) {
+      if (isMobile && defaultTargetPlatform == TargetPlatform.android) {
+        _hasTextureFrame = false;
+      }
+      notifyListeners();
+    }
   }
 
   bool _disposeIfStale(ui.Image? image, bool Function()? isCurrentSession) {
@@ -4850,15 +4853,8 @@ class FFI {
           return;
         }
         textureModel.setTextureType(display: display, gpuTexture: gpuTexture);
-        if (isMobile) {
-          if (ffiModel._ignoreResumeFrame(message)) return;
-          await imageModel.onTextureFrame(display, gpuTexture: gpuTexture);
-        }
-        // On Android, gpuTexture=false signals a fallback back to software RGBA;
-        // wait for the actual EventToUI_Rgba frame before dismissing the dialog.
-        if (!isMobile || isIOS || gpuTexture) {
-          await onEvent2UIRgba(message);
-        }
+        if (isMobile && !await imageModel.onMobileTextureEvent(message)) return;
+        await onEvent2UIRgba(message);
       }
     }
 

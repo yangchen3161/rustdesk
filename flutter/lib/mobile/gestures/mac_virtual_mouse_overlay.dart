@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:get/get.dart' show ever, RxBool, Worker;
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
@@ -26,11 +27,13 @@ class MacVirtualMouseOverlay extends StatefulWidget {
   final MacGestureConfigStore? configStore;
   final MacTouchFeedbackBus? feedback;
   final Duration clickPulseDuration;
+  final RxBool? silentResume;
 
   const MacVirtualMouseOverlay({
     super.key,
     required this.sink,
     this.configStore,
+    this.silentResume,
     this.feedback,
     this.clickPulseDuration = MacTouchGestureController.kDefaultClickPulse,
   });
@@ -46,6 +49,7 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
   static const double _kEdgeMargin = 12.0;
 
   Offset? _position;
+  Worker? _silentResumeWorker;
 
   int? _leftPointerId;
   bool _leftDownSent = false;
@@ -70,11 +74,24 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _store.addListener(_onConfigChanged);
+    _watchSilentResume();
+  }
+
+  void _watchSilentResume() {
+    _silentResumeWorker?.dispose();
+    final resume = widget.silentResume;
+    if (resume != null) {
+      // A quick tap can still hold the button for its minimum pulse after pointer-up.
+      _silentResumeWorker = ever(resume, (bool active) {
+        if (active) _forceReleaseAll();
+      });
+    }
   }
 
   @override
   void didUpdateWidget(covariant MacVirtualMouseOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.silentResume, widget.silentResume)) _watchSilentResume();
     final oldStore = oldWidget.configStore ?? MacGestureConfigStore.instance;
     if (oldStore != _store) {
       oldStore.removeListener(_onConfigChanged);
@@ -103,6 +120,7 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
 
   @override
   void dispose() {
+    _silentResumeWorker?.dispose();
     _store.removeListener(_onConfigChanged);
     WidgetsBinding.instance.removeObserver(this);
     _forceReleaseAll(notifyUi: false);

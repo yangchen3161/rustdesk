@@ -1167,7 +1167,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                             gFFI.ffiModel.pi.isSet.isTrue &&
                             gFFI.ffiModel.waitForFirstImage.isFalse &&
                             !gFFI.ffiModel.viewOnly)
-                          MacVirtualMouseOverlay(sink: _macDockSink),
+                          SilentResumeInputGuard(
+                            ffi: gFFI,
+                            child: MacVirtualMouseOverlay(
+                              sink: _macDockSink,
+                              silentResume: gFFI.ffiModel.silentResumeReconnecting,
+                            ),
+                          ),
                         if (showLandscapeHandle)
                           SafeArea(
                             child: Stack(
