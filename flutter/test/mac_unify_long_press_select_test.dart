@@ -330,6 +330,48 @@ void main() {
     );
 
     testWidgets(
+      'directTouchScroll long-press dragging directly into letterbox does not emit stationary click',
+      (tester) async {
+        final sink =
+            _RecordingSink(remoteRect: const Rect.fromLTWH(50, 50, 300, 300));
+        final bus = MacTouchFeedbackBus();
+        final controller = MacTouchGestureController(
+          sink: sink,
+          feedback: bus,
+          configProvider: () => const MacGestureConfig(
+            preset: MacGesturePreset.directTouchScroll,
+          ),
+        );
+        try {
+          controller.handlePointerDown(_down(1, const Offset(60, 100), 0));
+          await tester.pump(const Duration(milliseconds: 450));
+          expect(controller.phase, MacGesturePhase.longPressArmed);
+          sink.clear();
+
+          // Moving >=12px straight into letterbox (40, 100) cancels drag cleanly.
+          controller.handlePointerMove(_move(1, const Offset(40, 100), 470));
+          await tester.pump();
+          expect(controller.phase, MacGesturePhase.settled);
+          expect(controller.isLeftButtonHeld, isFalse);
+          expect(bus.leftButtonHeld, isFalse);
+          expect(bus.dragPosition, isNull);
+          expect(sink.hints.last, isNull);
+          expect(sink.mouseEvents, isEmpty);
+          expect(sink.cursorMovesTo, isEmpty);
+
+          // Lifting in letterbox must not emit left click or right click.
+          controller.handlePointerUp(_up(1, const Offset(40, 100), 490));
+          await tester.pump(const Duration(milliseconds: 40));
+          expect(controller.phase, MacGesturePhase.idle);
+          expect(controller.isLeftButtonHeld, isFalse);
+          expect(sink.mouseEvents, isEmpty);
+        } finally {
+          controller.dispose();
+        }
+      },
+    );
+
+    testWidgets(
       'directTouchScroll long-press drag clips out-of-rect moves while preserving active hold',
       (tester) async {
         final sink =
@@ -347,23 +389,38 @@ void main() {
           await tester.pump(const Duration(milliseconds: 450));
           sink.clear();
 
-          // First drag move crosses >=12px into letterbox (40, 100).
-          controller.handlePointerMove(_move(1, const Offset(40, 100), 470));
+          // First drag move crosses >=12px inside remote rect (90, 100).
+          controller.handlePointerMove(_move(1, const Offset(90, 100), 470));
           await tester.pump();
           expect(controller.phase, MacGesturePhase.dragging);
           expect(controller.isLeftButtonHeld, isTrue);
-          expect(sink.cursorMovesTo, [const Offset(60, 100)]);
+          expect(
+            sink.cursorMovesTo,
+            [const Offset(60, 100), const Offset(90, 100)],
+          );
           expect(sink.mouseEvents, [('down', MouseButtons.left)]);
 
-          // Returning inside remote rect updates cursor normally.
-          controller.handlePointerMove(_move(1, const Offset(120, 100), 490));
+          // Moving out into letterbox (40, 100) is clipped while hold remains active.
+          controller.handlePointerMove(_move(1, const Offset(40, 100), 485));
           await tester.pump();
           expect(
             sink.cursorMovesTo,
-            [const Offset(60, 100), const Offset(120, 100)],
+            [const Offset(60, 100), const Offset(90, 100)],
           );
 
-          controller.handlePointerUp(_up(1, const Offset(120, 100), 510));
+          // Returning inside remote rect updates cursor normally.
+          controller.handlePointerMove(_move(1, const Offset(120, 100), 500));
+          await tester.pump();
+          expect(
+            sink.cursorMovesTo,
+            [
+              const Offset(60, 100),
+              const Offset(90, 100),
+              const Offset(120, 100),
+            ],
+          );
+
+          controller.handlePointerUp(_up(1, const Offset(120, 100), 520));
           await tester.pump();
           expect(controller.isLeftButtonHeld, isFalse);
           expect(

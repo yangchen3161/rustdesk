@@ -348,7 +348,8 @@ class MacTouchGestureController {
         if (armedDist >= kPrecisionMoveSlop) {
           feedback?.clearHold();
           if (_effectivePreset == MacGesturePreset.directTouchScroll) {
-            if (!sink.isInRemoteRect(armedOrigin)) {
+            if (!sink.isInRemoteRect(armedOrigin) ||
+                !sink.isInRemoteRect(track.position)) {
               _phase = MacGesturePhase.settled;
               sink.showStatusHint(null);
               break;
@@ -358,9 +359,7 @@ class MacTouchGestureController {
             sink.triggerHaptic(MacHapticType.light);
             sink.showStatusHint('拖拽中', transient: false);
             _acquireCanvasDrag(origin: armedOrigin);
-            if (sink.isInRemoteRect(track.position)) {
-              _leftHold.moveHeldCursorToLocal(sink, track.position);
-            }
+            _leftHold.moveHeldCursorToLocal(sink, track.position);
           } else {
             _phase = MacGesturePhase.dragging;
             feedback?.updateDrag(track.position);
