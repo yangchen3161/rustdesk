@@ -122,6 +122,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   InputModel get inputModel => gFFI.inputModel;
   SessionID get sessionId => gFFI.sessionId;
+  late final int? _attemptToken;
 
   final TextEditingController _textController =
       TextEditingController(text: initText);
@@ -159,6 +160,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _physicalFocusNode.requestFocus();
     HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
     gFFI.inputModel.listenToMouse(true);
+    _attemptToken = gFFI.warmupAttemptToken;
     gFFI.qualityMonitorModel.checkShowQualityMonitor(sessionId);
     keyboardSubscription =
         keyboardVisibilityController.onChange.listen(onSoftKeyboardChanged);
@@ -242,7 +244,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         !gFFI.ffiModel.isPeerAndroid &&
         bind.sessionGetToggleOptionSync(
             sessionId: sid, arg: 'lock-after-session-end');
-    if (shouldAutoLockOnClose) {
+    final isCurrentAttempt = _attemptToken == gFFI.warmupAttemptToken;
+    if (shouldAutoLockOnClose && isCurrentAttempt) {
       unawaited(() async {
         try {
           await bind.sessionLockScreen(sessionId: sid);
@@ -251,9 +254,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           // video stream can hit a write error and call `on_close(..., false)`.
           await Future<void>.delayed(const Duration(milliseconds: 180));
         } catch (_) {}
-        await bind.sessionClose(sessionId: sid);
+        if (_attemptToken == gFFI.warmupAttemptToken) {
+          await bind.sessionClose(sessionId: sid);
+        }
       }());
-    } else {
+    } else if (isCurrentAttempt) {
       unawaited(bind.sessionClose(sessionId: sid));
     }
     // https://github.com/flutter/flutter/issues/64935
@@ -268,7 +273,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
     _waylandKeyboardGateWorker?.dispose();
     inputModel.keyboardInputAllowed = true;
-    await gFFI.close(closeSession: !shouldAutoLockOnClose);
+    await gFFI.closeAttempt(
+        closeSession: !shouldAutoLockOnClose, attemptToken: _attemptToken);
     _timer?.cancel();
     _iosKeyboardWorkaroundTimer?.cancel();
     gFFI.dialogManager.dismissAll();

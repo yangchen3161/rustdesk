@@ -282,14 +282,6 @@ class FfiModel with ChangeNotifier {
       //
     }
     parent.target?.qualityMonitorModel.notifyConnectionRouteChanged();
-    if (isMobile) {
-      MobileConnectWarmup.instance.recordConnectionRoute(
-        sessionId: sessionId.toString(),
-        peerId: peerId,
-        direct: direct,
-        streamType: streamType,
-      );
-    }
   }
 
   Widget? getConnectionImageText() {
@@ -4319,6 +4311,9 @@ enum ConnType {
 
 /// Flutter state manager and data communication with the Rust core.
 class FFI {
+  int? _warmupAttemptToken;
+  int? get warmupAttemptToken => _warmupAttemptToken;
+
   var id = '';
   var version = '';
   var connType = ConnType.defaultConn;
@@ -4418,6 +4413,13 @@ class FFI {
     List<int>? displays,
     String loginMethod = '',
   }) {
+    final previousToken = _warmupAttemptToken;
+    final attemptToken = _warmupAttemptToken =
+        isMobile ? MobileConnectWarmup.instance.nextAttemptToken() : null;
+    if (previousToken != null) {
+      unawaited(MobileConnectWarmup.instance
+          .onSessionClosed(attemptToken: previousToken));
+    }
     closed = false;
     if (isMobile) mobileReset();
     assert(
@@ -4508,20 +4510,18 @@ class FFI {
     }
 
     late final Stream<EventToUI> stream;
-    final Future<bool>? prepFuture;
-    if (isMobile) {
+    if (attemptToken != null) {
       final warmup = MobileConnectWarmup.instance;
-      prepFuture = connType == ConnType.defaultConn && !isRdp
+      final prepFuture = connType == ConnType.defaultConn && !isRdp
           ? warmup.prepareConnectForPeer(id,
-              sessionId: sessionId.toString(), forceRelay: forceRelay)
+              attemptToken: attemptToken, forceRelay: forceRelay)
           : warmup.ensureRestoredBeforeNonDefaultSession(
-              sessionId: sessionId.toString());
+              attemptToken: attemptToken);
       stream = warmup.startAfterPreparation(prepFuture,
-          sessionId: sessionId.toString(),
-          isClosed: () => closed,
+          attemptToken: attemptToken,
+          isClosed: () => closed || _warmupAttemptToken != attemptToken,
           sessionStart: startNativeSession);
     } else {
-      prepFuture = null;
       stream = startNativeSession();
     }
 
@@ -4556,17 +4556,12 @@ class FFI {
     // interleave out of order across async awaits on Android or iOS.
     Future<void> controlEventChain = Future<void>.value();
     Future<void> dispatchMessage(EventToUI message) async {
-      if (closed) return;
+      if (closed || attemptToken != _warmupAttemptToken) return;
       if (message is EventToUI_Event) {
-        if (prepFuture != null &&
-            MobileConnectWarmup.instance
-                .hasNewerAttempt(sessionId.toString(), prepFuture)) {
-          return;
-        }
         if (message.field0 == "close") {
-          if (isMobile) {
+          if (attemptToken != null) {
             unawaited(MobileConnectWarmup.instance
-                .onSessionClosed(sessionId: sessionId.toString()));
+                .onSessionClosed(attemptToken: attemptToken));
           }
           closed = true;
           debugPrint('Exit session event loop');
@@ -4580,11 +4575,18 @@ class FFI {
           debugPrint('json.decode fail1(): $e, ${message.field0}');
         }
         if (event != null) {
-          if (isMobile &&
-              event['name'] == 'msgbox' &&
-              event['title'] == 'Connection Error') {
-            unawaited(MobileConnectWarmup.instance
-                .onSessionClosed(sessionId: sessionId.toString()));
+          if (attemptToken != null) {
+            if (event['name'] == 'connection_ready') {
+              MobileConnectWarmup.instance.recordConnectionRoute(
+                  peerId: id,
+                  direct: event['direct'] == 'true',
+                  streamType: event['stream_type'] ?? '',
+                  attemptToken: attemptToken);
+            } else if (event['name'] == 'msgbox' &&
+                event['title'] == 'Connection Error') {
+              unawaited(MobileConnectWarmup.instance
+                  .restoreAfterTransportSelection(attemptToken));
+            }
           }
           await cb(event);
         }
@@ -4721,15 +4723,37 @@ class FFI {
         sessionId: sessionId, code: code, trustThisDevice: trustThisDevice);
   }
 
+  /// Closes a specific mobile session attempt, ignoring stale delayed closes
+  /// once a newer start has claimed this reusable FFI instance.
+  Future<void> closeAttempt({bool closeSession = true, int? attemptToken}) async {
+    final closingToken = attemptToken ?? _warmupAttemptToken;
+    if (closingToken != null) {
+      unawaited(MobileConnectWarmup.instance
+          .onSessionClosed(attemptToken: closingToken));
+      if (closingToken != _warmupAttemptToken) return;
+    }
+    _closingAttemptToken = closingToken;
+    try {
+      await close(closeSession: closeSession);
+    } finally {
+      if (_closingAttemptToken == closingToken) {
+        _closingAttemptToken = null;
+      }
+    }
+  }
+
+  int? _closingAttemptToken;
+
   /// Close the remote session.
   Future<void> close({bool closeSession = true}) async {
     closed = true;
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }
-    if (isMobile) {
+    final closingToken = _closingAttemptToken ?? _warmupAttemptToken;
+    if (_closingAttemptToken == null && closingToken != null) {
       unawaited(MobileConnectWarmup.instance
-          .onSessionClosed(sessionId: sessionId.toString()));
+          .onSessionClosed(attemptToken: closingToken));
     }
     chatModel.close();
     // Close all terminal models
@@ -4748,11 +4772,14 @@ class FFI {
           ffiModel.pi.currentDisplay);
     }
     if (isMobile) {
+      if (closingToken != _warmupAttemptToken) return;
       await textureModel.onRemotePageDispose(closeSession);
+      if (closingToken != _warmupAttemptToken) return;
     }
     imageModel.callbacksOnFirstImage.clear();
     shortcutModel.clear();
     await imageModel.update(null);
+    if (closingToken != _warmupAttemptToken) return;
     cursorModel.clear();
     ffiModel.clear();
     canvasModel.clear();
@@ -4763,6 +4790,7 @@ class FFI {
     if (closeSession) {
       await bind.sessionClose(sessionId: sessionId);
     }
+    if (closingToken != _warmupAttemptToken) return;
     debugPrint('model $id closed');
     id = '';
   }

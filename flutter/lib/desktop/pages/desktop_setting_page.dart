@@ -985,10 +985,11 @@ class _GeneralState extends State<_General> {
                                 double.tryParse(typed.value.trim()) != 0
                             ? () async {
                                 final v = controller.text.trim();
-                                await bind.mainSetLocalOption(
-                                    key: kOptionRelayFallbackDelay, value: v);
                                 await MobileConnectWarmup.instance
-                                    .onUserExplicitlySavedRelayFallbackDelay();
+                                    .runExplicitUserRelayDelaySave(() =>
+                                        bind.mainSetLocalOption(
+                                            key: kOptionRelayFallbackDelay,
+                                            value: v));
                                 if (controller.text != v) controller.text = v;
                                 typed.value = v;
                                 saved.value = v;

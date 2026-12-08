@@ -63,6 +63,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   bool _showGestureHelp = false;
   Orientation? _currentOrientation;
   double _viewInsetsBottom = 0;
+  late final int? _attemptToken;
   final _uniqueKey = UniqueKey();
   Timer? _timerDidChangeMetrics;
 
@@ -97,6 +98,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
     );
+    _attemptToken = gFFI.warmupAttemptToken;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       gFFI.dialogManager
@@ -133,7 +135,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
     await gFFI.invokeMethod("enable_soft_keyboard", true);
     _mobileFocusNode.dispose();
     _physicalFocusNode.dispose();
-    await gFFI.close();
+    await gFFI.closeAttempt(attemptToken: _attemptToken);
     _timer?.cancel();
     _timerDidChangeMetrics?.cancel();
     gFFI.dialogManager.dismissAll();

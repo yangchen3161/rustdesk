@@ -76,6 +76,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
       showLocal ? model.localController : model.remoteController;
   FileDirectory get currentDir => currentFileController.directory.value;
   DirectoryOptions get currentOptions => currentFileController.options.value;
+  late final int? _attemptToken;
   final _uniqueKey = UniqueKey();
 
   Future<T> _runAndroidDocumentPicker<T>(Future<T> Function() action) async {
@@ -282,6 +283,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
         password: widget.password,
         isSharedPassword: widget.isSharedPassword,
         forceRelay: widget.forceRelay);
+    _attemptToken = gFFI.warmupAttemptToken;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       gFFI.dialogManager
           .showLoading(translate('Connecting...'), onCancel: closeConnection);
@@ -293,7 +295,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
   @override
   void dispose() {
     model.close().whenComplete(() {
-      gFFI.close();
+      gFFI.closeAttempt(attemptToken: _attemptToken);
       gFFI.dialogManager.dismissAll();
       WakelockManager.disable(_uniqueKey);
     });
