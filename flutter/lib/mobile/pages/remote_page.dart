@@ -142,7 +142,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       sendString: _sendImeStringAsync,
       onAutoPairReset: isAndroid ? _openKeyboardUnlocked : null,
     );
-    inputModel.drainPendingMobileIme = _imeBridge.drainBeforeRemoteInput;
+    inputModel.mobileIme = _imeBridge;
     assert(_value.isEmpty);
   }
 
@@ -276,8 +276,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     gFFI.inputModel.listenToMouse(false);
     gFFI.imageModel.disposeImage();
     gFFI.cursorModel.disposeImages();
-    if (inputModel.drainPendingMobileIme == _imeBridge.drainBeforeRemoteInput) {
-      inputModel.drainPendingMobileIme = null;
+    if (inputModel.mobileIme == _imeBridge) {
+      inputModel.mobileIme = null;
     }
     _imeBridge.dispose();
     await gFFI.invokeMethod("enable_soft_keyboard", true);

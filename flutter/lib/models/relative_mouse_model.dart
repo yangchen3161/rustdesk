@@ -25,6 +25,8 @@ class RelativeMouseModel {
 
   final Map<String, dynamic> Function(Map<String, dynamic> msg) modify;
 
+  final Future<void> Function(String type, Future<void> Function() send)
+      dispatchMouseInput;
   final bool Function() getPointerInsideImage;
   final void Function(bool inside) setPointerInsideImage;
 
@@ -36,6 +38,7 @@ class RelativeMouseModel {
     required this.peerVersion,
     required this.peerPlatform,
     required this.modify,
+    required this.dispatchMouseInput,
     required this.getPointerInsideImage,
     required this.setPointerInsideImage,
   });
@@ -699,19 +702,26 @@ class RelativeMouseModel {
     if (!bypassKeyboardPerm && !keyboardPerm()) return false;
     if (isViewCamera()) return false;
 
-    try {
-      await bind.sessionSendMouse(
-        sessionId: sessionId,
-        msg: json.encode(modify(msg)),
-      );
-      return true;
-    } catch (e) {
-      debugPrint('[RelMouse] Error sending mouse message: $e');
-      if (disableRelativeOnError && enabled.value) {
-        _disableWithCleanup();
+    final payload = json.encode(modify(msg));
+    var sent = false;
+    Future<void> send() async {
+      try {
+        await bind.sessionSendMouse(sessionId: sessionId, msg: payload);
+        sent = true;
+      } catch (e) {
+        debugPrint('[RelMouse] Error sending mouse message: $e');
+        if (disableRelativeOnError && enabled.value) {
+          _disableWithCleanup();
+        }
       }
-      return false;
     }
+
+    if (msg.containsKey('relative_mouse_mode')) {
+      await send();
+    } else {
+      await dispatchMouseInput(msg['type'], send);
+    }
+    return sent;
   }
 
   /// Retry parameters for cursor re-centering.

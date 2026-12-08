@@ -1,8 +1,18 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common.dart' show SessionID, isIOS, isMacOS;
+import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
 import 'package:flutter_hbb/mobile/gestures/mac_ime_input_bridge.dart';
-import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/models/shortcut_model.dart';
+import 'package:flutter_test/flutter_test.dart' hide isMacOS;
+import 'package:uuid/uuid.dart';
 
 class _RecordingImeSink {
   final List<String> events = <String>[];
@@ -24,6 +34,90 @@ class _RecordingImeSink {
           reason: 'Zero-width sentinel leaked in payload "$payload"');
     }
   }
+}
+
+class _InputBinding extends Fake implements RustdeskImpl {
+  _InputBinding(this.events);
+  final List<String> events;
+
+  @override
+  Future<void> sessionInputKey(
+      {required SessionID sessionId,
+      required String name,
+      required bool down,
+      required bool press,
+      required bool alt,
+      required bool ctrl,
+      required bool shift,
+      required bool command,
+      dynamic hint}) async {
+    events.add('key:$name${press ? "" : down ? ":down" : ":up"}');
+  }
+
+  @override
+  Future<void> sessionHandleFlutterKeyEvent(
+      {required SessionID sessionId,
+      required String character,
+      required int usbHid,
+      required int lockModes,
+      required bool downOrUp,
+      dynamic hint}) async {
+    events.add('hid:$usbHid:${downOrUp ? "down" : "up"}');
+  }
+
+  @override
+  Future<void> sessionSendMouse(
+      {required SessionID sessionId, required String msg, dynamic hint}) async {
+    final event = jsonDecode(msg);
+    if (event.containsKey('buttons')) {
+      events.add(event['type'] == '' ? 'mouse:move' : 'mouse:${event["type"]}');
+    }
+  }
+
+  @override
+  String mainGetInputSource({dynamic hint}) => 'Input source 2';
+
+  @override
+  String mainGetLocalOption({required String key, dynamic hint}) => jsonEncode({
+        'enabled': true,
+        'bindings': [
+          {
+            'action': 'toggle_mute',
+            'key': 's',
+            'mods': [isMacOS || isIOS ? 'ctrl' : 'primary']
+          }
+        ]
+      });
+
+  @override
+  bool mainCurrentIsWayland({dynamic hint}) => false;
+}
+
+class _PeerModel extends FfiModel {
+  _PeerModel(super.parent);
+  @override
+  bool viewOnly = false;
+  @override
+  bool get showMyCursor => true;
+  @override
+  Rect get rect => const Rect.fromLTWH(0, 0, 1024, 768);
+}
+
+class _InputSession extends Fake implements FFI {
+  @override
+  final sessionId = const Uuid().v4obj();
+  @override
+  final id = 'ime-test';
+  @override
+  bool closed = false;
+  @override
+  ConnType get connType => ConnType.defaultConn;
+  @override
+  late final _PeerModel ffiModel = _PeerModel(WeakReference(this));
+  @override
+  late final canvasModel = CanvasModel(WeakReference(this));
+  @override
+  late final shortcutModel = ShortcutModel(WeakReference(this));
 }
 
 TextEditingValue _val(
@@ -647,7 +741,7 @@ void main() {
         sendString: (text) async {
           events.add('str:$text');
         },
-        onError: (err, _) => errors.add(err),
+        onError: (err, _, __) => errors.add(err),
       );
 
       await queue.enqueueKey('BOOM');
@@ -841,10 +935,12 @@ void main() {
         edit('a');
         bridge.flushPending();
         edit('ax');
-        final dependentKey = bridge.drainBeforeRemoteInput()!;
+        expect(
+            bridge.enqueueRemoteAfterPendingIme(() => sink.sendKey('VK_TAB')),
+            isTrue);
         await Future<void>.delayed(Duration.zero);
         delivery.completeError(StateError('send failed'));
-        expect(await dependentKey, isFalse);
+        await bridge.queue.idle;
         expect(errors, hasLength(1));
         expect(controller.text, kMacImeSentinel);
         controller.value = _val('');
@@ -885,26 +981,159 @@ void main() {
       expect(sink.events, ['str:今天', 'key:VK_RETURN']);
       edit('今天\n公司 开会\n回家');
       await bridge.queue.idle;
-      expect(sink.events.sublist(2),
-          ['str:公司', 'key:VK_SPACE', 'str:开会', 'key:VK_RETURN', 'str:回家']);
+      expect(sink.events.sublist(2), ['str:公司 开会\n回家']);
+      bridge.reset();
+      sink.events.clear();
+      edit('first\nsecond');
+      await bridge.queue.idle;
+      expect(sink.events, ['str:first\nsecond']);
     });
 
-    test('navigation waits for in-flight remote text delivery', () async {
+    InputModel connect(_InputSession session) {
+      platformFFI.setBindingForTesting(_InputBinding(sink.events));
+      final input = InputModel(WeakReference(session))..mobileIme = bridge;
+      addTearDown(() {
+        session.closed = true;
+        input.resetModifiers();
+        input.disposeRelativeMouseMode();
+        session.shortcutModel.clear();
+        session.ffiModel.dispose();
+      });
+      return input;
+    }
+
+    for (final fieldA in ['今天', 'teh']) {
+      test('Tab separates $fieldA from edits and corrections in the next field',
+          () async {
+        final delivery = Completer<void>();
+        attach(sendString: (text) async {
+          await delivery.future;
+          await sink.sendString(text);
+        });
+        final input = connect(_InputSession());
+        expect(
+            input.enqueueRemoteAfterPendingIme(() => fail('idle slot'),
+                resetBaseline: true),
+            isFalse);
+        edit(fieldA);
+        if (fieldA == 'teh') {
+          delivery.complete();
+          await bridge.flushPendingAndDrain();
+        }
+        input.inputKey('VK_TAB');
+        expect(controller.text, kMacImeSentinel);
+        edit('x');
+        await Future<void>.delayed(Duration.zero);
+        if (!delivery.isCompleted) {
+          expect(sink.events, isEmpty);
+          delivery.complete();
+        }
+        await bridge.queue.idle;
+        expect(sink.events, ['str:$fieldA', 'key:VK_TAB', 'key:x']);
+        edit('y');
+        await bridge.flushPendingAndDrain();
+        expect(sink.events.sublist(3), ['key:VK_BACK', 'str:y']);
+      });
+    }
+
+    testWidgets('a failed IME send still releases a held mouse button and Ctrl',
+        (tester) async {
       final delivery = Completer<void>();
-      attach(sendString: (text) async {
-        await delivery.future;
-        await sink.sendString(text);
-      });
+      attach(sendString: (_) => delivery.future, onSendError: (_, __) {});
+      final input = connect(_InputSession());
+      await input.sendMouse('down', MouseButtons.left);
+      const ctrl = LogicalKeyboardKey.controlLeft;
+      bool dispatch(KeyEvent event) =>
+          input.handleKeyEvent(event) == KeyEventResult.handled;
+      HardwareKeyboard.instance.addHandler(dispatch);
+      addTearDown(() => HardwareKeyboard.instance.removeHandler(dispatch));
+      await tester.sendKeyDownEvent(ctrl);
+      expect(input.ctrl, isTrue);
+      expect(sink.events, ['mouse:down', endsWith(':down')]);
       edit('今天');
-      final tab = bridge.drainBeforeRemoteInput()!.then((active) async {
-        if (active) await sink.sendKey('VK_TAB');
-      });
-      await Future<void>.delayed(Duration.zero);
+      final released = input.sendMouse('up', MouseButtons.left);
+      await tester.sendKeyUpEvent(ctrl);
+      expect(input.ctrl, isFalse);
+      expect(sink.events, hasLength(2));
+      await tester.pump();
+      delivery.completeError(StateError('text send failed'));
+      await tester.pump();
+      await released;
+      expect(sink.events.sublist(2), ['mouse:up', endsWith(':up')]);
+    });
+
+    testWidgets('local Ctrl shortcut is classified while dictation is blocked',
+        (tester) async {
+      final delivery = Completer<void>();
+      attach(sendString: (_) => delivery.future);
+      final session = _InputSession();
+      final input = connect(session);
+      session.ffiModel.viewOnly = true;
+      session.shortcutModel
+          .register('toggle_mute', () => sink.events.add('mute'));
+      bool dispatch(KeyEvent event) =>
+          input.handleKeyEvent(event) == KeyEventResult.handled;
+      HardwareKeyboard.instance.addHandler(dispatch);
+      addTearDown(() => HardwareKeyboard.instance.removeHandler(dispatch));
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      edit('今天');
+      bridge.flushPending();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyS);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyS);
+      expect(sink.events, ['mute']);
+      delivery.complete();
+      await tester.pump();
+    });
+
+    testWidgets(
+        'iPad suppresses duplicate touch before queued mouse down arrives',
+        (tester) async {
+      final delivery = Completer<void>();
+      attach(
+          sendString: (text) async {
+            if (text == '未送达') throw StateError('text send failed');
+            await delivery.future;
+            await sink.sendString(text);
+          },
+          onSendError: (_, __) => sink.events.add('failed'));
+      final session = _InputSession();
+      final input = connect(session);
+      session.ffiModel.viewOnly = true;
+      const pos = Offset(150, 160);
+      edit('今天');
+      input.onPointDownImage(
+          const PointerDownEvent(kind: PointerDeviceKind.mouse, position: pos));
+      expect(input.shouldIgnoreTouchTap(pos), isTrue);
+      expect(input.shouldIgnoreTouchTap(const Offset(600, 600)), isFalse);
+      input.onPointDownImage(const PointerDownEvent(position: pos));
+      expect(input.isPhysicalMouse.value, isTrue);
+      await tester.pump();
       expect(sink.events, isEmpty);
       delivery.complete();
-      await tab;
-      expect(sink.events, ['str:今天', 'key:VK_TAB']);
-      expect(bridge.drainBeforeRemoteInput(), isNull);
+      await tester.pump();
+      expect(sink.events, ['str:今天', 'mouse:move', 'mouse:down']);
+      edit('未送达');
+      input.onPointUpImage(
+          const PointerUpEvent(kind: PointerDeviceKind.mouse, position: pos));
+      await tester.pump();
+      expect(sink.events.sublist(3), ['failed', 'mouse:up']);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+    test('a failed empty-field Backspace can be retried', () async {
+      var attempts = 0;
+      attach(
+          sendKey: (key) async {
+            if (++attempts == 1) throw StateError('Backspace failed');
+            await sink.sendKey(key);
+          },
+          onSendError: (_, __) {});
+      controller.value = _val('');
+      await bridge.queue.idle;
+      controller.value = _val('');
+      await bridge.queue.idle;
+      expect(sink.events, ['key:VK_BACK']);
+      expect(attempts, 2);
     });
 
     test('Android resets paired Chinese quotes immediately', () async {
@@ -917,8 +1146,8 @@ void main() {
       expect(sink.events, ['str:“”']);
     });
 
-    test('iOS keeps its caret inside a pair and inserts at that position',
-        () async {
+    testWidgets('iOS inserts and backspaces inside a pair at zero elapsed time',
+        (tester) async {
       attach();
       edit('()', cursor: 2);
       expect(controller.selection.extentOffset, 2);
@@ -928,6 +1157,32 @@ void main() {
       edit('(a)', cursor: 3);
       await bridge.queue.idle;
       expect(sink.events, ['str:()', 'key:VK_BACK', 'str:a)']);
+      edit('()', cursor: 2);
+      await tester.pump();
+      expect(sink.events.sublist(3), ['key:VK_BACK', 'key:VK_BACK', 'key:)']);
+    });
+
+    testWidgets('partial Pinyin commit and blur preserve a closing parenthesis',
+        (tester) async {
+      final focus = FocusNode();
+      addTearDown(focus.dispose);
+      attach(focusNode: focus);
+      await tester.pumpWidget(MaterialApp(
+          home: Material(
+              child: TextFormField(focusNode: focus, controller: controller))));
+      await tester.showKeyboard(find.byType(TextFormField));
+      edit('()', cursor: 2);
+      edit('(ni)', composing: const TextRange(start: 2, end: 4));
+      await tester.pump();
+      expect(sink.events, ['str:()']);
+      edit('(你h)', composing: const TextRange(start: 3, end: 4));
+      await tester.pump();
+      expect(bridge.previewText.value.text, 'h');
+      focus.unfocus();
+      await tester.pump();
+      expect(sink.events, ['str:()', 'key:VK_BACK', 'str:你)']);
+      expect(controller.text, kMacImeSentinel);
+      await tester.pumpWidget(const SizedBox.shrink());
     });
   });
 

@@ -17,6 +17,7 @@ import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
 import '../../models/state_model.dart';
 import '../common/widgets/keyboard_shortcuts/shortcut_utils.dart';
+import '../mobile/gestures/mac_ime_input_bridge.dart';
 import 'input_modifier_utils.dart';
 import 'local_flutter_shortcuts.dart';
 import 'relative_mouse_model.dart';
@@ -333,9 +334,23 @@ class ToReleaseKeys {
 }
 
 class InputModel {
-  // Returns a barrier only while mobile IME input is pending. A false result
-  // means the session closed or the preceding send was invalidated.
-  Future<bool>? Function()? drainPendingMobileIme;
+  MacImeInputBridge? mobileIme;
+
+  bool enqueueRemoteAfterPendingIme(FutureOr<void> Function() action,
+          {bool resetBaseline = false, bool alwaysRunWhileLive = false}) =>
+      mobileIme?.enqueueRemoteAfterPendingIme(action,
+          resetBaseline: resetBaseline,
+          alwaysRunWhileLive: alwaysRunWhileLive) ??
+      false;
+
+  Future<void> _sendAfterIme(Future<void> Function() send,
+      {bool resetBaseline = false, bool alwaysRunWhileLive = false}) {
+    if (enqueueRemoteAfterPendingIme(send,
+        resetBaseline: resetBaseline, alwaysRunWhileLive: alwaysRunWhileLive)) {
+      return mobileIme!.queue.idle;
+    }
+    return send();
+  }
 
   // Side mouse button support for Linux.
   // Flutter's Linux embedder drops X11 button 8/9 events, so we capture them
@@ -520,6 +535,7 @@ class InputModel {
       peerVersion: () => peerVersion,
       peerPlatform: () => peerPlatform,
       modify: (msg) => modify(msg),
+      dispatchMouseInput: _dispatchMouseInput,
       getPointerInsideImage: () => _pointerInsideImage,
       setPointerInsideImage: (inside) => _pointerInsideImage = inside,
     );
@@ -848,17 +864,6 @@ class InputModel {
   }
 
   KeyEventResult handleKeyEvent(KeyEvent e) {
-    final pending = drainPendingMobileIme?.call();
-    if (pending != null) {
-      unawaited(pending.then((active) {
-        if (active) _handleKeyEvent(e);
-      }));
-      return KeyEventResult.handled;
-    }
-    return _handleKeyEvent(e);
-  }
-
-  KeyEventResult _handleKeyEvent(KeyEvent e) {
     if (_localFlutterShortcuts.tryDispatch(e)) return KeyEventResult.handled;
     if (isViewOnly) {
       if (isWeb && !isInputSourceFlutter) return KeyEventResult.ignored;
@@ -987,28 +992,32 @@ class InputModel {
       PhysicalKeyboardKey physical, LogicalKeyboardKey logical,
       {required bool down, required bool up, bool mapMode = false}) {
     if ((!down && !up) || (down && !keyboardPerm)) return;
-    _localFlutterShortcuts.recordForwardedKey(physical,
-        down: down,
-        release: () => mapMode
-            ? bind.sessionHandleFlutterKeyEvent(
-                sessionId: sessionId,
-                character: '',
-                usbHid: physical.usbHidUsage & 0xFFFF,
-                lockModes: _buildLockModes(false),
-                downOrUp: false,
-              )
-            : bind.sessionInputKey(
-                sessionId: sessionId,
-                name: physicalKeyMap[physical.usbHidUsage] ??
-                    logicalKeyMap[logical.keyId] ??
-                    logical.keyLabel,
-                down: false,
-                press: false,
-                alt: false,
-                ctrl: false,
-                shift: false,
-                command: false,
-              ));
+    _localFlutterShortcuts.recordForwardedKey(physical, down: down,
+        release: () {
+      final lockModes = mapMode ? _buildLockModes(false) : 0;
+      return _sendAfterIme(
+          () => mapMode
+              ? bind.sessionHandleFlutterKeyEvent(
+                  sessionId: sessionId,
+                  character: '',
+                  usbHid: physical.usbHidUsage & 0xFFFF,
+                  lockModes: lockModes,
+                  downOrUp: false,
+                )
+              : bind.sessionInputKey(
+                  sessionId: sessionId,
+                  name: physicalKeyMap[physical.usbHidUsage] ??
+                      logicalKeyMap[logical.keyId] ??
+                      logical.keyLabel,
+                  down: false,
+                  press: false,
+                  alt: false,
+                  ctrl: false,
+                  shift: false,
+                  command: false,
+                ),
+          alwaysRunWhileLive: true);
+    });
   }
 
   bool _tryDispatchFlutterShortcut(KeyEvent e, {bool releaseModifiers = true}) {
@@ -1059,12 +1068,18 @@ class InputModel {
     );
   }
 
-  Future<void> _releaseFlutterShortcutModifiers({bool raw = false}) async {
-    final releases = <Future<void>>[];
+  Future<void> _releaseFlutterShortcutModifiers({bool raw = false}) {
     // Release only on the remote: the modifiers are still physically held.
     final pressed = raw
         ? RawKeyboard.instance.keysPressed
         : HardwareKeyboard.instance.logicalKeysPressed;
+    return _sendAfterIme(() => _sendShortcutModifierReleases(pressed),
+        alwaysRunWhileLive: true);
+  }
+
+  Future<void> _sendShortcutModifierReleases(
+      Set<LogicalKeyboardKey> pressed) async {
+    final releases = <Future<void>>[];
     final swapCtrlCmd = peerPlatform == kPeerPlatformWindows &&
         bind.sessionGetToggleOptionSync(
             sessionId: sessionId, arg: 'allow_swap_key');
@@ -1256,12 +1271,17 @@ class InputModel {
   void newKeyboardMode(
       String character, int usbHid, bool down, bool iosCapsLock) {
     final lockModes = _buildLockModes(iosCapsLock);
-    bind.sessionHandleFlutterKeyEvent(
-        sessionId: sessionId,
-        character: character,
-        usbHid: usbHid,
-        lockModes: lockModes,
-        downOrUp: down);
+    // The eight USB keyboard modifier usages do not move the remote caret.
+    final modifier = usbHid >= 0xe0 && usbHid <= 0xe7;
+    _sendAfterIme(
+        () => bind.sessionHandleFlutterKeyEvent(
+            sessionId: sessionId,
+            character: character,
+            usbHid: usbHid,
+            lockModes: lockModes,
+            downOrUp: down),
+        resetBaseline: down && !modifier,
+        alwaysRunWhileLive: !down);
   }
 
   void mapKeyboardModeRaw(RawKeyEvent e, bool iosCapsLock) {
@@ -1303,13 +1323,16 @@ class InputModel {
   void inputRawKey(String name, int platformCode, int positionCode, bool down,
       bool iosCapsLock) {
     final lockModes = _buildLockModes(iosCapsLock);
-    bind.sessionHandleFlutterRawKeyEvent(
-        sessionId: sessionId,
-        name: name,
-        platformCode: platformCode,
-        positionCode: positionCode,
-        lockModes: lockModes,
-        downOrUp: down);
+    _sendAfterIme(
+        () => bind.sessionHandleFlutterRawKeyEvent(
+            sessionId: sessionId,
+            name: name,
+            platformCode: platformCode,
+            positionCode: positionCode,
+            lockModes: lockModes,
+            downOrUp: down),
+        resetBaseline: down,
+        alwaysRunWhileLive: !down);
   }
 
   void legacyKeyboardModeRaw(RawKeyEvent e) {
@@ -1354,22 +1377,32 @@ class InputModel {
   /// Send key stroke event.
   /// [down] indicates the key's state(down or up).
   /// [press] indicates a click event(down and up).
-  void inputKey(String name, {bool? down, bool? press}) async {
-    final pending = drainPendingMobileIme?.call();
-    // Toolbar shortcuts restore their modifiers as soon as inputKey returns.
+  void inputKey(String name, {bool? down, bool? press}) {
+    if (!keyboardPerm || isViewCamera) return;
     final keyAlt = alt, keyCtrl = ctrl, keyShift = shift, keyCommand = command;
-    if (pending != null && !await pending) return;
-    if (!keyboardPerm) return;
-    if (isViewCamera) return;
-    bind.sessionInputKey(
-        sessionId: sessionId,
-        name: name,
-        down: down ?? false,
-        press: press ?? true,
-        alt: keyAlt,
-        ctrl: keyCtrl,
-        shift: keyShift,
-        command: keyCommand);
+    final release = down != true && press == false;
+    const modifiers = {
+      'VK_CONTROL',
+      'VK_SHIFT',
+      'VK_MENU',
+      'Meta',
+      'RControl',
+      'RShift',
+      'RAlt',
+      'RWin',
+    };
+    _sendAfterIme(
+        () => bind.sessionInputKey(
+            sessionId: sessionId,
+            name: name,
+            down: down ?? false,
+            press: press ?? true,
+            alt: keyAlt,
+            ctrl: keyCtrl,
+            shift: keyShift,
+            command: keyCommand),
+        resetBaseline: !release && !modifiers.contains(name),
+        alwaysRunWhileLive: release);
   }
 
   static Map<String, dynamic> getMouseEventMove() => {
@@ -1463,10 +1496,13 @@ class InputModel {
     bool shift = false,
     bool command = false,
   }) async {
-    final pending = drainPendingMobileIme?.call();
-    if (pending != null && !await pending) return;
-    if (!keyboardPerm) return;
-    if (isViewCamera) return;
+    if (!keyboardPerm || isViewCamera) return;
+    await _sendAfterIme(() => _sendKeyCombo(name, alt, ctrl, shift, command),
+        resetBaseline: true);
+  }
+
+  Future<void> _sendKeyCombo(
+      String name, bool alt, bool ctrl, bool shift, bool command) async {
     final peerPlatform = parent.target?.ffiModel.pi.platform ?? '';
     final mapSeq = resolveMacMapShortcutHidSequence(
       peerPlatform: peerPlatform,
@@ -1569,18 +1605,26 @@ class InputModel {
   /// Send mouse event unconditionally (no permission checks).
   /// Used for side button releases that must go through even if permissions
   /// changed after the matching down was sent.
-  Future<void> _sendMouseUnchecked(String type, MouseButtons button) async {
-    await bind.sessionSendMouse(
-        sessionId: sessionId,
-        msg: json.encode(modify({'type': type, 'buttons': button.value})));
+  Future<void> _sendMouseUnchecked(String type, MouseButtons button) {
+    final msg = json.encode(modify({'type': type, 'buttons': button.value}));
+    return _dispatchMouseInput(
+        type, () => bind.sessionSendMouse(sessionId: sessionId, msg: msg));
+  }
+
+  Future<void> _dispatchMouseInput(String type, Future<void> Function() send) {
+    final ime = mobileIme;
+    final down = type == kMouseEventTypeDown;
+    final up = type == kMouseEventTypeUp;
+    if (ime == null ||
+        (!down && !up && _lastButtons == 0 && ime.queue.pendingCount == 0)) {
+      return send();
+    }
+    return _sendAfterIme(send, resetBaseline: down, alwaysRunWhileLive: up);
   }
 
   /// Send mouse press event.
   Future<void> sendMouse(String type, MouseButtons button) async {
-    final pending = drainPendingMobileIme?.call();
-    if (pending != null && !await pending) return;
-    if (!keyboardPerm) return;
-    if (isViewCamera) return;
+    if (!keyboardPerm || isViewCamera) return;
     await _sendMouseUnchecked(type, button);
   }
 
@@ -1618,9 +1662,9 @@ class InputModel {
     if (isViewCamera) return;
     var x2 = x.toInt();
     var y2 = y.toInt();
-    await bind.sessionSendMouse(
-        sessionId: sessionId,
-        msg: json.encode(modify({'x': '$x2', 'y': '$y2'})));
+    final msg = json.encode(modify({'x': '$x2', 'y': '$y2'}));
+    await _dispatchMouseInput(kMouseEventTypeDefault,
+        () => bind.sessionSendMouse(sessionId: sessionId, msg: msg));
   }
 
   /// Send relative mouse movement for mobile clients (virtual joystick).
@@ -1641,13 +1685,13 @@ class InputModel {
     _mobileDeltaRemainderX -= x;
     _mobileDeltaRemainderY -= y;
     if (x == 0 && y == 0) return;
-    await bind.sessionSendMouse(
-        sessionId: sessionId,
-        msg: json.encode(modify({
-          'type': 'move_relative',
-          'x': '$x',
-          'y': '$y',
-        })));
+    final msg = json.encode(modify({
+      'type': 'move_relative',
+      'x': '$x',
+      'y': '$y',
+    }));
+    await _dispatchMouseInput('move_relative',
+        () => bind.sessionSendMouse(sessionId: sessionId, msg: msg));
   }
 
   /// Update the pointer lock center position based on current window frame.
@@ -1929,10 +1973,13 @@ class InputModel {
   int _lastMouseDownTimeMs = 0;
   ui.Offset _lastMouseDownPos = ui.Offset.zero;
 
+  bool get _checkForDuplicateIosTouches =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+
   /// Check if a touch tap event should be ignored because it's a duplicate
   /// of a recent mouse event (iOS Magic Mouse issue).
   bool shouldIgnoreTouchTap(ui.Offset pos) {
-    if (!isIOS) return false;
+    if (!_checkForDuplicateIosTouches) return false;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final dt = nowMs - _lastMouseDownTimeMs;
     final distance = (_lastMouseDownPos - pos).distance;
@@ -1949,17 +1996,13 @@ class InputModel {
   /// This helper ignores touch-down events that arrive shortly after a mouse down,
   /// even when the position is far (e.g., near the top edge).
   bool _shouldIgnoreTouchAfterMouse(int nowMs) {
-    if (!isIOS) return false;
+    if (!_checkForDuplicateIosTouches) return false;
     const int kTouchAfterMouseWindowMs = 700;
     final dt = nowMs - _lastMouseDownTimeMs;
     return dt >= 0 && dt < kTouchAfterMouseWindowMs;
   }
 
-  void onPointDownImage(PointerDownEvent e) async {
-    if (e.kind == ui.PointerDeviceKind.mouse) {
-      final pending = drainPendingMobileIme?.call();
-      if (pending != null && !await pending) return;
-    }
+  void onPointDownImage(PointerDownEvent e) {
     debugPrint("onPointDownImage ${e.kind}");
     _stopFling = true;
     if (isDesktop) _queryOtherWindowCoords = true;
@@ -2004,11 +2047,7 @@ class InputModel {
     }
   }
 
-  void onPointUpImage(PointerUpEvent e) async {
-    if (e.kind == ui.PointerDeviceKind.mouse) {
-      final pending = drainPendingMobileIme?.call();
-      if (pending != null && !await pending) return;
-    }
+  void onPointUpImage(PointerUpEvent e) {
     if (isDesktop) _queryOtherWindowCoords = false;
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
@@ -2031,11 +2070,7 @@ class InputModel {
     }
   }
 
-  void onPointMoveImage(PointerMoveEvent e) async {
-    if (e.kind == ui.PointerDeviceKind.mouse && e.buttons != 0) {
-      final pending = drainPendingMobileIme?.call();
-      if (pending != null && !await pending) return;
-    }
+  void onPointMoveImage(PointerMoveEvent e) {
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
     if (e.kind != ui.PointerDeviceKind.mouse) return;
@@ -2312,6 +2347,8 @@ class InputModel {
     if (type == kMouseEventTypeDown && !_pointerMovedAfterEnter) {
       // Move mouse to the position of the down event first.
       lastMousePos = ui.Offset(x, y);
+      // The positioning move and the following down must reach the same field.
+      mobileIme?.flushPending();
       refreshMousePos();
     }
 
@@ -2369,8 +2406,9 @@ class InputModel {
     final evtToPeer = processEventToPeer(evt, offset,
         onExit: onExit, moveCanvas: moveCanvas, edgeScroll: edgeScroll);
     if (evtToPeer != null) {
-      bind.sessionSendMouse(
-          sessionId: sessionId, msg: json.encode(modify(evtToPeer)));
+      final msg = json.encode(modify(evtToPeer));
+      _dispatchMouseInput(evtToPeer['type'],
+          () => bind.sessionSendMouse(sessionId: sessionId, msg: msg));
     }
     return evtToPeer;
   }
