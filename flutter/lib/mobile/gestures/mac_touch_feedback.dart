@@ -33,6 +33,7 @@ class _NativeButtonPress {
 
   bool get hasPendingPulse =>
       pulseOwner != null && _heldFor.elapsed < minHoldDuration;
+  bool get isPulsing => _pulse != null && !_pulse!.isCompleted;
 
   Future<void> down() async {
     try {
@@ -45,15 +46,19 @@ class _NativeButtonPress {
   }
 
   Future<void> release(Duration minimum,
-      [MacGestureActionSink? fallback]) async {
+      [MacGestureActionSink? fallback, bool flushMotion = true]) async {
+    if (_up != null) return _up!;
     final remaining = minimum - _heldFor.elapsed;
-    if (!_ending && remaining > Duration.zero) {
+    if (isPulsing) {
+      await _pulse!.future;
+    } else if (!_ending && remaining > Duration.zero) {
       final pulse = _pulse = Completer<void>();
       _timer = Timer(remaining, pulse.complete);
       await pulse.future;
     }
     final target = sink ?? fallback;
-    if (!_ending &&
+    if (flushMotion &&
+        !_ending &&
         button == MouseButtons.left &&
         target is FfiMacGestureActionSink) {
       final motion = target.flushCursorMoves();
@@ -106,9 +111,11 @@ class _HeldCursorMove {
   final MacGestureActionSink sink;
   final bool absolute;
   final _LeftHoldToken? token;
+  final bool Function()? isCanceled;
   Offset offset;
 
-  _HeldCursorMove(this.sink, this.offset, this.absolute, this.token);
+  _HeldCursorMove(
+      this.sink, this.offset, this.absolute, this.token, this.isCanceled);
 }
 
 class MacTouchRipple {
@@ -284,18 +291,20 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     final press = _nativeLeft;
     if (press == null) return;
     // Canceling one pointer cannot revoke a pulse committed by an earlier tap.
-    if (teardownHolder != null && press.pulseOwner == teardownHolder) {
+    final revokedPulse =
+        teardownHolder != null && press.pulseOwner == teardownHolder;
+    if (revokedPulse) {
       press.minHoldDuration = Duration.zero;
       press.pulseOwner = null;
     }
-    if (press.hasPendingPulse ||
-        _activeHoldTokens.values.any((t) => t.pressEpoch == press.pressEpoch) ||
+    if (_activeHoldTokens.values.any((t) => t.pressEpoch == press.pressEpoch) ||
         _nativeLeftTokens.any((t) => !t.teardown) ||
         _queuedTokens.any((t) =>
             t.pressEpoch == press.pressEpoch &&
             !t.canceled &&
             !t.teardown &&
-            !t.released)) {
+            !t.released &&
+            !(revokedPulse && press.isPulsing))) {
       return;
     }
     _activeMovingSink?.discardPendingCursorMove();
@@ -303,7 +312,11 @@ class MacTouchFeedbackBus extends ChangeNotifier {
       token.released = true;
     }
     _nativeLeftTokens.clear();
-    unawaited(press.endNow(fallback));
+    if (press.hasPendingPulse) {
+      unawaited(press.release(press.minHoldDuration, fallback, false));
+    } else {
+      unawaited(press.endNow(fallback));
+    }
   }
 
   Future<void> _exitLeftToken(
@@ -311,7 +324,6 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     try {
       if (!token.enteredNative) return;
       _nativeLeftTokens.remove(token);
-      token.released = true;
       final press = _nativeLeft;
       if (press == null) return;
       if (!token.teardown && token.minHoldDuration > press.minHoldDuration) {
@@ -330,6 +342,7 @@ class MacTouchFeedbackBus extends ChangeNotifier {
         _nativeLeft = null;
       }
     } finally {
+      token.released = true;
       _queuedTokens.remove(token);
     }
   }
@@ -383,15 +396,18 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   }
 
   void moveHeldCursor(MacGestureActionSink sink, Offset delta,
-          {bool bindHold = true}) =>
-      _queueCursorMove(sink, delta, absolute: false, bindHold: bindHold);
+          {bool bindHold = true, bool Function()? isCanceled}) =>
+      _queueCursorMove(sink, delta,
+          absolute: false, bindHold: bindHold, isCanceled: isCanceled);
 
   void moveHeldCursorToLocal(MacGestureActionSink sink, Offset position) {
     if (canvasDragHeld) _queueCursorMove(sink, position, absolute: true);
   }
 
   void _queueCursorMove(MacGestureActionSink sink, Offset offset,
-      {required bool absolute, bool bindHold = true}) {
+      {required bool absolute,
+      bool bindHold = true,
+      bool Function()? isCanceled}) {
     final token = bindHold
         ? (_activeHoldTokens[MacLeftHolder.canvasDrag] ??
             _activeHoldTokens[MacLeftHolder.virtualLeft])
@@ -400,14 +416,16 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     if (pending != null &&
         identical(pending.sink, sink) &&
         identical(pending.token, token) &&
+        identical(pending.isCanceled, isCanceled) &&
         pending.absolute == absolute) {
       pending.offset = absolute ? offset : pending.offset + offset;
       return;
     }
-    final move = _HeldCursorMove(sink, offset, absolute, token);
+    final move = _HeldCursorMove(sink, offset, absolute, token, isCanceled);
     _pendingMove = move;
     unawaited(_input.run<void>(() async {
       if (identical(_pendingMove, move)) _pendingMove = null;
+      if (isCanceled?.call() == true) return;
       if (token != null &&
           (token.canceled || token.released || !token.enteredNative)) return;
       if (absolute) {

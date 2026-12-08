@@ -128,6 +128,32 @@ class _RecordingSink implements MacGestureActionSink {
   }
 }
 
+class _DockTrackpadSink extends Fake implements FfiMacGestureActionSink {
+  final native = _RecordingSink();
+  late final _moves = MacPerFrameInputCoalescer(
+    onEmitDeltaMove: (delta, touch) =>
+        native.moveCursorByDelta(delta, isTouchMode: touch),
+    onEmitTrackpadScroll: (_, __) {},
+  );
+
+  @override
+  Future<void> moveCursorByDelta(Offset delta, {required bool isTouchMode}) =>
+      _moves.enqueueDeltaMove(delta, isTouchMode: isTouchMode);
+
+  @override
+  Future<void>? flushCursorMoves() =>
+      _moves.hasCursorMotion ? _moves.flush() : null;
+
+  @override
+  void discardPendingCursorMove() => _moves.discardPendingCursorMove();
+
+  @override
+  Future<void> mouseDown(MouseButtons button) => native.mouseDown(button);
+
+  @override
+  Future<void> sendLeftUp() => native.mouseUp(MouseButtons.left);
+}
+
 PointerDownEvent _down(int pointer, Offset pos, int ms) => PointerDownEvent(
       pointer: pointer,
       position: pos,
@@ -688,6 +714,37 @@ void main() {
       expect(sink.downPositions, [const Offset(128, 64)]);
       expect(sink.mouseEvents,
           [('down', MouseButtons.left), ('up', MouseButtons.left)]);
+    });
+
+    testWidgets('canceling both pointers discards queued precision motion',
+        (tester) async {
+      final bus = MacTouchFeedbackBus();
+      final sink = _RecordingSink();
+      final controller = MacTouchGestureController(
+        sink: sink,
+        feedback: bus,
+        configProvider: () => const MacGestureConfig(
+            preset: MacGesturePreset.directTouchScroll,
+            precisionAutoClickOnRelease: true),
+      );
+      addTearDown(controller.dispose);
+      controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
+      await tester.pump(const Duration(milliseconds: 450));
+      controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
+      await tester.pump();
+      expect(sink.cursor, const Offset(107, 64));
+      sink.clear();
+
+      final down = sink.downGate = Completer<void>();
+      bus.acquireLeftHold(MacLeftHolder.virtualLeft, sink);
+      await tester.pump();
+      controller.handlePointerMove(_move(1, const Offset(180, 100), 470));
+      bus.cancelLeftHold(MacLeftHolder.virtualLeft, sink);
+      controller.handlePointerCancel(_cancel(1, const Offset(180, 100), 470));
+      down.complete();
+      await tester.pump();
+      expect(sink.eventLog, ['down:left', 'downComplete', 'up:left']);
+      expect(sink.cursor, const Offset(107, 64));
     });
 
     for (final liftEarly in [false, true]) {
@@ -1447,6 +1504,64 @@ void main() {
         await tester.pump(const Duration(milliseconds: 1));
         expect(sink.eventLog, [...events, 'up:left']);
       }
+    });
+
+    testWidgets(
+        'canvas disposal honors the pulse deadline during a stalled move',
+        (tester) async {
+      for (final disableOverlay in [false, true]) {
+        final bus = MacTouchFeedbackBus();
+        final sink = _DockTrackpadSink();
+        final move = sink.native.moveGate = Completer<void>();
+        bus.acquireLeftHold(MacLeftHolder.virtualLeft, sink);
+        bus.acquireLeftHold(MacLeftHolder.canvasDrag, sink);
+        bus.releaseLeftHold(MacLeftHolder.virtualLeft, sink,
+            minHoldDuration: const Duration(milliseconds: 25));
+        bus.moveHeldCursor(sink, const Offset(5, 0));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 5));
+        bus.forceReleaseLeftHold(MacLeftHolder.canvasDrag, sink);
+        await tester.pump(Duration(milliseconds: disableOverlay ? 5 : 19));
+        expect(sink.native.eventLog, ['down:left', 'moveDelta']);
+        if (disableOverlay) {
+          bus.forceReleaseLeftHold(MacLeftHolder.virtualLeft, sink);
+        } else {
+          await tester.pump(const Duration(milliseconds: 1));
+        }
+        expect(sink.native.eventLog, ['down:left', 'moveDelta', 'up:left']);
+        await tester.pump(Duration(milliseconds: disableOverlay ? 90 : 75));
+        move.complete();
+        await tester.pump();
+        expect(sink.native.eventLog,
+            ['down:left', 'moveDelta', 'up:left', 'moveComplete']);
+      }
+    });
+
+    testWidgets('canvas disposal preserves the final dock drag move under Left',
+        (tester) async {
+      final bus = MacTouchFeedbackBus();
+      final sink = _DockTrackpadSink();
+      bus.acquireLeftHold(MacLeftHolder.virtualLeft, sink);
+      await tester.pump(const Duration(milliseconds: 30));
+      final move = sink.native.moveGate = Completer<void>();
+      unawaited(sink.moveCursorByDelta(const Offset(5, 0), isTouchMode: false));
+      await tester.pump();
+      unawaited(sink.moveCursorByDelta(const Offset(10, 0), isTouchMode: false));
+      bus.releaseLeftHold(MacLeftHolder.virtualLeft, sink,
+          minHoldDuration: const Duration(milliseconds: 25));
+      bus.forceReleaseLeftHold(MacLeftHolder.canvasDrag, sink);
+      move.complete();
+      await tester.pump();
+      expect(sink.native.cursorDeltas,
+          [const Offset(5, 0), const Offset(10, 0)]);
+      expect(sink.native.eventLog, [
+        'down:left',
+        'moveDelta',
+        'moveComplete',
+        'moveDelta',
+        'moveComplete',
+        'up:left',
+      ]);
     });
 
     testWidgets('only the owner can interrupt a shared native click pulse',
