@@ -1,10 +1,98 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart' as app;
+import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/mobile/pages/remote_page.dart'
+    show closeMobileRemoteSession;
+import 'package:flutter_hbb/models/model.dart' show FFI;
+import 'package:flutter_hbb/models/platform_model.dart' show platformFFI;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/mobile_connect_warmup.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+class _NativeSessionBinding extends Fake implements RustdeskImpl {
+  final closed = Completer<void>();
+  final firstSession = StreamController<EventToUI>();
+  final calls = <String>[];
+  bool rejectRegistration = true;
+  bool unreadableOptions = false;
+
+  @override
+  Future<void> sessionLockScreen(
+      {required UuidValue sessionId, dynamic hint}) async {
+    calls.add('lock:$sessionId');
+  }
+
+  @override
+  Future<void> sessionClose(
+      {required UuidValue sessionId, dynamic hint}) async {
+    calls.add('close:$sessionId');
+    await closed.future;
+    await firstSession.close();
+  }
+
+  @override
+  String sessionAddSync({
+    required UuidValue sessionId,
+    required String id,
+    required bool isFileTransfer,
+    required bool isViewCamera,
+    required bool isPortForward,
+    required bool isRdp,
+    required bool isTerminal,
+    required String switchUuid,
+    required bool forceRelay,
+    required String password,
+    required bool isSharedPassword,
+    String? connToken,
+    required String loginMethod,
+    dynamic hint,
+  }) {
+    calls.add('add:$sessionId:$id');
+    return rejectRegistration ? 'Registration rejected' : '';
+  }
+
+  @override
+  Stream<EventToUI> sessionStart(
+      {required UuidValue sessionId, required String id, dynamic hint}) {
+    calls.add('start:$sessionId:$id');
+    return id == 'A' ? firstSession.stream : const Stream.empty();
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation call) {
+    switch (call.memberName) {
+      case #translate:
+        return call.namedArguments[#name];
+      case #mainGetLocalOption:
+        if (unreadableOptions) {
+          if (call.namedArguments[#key] == kOptionMobileManagedRelayDelayMarker) {
+            return kFastRelayFallbackDelaySec;
+          }
+          throw StateError('settings unavailable');
+        }
+        return '';
+      case #getLocalFlutterOption:
+        return '';
+      case #isDisableAb:
+      case #isDisableAccount:
+      case #isDisableGroupPanel:
+      case #mainHasGpuTextureRender:
+      case #mainGetUseTextureRender:
+      case #mainIsOptionFixed:
+        return false;
+      case #mainSetOption:
+        return Future<void>.value();
+      case #sessionGetToggleOption:
+        return Future<bool?>.value(false);
+      case #sessionGetTrackpadSpeed:
+        return Future<int?>.value(null);
+    }
+    return super.noSuchMethod(call);
+  }
+}
 
 class _TestHarness {
   DateTime now = DateTime.utc(2026, 6, 1, 12, 0, 0);
@@ -42,6 +130,7 @@ class _TestHarness {
   }) {
     return MobileConnectWarmup(
       now: () => now,
+      restoreRetryDelay: Duration.zero,
       isEnabled: () => enabled,
       isOptionFixed: (key) =>
           customIsOptionFixed == null ? optionFixed : customIsOptionFixed!(key),
@@ -822,6 +911,7 @@ void main() {
               w.prepareConnectForPeer('peer', attemptToken: attempt),
               attemptToken: attempt,
               isClosed: () => false,
+              onRestoreFailed: () => fail('unexpected restore failure'),
               sessionStart: () {
                 started = true;
                 return Stream.value(h.localOptions[kOptionRelayFallbackDelay]);
@@ -859,6 +949,7 @@ void main() {
                 w.prepareConnectForPeer('peer', attemptToken: attempt),
                 attemptToken: attempt,
                 isClosed: () => false,
+                onRestoreFailed: () => fail('unexpected restore failure'),
                 sessionStart: () {
                   started = true;
                   return Stream.value(
@@ -895,6 +986,7 @@ void main() {
           w.prepareConnectForPeer('peer', attemptToken: attempt),
           attemptToken: attempt,
           isClosed: () => false,
+          onRestoreFailed: () => fail('unexpected restore failure'),
           sessionStart: () =>
               Stream.value(h.localOptions[kOptionRelayFallbackDelay] ?? ''));
       expect(await events.toList(), ['']);
@@ -904,7 +996,7 @@ void main() {
       expect(h.localOptionWrites, isEmpty);
     });
 
-    test('a late cellular route evicts a relay hint after switching to Wi-Fi',
+    test('a late cellular route preserves the current Wi-Fi relay hint',
         () async {
       final h = _TestHarness();
       final w = await h.onNetwork();
@@ -918,16 +1010,17 @@ void main() {
       for (final direct in [false, true]) {
         await w.rememberRoute(peerId: 'peer', direct: false, streamType: 'TCP');
         expect(w.lookupRouteHint('peer')?.direct, false);
+        final wifi = w.lookupRouteHint('peer');
         w.recordConnectionRoute(
             peerId: 'peer',
             attemptToken: cellular,
             direct: direct,
             streamType: 'TCP');
-        expect(w.lookupRouteHint('peer'), isNull);
+        expect(w.lookupRouteHint('peer'), same(wifi));
       }
       await w.prepareConnectForPeer('peer', attemptToken: w.nextAttemptToken());
-      expect(h.localOptions[kOptionRelayFallbackDelay] ?? '', '');
-      expect(h.localOptionWrites, isEmpty);
+      expect(h.localOptions[kOptionRelayFallbackDelay],
+          kFastRelayFallbackDelaySec);
     });
 
     test('restart recovers snapshots before and after the delay write',
@@ -971,6 +1064,7 @@ void main() {
             w.prepareConnectForPeer('peer', attemptToken: attempt),
             attemptToken: attempt,
             isClosed: () => false,
+            onRestoreFailed: () => fail('unexpected restore failure'),
             sessionStart: () =>
                 Stream.value(h.localOptions[kOptionRelayFallbackDelay] ?? ''));
         expect(await events.toList(), ['']);
@@ -1010,6 +1104,7 @@ void main() {
         final events = w.startAfterPreparation(preparation,
             attemptToken: next,
             isClosed: () => false,
+            onRestoreFailed: () => fail('unexpected restore failure'),
             sessionStart: () => Stream.value([
                   h.localOptions[kOptionRelayFallbackDelay],
                   h.localOptions[kOptionMobileManagedRelayDelayMarker],
@@ -1017,6 +1112,49 @@ void main() {
         expect(await events.single, ['', '']);
       }
     });
+
+    for (final unreadable in [true, false]) {
+      test(
+          'restore failure is bounded when the managed delay is '
+          '${unreadable ? "unreadable" : "still active"}', () async {
+        final h = _TestHarness();
+        final w = await h.onNetwork();
+        final original = w.nextAttemptToken();
+        await w.rememberRoute(peerId: 'peer', direct: false, streamType: 'TCP');
+        await w.prepareConnectForPeer('peer', attemptToken: original);
+        var rejectedClears = 0;
+        h.customSetLocalOption = (key, value) async {
+          if (key == kOptionRelayFallbackDelay && value.isEmpty) {
+            rejectedClears++;
+            throw StateError('restore rejected');
+          }
+          h.localOptions[key] = value;
+        };
+        await w.onSessionClosed(attemptToken: original);
+        expect(rejectedClears, 1);
+        if (unreadable) {
+          h.customGetLocalOption =
+              (_) => throw StateError('settings unavailable');
+        }
+        final next = w.nextAttemptToken();
+        final errors = <String>[];
+        final started = await w
+            .startAfterPreparation(
+                w.ensureRestoredBeforeNonDefaultSession(attemptToken: next),
+                attemptToken: next,
+                isClosed: () => false,
+                onRestoreFailed: () => errors.add('restore'),
+                sessionStart: () => Stream.value('started'))
+            .toList();
+        expect(started, isEmpty);
+        expect(errors, ['restore']);
+        expect(rejectedClears, unreadable ? 1 : 2 + kMaxRestoreRetries);
+        expect(h.localOptions[kOptionRelayFallbackDelay],
+            kFastRelayFallbackDelaySec);
+        expect(h.localOptions[kOptionMobileManagedRelayDelayMarker],
+            kFastRelayFallbackDelaySec);
+      });
+    }
 
     test('queued restore preserves a user save during an earlier write',
         () async {
@@ -1133,8 +1271,19 @@ void main() {
               : h.localOptions[key];
         }
         final w = h.create()..ensureStarted();
-        await w.ensureRestoredBeforeNonDefaultSession(
-            attemptToken: w.nextAttemptToken());
+        final token = w.nextAttemptToken();
+        var restoreFailures = 0;
+        final starts = await w
+            .startAfterPreparation(
+                w.ensureRestoredBeforeNonDefaultSession(attemptToken: token),
+                attemptToken: token,
+                isClosed: () => false,
+                onRestoreFailed: () => restoreFailures++,
+                sessionStart: () => Stream.value('started'))
+            .toList();
+        // On restart the marker is the only evidence of an earlier write.
+        expect(restoreFailures, failedRead == 'marker' ? 0 : 1);
+        expect(starts, failedRead == 'marker' ? ['started'] : isEmpty);
         expect(h.localOptionWrites, isEmpty);
         expect(h.localOptions[kOptionMobileManagedRelayDelayMarker],
             kFastRelayFallbackDelaySec);
@@ -1146,6 +1295,60 @@ void main() {
         expect(h.localOptions[kOptionMobileManagedRelayDelayMarker], '');
       });
     }
+
+    testWidgets(
+        'native registration waits for lock-on-close and a rejected add can be retried',
+        (tester) async {
+      final wasMobile = app.isMobile;
+      final wasTest = app.isTest;
+      addTearDown(() {
+        app.isMobile = wasMobile;
+        app.isTest = wasTest;
+      });
+      app.isMobile = true;
+      app.isTest = true;
+      final native = _NativeSessionBinding();
+      platformFFI.setBindingForTesting(native);
+      await tester.pumpWidget(
+          MaterialApp(navigatorKey: app.globalKey, home: const Scaffold()));
+      final ffi = FFI(null);
+      final sid = ffi.sessionId;
+      native.rejectRegistration = false;
+      ffi.start('A');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(native.calls, ['add:$sid:A', 'start:$sid:A']);
+      native.calls.clear();
+      native.rejectRegistration = true;
+      ffi.registerPendingNativeClose(
+          closeMobileRemoteSession(sid, lockOnClose: true));
+      ffi.start('B', isFileTransfer: true);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 179));
+      expect(native.calls, ['lock:$sid']);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(native.calls, ['lock:$sid', 'close:$sid']);
+      native.closed.complete();
+      await tester.pumpAndSettle();
+      expect(native.calls, ['lock:$sid', 'close:$sid', 'add:$sid:B']);
+      expect(find.text('Registration rejected'), findsOneWidget);
+      native.rejectRegistration = false;
+      native.unreadableOptions = true;
+      await tester.tap(find.text('Reconnect'));
+      await tester.pump();
+      for (var retry = 0; retry < kMaxRestoreRetries; retry++) {
+        await tester.pump(const Duration(milliseconds: 200));
+      }
+      await tester.pumpAndSettle();
+      expect(
+          find.text('Could not restore local connection settings. Please try again.'),
+          findsOneWidget);
+      expect(native.calls, ['lock:$sid', 'close:$sid', 'add:$sid:B']);
+      native.unreadableOptions = false;
+      await tester.tap(find.text('Reconnect'));
+      await tester.pumpAndSettle();
+      expect(native.calls.sublist(3), ['add:$sid:B', 'start:$sid:B']);
+    });
 
     test('late close of A allows B to start with the same native session ID',
         () async {
@@ -1162,6 +1365,7 @@ void main() {
               w.prepareConnectForPeer('peer', attemptToken: a),
               attemptToken: a,
               isClosed: () => false,
+              onRestoreFailed: () => fail('unexpected restore failure'),
               sessionStart: () {
                 starts.add(nativeSessionId);
                 startedA.complete();
@@ -1189,6 +1393,7 @@ void main() {
               w.ensureRestoredBeforeNonDefaultSession(attemptToken: b),
               attemptToken: b,
               isClosed: () => false,
+              onRestoreFailed: () => fail('unexpected restore failure'),
               sessionStart: () {
                 starts.add(nativeSessionId);
                 return Stream.value(h.localOptions[kOptionRelayFallbackDelay]);

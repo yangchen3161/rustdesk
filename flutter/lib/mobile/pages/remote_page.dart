@@ -46,6 +46,18 @@ void _disableAndroidSoftKeyboard({bool? isKeyboardVisible}) {
   }
 }
 
+Future<void> closeMobileRemoteSession(SessionID sid,
+    {required bool lockOnClose}) async {
+  if (lockOnClose) {
+    try {
+      await bind.sessionLockScreen(sessionId: sid);
+      // Give the outgoing lock-screen key event time to flush before teardown.
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+    } catch (_) {}
+  }
+  await bind.sessionClose(sessionId: sid);
+}
+
 bool handleMobileLocalKeyEvent(KeyEvent event,
     {required bool remoteFocused, required InputModel inputModel}) {
   if (event is KeyUpEvent && inputModel.isViewOnly) {
@@ -161,7 +173,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
     gFFI.inputModel.listenToMouse(true);
     _attemptToken = gFFI.warmupAttemptToken;
-    gFFI.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+    if (_attemptToken == null) {
+      gFFI.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+    }
     keyboardSubscription =
         keyboardVisibilityController.onChange.listen(onSoftKeyboardChanged);
     gFFI.chatModel
@@ -245,21 +259,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         bind.sessionGetToggleOptionSync(
             sessionId: sid, arg: 'lock-after-session-end');
     final isCurrentAttempt = _attemptToken == gFFI.warmupAttemptToken;
-    if (shouldAutoLockOnClose && isCurrentAttempt) {
-      unawaited(() async {
-        try {
-          await bind.sessionLockScreen(sessionId: sid);
-          // Give the outgoing lock-screen key event a short window to flush
-          // before closing the transport; otherwise the remote server's active
-          // video stream can hit a write error and call `on_close(..., false)`.
-          await Future<void>.delayed(const Duration(milliseconds: 180));
-        } catch (_) {}
-        if (_attemptToken == gFFI.warmupAttemptToken) {
-          await bind.sessionClose(sessionId: sid);
-        }
-      }());
-    } else if (isCurrentAttempt) {
-      unawaited(bind.sessionClose(sessionId: sid));
+    if (isCurrentAttempt) {
+      gFFI.registerPendingNativeClose(
+          closeMobileRemoteSession(sid, lockOnClose: shouldAutoLockOnClose));
     }
     // https://github.com/flutter/flutter/issues/64935
     super.dispose();

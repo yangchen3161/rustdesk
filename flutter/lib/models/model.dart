@@ -1068,8 +1068,9 @@ class FfiModel with ChangeNotifier {
   /// Show a message box with [type], [title] and [text].
   showMsgBox(SessionID sessionId, String type, String title, String text,
       String link, bool hasRetry, OverlayDialogManager dialogManager,
-      {bool? hasCancel}) async {
-    final noteAllowed = parent.target != null &&
+      {bool? hasCancel, VoidCallback? onRetry}) async {
+    final noteAllowed = onRetry == null &&
+        parent.target != null &&
         allowAskForNoteAtEndOfConnection(parent.target, false) &&
         (title == "Connection Error" || type == "restarting");
     final showNoteEdit = noteAllowed && !hasRetry;
@@ -1091,12 +1092,13 @@ class FfiModel with ChangeNotifier {
       }
       msgBox(sessionId, type, title, text, link, dialogManager,
           hasCancel: hasCancel,
+          onRetry: onRetry,
           reconnect: hasRetry ? reconnect : null,
           reconnectTimeout: hasRetry ? _reconnects : null,
           onSubmit: onSubmit);
     }
     _timer?.cancel();
-    if (hasRetry) {
+    if (hasRetry && onRetry == null) {
       _timer = Timer(Duration(seconds: _reconnects), () {
         reconnect(dialogManager, sessionId, false);
       });
@@ -4314,6 +4316,21 @@ class FFI {
   int? _warmupAttemptToken;
   int? get warmupAttemptToken => _warmupAttemptToken;
 
+  // Mobile FFI instances share the native session ID.
+  static Future<void>? _pendingNativeClose;
+
+  void registerPendingNativeClose(Future<void> future) {
+    final previous = _pendingNativeClose;
+    final pending = Future.wait<void>([if (previous != null) previous, future])
+        .then<void>((_) {}, onError: (Object error) {
+      debugPrint('Native session close failed: $error');
+    });
+    _pendingNativeClose = pending;
+    unawaited(pending.then((_) {
+      if (identical(_pendingNativeClose, pending)) _pendingNativeClose = null;
+    }));
+  }
+
   var id = '';
   var version = '';
   var connType = ConnType.defaultConn;
@@ -4447,11 +4464,8 @@ class FFI {
     }
 
     final isNewPeer = tabWindowId == null;
-    // If tabWindowId != null, this session is a "tab -> window" one.
-    // Else this session is a new one.
-    if (isNewPeer) {
-      // ignore: unused_local_variable
-      final addRes = bind.sessionAddSync(
+    final deferRegistration = attemptToken != null && isNewPeer;
+    String addNativeSession() => bind.sessionAddSync(
         sessionId: sessionId,
         id: id,
         isFileTransfer: isFileTransfer,
@@ -4466,6 +4480,11 @@ class FFI {
         connToken: connToken,
         loginMethod: loginMethod,
       );
+
+    // If tabWindowId != null, this session is a "tab -> window" one.
+    // Else this session is a new one.
+    if (isNewPeer) {
+      if (attemptToken == null) addNativeSession();
     } else if (display != null) {
       if (displays == null) {
         debugPrint(
@@ -4484,7 +4503,9 @@ class FFI {
       }
       ffiModel.pi.currentDisplay = display;
     }
-    if ((isDesktop || isMobile) && connType == ConnType.defaultConn) {
+    if (!deferRegistration &&
+        (isDesktop || isMobile) &&
+        connType == ConnType.defaultConn) {
       textureModel.updateCurrentDisplay(display ?? 0);
     }
     // FIXME: separate cameras displays or shift all indices.
@@ -4497,10 +4518,40 @@ class FFI {
       inputModel.updateTrackpadSpeed();
     }
 
+    late VoidCallback retryMobileStart;
+    bool attemptClosed() => closed || _warmupAttemptToken != attemptToken;
+    void showStartError(String message) {
+      ffiModel.showMsgBox(sessionId, 'error', 'Connection Error', message, '',
+          true, dialogManager,
+          onRetry: retryMobileStart);
+    }
+
     // CAUTION: `sessionStart()` and `sessionStartWithDisplays()` are an async functions.
     // Though the stream is returned immediately, the stream may not be ready.
     // Any operations that depend on the stream should be carefully handled.
     Stream<EventToUI> startNativeSession() {
+      if (deferRegistration) {
+        if (attemptClosed()) return const Stream.empty();
+        final closing = _pendingNativeClose;
+        if (closing != null) {
+          // Another native close can join the chain while preparation is pending.
+          return Stream<void>.fromFuture(closing)
+              .asyncExpand((_) => startNativeSession());
+        }
+        final addRes = addNativeSession();
+        if (addRes.isNotEmpty) {
+          debugPrint(addRes);
+          showStartError(addRes);
+          return const Stream.empty();
+        }
+        if (connType == ConnType.defaultConn) {
+          textureModel.updateCurrentDisplay(display ?? 0);
+        }
+        if (connType == ConnType.defaultConn ||
+            connType == ConnType.viewCamera) {
+          qualityMonitorModel.checkShowQualityMonitor(sessionId);
+        }
+      }
       if (isNewPeer || display == null || displays == null) {
         return bind.sessionStart(sessionId: sessionId, id: id);
       }
@@ -4509,18 +4560,30 @@ class FFI {
           sessionId: sessionId, id: id, displays: Int32List.fromList(displays));
     }
 
+    late void Function(EventToUI) onMessage;
     late final Stream<EventToUI> stream;
     if (attemptToken != null) {
       final warmup = MobileConnectWarmup.instance;
-      final prepFuture = connType == ConnType.defaultConn && !isRdp
-          ? warmup.prepareConnectForPeer(id,
-              attemptToken: attemptToken, forceRelay: forceRelay)
-          : warmup.ensureRestoredBeforeNonDefaultSession(
-              attemptToken: attemptToken);
-      stream = warmup.startAfterPreparation(prepFuture,
-          attemptToken: attemptToken,
-          isClosed: () => closed || _warmupAttemptToken != attemptToken,
-          sessionStart: startNativeSession);
+      Stream<EventToUI> prepareMobileStart() {
+        final prepFuture = connType == ConnType.defaultConn && !isRdp
+            ? warmup.prepareConnectForPeer(id,
+                attemptToken: attemptToken, forceRelay: forceRelay)
+            : warmup.ensureRestoredBeforeNonDefaultSession(
+                attemptToken: attemptToken);
+        return warmup.startAfterPreparation(prepFuture,
+            attemptToken: attemptToken,
+            isClosed: attemptClosed,
+            onRestoreFailed: () => showStartError(
+                'Could not restore local connection settings. Please try again.'),
+            sessionStart: startNativeSession);
+      }
+
+      retryMobileStart = () {
+        if (attemptClosed()) return;
+        dialogManager.dismissAll();
+        prepareMobileStart().listen(onMessage);
+      };
+      stream = prepareMobileStart();
     } else {
       stream = startNativeSession();
     }
@@ -4629,7 +4692,7 @@ class FFI {
       }
     }
 
-    stream.listen((message) {
+    onMessage = (message) {
       if (closed) return;
       if (tabWindowId != null && !isToNewWindowNotified.value) {
         // Session is read to be moved to a new window.
@@ -4665,7 +4728,8 @@ class FFI {
       } else {
         unawaited(dispatchMessage(message));
       }
-    });
+    };
+    stream.listen(onMessage);
     // every instance will bind a stream
     this.id = id;
   }
@@ -4734,7 +4798,11 @@ class FFI {
     }
     _closingAttemptToken = closingToken;
     try {
-      await close(closeSession: closeSession);
+      final closing = close(closeSession: closeSession);
+      if (closingToken != null && closeSession) {
+        registerPendingNativeClose(closing);
+      }
+      await closing;
     } finally {
       if (_closingAttemptToken == closingToken) {
         _closingAttemptToken = null;

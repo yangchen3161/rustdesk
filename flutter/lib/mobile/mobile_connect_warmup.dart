@@ -19,6 +19,8 @@ const Duration kWarmupTcpTimeout = Duration(milliseconds: 1500);
 /// Maximum number of peers retained in the bounded LRU route memory.
 const int kMaxRememberedPeers = 64;
 
+const int kMaxRestoreRetries = 2;
+
 /// Time-to-live for remembered per-peer connection routes.
 const Duration kRouteMemoryTtl = Duration(minutes: 30);
 
@@ -276,6 +278,7 @@ class MobileConnectWarmup with WidgetsBindingObserver {
   final bool Function() _isEnabled;
   final WarmupObserverRegistrar _addObserver;
   final WarmupObserverRegistrar _removeObserver;
+  final Duration restoreRetryDelay;
   final Duration _minInterval;
   final Duration _dnsTimeout;
   final Duration _tcpTimeout;
@@ -301,6 +304,7 @@ class MobileConnectWarmup with WidgetsBindingObserver {
   final Map<int, int?> _attemptEpochs = {};
   final Set<int> _selectingAttempts = {};
   int? _relayDelayOwner;
+  bool _overrideMayBeActive = false;
 
   int nextAttemptToken() => ++_nextAttemptToken;
 
@@ -318,6 +322,7 @@ class MobileConnectWarmup with WidgetsBindingObserver {
     bool Function()? isEnabled,
     WarmupObserverRegistrar? addObserver,
     WarmupObserverRegistrar? removeObserver,
+    this.restoreRetryDelay = const Duration(milliseconds: 200),
     Duration minInterval = kWarmupMinInterval,
     Duration dnsTimeout = kWarmupDnsTimeout,
     Duration tcpTimeout = kWarmupTcpTimeout,
@@ -420,15 +425,24 @@ class MobileConnectWarmup with WidgetsBindingObserver {
   bool get isStarted => _started;
   int get networkEpoch => _networkEpoch;
   int get rememberedPeerCount => _routeHints.length;
-  String? get managedRelayDelayValue {
+  String? get managedRelayDelayValue =>
+      _readManagedRelayDelay() == true ? kFastRelayFallbackDelaySec : null;
+
+  bool? _readManagedRelayDelay() {
+    String? marker;
     try {
-      final marker = _getLocalOption(kOptionMobileManagedRelayDelayMarker);
-      if (marker != kFastRelayFallbackDelaySec) return null;
+      marker = _getLocalOption(kOptionMobileManagedRelayDelayMarker);
       final delay = _getLocalOption(kOptionRelayFallbackDelay);
-      return delay == marker ? delay : null;
-    } catch (_) {
-      return null;
+      if (marker != null && delay != null) {
+        final active = marker == kFastRelayFallbackDelaySec && delay == marker;
+        if (active) _overrideMayBeActive = true;
+        return active;
+      }
+    } catch (_) {}
+    if (_relayDelayOwner == null && marker == kFastRelayFallbackDelaySec) {
+      _overrideMayBeActive = true;
     }
+    return null;
   }
 
   WarmupResult? get lastWarmupResult => _lastWarmupResult;
@@ -714,12 +728,15 @@ class MobileConnectWarmup with WidgetsBindingObserver {
     unawaited(restoreAfterTransportSelection(attemptToken));
 
     final normalized = peerId.trim();
-    _routeHints.remove(normalized);
     if (normalized.isEmpty ||
         !_networkVerified ||
         _attemptEpochs[attemptToken] != _networkEpoch) {
+      if (_routeHints[normalized]?.networkEpoch != _networkEpoch) {
+        _routeHints.remove(normalized);
+      }
       return;
     }
+    _routeHints.remove(normalized);
     _routeHints[normalized] = PeerRouteHint(
       direct: direct,
       streamType: streamType,
@@ -756,7 +773,7 @@ class MobileConnectWarmup with WidgetsBindingObserver {
             : null;
         // An override left by a previous attempt must be restored first,
         // even if this peer also has a relay hint.
-        if (hint == null || hint.direct || managedRelayDelayValue != null) {
+        if (hint == null || hint.direct || _needsRelayRestore) {
           return _restoreRelayDelay();
         }
         _relayDelayOwner = attemptToken;
@@ -776,26 +793,34 @@ class MobileConnectWarmup with WidgetsBindingObserver {
     return _enqueueRestore(forAttempt: attemptToken);
   }
 
+  bool get _needsRelayRestore =>
+      _readManagedRelayDelay() == true || _overrideMayBeActive;
+
   Stream<T> startAfterPreparation<T>(
     Future<bool> preparation, {
     required int attemptToken,
     required bool Function() isClosed,
     required Stream<T> Function() sessionStart,
+    required void Function() onRestoreFailed,
   }) async* {
+    bool cancelled() => isClosed() || !_attemptEpochs.containsKey(attemptToken);
     try {
       var ready = await preparation;
-      while (_attemptEpochs.containsKey(attemptToken) && !isClosed()) {
-        if (ready || managedRelayDelayValue == null) {
-          yield* sessionStart();
-          return;
-        }
-        // Retry only while the persisted marker and delay confirm ownership.
-        // Leave the option queue free between retries for settings and close.
+      for (var retry = 0; !ready && retry < kMaxRestoreRetries; retry++) {
+        if (cancelled() || !_needsRelayRestore) break;
+        await Future<void>.delayed(restoreRetryDelay);
+        if (cancelled()) return;
         ready = await _enqueueRestore(forAttempt: attemptToken);
-        if (!ready && managedRelayDelayValue != null) {
-          await Future<void>.delayed(const Duration(milliseconds: 500));
-        }
       }
+      if (cancelled()) return;
+      if (!ready && _needsRelayRestore) {
+        // Leave the persisted marker for the next attempt. Closing this failed
+        // attempt must not dispatch another restore beyond the retry limit.
+        if (_relayDelayOwner == attemptToken) _relayDelayOwner = null;
+        onRestoreFailed();
+        return;
+      }
+      yield* sessionStart();
     } finally {
       unawaited(onSessionClosed(attemptToken: attemptToken));
     }
@@ -860,6 +885,10 @@ class MobileConnectWarmup with WidgetsBindingObserver {
 
   Future<bool> _restoreRelayDelay() async {
     final restored = await _updateRelayDelay(fast: false);
+    if (_overrideMayBeActive) {
+      if (_readManagedRelayDelay() != false) return false;
+      _overrideMayBeActive = false;
+    }
     if (restored) _relayDelayOwner = null;
     return restored;
   }
@@ -874,8 +903,13 @@ class MobileConnectWarmup with WidgetsBindingObserver {
   // Every step following an async write needs a fresh snapshot.
   ({String delay, String marker, bool fixed})? _readRelayOptions() {
     try {
-      final delay = _getLocalOption(kOptionRelayFallbackDelay);
       final marker = _getLocalOption(kOptionMobileManagedRelayDelayMarker);
+      // Read the recovery marker first: the delay or policy read can fail
+      // on the first observation after a process restart.
+      if (_relayDelayOwner == null && marker == kFastRelayFallbackDelaySec) {
+        _overrideMayBeActive = true;
+      }
+      final delay = _getLocalOption(kOptionRelayFallbackDelay);
       final fixed = _isOptionFixed(kOptionRelayFallbackDelay);
       if (delay == null || marker == null || fixed == null) return null;
       return (delay: delay, marker: marker, fixed: fixed);
@@ -906,6 +940,7 @@ class MobileConnectWarmup with WidgetsBindingObserver {
       if (options.marker != value) return true;
 
       if (fast && options.delay.isEmpty) {
+        _overrideMayBeActive = true;
         await _setLocalOption(kOptionRelayFallbackDelay, value);
         options = _readRelayOptions();
         if (options == null) return false;
@@ -939,6 +974,7 @@ class MobileConnectWarmup with WidgetsBindingObserver {
       if (_getLocalOption(marker) != '') {
         throw StateError('Could not verify relay delay ownership after save');
       }
+      _overrideMayBeActive = false;
     });
   }
 
