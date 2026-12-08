@@ -46,6 +46,11 @@ class _SessionBinding extends Fake implements RustdeskImpl {
   }
 
   @override
+  Future<bool> sessionGetToggleOption(
+          {required UuidValue sessionId, required String arg, dynamic hint}) async =>
+      false;
+
+  @override
   Future<int?> sessionGetTrackpadSpeed(
           {required UuidValue sessionId, dynamic hint}) async =>
       null;
@@ -1447,10 +1452,12 @@ void main() {
     final binding = _SessionBinding()..streams.addAll([first, second]);
     platformFFI.setBindingForTesting(binding);
     final ffi = FFI(null)..start('A');
+    await tester.pump(const Duration(seconds: 1));
     first.add(const EventToUI.event('close')); // Already queued for dispatch.
     ffi.start('B');
     CurrentDisplayState.init('B');
     addTearDown(() => CurrentDisplayState.delete('B'));
+    await tester.pump(const Duration(seconds: 1));
     first.add(const EventToUI.event('close'));
     var frames = 0;
     ffi.imageModel.addListener(() => frames++);
@@ -1489,6 +1496,7 @@ void main() {
       expect(ffi.id, 'replacement');
       expect(ffi.ffiModel.lastUserDisplay, 1);
       expect(ffi.imageModel.callbacksOnFirstImage, hasLength(1));
+      await tester.pump(const Duration(seconds: 1));
     });
   }
 
