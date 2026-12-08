@@ -125,8 +125,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   final TextEditingController _textController =
       TextEditingController(text: kMacImeSentinel);
   late final MacImeInputBridge _imeBridge;
-  bool _imeDraftMode = false;
-  Rect? _imeAssistBlockedRect;
 
   _RemotePageState(String id) {
     initSharedStates(id);
@@ -138,9 +136,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           inputModel.keyboardInputAllowed &&
           inputModel.keyboardPerm &&
           !inputModel.isViewCamera,
-      isDirectModeActive: () =>
+      isInputActive: () =>
           _showEdit &&
-          !_imeDraftMode &&
           inputModel.keyboardInputAllowed &&
           inputModel.keyboardPerm &&
           !inputModel.isViewCamera,
@@ -281,9 +278,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     gFFI.inputModel.listenToMouse(false);
     gFFI.imageModel.disposeImage();
     gFFI.cursorModel.disposeImages();
-    await gFFI.invokeMethod("enable_soft_keyboard", true);
     _imeBridge.dispose();
-    _updateImeAssistBlockedRect(null);
+    await gFFI.invokeMethod("enable_soft_keyboard", true);
     _textController.dispose();
     _mobileFocusNode.dispose();
     _physicalFocusNode.dispose();
@@ -456,6 +452,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
     // update for Scaffold
     setState(() {});
+    if (!visible) _imeBridge.flushPending();
   }
 
   Future<void> _sendImeKeyAsync(String keyName) async {
@@ -489,35 +486,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final committed = _imeBridge.committedText;
     if (_value != committed) {
       _value = committed;
-    }
-  }
-
-  void _updateImeAssistBlockedRect(Rect? rect) {
-    if (_imeAssistBlockedRect == rect) return;
-    if (_imeAssistBlockedRect != null) {
-      gFFI.cursorModel.removeBlockedRect(_imeAssistBlockedRect!);
-    }
-    _imeAssistBlockedRect = rect;
-    if (rect != null) {
-      gFFI.cursorModel.addBlockedRect(rect);
-    }
-  }
-
-  void _setImeDraftMode(bool enabled) {
-    if (_imeDraftMode == enabled) return;
-    if (enabled) {
-      _imeBridge.clearComposingPreview();
-      _mobileFocusNode.canRequestFocus = false;
-      setState(() => _imeDraftMode = true);
-    } else {
-      _mobileFocusNode.canRequestFocus = true;
-      _imeBridge.reset();
-      setState(() => _imeDraftMode = false);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _showEdit && !_imeDraftMode) {
-          _mobileFocusNode.requestFocus();
-        }
-      });
     }
   }
 
@@ -558,10 +526,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void _openKeyboardUnlocked() {
     inputModel.keyboardInputAllowed = true;
     gFFI.invokeMethod("enable_soft_keyboard", true);
-    _imeDraftMode = false;
-    _mobileFocusNode.canRequestFocus = true;
+    _imeBridge.flushPending();
     _imeBridge.reset();
-    _syncLegacyImeMirror();
     setState(() => _showEdit = false);
     _timer?.cancel();
     _timer = Timer(kMobileDelaySoftKeyboard, () {
@@ -570,7 +536,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       setState(() => _showEdit = true);
       _timer?.cancel();
       _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
-        if (!mounted || _imeDraftMode) return;
+        if (!mounted) return;
         final isLandscape =
             MediaQuery.orientationOf(context) == Orientation.landscape;
         if (!(_useMacUnifiedChrome() && isLandscape)) {
@@ -1324,8 +1290,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             SizedBox(
               width: 0,
               height: 0,
-              child: !_showEdit || _imeDraftMode
-                  ? const SizedBox.shrink()
+              child: !_showEdit
+                  ? Container()
                   : TextFormField(
                       textInputAction: TextInputAction.newline,
                       autocorrect: false,
@@ -1360,21 +1326,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           if (_showEdit &&
               (keyboardVisibilityController.isVisible ||
                   MediaQuery.viewInsetsOf(context).bottom > 0 ||
-                  _imeDraftMode ||
                   _macKeyboardPanelOpen)) {
             paints.add(
               Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                child: MacImeAssistBar(
-                  composingText: _imeBridge.composingText,
-                  draftMode: _imeDraftMode,
-                  onDraftModeChanged: _setImeDraftMode,
-                  onSendDraft: (text) =>
-                      unawaited(_imeBridge.sendDraftText(text)),
-                  onBlockedRectChanged: _updateImeAssistBlockedRect,
-                ),
+                left: 8,
+                right: 8,
+                bottom: 6,
+                child: MacImePreviewPill(previewText: _imeBridge.previewText),
               ),
             );
           }

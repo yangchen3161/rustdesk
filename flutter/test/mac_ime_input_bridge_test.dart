@@ -7,7 +7,6 @@ import 'package:flutter_test/flutter_test.dart';
 class _RecordingImeSink {
   final List<String> events = <String>[];
   final List<String> rawPayloads = <String>[];
-  bool allowed = true;
 
   Future<void> sendKey(String keyName) async {
     events.add('key:$keyName');
@@ -80,6 +79,7 @@ void main() {
       controller.value = _val('a$kMacImeSentinel', cursor: 1);
       controller.value = _val('ab$kMacImeSentinel', cursor: 2);
       controller.value = _val('ab${kMacImeSentinel}c${kMacImeSentinel}d');
+      bridge.flushPending();
       await bridge.queue.idle;
 
       expect(sink.events, ['key:a', 'key:b', 'str:cd']);
@@ -98,16 +98,17 @@ void main() {
         sendString: sink.sendString,
       );
 
+      controller.value = _val('${kMacImeSentinel}h');
       controller.value = _val('${kMacImeSentinel}hi');
       controller.value = _val('${kMacImeSentinel}hi ');
       controller.value = _val('${kMacImeSentinel}hi \n');
       await bridge.queue.idle;
 
-      expect(sink.events, ['str:hi', 'key:VK_SPACE', 'key:VK_RETURN']);
+      expect(sink.events, ['key:h', 'key:i', 'key:VK_SPACE', 'key:VK_RETURN']);
 
       await bridge.queue.enqueueChar('\n');
       await bridge.queue.enqueueChar(' ');
-      expect(sink.events.sublist(3), ['key:VK_RETURN', 'key:VK_SPACE']);
+      expect(sink.events.sublist(4), ['key:VK_RETURN', 'key:VK_SPACE']);
       sink.assertNoSentinelLeaked();
 
       bridge.dispose();
@@ -126,8 +127,8 @@ void main() {
         sendKey: sink.sendKey,
         sendString: sink.sendString,
       );
-      bridge.composingText.addListener(() {
-        previews.add(bridge.composingText.value);
+      bridge.previewText.addListener(() {
+        previews.add(bridge.previewText.value.text);
       });
 
       // 1st letter 'n' (previously leaked on iOS because 1 > 1 was false).
@@ -146,7 +147,7 @@ void main() {
       await bridge.queue.idle;
 
       expect(sink.events, isEmpty);
-      expect(bridge.composingText.value, 'nihao');
+      expect(bridge.previewText.value.text, 'nihao');
       expect(previews, ['n', 'ni', 'nihao']);
 
       // Commit candidate '你好'.
@@ -154,7 +155,7 @@ void main() {
       await bridge.queue.idle;
 
       expect(sink.events, ['str:你好']);
-      expect(bridge.composingText.value, '');
+      expect(bridge.previewText.value.text, '');
       expect(previews, ['n', 'ni', 'nihao', '']);
       sink.assertNoSentinelLeaked();
 
@@ -179,7 +180,7 @@ void main() {
       );
       await bridge.queue.idle;
       expect(sink.events, isEmpty);
-      expect(bridge.composingText.value, 'abc');
+      expect(bridge.previewText.value.text, 'abc');
 
       // User confirms 'abc': text stays identical, only composing collapses.
       controller.value = _val(
@@ -189,7 +190,7 @@ void main() {
       await bridge.queue.idle;
 
       expect(sink.events, ['str:abc']);
-      expect(bridge.composingText.value, '');
+      expect(bridge.previewText.value.text, '');
 
       bridge.dispose();
       controller.dispose();
@@ -217,14 +218,14 @@ void main() {
       await bridge.queue.idle;
 
       expect(sink.events, ['str:你好']);
-      expect(bridge.composingText.value, 'ma');
+      expect(bridge.previewText.value.text, 'ma');
 
       // IME finishes '吗'.
       controller.value = _val('$kMacImeSentinel你好吗');
       await bridge.queue.idle;
 
       expect(sink.events, ['str:你好', 'key:吗']);
-      expect(bridge.composingText.value, '');
+      expect(bridge.previewText.value.text, '');
 
       bridge.dispose();
       controller.dispose();
@@ -242,7 +243,7 @@ void main() {
 
       controller.value = _val('$kMacImeSentinel吃放');
       await bridge.queue.idle;
-      expect(sink.events, ['str:吃放']);
+      expect(sink.events, isEmpty);
 
       controller.value = _val(
         '$kMacImeSentinel吃饭ma',
@@ -251,7 +252,7 @@ void main() {
       await bridge.queue.idle;
 
       expect(sink.events, ['str:吃放', 'key:VK_BACK', 'key:饭']);
-      expect(bridge.composingText.value, 'ma');
+      expect(bridge.previewText.value.text, 'ma');
 
       bridge.dispose();
       controller.dispose();
@@ -298,8 +299,8 @@ void main() {
   });
 
   group('MacImeInputBridge - exact diffs, emoji, backspace & compaction', () {
-    test('equal-length replacement sends VK_BACK + replacement (not dropped)',
-        () async {
+    testWidgets('revisions merge across the last sent graphemes',
+        (tester) async {
       final sink = _RecordingImeSink();
       final controller = TextEditingController();
       final bridge = MacImeInputBridge(
@@ -307,18 +308,50 @@ void main() {
         sendKey: sink.sendKey,
         sendString: sink.sendString,
       );
+      void edit(String text) =>
+          controller.value = _val('$kMacImeSentinel$text');
 
-      controller.value = _val('$kMacImeSentinel吃放');
-      controller.value = _val('$kMacImeSentinel吃饭');
-      await bridge.queue.idle;
+      edit('甲');
+      edit('甲🇨🇳');
+      edit('甲🇨🇳乙');
+      await tester.pump();
+      expect(sink.events, ['key:甲', 'str:🇨🇳', 'key:乙']);
+      sink.events.clear();
 
-      expect(sink.events, ['str:吃放', 'key:VK_BACK', 'key:饭']);
+      edit('甲🇨🇳乙临时');
+      edit('甲🇨🇳乙临');
+      edit('甲🇨🇳乙');
+      expect(bridge.previewText.value.text, isEmpty);
+      edit('甲🇨🇳');
+      edit('甲');
+      edit('甲改');
+      edit('甲改好');
+      await tester.pump(const Duration(milliseconds: 649));
+      expect(sink.events, isEmpty);
+      expect(bridge.previewText.value.text, '改好');
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(sink.events, ['key:VK_BACK', 'key:VK_BACK', 'str:改好']);
 
+      // Multi-grapheme erasure also starts a buffer on its own.
+      edit('甲');
+      await tester.pump();
+      expect(sink.events.length, 3);
+      await tester.pump(kMacImeStreamingSettleDelay);
+      expect(sink.events.sublist(3), ['key:VK_BACK', 'key:VK_BACK']);
+
+      // A replacement starts a buffer even when it inserts just one grapheme.
+      edit('乙');
+      await tester.pump();
+      expect(sink.events.length, 5);
+      edit('甲');
+      await tester.pump(kMacImeStreamingSettleDelay);
+      expect(sink.events.length, 5);
       bridge.dispose();
       controller.dispose();
     });
 
-    test('multi-char shrink sends exact VK_BACK count', () async {
+    testWidgets('Enter, new composing and explicit flush preserve FIFO order',
+        (tester) async {
       final sink = _RecordingImeSink();
       final controller = TextEditingController();
       final bridge = MacImeInputBridge(
@@ -326,63 +359,63 @@ void main() {
         sendKey: sink.sendKey,
         sendString: sink.sendString,
       );
+      void edit(String text, {TextRange composing = TextRange.empty}) =>
+          controller.value =
+              _val('$kMacImeSentinel$text', composing: composing);
 
-      controller.value = _val('$kMacImeSentinel你好世界');
-      controller.value = _val('$kMacImeSentinel你');
-      await bridge.queue.idle;
+      edit('明天');
+      edit('今天');
+      edit('今天\n');
+      await tester.pump();
+      expect(sink.events, ['str:今天', 'key:VK_RETURN']);
+      expect(bridge.previewText.value.text, isEmpty);
 
-      expect(sink.events, [
-        'str:你好世界',
-        'key:VK_BACK',
-        'key:VK_BACK',
-        'key:VK_BACK',
-      ]);
-
+      edit('今天\n出门');
+      edit('今天\n回家');
+      edit('今天\n回家ni', composing: const TextRange(start: 6, end: 8));
+      await tester.pump();
+      expect(sink.events.last, 'str:回家');
+      expect(bridge.previewText.value, (text: 'ni', isStreamingVoice: false));
+      edit('今天\n回家你好');
+      edit('今天\n回家你好小张');
+      edit('今天\n回家你好小王');
+      bridge.flushPending();
+      bridge.flushPending();
+      await tester.pump();
+      expect(sink.events,
+          ['str:今天', 'key:VK_RETURN', 'str:回家', 'str:你好', 'str:小王']);
+      expect(bridge.previewText.value.text, isEmpty);
       bridge.dispose();
       controller.dispose();
     });
 
-    test('WeChat voice rewrite deletes minimal suffix and inserts replacement',
-        () async {
+    testWidgets('reset and dispose cancel provisional text', (tester) async {
       final sink = _RecordingImeSink();
       final controller = TextEditingController();
       final bridge = MacImeInputBridge(
         controller: controller,
         sendKey: sink.sendKey,
         sendString: sink.sendString,
+        settleDelay: const Duration(milliseconds: 20),
       );
-
-      controller.value = _val('$kMacImeSentinel今天天气很好');
-      controller.value = _val('$kMacImeSentinel天气今天真不错');
-      await bridge.queue.idle;
-
-      expect(sink.events, [
-        'str:今天天气很好',
-        'key:VK_BACK',
-        'key:VK_BACK',
-        'key:VK_BACK',
-        'key:VK_BACK',
-        'key:VK_BACK',
-        'key:VK_BACK',
-        'str:天气今天真不错',
-      ]);
-
-      // Partial prefix preserved ('天气今天真' = 5 chars kept; delete '不错' = 2).
-      controller.value = _val('$kMacImeSentinel天气今天真的很好');
-      await bridge.queue.idle;
-
-      expect(sink.events.sublist(8), [
-        'key:VK_BACK',
-        'key:VK_BACK',
-        'str:的很好',
-      ]);
-
+      controller.value = _val('$kMacImeSentinel重置');
+      bridge.reset();
+      expect(controller.text, kMacImeSentinel);
+      expect(bridge.previewText.value.text, isEmpty);
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(sink.events, isEmpty);
+      controller.value = _val('$kMacImeSentinel保留');
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(sink.events, ['str:保留']);
+      controller.value = _val('$kMacImeSentinel保留关闭');
       bridge.dispose();
       controller.dispose();
+      // End before the deadline: testWidgets also checks for uncanceled timers.
     });
 
-    test('surrogate-pair emoji deletion sends 1 VK_BACK and never splits pair',
-        () async {
+    testWidgets(
+        'single graphemes and both Backspaces send at zero elapsed time',
+        (tester) async {
       final sink = _RecordingImeSink();
       final controller = TextEditingController();
       final bridge = MacImeInputBridge(
@@ -390,27 +423,12 @@ void main() {
         sendKey: sink.sendKey,
         sendString: sink.sendString,
       );
-
-      controller.value = _val('${kMacImeSentinel}hi😀');
-      controller.value = _val('${kMacImeSentinel}hi');
-      await bridge.queue.idle;
-
-      expect(sink.events, ['str:hi😀', 'key:VK_BACK']);
-
-      // Replacing one emoji with another sharing the same high surrogate.
-      controller.value = _val('${kMacImeSentinel}hi😀');
-      controller.value = _val('${kMacImeSentinel}hi😁');
-      await bridge.queue.idle;
-
-      expect(sink.events.sublist(2), ['str:😀', 'key:VK_BACK', 'str:😁']);
-
-      // Flag emoji grapheme cluster deletes with 1 VK_BACK.
-      controller.value = _val('${kMacImeSentinel}hi😁🇨🇳');
-      controller.value = _val('${kMacImeSentinel}hi😁');
-      await bridge.queue.idle;
-
-      expect(sink.events.sublist(5), ['str:🇨🇳', 'key:VK_BACK']);
-
+      controller.value = _val('$kMacImeSentinel👩🏽‍💻');
+      controller.value = _val(kMacImeSentinel);
+      controller.value = _val('');
+      await tester.pump();
+      expect(sink.events, ['str:👩🏽‍💻', 'key:VK_BACK', 'key:VK_BACK']);
+      expect(controller.text, kMacImeSentinel);
       bridge.dispose();
       controller.dispose();
     });
@@ -437,7 +455,9 @@ void main() {
 
       // Selecting all committed text + Backspace sends exact count (not +1).
       controller.value = _val('${kMacImeSentinel}ab');
+      bridge.flushPending();
       controller.value = _val('');
+      bridge.flushPending();
       await bridge.queue.idle;
 
       expect(sink.events.sublist(2), ['str:ab', 'key:VK_BACK', 'key:VK_BACK']);
@@ -455,7 +475,7 @@ void main() {
         controller: controller,
         sendKey: sink.sendKey,
         sendString: sink.sendString,
-        maxBufferLength: 6,
+        maxBufferLength: 4,
       );
 
       controller.value = _val('${kMacImeSentinel}12345');
@@ -467,9 +487,9 @@ void main() {
         composing: const TextRange(start: 6, end: 8),
       );
       expect(controller.text, '${kMacImeSentinel}12345ab');
-      expect(bridge.composingText.value, 'ab');
+      expect(bridge.previewText.value.text, 'ab');
 
-      // Once committed (>= 6 chars), emit delta and compact back to sentinel.
+      // Once committed above the limit, emit delta and compact back to sentinel.
       controller.value = _val('${kMacImeSentinel}12345你好');
       expect(controller.text, kMacImeSentinel);
       expect(bridge.committedText, '');
@@ -671,40 +691,31 @@ void main() {
       expect(events, ['str:恢复正常', 'key:WAIT']);
     });
 
-    test('direct-mode gate suppresses hidden controller events while inactive',
-        () async {
+    test('input gate suppresses inactive controller events', () async {
       final sink = _RecordingImeSink();
       final controller = TextEditingController();
-      var directActive = false;
+      var active = false;
       final bridge = MacImeInputBridge(
         controller: controller,
         sendKey: sink.sendKey,
         sendString: sink.sendString,
-        isDirectModeActive: () => directActive,
+        isInputActive: () => active,
       );
-
       controller.value = _val('$kMacImeSentinel不应触发');
+      bridge.flushPending();
       await bridge.queue.idle;
       expect(sink.events, isEmpty);
-
-      // Sending draft text still works via sendDraftText and strips sentinel.
-      await bridge.sendDraftText('$kMacImeSentinel草稿内容$kMacImeSentinel');
-      expect(sink.events, ['str:草稿内容']);
-      sink.assertNoSentinelLeaked();
-
-      // Re-enabling direct mode after reset resumes normal typing.
       bridge.reset();
-      directActive = true;
-      controller.value = _val('$kMacImeSentinel直连恢复');
+      active = true;
+      controller.value = _val('$kMacImeSentinel好');
       await bridge.queue.idle;
-      expect(sink.events, ['str:草稿内容', 'str:直连恢复']);
-
+      expect(sink.events, ['key:好']);
       bridge.dispose();
       controller.dispose();
     });
   });
 
-  group('MacImeAssistBar & TextFormField widget tests', () {
+  group('MacImePreviewPill & TextFormField widget tests', () {
     testWidgets(
         'real TextFormField handles composing, commit, and empty Backspace cleanly',
         (tester) async {
@@ -738,19 +749,20 @@ void main() {
             composing: const TextRange(start: 1, end: 6)),
       );
       await tester.pump();
-      expect(bridge.composingText.value, 'nihao');
+      expect(bridge.previewText.value.text, 'nihao');
       expect(sink.events, isEmpty);
 
       // Commit '你好'.
       tester.testTextInput.updateEditingValue(_val('$kMacImeSentinel你好'));
       await tester.pump();
       await bridge.queue.idle;
-      expect(bridge.composingText.value, '');
+      expect(bridge.previewText.value.text, '');
       expect(sink.events, ['str:你好']);
 
       // Delete both chars, then press Backspace on empty sentinel buffer.
       tester.testTextInput.updateEditingValue(_val(kMacImeSentinel));
       await tester.pump();
+      await tester.pump(kMacImeStreamingSettleDelay);
       tester.testTextInput.updateEditingValue(_val(''));
       await tester.pump();
       await bridge.queue.idle;
@@ -772,7 +784,7 @@ void main() {
     });
 
     testWidgets(
-        'MacImeAssistBar previews composing, toggles Draft/Voice mode, and sends atomically',
+        'preview passes canvas taps through and settles only the final voice text',
         (tester) async {
       final sink = _RecordingImeSink();
       final controller = TextEditingController();
@@ -780,115 +792,60 @@ void main() {
         controller: controller,
         sendKey: sink.sendKey,
         sendString: sink.sendString,
+        maxBufferLength: 3,
       );
-      var draftMode = false;
-      final reportedRects = <Rect?>[];
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: StatefulBuilder(
-              builder: (context, setState) {
-                return Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      child: MacImeAssistBar(
-                        composingText: bridge.composingText,
-                        draftMode: draftMode,
-                        onDraftModeChanged: (v) =>
-                            setState(() => draftMode = v),
-                        onSendDraft: (text) =>
-                            unawaited(bridge.sendDraftText(text)),
-                        onBlockedRectChanged: reportedRects.add,
-                      ),
-                    ),
-                  ],
-                );
-              },
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      // State A (idle): composing pill hidden, toggle chip visible, rect reported.
-      expect(find.byKey(const ValueKey('mac-ime-composing-pill')),
-          findsNothing);
-      expect(find.byKey(const ValueKey('mac-ime-draft-toggle-chip')),
+      var canvasTaps = 0;
+      await tester.pumpWidget(MaterialApp(
+        home: Stack(alignment: Alignment.bottomCenter, children: [
+          Positioned.fill(
+              child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => canvasTaps++,
+          )),
+          MacImePreviewPill(previewText: bridge.previewText),
+        ]),
+      ));
+      final pill = find.byType(MacImePreviewPill);
+      expect(tester.getSize(pill), Size.zero);
+      expect(find.descendant(of: pill, matching: find.byType(SizedBox)),
           findsOneWidget);
-      expect(reportedRects.whereType<Rect>(), isNotEmpty);
 
-      // Show composing preview pill when composing becomes non-empty.
-      bridge.composingText.value = "ni'hao";
+      controller.value = _val('${kMacImeSentinel}ni',
+          composing: const TextRange(start: 1, end: 3));
       await tester.pump();
-      expect(find.byKey(const ValueKey('mac-ime-composing-pill')),
-          findsOneWidget);
-      expect(find.text("ni'hao"), findsOneWidget);
-
-      // Hide composing pill again when cleared.
-      bridge.composingText.value = '';
+      expect(find.text('ni'), findsOneWidget);
+      final ignore =
+          find.descendant(of: pill, matching: find.byType(IgnorePointer));
+      expect(tester.widget<IgnorePointer>(ignore.first).ignoring, isTrue);
+      await tester.tapAt(tester.getCenter(find.text('ni')));
+      expect(canvasTaps, 1);
+      controller.value = _val(kMacImeSentinel);
       await tester.pump();
-      expect(find.byKey(const ValueKey('mac-ime-composing-pill')),
-          findsNothing);
+      expect(tester.getSize(pill), Size.zero);
 
-      // Tap toggle chip to enter Draft/Voice mode.
-      await tester.tap(find.byKey(const ValueKey('mac-ime-draft-toggle-chip')));
-      await tester.pumpAndSettle();
-
-      expect(draftMode, isTrue);
-      expect(find.byKey(const ValueKey('mac-ime-draft-bar')), findsOneWidget);
-      expect(find.text(MacImeAssistBar.draftPlaceholder), findsOneWidget);
-
-      // Simulate WeChat voice dictation multiple local rewrites — ZERO remote sends!
-      final draftField = find.byKey(const ValueKey('mac-ime-draft-textfield'));
-      await tester.enterText(draftField, '今天天气');
+      controller.value = _val('$kMacImeSentinel明天');
       await tester.pump();
-      await tester.enterText(draftField, '天气今天真不错');
+      expect(find.text('明天'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 250));
+      controller.value = _val('$kMacImeSentinel今天去');
       await tester.pump();
-      await tester.enterText(draftField, '明天上午十点开会，记得带电脑');
+      expect(find.text('今天去'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 300));
+      controller.value = _val('$kMacImeSentinel今天去公司');
       await tester.pump();
-      await bridge.queue.idle;
-
+      expect(bridge.previewText.value, (text: '今天去公司', isStreamingVoice: true));
+      expect(find.text('今天去公司'), findsOneWidget);
+      await tester.tapAt(tester.getCenter(find.text('今天去公司')));
+      expect(canvasTaps, 2);
+      await tester.pump(const Duration(milliseconds: 649));
       expect(sink.events, isEmpty);
-      expect(
-          find.byKey(const ValueKey('mac-ime-draft-clear-btn')), findsOneWidget);
-
-      // Tap Send -> delivers full text in ONE atomic sessionInputString call & clears field.
-      await tester.tap(find.byKey(const ValueKey('mac-ime-draft-send-btn')));
-      await tester.pump();
-      await bridge.queue.idle;
-
-      expect(sink.events, ['str:明天上午十点开会，记得带电脑']);
-      expect(
-        tester.widget<TextField>(draftField).controller?.text,
-        isEmpty,
-      );
-      expect(draftMode, isTrue);
-
-      // Test Clear button.
-      await tester.enterText(draftField, '临时草稿');
-      await tester.pump();
-      await tester.tap(find.byKey(const ValueKey('mac-ime-draft-clear-btn')));
-      await tester.pump();
-      expect(
-        tester.widget<TextField>(draftField).controller?.text,
-        isEmpty,
-      );
-
-      // Tap 直连 to return to Direct Mode.
-      await tester.tap(find.byKey(const ValueKey('mac-ime-draft-close-btn')));
-      await tester.pumpAndSettle();
-      expect(draftMode, isFalse);
-      expect(find.byKey(const ValueKey('mac-ime-draft-bar')), findsNothing);
-
-      // Unmount widget and verify blocked rect cleared to null on dispose.
+      expect(controller.text, '$kMacImeSentinel今天去公司');
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(sink.events, ['str:今天去公司']);
+      expect(tester.getSize(pill), Size.zero);
+      expect(find.text('今天去公司'), findsNothing);
+      expect(controller.text, kMacImeSentinel);
       await tester.pumpWidget(const SizedBox.shrink());
-      expect(reportedRects.last, isNull);
-
       bridge.dispose();
       controller.dispose();
     });

@@ -1,7 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 
 /// Zero-width space sentinel used inside the hidden direct-input text field so
 /// soft-keyboard Backspace always triggers an editing delta on an empty buffer
@@ -9,6 +9,8 @@ import 'package:flutter/rendering.dart';
 ///
 /// This character is NEVER emitted to the remote peer.
 const String kMacImeSentinel = '\u200B';
+
+const kMacImeStreamingSettleDelay = Duration(milliseconds: 650);
 
 /// Auto-paired punctuation strings that Android/CJK IMEs may insert as a pair
 /// while placing the caret between the opening and closing symbols.
@@ -37,25 +39,30 @@ class MacImeInputDiff {
   /// Sentinel-free text to send after [deleteCount] backspaces.
   final String insertText;
 
-  /// Current sentinel-free active pre-edit composing text (`''` when inactive).
-  final String composingText;
+  const MacImeInputDiff(this.deleteCount, this.insertText);
 
-  /// Whether the hidden text controller should be reset back to
-  /// [MacImeInputEngine.initialEditingValue].
-  final bool needsSentinelReset;
+  factory MacImeInputDiff.between(String previous, String target) {
+    final oldClusters = previous.characters.toList(growable: false);
+    final newClusters = target.characters.toList(growable: false);
+    var common = 0;
+    while (common < oldClusters.length &&
+        common < newClusters.length &&
+        oldClusters[common] == newClusters[common]) {
+      common++;
+    }
+    return MacImeInputDiff(
+      oldClusters.length - common,
+      newClusters.skip(common).join(),
+    );
+  }
 
-  /// Whether [insertText] matched [kMacImeAutoPairedPunctuation].
-  final bool autoPairDetected;
+  bool get isAutoPair =>
+      deleteCount == 0 && kMacImeAutoPairedPunctuation.contains(insertText);
 
-  const MacImeInputDiff({
-    required this.deleteCount,
-    required this.insertText,
-    required this.composingText,
-    required this.needsSentinelReset,
-    required this.autoPairDetected,
-  });
-
-  bool get hasRemoteActions => deleteCount > 0 || insertText.isNotEmpty;
+  bool get startsStreaming =>
+      deleteCount >= 2 ||
+      (deleteCount == 1 && insertText.isNotEmpty) ||
+      insertText.characters.length >= 2;
 }
 
 /// Pure, platform-unified IME state machine for mobile soft-keyboard input.
@@ -64,13 +71,11 @@ class MacImeInputDiff {
 /// - Uses [kMacImeSentinel] (`\u200B`) instead of printable ASCII sentinels.
 /// - Strictly isolates active `composing` ranges so Pinyin/candidate pre-edit
 ///   letters are never leaked to the remote host (both iOS and Android).
-/// - Flushes committed prefixes immediately even if a trailing composing range
+/// - Extracts committed prefixes even if a trailing composing range
 ///   is active in the same platform update.
 /// - Computes minimal grapheme-cluster common-prefix diffs so equal-length
 ///   replacements, multi-char rewrites, and surrogate-pair emojis produce exact
 ///   `VK_BACK` counts and never split UTF-16 surrogate pairs.
-/// - Compacts the local buffer back to [kMacImeSentinel] once committed length
-///   reaches [maxBufferLength] while composing is inactive.
 class MacImeInputEngine {
   static const int defaultMaxBufferLength = 128;
 
@@ -80,8 +85,6 @@ class MacImeInputEngine {
   String _composingText = '';
   String _lastRawText = kMacImeSentinel;
   TextRange _lastComposing = TextRange.empty;
-  bool _hadActiveComposing = false;
-  bool _lastRawHadSentinel = true;
 
   MacImeInputEngine({this.maxBufferLength = defaultMaxBufferLength})
       : assert(maxBufferLength > 0);
@@ -102,8 +105,6 @@ class MacImeInputEngine {
     _composingText = '';
     _lastRawText = kMacImeSentinel;
     _lastComposing = TextRange.empty;
-    _hadActiveComposing = false;
-    _lastRawHadSentinel = true;
   }
 
   /// Processes a full [TextEditingValue] snapshot from the soft keyboard.
@@ -117,9 +118,6 @@ class MacImeInputEngine {
     if (raw == _lastRawText && composing == _lastComposing) {
       return null;
     }
-
-    final prevHadComposing = _hadActiveComposing;
-    final prevRawHadSentinel = _lastRawHadSentinel;
 
     final bool rangeValid = value.isComposingRangeValid &&
         !composing.isCollapsed &&
@@ -144,72 +142,20 @@ class MacImeInputEngine {
       stableText = stripMacImeSentinel(raw);
     }
 
-    final bool hasActiveComposing = currentComposing.isNotEmpty;
-
-    final oldClusters = _lastCommittedText.characters.toList(growable: false);
-    final newClusters = stableText.characters.toList(growable: false);
-    var common = 0;
-    while (common < oldClusters.length &&
-        common < newClusters.length &&
-        oldClusters[common] == newClusters[common]) {
-      common++;
-    }
-
-    var deleteCount = oldClusters.length - common;
-    final insertText = common < newClusters.length
-        ? newClusters.sublist(common).join()
-        : '';
-
-    var needsSentinelReset = false;
-    var autoPairDetected = false;
-
-    if (!hasActiveComposing && raw.isEmpty) {
-      if (deleteCount == 0 &&
-          insertText.isEmpty &&
-          _lastCommittedText.isEmpty &&
-          !prevHadComposing &&
-          prevRawHadSentinel) {
-        // User pressed Backspace on an empty buffer, deleting the sentinel.
-        deleteCount = 1;
-      }
-      needsSentinelReset = true;
-    }
-
-    if (!hasActiveComposing &&
-        deleteCount == 0 &&
-        kMacImeAutoPairedPunctuation.contains(insertText)) {
-      autoPairDetected = true;
-      needsSentinelReset = true;
-    }
-
+    // Deleting the sentinel itself on an empty field is a real Backspace.
+    // Canceling a marked range that replaced the sentinel is not.
+    final emptyBackspace = raw.isEmpty &&
+        _lastCommittedText.isEmpty &&
+        _composingText.isEmpty &&
+        _lastRawText.contains(kMacImeSentinel);
+    final diff = emptyBackspace
+        ? const MacImeInputDiff(1, '')
+        : MacImeInputDiff.between(_lastCommittedText, stableText);
+    _lastCommittedText = stableText;
     _composingText = currentComposing;
-    _hadActiveComposing = hasActiveComposing;
-
-    if (!hasActiveComposing &&
-        !needsSentinelReset &&
-        stableText.length >= maxBufferLength) {
-      needsSentinelReset = true;
-    }
-
-    if (needsSentinelReset) {
-      _lastCommittedText = '';
-      _lastRawText = kMacImeSentinel;
-      _lastComposing = TextRange.empty;
-      _lastRawHadSentinel = true;
-    } else {
-      _lastCommittedText = stableText;
-      _lastRawText = raw;
-      _lastComposing = composing;
-      _lastRawHadSentinel = raw.contains(kMacImeSentinel);
-    }
-
-    return MacImeInputDiff(
-      deleteCount: deleteCount,
-      insertText: insertText,
-      composingText: currentComposing,
-      needsSentinelReset: needsSentinelReset,
-      autoPairDetected: autoPairDetected,
-    );
+    _lastRawText = raw;
+    _lastComposing = composing;
+    return diff;
   }
 }
 
@@ -268,15 +214,8 @@ class MacImeInputQueue {
     return _tail;
   }
 
-  Future<void> _dispatchSanitized(
-    String sanitized, {
-    required bool atomicString,
-  }) async {
+  Future<void> _dispatchSanitized(String sanitized) async {
     if (sanitized.isEmpty) return;
-    if (atomicString) {
-      await sendString(sanitized);
-      return;
-    }
     if (sanitized.length == 1) {
       if (sanitized == '\n') {
         await sendKey('VK_RETURN');
@@ -307,20 +246,17 @@ class MacImeInputQueue {
     if (sanitized.isEmpty) return Future<void>.value();
     return _enqueue((gen) async {
       if (!_canExecute(gen)) return;
-      await _dispatchSanitized(sanitized, atomicString: false);
+      await _dispatchSanitized(sanitized);
     });
   }
 
   /// Enqueues [text] after stripping any [kMacImeSentinel].
-  ///
-  /// When [atomicString] is true (e.g. Draft/Voice Send), the entire text is
-  /// delivered in a single `sessionInputString` call.
-  Future<void> enqueueText(String text, {bool atomicString = false}) {
+  Future<void> enqueueText(String text) {
     final sanitized = stripMacImeSentinel(text);
     if (sanitized.isEmpty) return Future<void>.value();
     return _enqueue((gen) async {
       if (!_canExecute(gen)) return;
-      await _dispatchSanitized(sanitized, atomicString: atomicString);
+      await _dispatchSanitized(sanitized);
     });
   }
 
@@ -341,7 +277,7 @@ class MacImeInputQueue {
       }
       if (sanitized.isNotEmpty) {
         if (!_canExecute(gen)) return;
-        await _dispatchSanitized(sanitized, atomicString: false);
+        await _dispatchSanitized(sanitized);
       }
     });
   }
@@ -358,26 +294,23 @@ class MacImeInputQueue {
   }
 }
 
-/// Connects a Flutter [TextEditingController] to [MacImeInputEngine] and
-/// [MacImeInputQueue], exposing live pre-edit composing text via [composingText].
+typedef MacImePreviewState = ({String text, bool isStreamingVoice});
+
 class MacImeInputBridge {
   final TextEditingController controller;
   final MacImeInputEngine engine;
   final MacImeInputQueue queue;
-
-  /// Gate evaluated on direct-mode controller updates (e.g. soft keyboard open,
-  /// not in Draft/Voice mode, and keyboard input permitted).
-  final bool Function()? isDirectModeActive;
-
-  /// Optional callback fired after auto-paired punctuation (e.g. `()`) is sent
-  /// and the local buffer is reset.
+  final bool Function()? isInputActive;
   final VoidCallback? onAutoPairReset;
-
-  /// Optional callback invoked after every processed controller update.
   final VoidCallback? onStateChanged;
+  final Duration settleDelay;
 
-  final ValueNotifier<String> composingText = ValueNotifier<String>('');
+  static const _emptyPreview = (text: '', isStreamingVoice: false);
+  final previewText = ValueNotifier<MacImePreviewState>(_emptyPreview);
 
+  // Includes diffs already handed to the FIFO, even if an FFI call is in flight.
+  String _lastSentText = '';
+  Timer? _settleTimer;
   bool _reentrantReset = false;
   bool _disposed = false;
 
@@ -386,9 +319,10 @@ class MacImeInputBridge {
     required MacImeSendKeyCallback sendKey,
     required MacImeSendStringCallback sendString,
     bool Function()? isAllowed,
-    this.isDirectModeActive,
+    this.isInputActive,
     this.onAutoPairReset,
     this.onStateChanged,
+    this.settleDelay = kMacImeStreamingSettleDelay,
     void Function(Object error, StackTrace stackTrace)? onError,
     int maxBufferLength = MacImeInputEngine.defaultMaxBufferLength,
   })  : engine = MacImeInputEngine(maxBufferLength: maxBufferLength),
@@ -413,525 +347,125 @@ class MacImeInputBridge {
     }
   }
 
-  /// Resets the hidden direct-mode buffer back to [kMacImeSentinel] without
-  /// dropping already-queued remote input events.
   void reset() {
     if (_disposed) return;
+    _settleTimer?.cancel();
+    _settleTimer = null;
+    _lastSentText = '';
     engine.reset();
-    if (composingText.value.isNotEmpty) {
-      composingText.value = '';
-    }
     _applySentinelValue();
+    previewText.value = _emptyPreview;
     onStateChanged?.call();
   }
 
-  /// Clears only the published composing preview (e.g. when entering Draft mode).
-  void clearComposingPreview() {
-    if (_disposed) return;
-    if (composingText.value.isNotEmpty) {
-      composingText.value = '';
-    }
+  void _send(MacImeInputDiff diff, String target) {
+    unawaited(queue.enqueueDiff(
+      deleteCount: diff.deleteCount,
+      insertText: diff.insertText,
+    ));
+    _lastSentText = target;
   }
 
-  /// Sends finalized text from Draft/Voice mode in a single atomic
-  /// `sessionInputString` call via [queue].
-  Future<void> sendDraftText(String text) {
-    if (_disposed) return Future<void>.value();
-    return queue.enqueueText(text, atomicString: true);
+  void _flushStreaming(String target) {
+    _settleTimer!.cancel();
+    _settleTimer = null;
+    _send(MacImeInputDiff.between(_lastSentText, target), target);
+  }
+
+  void flushPending() {
+    if (_settleTimer == null) return;
+    _flushStreaming(committedText);
+    _finishUpdate();
+  }
+
+  void _finishUpdate({bool autoPair = false}) {
+    final composing = engine.composingText;
+    if (composing.isEmpty &&
+        (autoPair ||
+            controller.text.isEmpty ||
+            committedText.length >= engine.maxBufferLength)) {
+      reset();
+      if (autoPair) onAutoPairReset?.call();
+    } else {
+      previewText.value = (text: composing, isStreamingVoice: false);
+      onStateChanged?.call();
+    }
   }
 
   void _onControllerChanged() {
-    if (_disposed || _reentrantReset) return;
-    if (isDirectModeActive != null && !isDirectModeActive!()) {
+    if (_disposed || _reentrantReset || isInputActive?.call() == false) return;
+    final previous = committedText;
+    final wasComposing = engine.composingText.isNotEmpty;
+    final edit = engine.processValue(controller.value);
+    if (edit == null) return;
+
+    final isComposing = engine.composingText.isNotEmpty;
+    if (!isComposing &&
+        !wasComposing &&
+        !edit.isAutoPair &&
+        !edit.insertText.contains('\n') &&
+        (_settleTimer != null || edit.startsStreaming)) {
+      _settleTimer?.cancel();
+      _settleTimer = Timer(settleDelay, flushPending);
+      final pending = MacImeInputDiff.between(_lastSentText, committedText);
+      previewText.value = (text: pending.insertText, isStreamingVoice: true);
+      onStateChanged?.call();
       return;
     }
 
-    final diff = engine.processValue(controller.value);
-    if (diff == null) return;
-
-    if (composingText.value != diff.composingText) {
-      composingText.value = diff.composingText;
-    }
-
-    if (diff.hasRemoteActions) {
-      unawaited(
-        queue.enqueueDiff(
-          deleteCount: diff.deleteCount,
-          insertText: diff.insertText,
-        ),
-      );
-    }
-
-    if (diff.needsSentinelReset) {
-      _applySentinelValue();
-    }
-
-    onStateChanged?.call();
-
-    if (diff.autoPairDetected) {
-      onAutoPairReset?.call();
-    }
+    // The new edit is relative to the previous IME snapshot. Queue that
+    // snapshot first without compacting the field underneath the new edit.
+    if (_settleTimer != null) _flushStreaming(previous);
+    _send(edit, committedText);
+    _finishUpdate(autoPair: !isComposing && edit.isAutoPair);
   }
 
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _settleTimer?.cancel();
+    _settleTimer = null;
     controller.removeListener(_onControllerChanged);
     queue.dispose();
-    composingText.dispose();
+    previewText.dispose();
   }
 }
 
-/// Floating pre-edit composing preview pill and one-tap Voice/Draft input bar
-/// rendered directly above the mobile soft keyboard (or `MacKeyboardPanel`).
-///
-/// - **Direct Mode (`draftMode == false`)**:
-///   - When [composingText] is non-empty, displays a compact dark glass pill
-///     showing the active pre-edit Pinyin/candidate string alongside a quick
-///     `草稿/语音` toggle chip.
-///   - When [composingText] is empty, renders only a subtle right-aligned
-///     `语音/草稿` chip so the remote viewport remains unobstructed.
-/// - **Draft / Voice Mode (`draftMode == true`)**:
-///   - Expands a native Flutter [TextField] so continuous voice dictation (such
-///     as WeChat IME voice input) can rewrite/reorder clauses locally with zero
-///     remote cursor jitter, then sends the finalized text in one atomic call.
-class MacImeAssistBar extends StatefulWidget {
-  final ValueNotifier<String> composingText;
-  final bool draftMode;
-  final ValueChanged<bool> onDraftModeChanged;
-  final ValueChanged<String> onSendDraft;
+class MacImePreviewPill extends StatelessWidget {
+  final ValueListenable<MacImePreviewState> previewText;
 
-  /// Optional callback receiving this widget's visible bounding [Rect] in the
-  /// coordinate space of the nearest ancestor [RenderStack] (or global coords
-  /// when no stack exists), used to block accidental remote canvas clicks
-  /// underneath the bar.
-  final ValueChanged<Rect?>? onBlockedRectChanged;
-
-  const MacImeAssistBar({
-    super.key,
-    required this.composingText,
-    required this.draftMode,
-    required this.onDraftModeChanged,
-    required this.onSendDraft,
-    this.onBlockedRectChanged,
-  });
-
-  static const String draftPlaceholder = '语音/草稿输入（编辑完点发送，防语序错乱）';
-
-  @override
-  State<MacImeAssistBar> createState() => _MacImeAssistBarState();
-}
-
-class _MacImeAssistBarState extends State<MacImeAssistBar> {
-  final TextEditingController _draftController = TextEditingController();
-  final FocusNode _draftFocusNode = FocusNode();
-  final GlobalKey _interactiveBoundsKey = GlobalKey();
-  Rect? _lastReportedRect;
-
-  @override
-  void initState() {
-    super.initState();
-    _draftController.addListener(_onDraftChanged);
-    widget.composingText.addListener(_scheduleBoundsSync);
-    _scheduleBoundsSync();
-    if (widget.draftMode) {
-      _requestDraftFocusNextFrame();
-    }
-  }
-
-  @override
-  void didUpdateWidget(covariant MacImeAssistBar oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.composingText != widget.composingText) {
-      oldWidget.composingText.removeListener(_scheduleBoundsSync);
-      widget.composingText.addListener(_scheduleBoundsSync);
-    }
-    if (widget.draftMode && !oldWidget.draftMode) {
-      _requestDraftFocusNextFrame();
-    } else if (!widget.draftMode && oldWidget.draftMode) {
-      _draftFocusNode.unfocus();
-    }
-    _scheduleBoundsSync();
-  }
-
-  @override
-  void dispose() {
-    widget.composingText.removeListener(_scheduleBoundsSync);
-    if (_lastReportedRect != null) {
-      _lastReportedRect = null;
-      widget.onBlockedRectChanged?.call(null);
-    }
-    _draftController.removeListener(_onDraftChanged);
-    _draftController.dispose();
-    _draftFocusNode.dispose();
-    super.dispose();
-  }
-
-  void _onDraftChanged() {
-    if (mounted) {
-      setState(() {});
-      _scheduleBoundsSync();
-    }
-  }
-
-  void _requestDraftFocusNextFrame() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && widget.draftMode) {
-        _draftFocusNode.requestFocus();
-      }
-    });
-  }
-
-  void _scheduleBoundsSync() {
-    if (widget.onBlockedRectChanged == null) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final boundsContext = _interactiveBoundsKey.currentContext;
-      final box = boundsContext?.findRenderObject() as RenderBox?;
-      if (box == null || !box.attached || !box.hasSize) {
-        if (_lastReportedRect != null) {
-          _lastReportedRect = null;
-          widget.onBlockedRectChanged?.call(null);
-        }
-        return;
-      }
-      final stackObj = context.findAncestorRenderObjectOfType<RenderStack>();
-      final origin = stackObj != null
-          ? box.localToGlobal(Offset.zero, ancestor: stackObj)
-          : box.localToGlobal(Offset.zero);
-      final rect = origin & box.size;
-      if (_lastReportedRect != rect) {
-        _lastReportedRect = rect;
-        widget.onBlockedRectChanged?.call(rect);
-      }
-    });
-  }
-
-  void _handleSendDraft() {
-    final sanitized = stripMacImeSentinel(_draftController.text);
-    if (sanitized.isEmpty) return;
-    widget.onSendDraft(sanitized);
-    _draftController.clear();
-    if (mounted && widget.draftMode) {
-      _draftFocusNode.requestFocus();
-    }
-  }
+  const MacImePreviewPill({super.key, required this.previewText});
 
   @override
   Widget build(BuildContext context) {
-    return NotificationListener<SizeChangedLayoutNotification>(
-      onNotification: (_) {
-        _scheduleBoundsSync();
-        return false;
-      },
-      child: widget.draftMode ? _buildDraftBar() : _buildDirectAssist(),
-    );
-  }
-
-  Widget _buildDirectAssist() {
-    return ValueListenableBuilder<String>(
-      valueListenable: widget.composingText,
-      builder: (context, composing, _) {
-        if (composing.isEmpty) {
-          return Align(
-            alignment: Alignment.bottomRight,
-            child: Padding(
-              padding: const EdgeInsets.only(right: 8, bottom: 6),
-              child: SizeChangedLayoutNotifier(
-                child: KeyedSubtree(
-                  key: _interactiveBoundsKey,
-                  child: _buildDraftToggleChip(compact: false),
-                ),
-              ),
-            ),
-          );
-        }
-
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
-          child: SizeChangedLayoutNotifier(
+    return ValueListenableBuilder<MacImePreviewState>(
+      valueListenable: previewText,
+      builder: (context, preview, _) {
+        if (preview.text.isEmpty) return const SizedBox.shrink();
+        return IgnorePointer(
+          ignoring: true,
+          child: Align(
+            alignment: Alignment.bottomCenter,
             child: Container(
-              key: _interactiveBoundsKey,
-              constraints: const BoxConstraints(minHeight: 34),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
               decoration: BoxDecoration(
                 color: const Color(0xEB1A1D24),
                 borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: const Color(0xFF60A5FA).withOpacity(0.45),
-                  width: 0.9,
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withOpacity(0.32),
-                    blurRadius: 10,
-                    offset: const Offset(0, 2),
-                  ),
-                ],
               ),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-              child: Row(
-                key: const ValueKey('mac-ime-composing-pill'),
-                children: [
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF3B82F6).withOpacity(0.24),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: const Text(
-                      '拼音',
-                      style: TextStyle(
-                        color: Color(0xFF93C5FD),
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      reverse: true,
-                      child: Text(
-                        composing,
-                        key: const ValueKey('mac-ime-composing-text'),
-                        maxLines: 1,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                          letterSpacing: 0.2,
-                        ),
-                      ),
-                    ),
-                  ),
-                  Container(
-                    width: 0.8,
-                    height: 16,
-                    margin: const EdgeInsets.symmetric(horizontal: 8),
-                    color: Colors.white.withOpacity(0.14),
-                  ),
-                  _buildDraftToggleChip(compact: true),
-                ],
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                reverse: true,
+                physics: const NeverScrollableScrollPhysics(),
+                child: Text(
+                  preview.text,
+                  maxLines: 1,
+                  style: const TextStyle(color: Colors.white, fontSize: 13),
+                ),
               ),
             ),
           ),
         );
       },
-    );
-  }
-
-  Widget _buildDraftToggleChip({required bool compact}) {
-    return Material(
-      color: compact ? Colors.white.withOpacity(0.08) : const Color(0xD91A1D24),
-      borderRadius: BorderRadius.circular(16),
-      child: InkWell(
-        key: const ValueKey('mac-ime-draft-toggle-chip'),
-        borderRadius: BorderRadius.circular(16),
-        onTap: () => widget.onDraftModeChanged(true),
-        child: Container(
-          decoration: compact
-              ? null
-              : BoxDecoration(
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                    color: Colors.white.withOpacity(0.16),
-                    width: 0.8,
-                  ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withOpacity(0.28),
-                      blurRadius: 8,
-                      offset: const Offset(0, 2),
-                    ),
-                  ],
-                ),
-          padding: EdgeInsets.symmetric(
-            horizontal: compact ? 8 : 10,
-            vertical: compact ? 4 : 5,
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: const [
-              Icon(
-                Icons.mic_none_rounded,
-                size: 14,
-                color: Color(0xFF93C5FD),
-              ),
-              SizedBox(width: 4),
-              Text(
-                '语音/草稿',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildDraftBar() {
-    final hasText = stripMacImeSentinel(_draftController.text).isNotEmpty;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
-      child: SizeChangedLayoutNotifier(
-        child: Material(
-          key: _interactiveBoundsKey,
-          color: const Color(0xF21A1D24),
-          borderRadius: BorderRadius.circular(14),
-          elevation: 6,
-          child: Container(
-            key: const ValueKey('mac-ime-draft-bar'),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: const Color(0xFF60A5FA).withOpacity(0.45),
-                width: 0.9,
-              ),
-            ),
-            padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                SizedBox(
-                  height: 34,
-                  child: Material(
-                    color: Colors.white.withOpacity(0.08),
-                    borderRadius: BorderRadius.circular(10),
-                    child: InkWell(
-                      key: const ValueKey('mac-ime-draft-close-btn'),
-                      borderRadius: BorderRadius.circular(10),
-                      onTap: () => widget.onDraftModeChanged(false),
-                      child: const Padding(
-                        padding: EdgeInsets.symmetric(horizontal: 8),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.bolt_rounded,
-                              size: 14,
-                              color: Colors.white70,
-                            ),
-                            SizedBox(width: 2),
-                            Text(
-                              '直连',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Container(
-                    constraints: const BoxConstraints(minHeight: 34),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF101218),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: Colors.white.withOpacity(0.12),
-                        width: 0.8,
-                      ),
-                    ),
-                    padding: const EdgeInsets.only(left: 10, right: 4),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            key: const ValueKey('mac-ime-draft-textfield'),
-                            controller: _draftController,
-                            focusNode: _draftFocusNode,
-                            autofocus: true,
-                            minLines: 1,
-                            maxLines: 3,
-                            keyboardType: TextInputType.multiline,
-                            textInputAction: TextInputAction.newline,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 13.5,
-                              height: 1.3,
-                            ),
-                            cursorColor: const Color(0xFF60A5FA),
-                            decoration: const InputDecoration(
-                              isDense: true,
-                              border: InputBorder.none,
-                              hintText: MacImeAssistBar.draftPlaceholder,
-                              hintStyle: TextStyle(
-                                color: Colors.white54,
-                                fontSize: 12,
-                              ),
-                              contentPadding:
-                                  EdgeInsets.symmetric(vertical: 8),
-                            ),
-                          ),
-                        ),
-                        if (_draftController.text.isNotEmpty)
-                          SizedBox(
-                            width: 28,
-                            height: 34,
-                            child: IconButton(
-                              key: const ValueKey('mac-ime-draft-clear-btn'),
-                              padding: EdgeInsets.zero,
-                              iconSize: 16,
-                              splashRadius: 16,
-                              tooltip: '清空',
-                              color: Colors.white54,
-                              icon: const Icon(Icons.cancel_rounded),
-                              onPressed: () {
-                                _draftController.clear();
-                                _draftFocusNode.requestFocus();
-                              },
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                SizedBox(
-                  height: 34,
-                  child: Material(
-                    color: hasText
-                        ? const Color(0xFF2563EB)
-                        : Colors.white.withOpacity(0.1),
-                    borderRadius: BorderRadius.circular(10),
-                    child: InkWell(
-                      key: const ValueKey('mac-ime-draft-send-btn'),
-                      borderRadius: BorderRadius.circular(10),
-                      onTap: hasText ? _handleSendDraft : null,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        child: Center(
-                          child: Text(
-                            '发送',
-                            style: TextStyle(
-                              color: hasText ? Colors.white : Colors.white38,
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
     );
   }
 }
