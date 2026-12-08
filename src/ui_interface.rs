@@ -335,6 +335,11 @@ pub fn set_peer_flutter_option(id: String, name: String, value: String) {
 pub fn set_peer_option(id: String, name: String, value: String) {
     let mut c = PeerConfig::load(&id);
     if value.is_empty() {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if name == "disable-audio" {
+            // Session toggles persist this preference in its dedicated field.
+            c.disable_audio.v = false;
+        }
         c.options.remove(&name);
     } else {
         c.options.insert(name, value);

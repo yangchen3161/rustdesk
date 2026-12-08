@@ -3304,6 +3304,12 @@ impl LoginConfigHandler {
             .into();
         } else if name == "disable-audio" {
             config.disable_audio.v = !config.disable_audio.v;
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            if !config.disable_audio.v {
+                // Clear the temporary mute in the same saved and cached config.
+                // A later session option write can store this cache again.
+                config.ui_flutter.remove("mobile-keepalive-temp-muted");
+            }
             option.disable_audio = (if config.disable_audio.v {
                 BoolOption::Yes
             } else {

@@ -1,11 +1,71 @@
 import 'dart:async';
 
-import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart' as common;
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl, UuidValue;
+import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart'
+    show shouldMigratePeerToDefaultMute;
+import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/mobile/mobile_power_keepalive.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+class _SessionBinding extends Fake implements RustdeskImpl {
+  int sessionCloses = 0;
+
+  @override
+  Future<void> sessionClose(
+      {required UuidValue sessionId, dynamic hint}) async {
+    sessionCloses++;
+  }
+
+  @override
+  String translate(
+          {required String name, required String locale, dynamic hint}) =>
+      name;
+
+  @override
+  bool isDisableAb({dynamic hint}) => true;
+  @override
+  bool isDisableGroupPanel({dynamic hint}) => true;
+  @override
+  bool isDisableAccount({dynamic hint}) => true;
+  @override
+  String getLocalFlutterOption({required String k, dynamic hint}) => '';
+  @override
+  Future<String?> sessionGetViewStyle(
+          {required UuidValue sessionId, dynamic hint}) async =>
+      null;
+  @override
+  Future<String?> sessionGetScrollStyle(
+          {required UuidValue sessionId, dynamic hint}) async =>
+      null;
+  @override
+  Future<int?> sessionGetEdgeScrollEdgeThickness(
+          {required UuidValue sessionId, dynamic hint}) async =>
+      null;
+  @override
+  Future<void> sessionSetSize(
+      {required UuidValue sessionId,
+      required int display,
+      required int width,
+      required int height,
+      dynamic hint}) async {}
+  @override
+  String mainGetLocalOption({required String key, dynamic hint}) => '';
+
+  @override
+  Future<void> mainSetOption(
+      {required String key, required String value, dynamic hint}) async {}
+}
+
 void main() {
+  setUp(() {
+    final wasTest = common.isTest;
+    common.isTest = true;
+    addTearDown(() => common.isTest = wasTest);
+  });
   tearDown(() {
     MobilePowerKeepalive.instance.resetForTest();
   });
@@ -786,6 +846,213 @@ void main() {
     expect(audioDisabled, isFalse);
     expect(coordinator.hasAttachedSessions, isFalse);
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('native expiry follows a page replaced while unlock is pending',
+      (tester) async {
+    final reply = Completer<Set<String>>();
+    final events = <String>[];
+    final coordinator = MobilePowerKeepaliveCoordinator(
+      reconcileExpiredNativeTokens: () => reply.future,
+      now: tester.binding.clock.now,
+    );
+    void attach(String token) => coordinator.attachSession(
+          token: token,
+          sessionId: 'shared',
+          getActiveDisplays: () => [0],
+          pauseVideo: () {},
+          resumeVideo: (_) => events.add('resume $token'),
+          refreshVideo: (_) => events.add('refresh $token'),
+          getAudioDisabled: () => true,
+          toggleAudio: () {},
+          onTimeoutDisconnect: () => events.add('disconnect $token'),
+        );
+    attach('A');
+    coordinator.handleAppLifecycleState(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 11));
+    coordinator.handleAppLifecycleState(AppLifecycleState.resumed);
+    attach('B');
+    reply.complete({'A'});
+    await tester.pump();
+    expect(events, ['disconnect B']);
+    await coordinator.detachSession('B');
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  for (final killed in [false, true]) {
+    testWidgets(
+        killed
+            ? 'next process repairs a marked peer before opening'
+            : 'closed-session detach repairs the stored peer preference',
+        (tester) async {
+      var muted = false;
+      var marked = false;
+      final markerAtToggle = <bool>[];
+      final peer = KeepalivePeerAudio(
+        peerId: 'peer',
+        hasPendingKeepaliveMuteMarker: () => marked,
+        markKeepaliveMute: () => marked = true,
+        clearKeepaliveMute: () => marked = false,
+        restoreClosedPeerAudio: () => muted = false,
+      );
+      var coordinator = MobilePowerKeepaliveCoordinator();
+      void attach() => coordinator.attachSession(
+            token: 'page',
+            sessionId: 'session',
+            peerAudio: peer,
+            getActiveDisplays: () => [],
+            pauseVideo: () {},
+            resumeVideo: (_) {},
+            refreshVideo: (_) {},
+            getAudioDisabled: () => muted,
+            toggleAudio: () {
+              markerAtToggle.add(marked);
+              muted = !muted;
+            },
+            onTimeoutDisconnect: () {},
+          );
+      attach();
+      coordinator.handleAppLifecycleState(AppLifecycleState.paused);
+      await tester.pump();
+      expect(muted && marked, isTrue);
+      if (killed) {
+        coordinator.resetForTest(); // Discard Dart state without detaching.
+        coordinator = MobilePowerKeepaliveCoordinator();
+        attach();
+        expect(muted, isFalse);
+        expect(marked, isFalse);
+      }
+      await coordinator.detachSession('page', closed: true);
+      expect(muted, isFalse);
+      expect(marked, isFalse);
+      expect(markerAtToggle, [true]);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  testWidgets('pending first-frame migration owns the default mute',
+      (tester) async {
+    var migrationComplete = false;
+    var muted = false;
+    final coordinator = MobilePowerKeepaliveCoordinator();
+    coordinator.attachSession(
+      token: 'page',
+      sessionId: 'session',
+      getActiveDisplays: () => [0],
+      pauseVideo: () {},
+      resumeVideo: (_) {},
+      refreshVideo: (_) {},
+      canMuteAudio: () => migrationComplete,
+      getAudioDisabled: () => muted,
+      toggleAudio: () => fail('keepalive toggled the migrated preference'),
+      onTimeoutDisconnect: () {},
+    );
+    coordinator.handleAppLifecycleState(AppLifecycleState.paused);
+    await tester.pump();
+    expect(muted, isFalse);
+    muted = shouldMigratePeerToDefaultMute(
+        peerId: 'peer',
+        migratedPeersCsv: '',
+        currentUserDefault: 'Y',
+        currentlyMuted: muted);
+    migrationComplete = true;
+    coordinator.notifySessionReady('page');
+    await tester.pump();
+    coordinator.handleAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(muted, isTrue);
+    await coordinator.detachSession('page');
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('all monitors unplugged skips the stale capture and keyframe',
+      (tester) async {
+    var displays = [1];
+    final resumed = <List<int>>[];
+    final coordinator = MobilePowerKeepaliveCoordinator();
+    coordinator.attachSession(
+      token: 'page',
+      sessionId: 'session',
+      getActiveDisplays: () => displays,
+      pauseVideo: () {},
+      resumeVideo: resumed.add,
+      refreshVideo: resumed.add,
+      getAudioDisabled: () => true,
+      toggleAudio: () {},
+      onTimeoutDisconnect: () {},
+    );
+    coordinator.handleAppLifecycleState(AppLifecycleState.paused);
+    displays = [];
+    coordinator.handleAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(resumed, isEmpty);
+    await coordinator.detachSession('page');
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets(
+      'unplug and first-frame reconnect defer automatic capture while paused',
+      (tester) async {
+    platformFFI.setBindingForTesting(_SessionBinding());
+    await tester.pumpWidget(
+        MaterialApp(navigatorKey: common.globalKey, home: const SizedBox()));
+    final ffi = FFI(null)..id = 'peer';
+    final model = ffi.ffiModel;
+    final deferred = <int>[];
+    model.pauseFollowedDisplay = (display) {
+      deferred.add(display);
+      return true;
+    };
+    model.pi.isSupportMultiUiSession = true;
+    model.pi.currentDisplay = 2;
+    await model
+        .handleSyncPeerInfo({'displays': '[{},{}]'}, ffi.sessionId, ffi.id);
+    expect(model.pi.currentDisplay, 0);
+    model.pendingMonitorRestore = 1;
+    model.waitForFirstImage.value = true;
+    model.waitForImageDialogShow.value = false;
+    await ffi.onEvent2UIRgba();
+    expect(deferred, [0, 1]);
+    expect(model.pi.currentDisplay, 1);
+  });
+
+  for (final afterTexture in [false, true]) {
+    testWidgets(
+        'replacement during ${afterTexture ? "image" : "texture"} disposal keeps its models and session',
+        (tester) async {
+      final wasMobile = common.isMobile;
+      common.isMobile = true;
+      addTearDown(() => common.isMobile = wasMobile);
+      final binding = _SessionBinding();
+      platformFFI.setBindingForTesting(binding);
+      final ffi = FFI(null)..mobilePageToken = 'old';
+      final closing = ffi.close();
+      if (afterTexture) await Future<void>.value();
+      final coordinator = MobilePowerKeepalive.instance;
+      coordinator.attachSession(
+        token: 'new',
+        sessionId: ffi.sessionId.toString(),
+        getActiveDisplays: () => [],
+        pauseVideo: () {},
+        resumeVideo: (_) {},
+        refreshVideo: (_) {},
+        getAudioDisabled: () => true,
+        toggleAudio: () {},
+        onTimeoutDisconnect: () {},
+      );
+      ffi.mobilePageToken = 'new';
+      ffi.closed = false;
+      ffi.id = 'replacement';
+      ffi.cursorModel.gotMouseControl = false;
+      ffi.canvasModel.update(1, 2, 3);
+      ffi.ffiModel.lastUserDisplay = 1;
+      ffi.imageModel.addCallbackOnFirstImage((_) {});
+      await closing;
+      expect(binding.sessionCloses, 0);
+      expect(ffi.cursorModel.gotMouseControl, isFalse);
+      expect(ffi.canvasModel.scale, 3);
+      expect(ffi.closed, isFalse);
+      expect(ffi.id, 'replacement');
+      expect(ffi.ffiModel.lastUserDisplay, 1);
+      expect(ffi.imageModel.callbacksOnFirstImage, hasLength(1));
+      await coordinator.detachSession('new');
+    });
+  }
 
   testWidgets('non-mobile desktop platforms skip background pause and timeout',
       (tester) async {

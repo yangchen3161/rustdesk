@@ -194,6 +194,7 @@ class OutgoingSessionService : Service() {
 
         private fun sendStopCommand(context: Context, action: String, sessionId: String?) {
             val service = running ?: return
+            if (engineStates.isEmpty()) service.releaseWatchdogWakeLock()
             val intent = Intent(context, OutgoingSessionService::class.java)
                 .setAction(action).putExtra(EXTRA_SESSION_ID, sessionId)
             try {
@@ -216,6 +217,8 @@ class OutgoingSessionService : Service() {
     internal var wifiLockMode = 0
         private set
     private var wakeAlarm: PendingIntent? = null
+    private var watchdogWakeLock: PowerManager.WakeLock? = null
+    private var wakeLockDeadline: Long? = null
 
     internal val activeWifiLockForTest: WifiManager.WifiLock?
         get() = wifiLock
@@ -317,10 +320,12 @@ class OutgoingSessionService : Service() {
         mainHandler.removeCallbacks(backgroundTimeoutRunnable)
         val deadline = engineStates.values.minOfOrNull { it.deadlineElapsedMs }
         if (deadline == null) {
+            releaseWatchdogWakeLock()
             cancelWakeAlarm()
         } else {
-            mainHandler.postDelayed(backgroundTimeoutRunnable,
-                (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+            val delayMs = (deadline - SystemClock.elapsedRealtime()).coerceIn(0L, MAX_BACKGROUND_TIMEOUT_MS)
+            holdWatchdogWakeLock(deadline, delayMs)
+            mainHandler.postDelayed(backgroundTimeoutRunnable, delayMs)
             try {
                 val intent = Intent(this, OutgoingSessionService::class.java).setAction(ACTION_CHECK_TIMEOUT)
                 val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
@@ -338,6 +343,35 @@ class OutgoingSessionService : Service() {
             }
         }
         acquireWifiLock()
+    }
+
+    private fun holdWatchdogWakeLock(deadline: Long, delayMs: Long) {
+        try {
+            if (wakeLockDeadline == deadline && watchdogWakeLock?.isHeld == true) return
+            releaseWatchdogWakeLock()
+            val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val lock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:Watchdog")
+            lock.setReferenceCounted(false)
+            // Keep the Handler running with the screen off. The platform timeout
+            // also bounds the hold if service cleanup cannot run.
+            lock.acquire(delayMs + 1_000L)
+            watchdogWakeLock = lock
+            wakeLockDeadline = deadline
+        } catch (e: RuntimeException) {
+            // Includes SecurityException. The elapsed-realtime alarm remains armed.
+            Log.w(TAG, "Outgoing watchdog WakeLock unavailable", e)
+        }
+    }
+
+    private fun releaseWatchdogWakeLock() {
+        val lock = watchdogWakeLock ?: return
+        watchdogWakeLock = null
+        wakeLockDeadline = null
+        try {
+            if (lock.isHeld) lock.release()
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Outgoing watchdog WakeLock release failed", e)
+        }
     }
 
     private fun cancelWakeAlarm() {
@@ -424,6 +458,7 @@ class OutgoingSessionService : Service() {
     private fun stopServiceCleanup() {
         mainHandler.removeCallbacks(backgroundTimeoutRunnable)
         cancelWakeAlarm()
+        releaseWatchdogWakeLock()
         unregisterScreenOffReceiver()
         releaseWifiLock()
     }

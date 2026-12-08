@@ -1763,11 +1763,13 @@ class FfiModel with ChangeNotifier {
                     pi.primaryDisplay >= pi.displays.length;
             final newDisplay =
                 isPeerPrimaryDisplayValid ? 0 : pi.primaryDisplay;
-            bind.sessionSwitchDisplay(
-              isDesktop: isDesktop,
-              sessionId: sessionId,
-              value: Int32List.fromList([newDisplay]),
-            );
+            if (pauseFollowedDisplay?.call(newDisplay) != true) {
+              bind.sessionSwitchDisplay(
+                isDesktop: isDesktop,
+                sessionId: sessionId,
+                value: Int32List.fromList([newDisplay]),
+              );
+            }
 
             if (_pi.isSupportMultiUiSession) {
               // If the peer supports multi-ui-session, no switch display message will be send back.
@@ -1819,7 +1821,7 @@ class FfiModel with ChangeNotifier {
         json.encode(_pi.platformAdditions);
   }
 
-  bool Function()? pauseFollowedDisplay;
+  bool Function(int display)? pauseFollowedDisplay;
 
   handleFollowCurrentDisplay(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) async {
@@ -1833,7 +1835,7 @@ class FfiModel with ChangeNotifier {
       } catch (e) {
         //
       }
-      if (pauseFollowedDisplay?.call() == true) {
+      if (pauseFollowedDisplay?.call(_pi.currentDisplay) == true) {
         notifyListeners();
         return;
       }
@@ -4321,6 +4323,8 @@ class FFI {
   var version = '';
   var connType = ConnType.defaultConn;
   var closed = false;
+  // Mobile reuses this FFI even after the replacement page has itself closed.
+  String? mobilePageToken;
 
   /// dialogManager use late to ensure init after main page binding [globalKey]
   late final dialogManager = OverlayDialogManager();
@@ -4658,6 +4662,15 @@ class FFI {
     }
   }
 
+  void _clearClosedModels() {
+    ffiModel.clear();
+    canvasModel.clear();
+    inputModel.resetModifiers();
+    // Dispose relative mouse mode resources to ensure cursor is restored
+    inputModel.disposeRelativeMouseMode();
+    inputModel.disposeSideButtonTracking();
+  }
+
   void _applyPendingMonitorRestore() {
     final restore = ffiModel.pendingMonitorRestore;
     ffiModel._cancelPendingMonitorRestore();
@@ -4666,6 +4679,10 @@ class FFI {
     final displays = ffiModel.pi.displays;
     if ((restore == kAllDisplayValue && displays.isNotEmpty) ||
         (restore >= 0 && restore < displays.length)) {
+      if (ffiModel.pauseFollowedDisplay?.call(restore) == true) {
+        ffiModel.switchToNewDisplay(restore, sessionId, id);
+        return;
+      }
       openMonitorInTheSameTab(restore, this, ffiModel.pi,
           recordSelection: false, updateCursorPos: false);
     }
@@ -4694,9 +4711,11 @@ class FFI {
     final keepalive = isMobile && connType == ConnType.defaultConn
         ? MobilePowerKeepalive.instance
         : null;
+    final closingPage = mobilePageToken;
     final restore = keepalive?.pendingDetachRestore(sessionId.toString());
     if (restore != null) await restore;
-    bool hasLivePage() => keepalive?.hasLiveOwner(sessionId.toString()) == true;
+    bool hasLivePage() => closingPage != mobilePageToken ||
+        keepalive?.hasLiveOwner(sessionId.toString()) == true;
     if (hasLivePage()) return;
     closed = true;
     if (isWeb) {
@@ -4717,22 +4736,33 @@ class FFI {
           canvasModel.y,
           canvasModel.scale,
           ffiModel.pi.currentDisplay);
+      if (hasLivePage()) return;
     }
     if (isMobile) {
       await textureModel.onRemotePageDispose(closeSession);
     }
+    if (hasLivePage()) return;
     imageModel.callbacksOnFirstImage.clear();
     shortcutModel.clear();
+    if (keepalive != null) {
+      await imageModel.update(null);
+      if (hasLivePage()) return;
+      cursorModel.clear();
+      _clearClosedModels();
+      if (closeSession && !hasLivePage()) {
+        await bind.sessionClose(sessionId: sessionId);
+        if (hasLivePage()) return;
+      }
+      debugPrint('model $id closed');
+      id = '';
+      return;
+    }
     await imageModel.update(null);
     cursorModel.clear();
-    ffiModel.clear();
-    canvasModel.clear();
-    inputModel.resetModifiers();
-    // Dispose relative mouse mode resources to ensure cursor is restored
-    inputModel.disposeRelativeMouseMode();
-    inputModel.disposeSideButtonTracking();
+    _clearClosedModels();
     if (closeSession && !hasLivePage()) {
       await bind.sessionClose(sessionId: sessionId);
+      if (hasLivePage()) return;
     }
     debugPrint('model $id closed');
     id = '';

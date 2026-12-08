@@ -25,9 +25,8 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowLooper
+import org.robolectric.shadows.ShadowPowerManager
 import org.robolectric.shadows.ShadowService
-import org.robolectric.shadows.ShadowSystemClock
-import java.time.Duration
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
@@ -168,10 +167,13 @@ class OutgoingSessionServiceTest {
         assertTrue(service.isWifiLockHeldForTest)
 
         OutgoingSessionService.setAppBackgrounded(app, "e1:", true)
+        val watchdogLock = checkNotNull(ShadowPowerManager.getLatestWakeLock())
         ShadowLooper.idleMainLooper(15, TimeUnit.SECONDS)
         assertFalse(shadowOf(service).isStoppedBySelf)
+        assertTrue(watchdogLock.isHeld)
 
         OutgoingSessionService.setAppBackgrounded(app, "e1:", false)
+        assertFalse(watchdogLock.isHeld)
         assertNull(shadowOf(app).nextStartedService)
         ShadowLooper.idleMainLooper(60, TimeUnit.SECONDS)
         assertFalse(shadowOf(service).isStoppedBySelf)
@@ -207,16 +209,22 @@ class OutgoingSessionServiceTest {
         assertEquals(0, notifications.activeNotifications.size)
     }
 
-    @Test fun unlockAfterElevenSecondsOfDeepSleepReportsExpiredPageOnce() {
+    @Test fun screenOffWatchdogKeepsCpuAwakeUntilExpiryAndReleasesBothLocks() {
         OutgoingSessionService.beginSession(app, "e1:a") { assertTrue(it) }
         deliverNextCommand()
         OutgoingSessionService.setAppBackgrounded(app, "e1:", true)
         app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
         ShadowLooper.idleMainLooper()
-        ShadowSystemClock.simulateDeepSleep(Duration.ofSeconds(11))
-        app.sendBroadcast(Intent(Intent.ACTION_SCREEN_ON))
-        ShadowLooper.idleMainLooper()
-        OutgoingSessionService.setAppBackgrounded(app, "e1:", false)
+        val wakeLock = checkNotNull(ShadowPowerManager.getLatestWakeLock())
+        val wifiLock = checkNotNull(service.activeWifiLockForTest)
+        // A held partial lock prevents deep sleep. Advance the running looper
+        // with the screen still off and inspect the actual lock instances.
+        ShadowLooper.idleMainLooper(9, TimeUnit.SECONDS)
+        assertTrue(wakeLock.isHeld)
+        assertTrue(wifiLock.isHeld)
+        ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS)
+        assertFalse(wakeLock.isHeld)
+        assertFalse(wifiLock.isHeld)
         assertEquals(listOf("a"), OutgoingSessionService.consumeExpiredSessions("e1:"))
         assertTrue(OutgoingSessionService.consumeExpiredSessions("e1:").isEmpty())
         assertTrue(shadowOf(service).isForegroundStopped)

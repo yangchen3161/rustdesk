@@ -137,12 +137,33 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     gFFI.dialogManager.loadMobileActionsOverlayVisible();
   }
 
+  bool _audioMigrationComplete = false;
+
   @override
   void initState() {
     super.initState();
     _connectStopwatch
       ..reset()
       ..start();
+    gFFI.mobilePageToken = _keepaliveToken;
+    final peerId = widget.id;
+    const marker = 'mobile-keepalive-temp-muted';
+    final peerAudio = KeepalivePeerAudio(
+      peerId: peerId,
+      hasPendingKeepaliveMuteMarker: () =>
+          bind.mainGetPeerFlutterOptionSync(id: peerId, k: marker) == '1',
+      markKeepaliveMute: () =>
+          bind.mainSetPeerFlutterOptionSync(id: peerId, k: marker, v: '1'),
+      clearKeepaliveMute: () =>
+          bind.mainSetPeerFlutterOptionSync(id: peerId, k: marker, v: ''),
+      restoreClosedPeerAudio: () => bind.mainSetPeerOptionSync(
+          id: peerId, key: 'disable-audio', value: ''),
+    );
+    final keepalive = MobilePowerKeepalive.instance;
+    keepalive.recoverPeerAudioBeforeOpen(sessionId.toString(), peerAudio);
+    _audioMigrationComplete = parseMigratedAudioPeerIds(
+            bind.mainGetLocalOption(key: kOptionMacAudioMigratedPeers))
+        .contains(peerId);
     gFFI.ffiModel.updateEventListener(sessionId, widget.id);
     gFFI.start(
       widget.id,
@@ -163,15 +184,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     WakelockManager.enable(_uniqueKey);
     unawaited(AndroidSessionKeepalive.beginSession(_keepaliveToken,
         sessionId: sessionId.toString()));
-    final keepalive = MobilePowerKeepalive.instance;
     final model = gFFI.ffiModel;
-    List<int> currentDisplays() => resolveActiveMobileDisplays(
+    List<int> currentDisplays([int? display]) => resolveActiveMobileDisplays(
           // Legacy peers do not implement CaptureDisplays. Audio and the
           // disconnect deadline still apply while their video is streaming.
           isPeerInfoSet:
               model.pi.isSet.isTrue && model.pi.isSupportMultiUiSession,
           waitingForFirstImage: model.waitForFirstImage.isTrue,
-          currentDisplay: model.pi.currentDisplay,
+          currentDisplay: display ?? model.pi.currentDisplay,
           displayCount: model.pi.displays.length,
         );
     keepalive.attachSession(
@@ -199,6 +219,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         for (final display in displays)
           bind.sessionRefresh(sessionId: sessionId, display: display),
       ]),
+      peerAudio: peerAudio,
+      canMuteAudio: () => _audioMigrationComplete,
       getAudioDisabled: () => model.pi.isSet.isTrue && !gFFI.closed
           ? bind.sessionGetToggleOption(
               sessionId: sessionId, arg: 'disable-audio')
@@ -224,8 +246,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         stateGlobal.isInMainPage = true;
       },
     );
-    model.pauseFollowedDisplay = () =>
-        keepalive.notifyDisplayChanged(_keepaliveToken, currentDisplays());
+    model.pauseFollowedDisplay = (display) => keepalive.notifyDisplayChanged(
+        _keepaliveToken, currentDisplays(display));
     void ready(bool _) => keepalive.notifySessionReady(_keepaliveToken);
     _keepaliveWorkers = [
       ever(model.pi.isSet, ready),
@@ -241,6 +263,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         .changeCurrentKey(MessageKey(widget.id, ChatModel.clientModeID));
     _blockableOverlayState.applyFfi(gFFI);
     gFFI.imageModel.addCallbackOnFirstImage((String peerId) {
+      if (!MobilePowerKeepalive.instance.isCurrentOwner(_keepaliveToken)) return;
       if (_connectStopwatch.isRunning) {
         _connectStopwatch.stop();
         gFFI.qualityMonitorModel
@@ -259,7 +282,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             sessionId: sessionId, arg: 'disable-audio'),
         toggleDisableAudio: () => bind.sessionToggleOption(
             sessionId: sessionId, value: 'disable-audio'),
-      ));
+      ).then((_) {
+        _audioMigrationComplete = true;
+        MobilePowerKeepalive.instance.notifySessionReady(_keepaliveToken);
+      }));
       // Seed shortcut action callbacks once the session is ready, so that
       // global keyboard shortcuts work even if the user never opens the
       // toolbar menu. The returned list is intentionally discarded — the
@@ -300,30 +326,28 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       worker.dispose();
     }
     final keepalive = MobilePowerKeepalive.instance;
-    if (keepalive.isCurrentOwner(_keepaliveToken)) {
+    final owner = keepalive.isCurrentOwner(_keepaliveToken);
+    if (owner) {
       gFFI.ffiModel.pauseFollowedDisplay = null;
     }
-    final restore =
-        keepalive.detachSession(_keepaliveToken, closed: gFFI.closed);
+    final restore = keepalive.detachSession(_keepaliveToken, closed: gFFI.closed);
     final native = platformFFI.ffiBind;
     // State.dispose must reach super.dispose synchronously. Only the native
     // close waits when a peer audio preference still needs to be written.
-    final id = sessionId.toString();
-    bool mayClose() => !keepalive.hasOtherOwner(id, _keepaliveToken);
+    bool mayClose() => owner && gFFI.mobilePageToken == _keepaliveToken;
     final bind = (
       sessionGetToggleOptionSync: native.sessionGetToggleOptionSync,
       sessionLockScreen: native.sessionLockScreen,
       sessionClose: ({required SessionID sessionId}) async {
         if (restore != null) await restore;
-        if (!mayClose()) return;
-        await native.sessionClose(sessionId: sessionId);
+        if (mayClose()) await native.sessionClose(sessionId: sessionId);
       },
     );
     unawaited(AndroidSessionKeepalive.endSession(_keepaliveToken));
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
     MacGestureConfigStore.instance.removeListener(_onMacGestureConfigChanged);
-    if (_orientationLock != MacOrientationLock.system) {
+    if (mayClose() && _orientationLock != MacOrientationLock.system) {
       unawaited(applyMacOrientationLock(MacOrientationLock.system));
     }
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
@@ -336,6 +360,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final sid = sessionId;
     final shouldAutoLockOnClose = gFFI.ffiModel.pi.isSet.isTrue &&
         gFFI.ffiModel.waitForFirstImage.isFalse &&
+        mayClose() &&
         gFFI.ffiModel.keyboard &&
         !gFFI.ffiModel.viewOnly &&
         !gFFI.ffiModel.isPeerAndroid &&
@@ -357,6 +382,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
     // https://github.com/flutter/flutter/issues/64935
     super.dispose();
+    WakelockManager.disable(_uniqueKey);
+    unawaited(keyboardSubscription.cancel());
+    _waylandKeyboardGateWorker?.dispose();
+    _iosKeyboardWorkaroundTimer?.cancel();
+    if (!mayClose()) {
+      _mobileFocusNode.dispose();
+      _physicalFocusNode.dispose();
+      _timer?.cancel();
+      return;
+    }
     gFFI.dialogManager.hideMobileActionsOverlay(store: false);
     gFFI.inputModel.listenToMouse(false);
     gFFI.imageModel.disposeImage();
@@ -364,21 +399,20 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     await gFFI.invokeMethod("enable_soft_keyboard", true);
     _mobileFocusNode.dispose();
     _physicalFocusNode.dispose();
+    if (!mayClose()) {
+      _timer?.cancel();
+      return;
+    }
     clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
-    _waylandKeyboardGateWorker?.dispose();
     inputModel.keyboardInputAllowed = true;
     await gFFI.close(closeSession: !shouldAutoLockOnClose);
     _timer?.cancel();
-    _iosKeyboardWorkaroundTimer?.cancel();
+    if (!mayClose()) return;
     gFFI.dialogManager.dismissAll();
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
         overlays: SystemUiOverlay.values);
-    WakelockManager.disable(_uniqueKey);
-    await keyboardSubscription.cancel();
+    if (!mayClose()) return;
     removeSharedStates(widget.id);
-    // `on_voice_call_closed` should be called when the connection is ended.
-    // The inner logic of `on_voice_call_closed` will check if the voice call is active.
-    // Only one client is considered here for now.
     gFFI.chatModel.onVoiceCallClosed("End connection");
   }
 
