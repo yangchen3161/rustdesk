@@ -60,11 +60,10 @@ class OutgoingSessionService : Service() {
             timeoutMs.coerceIn(MIN_BACKGROUND_TIMEOUT_MS, MAX_BACKGROUND_TIMEOUT_MS)
 
         fun beginSession(context: Context, sessionId: String, onResult: (Boolean) -> Unit) {
-            if (sessionId.isEmpty()) {
+            if (sessionId.isEmpty() || sessionId in expiredSessions) {
                 onResult(false)
                 return
             }
-            expiredSessions.remove(sessionId)
             running?.let { service ->
                 requestSession(context, sessionId)
                 service.activeSessions.add(sessionId)
@@ -131,9 +130,21 @@ class OutgoingSessionService : Service() {
             resolvePendingStarts()
         }
 
-        fun endSession(context: Context, sessionId: String) {
+        private fun clearBackgroundIfIdle(prefix: String) {
+            if (requestedSessions.none { it.startsWith(prefix) }) backgroundedEngines.remove(prefix)
+        }
+
+        fun endSession(context: Context, sessionId: String, successor: String? = null) {
+            val deadline = sessionDeadlines.remove(sessionId)
+            if (successor != null && successor in requestedSessions) {
+                val inherited = if (sessionId in expiredSessions) SystemClock.elapsedRealtime() else deadline
+                if (inherited != null) {
+                    armSession(successor, inherited)
+                    running?.updateWatchdog()
+                }
+            }
             if (requestedSessions.remove(sessionId)) {
-                sessionDeadlines.remove(sessionId)
+                clearBackgroundIfIdle(enginePrefix(sessionId))
                 resolvePendingStarts()
                 sendStopCommand(context, ACTION_END_SESSION, sessionId)
             }
@@ -164,7 +175,7 @@ class OutgoingSessionService : Service() {
             // The channel and service both run on the main looper. Expire first:
             // a wake/resume may arrive before the sleeping Handler or alarm.
             expireOverdueSessions()
-            if (backgrounded) {
+            if (backgrounded && requestedSessions.any { it.startsWith(prefix) }) {
                 val timeout = clampTimeoutMs(timeoutMs)
                 backgroundedEngines[prefix] = timeout
                 val deadline = SystemClock.elapsedRealtime() + (backgroundDelay(context, timeout) ?: timeout)
@@ -191,6 +202,7 @@ class OutgoingSessionService : Service() {
             for (id in overdue) {
                 sessionDeadlines.remove(id)
                 requestedSessions.remove(id)
+                clearBackgroundIfIdle(enginePrefix(id))
                 expiredSessions.add(id)
                 if (expiredSessions.size > MAX_EXPIRED_SESSIONS) {
                     expiredSessions.remove(expiredSessions.first())

@@ -25,7 +25,8 @@ typedef SetAndroidBackgroundedCallback = FutureOr<void> Function(
   bool backgrounded, {
   required Duration timeout,
 });
-typedef EndAndroidSessionCallback = FutureOr<void> Function(String token);
+typedef EndAndroidSessionCallback = FutureOr<void> Function(String token,
+    [String? successorToken]);
 
 /// Resolves the concrete remote display indices currently active for a mobile
 /// session, returning an empty list before the first frame arrives so we never
@@ -108,9 +109,11 @@ class KeepalivePeerAudio {
     return KeepalivePeerAudio(
       peerId: rawId,
       isLivePeer: isLivePeer,
-      hasPendingKeepaliveMuteMarker: () =>
-          id.isNotEmpty &&
-          bind.mainGetPeerFlutterOptionSync(id: id, k: marker) == id,
+      hasPendingKeepaliveMuteMarker: () {
+        if (id.isEmpty) return false;
+        final stored = bind.mainGetPeerFlutterOptionSync(id: id, k: marker);
+        return stored == id || stored == '1';
+      },
       markKeepaliveMute: () async {
         if (isLivePeer()) {
           await bind.sessionSetFlutterOption(
@@ -120,7 +123,7 @@ class KeepalivePeerAudio {
       clearKeepaliveMute: () async {
         if (isLivePeer()) {
           await bind.sessionSetFlutterOption(
-              sessionId: sessionId, k: marker, v: '');
+              sessionId: sessionId, k: marker, v: 'clear:$id');
         }
       },
       restoreLivePeerAudio: () async {
@@ -419,7 +422,10 @@ class MobilePowerKeepaliveCoordinator {
       }
       _sessions.remove(previous.token);
       if (previous.token != token) {
-        unawaited(_safeCall(() => _endAndroidSession(previous.token)));
+        // Android may have observed SCREEN_OFF while Dart was suspended. Let
+        // the service transfer its absolute deadline only for the same peer.
+        unawaited(_safeCall(
+            () => _endAndroidSession(previous.token, samePeer ? token : null)));
       }
     }
     _sessions[token] = session;

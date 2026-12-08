@@ -138,7 +138,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   bool _audioMigrationComplete = false;
-  int? _startEpoch;
+  late final int _startEpoch;
   bool get _ownsStart => _startEpoch == gFFI.mobileStartEpoch;
 
   @override
@@ -155,7 +155,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _audioMigrationComplete = parseMigratedAudioPeerIds(
             bind.mainGetLocalOption(key: kOptionMacAudioMigratedPeers))
         .contains(peerId);
-    final previousEpoch = gFFI.mobileStartEpoch;
     gFFI.start(
       widget.id,
       loginMethod: widget.loginMethod,
@@ -164,7 +163,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       forceRelay: widget.forceRelay,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _startEpoch == null) return;
+      if (!mounted) return;
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       if (mounted &&
           gFFI.ffiModel.waitForFirstImage.isTrue &&
@@ -173,17 +172,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             .showLoading(translate('Connecting...'), onCancel: closeConnection);
       }
     });
-    if (isMobile && previousEpoch == gFFI.mobileStartEpoch) {
-      // This route never acquired the shared session. Dismiss only this route.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        final route = ModalRoute.of(context);
-        if (route != null && route.isActive) {
-          Navigator.of(context).removeRoute(route);
-        }
-      });
-      return;
-    }
     _startEpoch = gFFI.mobileStartEpoch;
     gFFI.ffiModel.updateEventListener(sessionId, widget.id);
     WakelockManager.enable(_uniqueKey);
@@ -352,12 +340,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Future<void> dispose() async {
-    if (_startEpoch == null) {
-      _mobileFocusNode.dispose();
-      _physicalFocusNode.dispose();
-      super.dispose();
-      return;
-    }
     for (final worker in _keepaliveWorkers) {
       worker.dispose();
     }
@@ -1171,7 +1153,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    if (_startEpoch == null) return const SizedBox.shrink();
     final orientation = MediaQuery.orientationOf(context);
     final useMacUnified = _useMacUnifiedChrome();
     final keyboardIsVisible =

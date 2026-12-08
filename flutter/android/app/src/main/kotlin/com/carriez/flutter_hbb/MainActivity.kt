@@ -119,7 +119,8 @@ class MainActivity : FlutterActivity() {
                         result.success(started)
                     }
                     "endSession" -> {
-                        OutgoingSessionService.endSession(applicationContext, id)
+                        val successor = call.argument<String>("successorToken")?.let { "$prefix$it" }
+                        OutgoingSessionService.endSession(applicationContext, id, successor)
                         result.success(null)
                     }
                     else -> return@setMethodCallHandler result.notImplemented()

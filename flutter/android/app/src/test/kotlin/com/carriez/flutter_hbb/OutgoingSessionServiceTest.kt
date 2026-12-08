@@ -180,6 +180,59 @@ class OutgoingSessionServiceTest {
         assertFalse(service.isWifiLockHeldForTest)
     }
 
+    @Test fun samePeerHandoffAtNineSecondsInheritsScreenOffDeadline() {
+        OutgoingSessionService.beginSession(app, "e1:old") { assertTrue(it) }
+        deliverNextCommand()
+        OutgoingSessionService.setAppBackgrounded(app, "e1:", true)
+        app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+        ShadowLooper.idleMainLooper()
+        ShadowLooper.idleMainLooper(9, TimeUnit.SECONDS)
+        OutgoingSessionService.beginSession(app, "e1:new") { assertTrue(it) }
+        OutgoingSessionService.endSession(app, "e1:old", "e1:new")
+        deliverNextCommand()
+        assertTrue(service.isWifiLockHeldForTest)
+        ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS)
+        assertEquals(listOf("new"), OutgoingSessionService.consumeExpiredSessions("e1:"))
+        assertFalse(service.isWifiLockHeldForTest)
+    }
+
+    @Test fun endingLastBackgroundSessionLeavesNextForegroundSessionUnarmed() {
+        OutgoingSessionService.beginSession(app, "e1:old") { assertTrue(it) }
+        deliverNextCommand()
+        OutgoingSessionService.setAppBackgrounded(app, "e1:", true)
+        OutgoingSessionService.endSession(app, "e1:old")
+        deliverNextCommand()
+
+        // No page observed the intervening foreground transition.
+        OutgoingSessionService.beginSession(app, "e1:new") { assertTrue(it) }
+        deliverNextCommand()
+        assertFalse(ShadowPowerManager.getLatestWakeLock()?.isHeld == true)
+        ShadowLooper.idleMainLooper(31, TimeUnit.SECONDS)
+        assertTrue(OutgoingSessionService.consumeExpiredSessions("e1:").isEmpty())
+        assertTrue(service.isWifiLockHeldForTest)
+    }
+
+    @Test fun retryOfExpiredPendingStartIsRejectedUntilExpiryIsConsumed() {
+        val replies = mutableListOf<Boolean>()
+        OutgoingSessionService.beginSession(app, "e1:pending", replies::add)
+        OutgoingSessionService.setAppBackgrounded(app, "e1:", true)
+        ShadowLooper.idleMainLooper(30, TimeUnit.SECONDS)
+        assertTrue(replies.isEmpty())
+        deliverNextCommand()
+        assertEquals(listOf(false), replies)
+        OutgoingSessionService.beginSession(app, "e1:pending", replies::add)
+        assertEquals(listOf(false, false), replies)
+        assertNull(shadowOf(app).nextStartedService)
+        assertEquals(listOf("pending"), OutgoingSessionService.consumeExpiredSessions("e1:"))
+        assertTrue(OutgoingSessionService.consumeExpiredSessions("e1:").isEmpty())
+
+        OutgoingSessionService.beginSession(app, "e1:fresh") { assertTrue(it) }
+        deliverNextCommand()
+        ShadowLooper.idleMainLooper(31, TimeUnit.SECONDS)
+        assertTrue(OutgoingSessionService.consumeExpiredSessions("e1:").isEmpty())
+        assertTrue(service.isWifiLockHeldForTest)
+    }
+
     @Test fun returningToForegroundBeforeTimeoutCancelsShutdown() {
         OutgoingSessionService.beginSession(app, "e1:a") { assertTrue(it) }
         deliverNextCommand()

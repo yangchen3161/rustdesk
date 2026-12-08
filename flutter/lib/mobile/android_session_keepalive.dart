@@ -122,13 +122,15 @@ class AndroidSessionKeepalive {
     }
   }
 
-  static Future<void> endSession(String token) async {
-    _pendingDeniedTokens.remove(token);
+  static Future<void> endSession(String token, [String? successorToken]) async {
+    final denied = _pendingDeniedTokens.remove(token);
     final starting = _startingTokens.remove(token);
     final active = _activeTokens.remove(token);
     _syncObserver();
-    if (active != null || starting != null) {
-      await _invoke<void>('endSession', token);
+    if (active != null ||
+        starting != null ||
+        (denied != null && successorToken != null)) {
+      await _invoke<void>('endSession', token, successorToken);
     }
   }
 
@@ -182,9 +184,13 @@ class AndroidSessionKeepalive {
     }
   }
 
-  static Future<T?> _invoke<T>(String method, String token) async {
+  static Future<T?> _invoke<T>(String method, String token,
+      [String? successorToken]) async {
     try {
-      return await _channel.invokeMethod<T>(method, {'sessionId': token});
+      return await _channel.invokeMethod<T>(method, {
+        'sessionId': token,
+        if (successorToken != null) 'successorToken': successorToken,
+      });
     } on MissingPluginException {
       return null;
     } on PlatformException catch (e) {

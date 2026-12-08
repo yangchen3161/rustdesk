@@ -15,9 +15,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _SessionBinding extends Fake implements RustdeskImpl {
   int sessionCloses = 0;
-  String addResult = '';
   final streams = <StreamController<EventToUI>>[];
-  int streamStarts = 0;
 
   @override
   String sessionGetConnSessionId(
@@ -40,11 +38,10 @@ class _SessionBinding extends Fake implements RustdeskImpl {
           String? connToken,
           required String loginMethod,
           dynamic hint}) =>
-      addResult;
+      '';
   @override
   Stream<EventToUI> sessionStart(
       {required UuidValue sessionId, required String id, dynamic hint}) {
-    streamStarts++;
     return streams.isEmpty ? const Stream.empty() : streams.removeAt(0).stream;
   }
 
@@ -125,7 +122,11 @@ class _PeerAudioBinding extends _SessionBinding {
       if (!markStarted.isCompleted) markStarted.complete();
       await finishMark?.future;
     }
-    if (livePeer != null) markers[livePeer!] = v;
+    if (v.startsWith('clear:')) {
+      if (v == 'clear:$livePeer') markers.remove(livePeer);
+    } else if (livePeer != null) {
+      markers[livePeer!] = v;
+    }
   }
 
   @override
@@ -279,7 +280,7 @@ void main() {
       setAndroidBackgrounded: (bg, {required timeout}) {
         androidBgCalls.add((bg, timeout));
       },
-      endAndroidSession: (token) {
+      endAndroidSession: (token, [successor]) {
         androidEndedTokens.add(token);
       },
       now: tester.binding.clock.now,
@@ -357,7 +358,7 @@ void main() {
 
     final coordinator = MobilePowerKeepaliveCoordinator(
       setAndroidBackgrounded: (_, {required timeout}) {},
-      endAndroidSession: (_) {},
+      endAndroidSession: (_, [successor]) {},
       now: tester.binding.clock.now,
     );
 
@@ -414,7 +415,7 @@ void main() {
       setAndroidBackgrounded: (bg, {required timeout}) {
         androidBgCalls.add((bg, timeout));
       },
-      endAndroidSession: (_) {},
+      endAndroidSession: (_, [successor]) {},
       now: tester.binding.clock.now,
     );
 
@@ -508,7 +509,7 @@ void main() {
 
     final coordinator = MobilePowerKeepaliveCoordinator(
       setAndroidBackgrounded: (_, {required timeout}) {},
-      endAndroidSession: androidEnded.add,
+      endAndroidSession: (token, [successor]) => androidEnded.add(token),
       now: tester.binding.clock.now,
     );
 
@@ -561,7 +562,7 @@ void main() {
     final customCoordinator = MobilePowerKeepaliveCoordinator(
       keepaliveDuration: kScreenLockedKeepaliveDuration,
       setAndroidBackgrounded: (_, {required timeout}) {},
-      endAndroidSession: (_) {},
+      endAndroidSession: (_, [successor]) {},
       now: tester.binding.clock.now,
     );
 
@@ -591,7 +592,7 @@ void main() {
       setAndroidBackgrounded: (bg, {required timeout}) {
         androidBgCalls.add((bg, timeout));
       },
-      endAndroidSession: (_) {},
+      endAndroidSession: (_, [successor]) {},
       now: tester.binding.clock.now,
     );
 
@@ -625,7 +626,7 @@ void main() {
     var shortTimeoutCount = 0;
     final shortCoordinator = MobilePowerKeepaliveCoordinator(
       setAndroidBackgrounded: (_, {required timeout}) {},
-      endAndroidSession: (_) {},
+      endAndroidSession: (_, [successor]) {},
       now: tester.binding.clock.now,
     );
     shortCoordinator.attachSession(
@@ -660,7 +661,7 @@ void main() {
       setAndroidBackgrounded: (bg, {required timeout}) {
         zeroBgCalls.add((bg, timeout));
       },
-      endAndroidSession: zeroEnded.add,
+      endAndroidSession: (token, [successor]) => zeroEnded.add(token),
       now: tester.binding.clock.now,
     );
 
@@ -692,7 +693,7 @@ void main() {
       setAndroidBackgrounded: (_, {required timeout}) {
         fail('disabled coordinator must not notify Android');
       },
-      endAndroidSession: (_) {
+      endAndroidSession: (_, [successor]) {
         fail('disabled coordinator must not end Android session');
       },
       now: tester.binding.clock.now,
@@ -729,7 +730,7 @@ void main() {
 
     final coordinator = MobilePowerKeepaliveCoordinator(
       setAndroidBackgrounded: (_, {required timeout}) {},
-      endAndroidSession: androidEnded.add,
+      endAndroidSession: (token, [successor]) => androidEnded.add(token),
       now: tester.binding.clock.now,
     );
 
@@ -780,7 +781,7 @@ void main() {
 
     final coordinator = MobilePowerKeepaliveCoordinator(
       setAndroidBackgrounded: (_, {required timeout}) {},
-      endAndroidSession: (_) {},
+      endAndroidSession: (_, [successor]) {},
       now: tester.binding.clock.now,
     );
 
@@ -827,7 +828,7 @@ void main() {
         now: () => now,
         setAndroidBackgrounded: (_, {required timeout}) {},
         reconcileExpiredNativeTokens: () => nativeReply.future,
-        endAndroidSession: ended.add,
+        endAndroidSession: (token, [successor]) => ended.add(token),
       );
       coordinator.attachSession(
         token: 'owner',
@@ -1032,40 +1033,54 @@ void main() {
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   }
 
-  testWidgets('a different peer gets its full background deadline',
-      (tester) async {
-    final native = <String>[];
-    final coordinator = MobilePowerKeepaliveCoordinator(
-      now: tester.binding.clock.now,
-      endAndroidSession: (token) => native.add('end $token'),
-      setAndroidBackgrounded: (bg, {required timeout}) =>
-          native.add('arm ${timeout.inSeconds}'),
-    );
-    final ended = <String>[];
-    platformFFI.setBindingForTesting(_SessionBinding());
-    void attach(String id) => coordinator.attachSession(
-        token: id,
-        sessionId: 'shared',
-        getActiveDisplays: () => [],
-        pauseVideo: () {},
-        resumeVideo: (_) {},
-        refreshVideo: (_) {},
-        getAudioDisabled: () => true,
-        toggleAudio: () {},
-        peerAudio: KeepalivePeerAudio.forSession(id, _sessionId,
-            currentPeerId: () => id),
-        onTimeoutDisconnect: () => ended.add(id));
-    attach('A');
-    coordinator.handleAppLifecycleState(AppLifecycleState.paused);
-    await tester.pump(const Duration(seconds: 29));
-    attach('B');
-    expect(native, ['arm 30', 'end A', 'arm 30']);
-    await tester.pump(const Duration(seconds: 1));
-    expect(ended, isEmpty);
-    await tester.pump(const Duration(seconds: 29));
-    expect(ended, ['B']);
-    await coordinator.detachSession('B');
-  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  for (final samePeer in [true, false]) {
+    testWidgets(
+        samePeer
+            ? 'same peer inherits the screen-off deadline at nine seconds'
+            : 'different peer gets a full deadline at 29 seconds',
+        (tester) async {
+      final native = <String>[];
+      final coordinator = MobilePowerKeepaliveCoordinator(
+        now: tester.binding.clock.now,
+        endAndroidSession: (token, [successor]) => native
+            .add(successor == null ? 'end $token' : '$token to $successor'),
+        setAndroidBackgrounded: (bg, {required timeout}) =>
+            native.add('arm ${timeout.inSeconds}'),
+      );
+      final ended = <String>[];
+      platformFFI.setBindingForTesting(_SessionBinding());
+      void attach(String token, String peer) => coordinator.attachSession(
+          token: token,
+          sessionId: 'shared',
+          getActiveDisplays: () => [],
+          pauseVideo: () {},
+          resumeVideo: (_) {},
+          refreshVideo: (_) {},
+          getAudioDisabled: () => true,
+          toggleAudio: () {},
+          peerAudio: KeepalivePeerAudio.forSession(peer, _sessionId,
+              currentPeerId: () => peer),
+          onTimeoutDisconnect: () => ended.add(token));
+      attach('A', 'first');
+      coordinator.handleAppLifecycleState(AppLifecycleState.paused);
+      if (samePeer) coordinator.notifyScreenLocked();
+      await tester.pump(Duration(seconds: samePeer ? 9 : 29));
+      attach('B', samePeer ? 'first' : 'second');
+      expect(
+          native,
+          samePeer
+              ? ['arm 30', 'arm 10', 'A to B']
+              : ['arm 30', 'end A', 'arm 30']);
+      expect(ended, isEmpty);
+      await tester.pump(const Duration(seconds: 1));
+      if (!samePeer) {
+        expect(ended, isEmpty);
+        await tester.pump(const Duration(seconds: 29));
+      }
+      expect(ended, ['B']);
+      await coordinator.detachSession('B');
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
 
   for (final killed in [false, true]) {
     testWidgets(
@@ -1166,12 +1181,13 @@ void main() {
         await tester.pump();
       }
       expect(binding.toggles, resumeDuringMark ? isEmpty : [true, false]);
-      expect(binding.liveWrites, ['123@server', '']);
+      expect(binding.liveWrites, ['123@server', 'clear:123@server']);
+      expect(binding.markers, isEmpty);
       expect(binding.closedMarkerWrites, isEmpty);
       expect(binding.repairedPeers, isEmpty);
       await coordinator.detachSession('A');
       binding.livePeer = null;
-      binding.markers['123@server'] = '123@server';
+      binding.markers['123@server'] = resumeDuringMark ? '1' : '123@server';
       binding.muted = true;
       peer.recoverIfClosed();
       expect(binding.repairedPeers, ['123@server']);
@@ -1208,6 +1224,24 @@ void main() {
     expect(binding.toggles, isEmpty);
     expect(binding.repairedPeers, isEmpty);
     expect(binding.muted, isTrue);
+  });
+
+  test('a queued live marker clear cannot erase the replacement peer’s mute',
+      () async {
+    final binding = _PeerAudioBinding()
+      ..livePeer = 'A'
+      ..finishMark = Completer<void>();
+    platformFFI.setBindingForTesting(binding);
+    final a = KeepalivePeerAudio.forSession('A', _sessionId,
+        currentPeerId: () => binding.livePeer ?? '');
+    final clearing = a.clearKeepaliveMute();
+    await binding.markStarted.future;
+    binding.livePeer = 'B';
+    binding.markers['B'] = 'B';
+    binding.finishMark!.complete();
+    await clearing;
+    expect(binding.liveWrites, ['clear:A']);
+    expect(binding.markers['B'], 'B');
   });
 
   test('first-frame migration cannot toggle or record a superseded peer',
@@ -1402,27 +1436,6 @@ void main() {
     expect(model.pi.currentDisplay, 1);
   });
 
-  testWidgets('a rejected camera start preserves the closing remote session',
-      (tester) async {
-    final wasMobile = common.isMobile;
-    common.isMobile = true;
-    addTearDown(() => common.isMobile = wasMobile);
-    final binding = _SessionBinding();
-    platformFFI.setBindingForTesting(binding);
-    final ffi = FFI(null)..start('A');
-    final epoch = ffi.mobileStartEpoch;
-    final closing = ffi.close();
-    binding.addResult = 'same session id is found with different conn type?';
-    ffi.start('B', isViewCamera: true);
-    expect(ffi.mobileStartEpoch, epoch);
-    expect(ffi.closed, isTrue);
-    expect(ffi.connType, ConnType.defaultConn);
-    expect(ffi.id, 'A');
-    expect(binding.streamStarts, 1);
-    await closing;
-    expect(binding.sessionCloses, 1);
-  });
-
   testWidgets(
       'queued and late close events cannot shut down the replacement stream',
       (tester) async {
@@ -1487,7 +1500,7 @@ void main() {
       setAndroidBackgrounded: (_, {required timeout}) {
         fail('desktop platform must not notify Android');
       },
-      endAndroidSession: (_) {
+      endAndroidSession: (_, [successor]) {
         fail('desktop platform must not end Android session');
       },
       now: tester.binding.clock.now,

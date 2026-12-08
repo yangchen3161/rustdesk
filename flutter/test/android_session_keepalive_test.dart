@@ -35,7 +35,7 @@ void main() {
     expect(first, isNot(second));
     await AndroidSessionKeepalive.beginSession(first, sessionId: 'shared');
     await AndroidSessionKeepalive.beginSession(second, sessionId: 'shared');
-    await AndroidSessionKeepalive.endSession(first);
+    await AndroidSessionKeepalive.endSession(first, second);
     await AndroidSessionKeepalive.endSession(first);
     expect(calls.map((call) => [call.method, call.arguments]), [
       [
@@ -48,7 +48,7 @@ void main() {
       ],
       [
         'endSession',
-        {'sessionId': first}
+        {'sessionId': first, 'successorToken': second}
       ],
     ]);
     await AndroidSessionKeepalive.endSession(second);

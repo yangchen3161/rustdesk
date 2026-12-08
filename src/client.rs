@@ -2966,6 +2966,35 @@ impl Deref for LoginConfigHandler {
     }
 }
 
+// The mobile UI session ID can be reassigned while a marker write is queued.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn mobile_peer_flutter_option_value(id: &str, key: &str, value: String) -> Option<String> {
+    if key == "mobile-keepalive-temp-muted" {
+        if let Some(expected) = value.strip_prefix("clear:") {
+            return (expected == id).then(String::new);
+        }
+        if !value.is_empty() && value != id {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+#[cfg(test)]
+mod keepalive_marker_tests {
+    use super::mobile_peer_flutter_option_value;
+
+    #[test]
+    fn writes_belong_to_the_live_peer() {
+        let marker = "mobile-keepalive-temp-muted";
+        let received = |value: &str| mobile_peer_flutter_option_value("B", marker, value.to_owned());
+        assert_eq!(received("B").as_deref(), Some("B"));
+        assert_eq!(received("A"), None);
+        assert_eq!(received("clear:A"), None);
+        assert_eq!(received("clear:B").as_deref(), Some(""));
+    }
+}
+
 impl LoginConfigHandler {
     pub(crate) fn set_hash(&mut self, hash: Hash) {
         self.hash = hash;
@@ -3237,11 +3266,10 @@ impl LoginConfigHandler {
     /// * `k` - key of option
     /// * `v` - value of option
     pub fn save_ui_flutter(&mut self, k: String, v: String) {
-        // The mobile UI session ID can be reassigned while this write is queued.
         #[cfg(any(target_os = "android", target_os = "ios"))]
-        if k == "mobile-keepalive-temp-muted" && !v.is_empty() && v != self.id {
+        let Some(v) = mobile_peer_flutter_option_value(&self.id, &k, v) else {
             return;
-        }
+        };
         let mut config = self.load_config();
         if v.is_empty() {
             config.ui_flutter.remove(&k);
