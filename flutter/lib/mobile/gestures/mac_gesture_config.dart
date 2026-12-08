@@ -709,6 +709,7 @@ Future<bool> ensureSessionPeerDefaultAudioMuted({
   required String peerId,
   required bool currentlyMuted,
   required bool Function() isStillActive,
+  required bool Function() verifyMuted,
   required Future<void> Function() toggleDisableAudio,
 }) async {
   final id = peerId.trim();
@@ -730,7 +731,9 @@ Future<bool> ensureSessionPeerDefaultAudioMuted({
       if (!isStillActive()) return false;
       await toggleDisableAudio();
     }
-    if (!isStillActive()) return false;
+    if (!isStillActive() || (currentDefault == 'Y' && !verifyMuted())) {
+      return false;
+    }
     final migrated = bind.mainGetLocalOption(key: kOptionMacAudioMigratedPeers);
     await bind.mainSetLocalOption(
       key: kOptionMacAudioMigratedPeers,

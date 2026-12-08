@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart' as common;
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/common/shared_state.dart' show CurrentDisplayState;
 import 'package:flutter_hbb/generated_bridge.dart'
     show RustdeskImpl, UuidValue, EventToUI;
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -14,6 +15,9 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _SessionBinding extends Fake implements RustdeskImpl {
   int sessionCloses = 0;
+  String addResult = '';
+  final streams = <StreamController<EventToUI>>[];
+  int streamStarts = 0;
 
   @override
   String sessionGetConnSessionId(
@@ -36,11 +40,14 @@ class _SessionBinding extends Fake implements RustdeskImpl {
           String? connToken,
           required String loginMethod,
           dynamic hint}) =>
-      '';
+      addResult;
   @override
   Stream<EventToUI> sessionStart(
-          {required UuidValue sessionId, required String id, dynamic hint}) =>
-      const Stream.empty();
+      {required UuidValue sessionId, required String id, dynamic hint}) {
+    streamStarts++;
+    return streams.isEmpty ? const Stream.empty() : streams.removeAt(0).stream;
+  }
+
   @override
   Future<int?> sessionGetTrackpadSpeed(
           {required UuidValue sessionId, dynamic hint}) async =>
@@ -114,7 +121,7 @@ class _PeerAudioBinding extends _SessionBinding {
       required String v,
       dynamic hint}) async {
     liveWrites.add(v);
-    if (v == '1') {
+    if (v.isNotEmpty) {
       if (!markStarted.isCompleted) markStarted.complete();
       await finishMark?.future;
     }
@@ -1027,8 +1034,13 @@ void main() {
 
   testWidgets('a different peer gets its full background deadline',
       (tester) async {
-    final coordinator =
-        MobilePowerKeepaliveCoordinator(now: tester.binding.clock.now);
+    final native = <String>[];
+    final coordinator = MobilePowerKeepaliveCoordinator(
+      now: tester.binding.clock.now,
+      endAndroidSession: (token) => native.add('end $token'),
+      setAndroidBackgrounded: (bg, {required timeout}) =>
+          native.add('arm ${timeout.inSeconds}'),
+    );
     final ended = <String>[];
     platformFFI.setBindingForTesting(_SessionBinding());
     void attach(String id) => coordinator.attachSession(
@@ -1047,6 +1059,7 @@ void main() {
     coordinator.handleAppLifecycleState(AppLifecycleState.paused);
     await tester.pump(const Duration(seconds: 29));
     attach('B');
+    expect(native, ['arm 30', 'end A', 'arm 30']);
     await tester.pump(const Duration(seconds: 1));
     expect(ended, isEmpty);
     await tester.pump(const Duration(seconds: 29));
@@ -1148,17 +1161,17 @@ void main() {
       await tester.pump();
       if (!resumeDuringMark) {
         expect(binding.muted, isTrue);
-        expect(binding.markers['123@server'], '1');
+        expect(binding.markers['123@server'], '123@server');
         coordinator.handleAppLifecycleState(AppLifecycleState.resumed);
         await tester.pump();
       }
       expect(binding.toggles, resumeDuringMark ? isEmpty : [true, false]);
-      expect(binding.liveWrites, ['1', '']);
+      expect(binding.liveWrites, ['123@server', '']);
       expect(binding.closedMarkerWrites, isEmpty);
       expect(binding.repairedPeers, isEmpty);
       await coordinator.detachSession('A');
       binding.livePeer = null;
-      binding.markers['123@server'] = '1';
+      binding.markers['123@server'] = '123@server';
       binding.muted = true;
       peer.recoverIfClosed();
       expect(binding.repairedPeers, ['123@server']);
@@ -1166,6 +1179,36 @@ void main() {
       expect(binding.muted, isFalse);
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   }
+
+  test('a delayed marker for A cannot claim B’s audio', () async {
+    final binding = _PeerAudioBinding()
+      ..livePeer = 'A'
+      ..finishMark = Completer<void>();
+    platformFFI.setBindingForTesting(binding);
+    KeepalivePeerAudio peer(String id) =>
+        KeepalivePeerAudio.forSession(id, _sessionId,
+            currentPeerId: () => binding.livePeer ?? '');
+    final a = peer('A');
+    final b = peer('B');
+    final writing = a.markKeepaliveMute();
+    await binding.markStarted.future;
+    binding.livePeer = 'B';
+    binding.muted = true; // B was muted by its user.
+    binding.finishMark!.complete();
+    await writing;
+    // Even a binding that writes A's queued value into B's config cannot
+    // authorize Dart to restore B. Rust rejects that write at the lock as well.
+    expect(binding.markers['B'], 'A');
+    expect(b.hasPendingKeepaliveMuteMarker(), isFalse);
+    await a.markKeepaliveMute();
+    await b.restore();
+    binding.livePeer = null;
+    b.recoverIfClosed();
+    expect(binding.liveWrites, ['A']);
+    expect(binding.toggles, isEmpty);
+    expect(binding.repairedPeers, isEmpty);
+    expect(binding.muted, isTrue);
+  });
 
   test('first-frame migration cannot toggle or record a superseded peer',
       () async {
@@ -1177,6 +1220,7 @@ void main() {
       peerId: 'A',
       currentlyMuted: false,
       isStillActive: () => owner == 'A',
+      verifyMuted: () => toggled.isNotEmpty,
       toggleDisableAudio: () async => toggled.add(owner),
     );
     await binding.initStarted.future;
@@ -1186,6 +1230,42 @@ void main() {
     expect(toggled, isEmpty);
     expect(binding.options[kOptionMacAudioMigratedPeers], isNull);
   });
+
+  testWidgets('timeout and silent native mute both leave migration pending',
+      (tester) async {
+    final binding = _MigrationBinding()
+      ..options[kOptionMacDefaultMuteInit] = 'Y';
+    platformFFI.setBindingForTesting(binding);
+    final coordinator = MobilePowerKeepaliveCoordinator();
+    coordinator.attachSession(
+        token: 'A',
+        sessionId: 'shared',
+        getActiveDisplays: () => [],
+        pauseVideo: () {},
+        resumeVideo: (_) {},
+        refreshVideo: (_) {},
+        getAudioDisabled: () => true,
+        toggleAudio: () {},
+        onTimeoutDisconnect: () {});
+    var attempts = 0;
+    Future<bool> migrate() => ensureSessionPeerDefaultAudioMuted(
+        peerId: 'A',
+        currentlyMuted: false,
+        isStillActive: () => coordinator.isSessionActiveForAudio('A'),
+        verifyMuted: () => false,
+        toggleDisableAudio: () async {
+          attempts++;
+        });
+    expect(await migrate(), isFalse);
+    expect(attempts, 1);
+    coordinator.handleAppLifecycleState(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 30));
+    expect(coordinator.isCurrentOwner('A'), isTrue);
+    expect(await migrate(), isFalse);
+    expect(attempts, 1);
+    expect(binding.options[kOptionMacAudioMigratedPeers], isNull);
+    await coordinator.detachSession('A');
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   testWidgets('pending first-frame migration owns the default mute',
       (tester) async {
@@ -1320,6 +1400,54 @@ void main() {
     await ffi.onEvent2UIRgba();
     expect(deferred, [0, 1]);
     expect(model.pi.currentDisplay, 1);
+  });
+
+  testWidgets('a rejected camera start preserves the closing remote session',
+      (tester) async {
+    final wasMobile = common.isMobile;
+    common.isMobile = true;
+    addTearDown(() => common.isMobile = wasMobile);
+    final binding = _SessionBinding();
+    platformFFI.setBindingForTesting(binding);
+    final ffi = FFI(null)..start('A');
+    final epoch = ffi.mobileStartEpoch;
+    final closing = ffi.close();
+    binding.addResult = 'same session id is found with different conn type?';
+    ffi.start('B', isViewCamera: true);
+    expect(ffi.mobileStartEpoch, epoch);
+    expect(ffi.closed, isTrue);
+    expect(ffi.connType, ConnType.defaultConn);
+    expect(ffi.id, 'A');
+    expect(binding.streamStarts, 1);
+    await closing;
+    expect(binding.sessionCloses, 1);
+  });
+
+  testWidgets(
+      'queued and late close events cannot shut down the replacement stream',
+      (tester) async {
+    final wasMobile = common.isMobile;
+    common.isMobile = true;
+    addTearDown(() => common.isMobile = wasMobile);
+    final first = StreamController<EventToUI>(sync: true);
+    final second = StreamController<EventToUI>(sync: true);
+    final binding = _SessionBinding()..streams.addAll([first, second]);
+    platformFFI.setBindingForTesting(binding);
+    final ffi = FFI(null)..start('A');
+    first.add(const EventToUI.event('close')); // Already queued for dispatch.
+    ffi.start('B');
+    CurrentDisplayState.init('B');
+    addTearDown(() => CurrentDisplayState.delete('B'));
+    first.add(const EventToUI.event('close'));
+    var frames = 0;
+    ffi.imageModel.addListener(() => frames++);
+    second.add(const EventToUI.texture(0, false));
+    await tester.pump();
+    expect(ffi.closed, isFalse);
+    expect(frames, 1);
+    unawaited(first.close());
+    unawaited(second.close());
+    await tester.pump();
   });
 
   for (final afterTexture in [false, true]) {

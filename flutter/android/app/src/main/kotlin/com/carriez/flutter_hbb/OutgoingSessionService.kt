@@ -44,9 +44,8 @@ class OutgoingSessionService : Service() {
         private val requestedSessions = mutableSetOf<String>()
         private val pendingStartResults = linkedMapOf<String, MutableList<(Boolean) -> Unit>>()
         private var running: OutgoingSessionService? = null
-        // Only background engines have a deadline. This also covers a pending FGS start.
-        private data class EngineKeepaliveState(val deadlineElapsedMs: Long)
-        private val engineStates = mutableMapOf<String, EngineKeepaliveState>()
+        private val backgroundedEngines = mutableMapOf<String, Long>()
+        private val sessionDeadlines = linkedMapOf<String, Long>()
         private val expiredSessions = linkedSetOf<String>()
 
         private fun enginePrefix(id: String) = id.substringBefore(':') + ":"
@@ -67,7 +66,7 @@ class OutgoingSessionService : Service() {
             }
             expiredSessions.remove(sessionId)
             running?.let { service ->
-                requestedSessions.add(sessionId)
+                requestSession(context, sessionId)
                 service.activeSessions.add(sessionId)
                 service.updateWatchdog()
                 onResult(true)
@@ -100,8 +99,21 @@ class OutgoingSessionService : Service() {
                 onResult(false)
                 return
             }
-            requestedSessions.add(sessionId)
+            requestSession(context, sessionId)
             pendingStartResults[sessionId] = mutableListOf(onResult)
+        }
+
+        private fun requestSession(context: Context, id: String) {
+            if (!requestedSessions.add(id)) return
+            backgroundDelay(context, backgroundedEngines[enginePrefix(id)])?.let {
+                armSession(id, SystemClock.elapsedRealtime() + it)
+            }
+        }
+
+        private fun backgroundDelay(context: Context, timeout: Long?): Long? {
+            val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            return if (power.isInteractive) timeout
+                else minOf(timeout ?: SCREEN_OFF_TIMEOUT_MS, SCREEN_OFF_TIMEOUT_MS)
         }
 
         private fun resolvePendingStarts() {
@@ -114,21 +126,22 @@ class OutgoingSessionService : Service() {
 
         private fun clearRequests() {
             requestedSessions.clear()
-            engineStates.clear()
+            sessionDeadlines.clear()
+            backgroundedEngines.clear()
             resolvePendingStarts()
         }
 
         fun endSession(context: Context, sessionId: String) {
             if (requestedSessions.remove(sessionId)) {
-                val prefix = enginePrefix(sessionId)
-                if (requestedSessions.none { it.startsWith(prefix) }) engineStates.remove(prefix)
+                sessionDeadlines.remove(sessionId)
                 resolvePendingStarts()
                 sendStopCommand(context, ACTION_END_SESSION, sessionId)
             }
         }
 
         fun endByPrefix(context: Context, prefix: String) {
-            engineStates.remove(prefix)
+            backgroundedEngines.remove(prefix)
+            sessionDeadlines.keys.removeAll { it.startsWith(prefix) }
             expiredSessions.removeAll { it.startsWith(prefix) }
             if (requestedSessions.removeAll { it.startsWith(prefix) }) {
                 resolvePendingStarts()
@@ -150,43 +163,37 @@ class OutgoingSessionService : Service() {
         ) {
             // The channel and service both run on the main looper. Expire first:
             // a wake/resume may arrive before the sleeping Handler or alarm.
-            expireOverdueEngines()
-            if (backgrounded && requestedSessions.any { it.startsWith(prefix) }) {
-                val interactive = (context.getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+            expireOverdueSessions()
+            if (backgrounded) {
                 val timeout = clampTimeoutMs(timeoutMs)
-                armEngine(prefix, if (interactive) timeout else minOf(timeout, SCREEN_OFF_TIMEOUT_MS))
+                backgroundedEngines[prefix] = timeout
+                val deadline = SystemClock.elapsedRealtime() + (backgroundDelay(context, timeout) ?: timeout)
+                requestedSessions.filter { it.startsWith(prefix) }.forEach { armSession(it, deadline) }
             } else {
-                engineStates.remove(prefix)
+                backgroundedEngines.remove(prefix)
+                sessionDeadlines.keys.removeAll { it.startsWith(prefix) }
             }
             running?.finishClosedSessions()
         }
 
-        private fun armEngine(prefix: String, delayMs: Long) {
-            val deadline = SystemClock.elapsedRealtime() + delayMs
-            val previous = engineStates[prefix]
-            if (previous == null || deadline < previous.deadlineElapsedMs) {
-                engineStates[prefix] = EngineKeepaliveState(deadline)
-            }
+        private fun armSession(id: String, deadline: Long) {
+            sessionDeadlines[id] = minOf(sessionDeadlines[id] ?: deadline, deadline)
         }
 
-        private fun capScreenOffEngines() {
-            requestedSessions.map(::enginePrefix).distinct().forEach {
-                armEngine(it, SCREEN_OFF_TIMEOUT_MS)
-            }
+        private fun capScreenOffSessions() {
+            val deadline = SystemClock.elapsedRealtime() + SCREEN_OFF_TIMEOUT_MS
+            requestedSessions.forEach { armSession(it, deadline) }
         }
 
-        private fun expireOverdueEngines() {
+        private fun expireOverdueSessions() {
             val now = SystemClock.elapsedRealtime()
-            val overdue = engineStates.filterValues { now >= it.deadlineElapsedMs }.keys
-            for (prefix in overdue) {
-                engineStates.remove(prefix)
-                requestedSessions.removeAll { id ->
-                    if (!id.startsWith(prefix)) return@removeAll false
-                    expiredSessions.add(id)
-                    if (expiredSessions.size > MAX_EXPIRED_SESSIONS) {
-                        expiredSessions.remove(expiredSessions.first())
-                    }
-                    true
+            val overdue = sessionDeadlines.filterValues { now >= it }.keys
+            for (id in overdue) {
+                sessionDeadlines.remove(id)
+                requestedSessions.remove(id)
+                expiredSessions.add(id)
+                if (expiredSessions.size > MAX_EXPIRED_SESSIONS) {
+                    expiredSessions.remove(expiredSessions.first())
                 }
             }
             if (overdue.isNotEmpty()) resolvePendingStarts()
@@ -194,7 +201,7 @@ class OutgoingSessionService : Service() {
 
         private fun sendStopCommand(context: Context, action: String, sessionId: String?) {
             val service = running ?: return
-            if (engineStates.isEmpty()) service.releaseWatchdogWakeLock()
+            if (sessionDeadlines.isEmpty()) service.releaseWatchdogWakeLock()
             val intent = Intent(context, OutgoingSessionService::class.java)
                 .setAction(action).putExtra(EXTRA_SESSION_ID, sessionId)
             try {
@@ -228,7 +235,7 @@ class OutgoingSessionService : Service() {
 
     private val backgroundTimeoutRunnable = Runnable {
         if (running !== this) return@Runnable
-        expireOverdueEngines()
+        expireOverdueSessions()
         finishClosedSessions()
     }
 
@@ -236,7 +243,7 @@ class OutgoingSessionService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (running !== this@OutgoingSessionService) return
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                capScreenOffEngines()
+                capScreenOffSessions()
             }
             backgroundTimeoutRunnable.run()
         }
@@ -296,10 +303,10 @@ class OutgoingSessionService : Service() {
         // Commands can arrive after a page closes or a newer engine starts.
         activeSessions.addAll(requestedSessions)
         if (!(getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive) {
-            capScreenOffEngines()
+            capScreenOffSessions()
         }
+        expireOverdueSessions()
         resolvePendingStarts()
-        expireOverdueEngines()
         finishClosedSessions()
         if (running === this) registerScreenOffReceiver()
         return START_NOT_STICKY
@@ -318,7 +325,7 @@ class OutgoingSessionService : Service() {
 
     private fun updateWatchdog() {
         mainHandler.removeCallbacks(backgroundTimeoutRunnable)
-        val deadline = engineStates.values.minOfOrNull { it.deadlineElapsedMs }
+        val deadline = sessionDeadlines.values.minOrNull()
         if (deadline == null) {
             releaseWatchdogWakeLock()
             cancelWakeAlarm()
@@ -390,7 +397,7 @@ class OutgoingSessionService : Service() {
         // Q–T low latency requires foreground + screen on. From U, Android
         // maps high performance to low latency regardless of the requested mode.
         val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
-            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && engineStates.isEmpty())) {
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sessionDeadlines.isEmpty())) {
             WifiManager.WIFI_MODE_FULL_LOW_LATENCY
         } else {
             WifiManager.WIFI_MODE_FULL_HIGH_PERF

@@ -4421,11 +4421,6 @@ class FFI {
     List<int>? displays,
     String loginMethod = '',
   }) {
-    closed = false;
-    if (isMobile) {
-      _mobileStartEpoch++;
-      mobileReset();
-    }
     assert(
         (!(isPortForward && isViewCamera)) &&
             (!(isViewCamera && isPortForward)) &&
@@ -4434,27 +4429,34 @@ class FFI {
             (!(isTerminal && isViewCamera)) &&
             (!(isTerminal && isPortForward)),
         'more than one connect type');
-    if (isFileTransfer) {
-      connType = ConnType.fileTransfer;
-    } else if (isViewCamera) {
-      connType = ConnType.viewCamera;
-    } else if (isPortForward) {
-      connType = ConnType.portForward;
-    } else if (isTerminal) {
-      connType = ConnType.terminal;
-    } else {
-      chatModel.resetClientMode();
-      connType = ConnType.defaultConn;
-      canvasModel.id = id;
-      imageModel.id = id;
-      cursorModel.peerId = id;
+    void activateSession() {
+      closed = false;
+      if (isMobile) {
+        _mobileStartEpoch++;
+        mobileReset();
+      }
+      if (isFileTransfer) {
+        connType = ConnType.fileTransfer;
+      } else if (isViewCamera) {
+        connType = ConnType.viewCamera;
+      } else if (isPortForward) {
+        connType = ConnType.portForward;
+      } else if (isTerminal) {
+        connType = ConnType.terminal;
+      } else {
+        chatModel.resetClientMode();
+        connType = ConnType.defaultConn;
+        canvasModel.id = id;
+        imageModel.id = id;
+        cursorModel.peerId = id;
+      }
     }
 
+    if (!isMobile) activateSession();
     final isNewPeer = tabWindowId == null;
     // If tabWindowId != null, this session is a "tab -> window" one.
     // Else this session is a new one.
     if (isNewPeer) {
-      // ignore: unused_local_variable
       final addRes = bind.sessionAddSync(
         sessionId: sessionId,
         id: id,
@@ -4470,6 +4472,10 @@ class FFI {
         connToken: connToken,
         loginMethod: loginMethod,
       );
+      if (isMobile && addRes.isNotEmpty) {
+        debugPrint(addRes);
+        return;
+      }
     } else if (display != null) {
       if (displays == null) {
         debugPrint(
@@ -4487,7 +4493,10 @@ class FFI {
         return;
       }
       ffiModel.pi.currentDisplay = display;
+    } else if (isMobile) {
+      return;
     }
+    if (isMobile) activateSession();
     if ((isDesktop || isMobile) && connType == ConnType.defaultConn) {
       textureModel.updateCurrentDisplay(display ?? 0);
     }
@@ -4543,8 +4552,10 @@ class FFI {
     // transitions (`EventToUI_Texture`) on a strict FIFO chain so `peer_info`,
     // `msgbox(waiting-for-image)`, and first-frame `Texture` events can never
     // interleave out of order across async awaits on Android or iOS.
+    final streamEpoch = _mobileStartEpoch;
     Future<void> controlEventChain = Future<void>.value();
     Future<void> dispatchMessage(EventToUI message) async {
+      if (isMobile && streamEpoch != _mobileStartEpoch) return;
       if (closed) return;
       if (message is EventToUI_Event) {
         if (message.field0 == "close") {
@@ -4603,6 +4614,7 @@ class FFI {
 
     stream.listen((message) {
       if (closed) return;
+      if (isMobile && streamEpoch != _mobileStartEpoch) return;
       if (tabWindowId != null && !isToNewWindowNotified.value) {
         // Session is read to be moved to a new window.
         // Get the cached data and handle the cached data.

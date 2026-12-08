@@ -3237,6 +3237,11 @@ impl LoginConfigHandler {
     /// * `k` - key of option
     /// * `v` - value of option
     pub fn save_ui_flutter(&mut self, k: String, v: String) {
+        // The mobile UI session ID can be reassigned while this write is queued.
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if k == "mobile-keepalive-temp-muted" && !v.is_empty() && v != self.id {
+            return;
+        }
         let mut config = self.load_config();
         if v.is_empty() {
             config.ui_flutter.remove(&k);

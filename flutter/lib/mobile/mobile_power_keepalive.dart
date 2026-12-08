@@ -101,17 +101,28 @@ class KeepalivePeerAudio {
       {required String Function() currentPeerId}) {
     final id = canonicalKeepalivePeerConfigId(rawId);
     const marker = 'mobile-keepalive-temp-muted';
+    bool isLivePeer() =>
+        id.isNotEmpty &&
+        canonicalKeepalivePeerConfigId(currentPeerId()) == id &&
+        bind.sessionGetConnSessionId(sessionId: sessionId).isNotEmpty;
     return KeepalivePeerAudio(
       peerId: rawId,
-      isLivePeer: () =>
-          canonicalKeepalivePeerConfigId(currentPeerId()) == id &&
-          bind.sessionGetConnSessionId(sessionId: sessionId).isNotEmpty,
+      isLivePeer: isLivePeer,
       hasPendingKeepaliveMuteMarker: () =>
-          bind.mainGetPeerFlutterOptionSync(id: id, k: marker) == '1',
-      markKeepaliveMute: () =>
-          bind.sessionSetFlutterOption(sessionId: sessionId, k: marker, v: '1'),
-      clearKeepaliveMute: () =>
-          bind.sessionSetFlutterOption(sessionId: sessionId, k: marker, v: ''),
+          id.isNotEmpty &&
+          bind.mainGetPeerFlutterOptionSync(id: id, k: marker) == id,
+      markKeepaliveMute: () async {
+        if (isLivePeer()) {
+          await bind.sessionSetFlutterOption(
+              sessionId: sessionId, k: marker, v: id);
+        }
+      },
+      clearKeepaliveMute: () async {
+        if (isLivePeer()) {
+          await bind.sessionSetFlutterOption(
+              sessionId: sessionId, k: marker, v: '');
+        }
+      },
       restoreLivePeerAudio: () async {
         if (bind.sessionGetToggleOptionSync(
             sessionId: sessionId, arg: 'disable-audio')) {
@@ -171,7 +182,9 @@ class _KeepaliveAudio {
     Future<void> writePreference() async {
       if (markBeforeMute != null) {
         await markBeforeMute.markKeepaliveMute();
-        if (!allowed()) {
+        if (!allowed() ||
+            !markBeforeMute.isLivePeer() ||
+            !markBeforeMute.hasPendingKeepaliveMuteMarker()) {
           await markBeforeMute.restore(unmute: false);
           return;
         }
@@ -333,6 +346,9 @@ class MobilePowerKeepaliveCoordinator {
         _ownerBySessionId[session.sessionId] == token;
   }
 
+  bool isSessionActiveForAudio(String token) =>
+      isCurrentOwner(token) && !didTimeoutInBackground(token);
+
   Future<void>? pendingDetachRestore(String sessionId) =>
       _sessions[_ownerBySessionId[sessionId]]?.detachRestore;
 
@@ -416,7 +432,14 @@ class MobilePowerKeepaliveCoordinator {
     if (_isBackgrounded) {
       final duration = deadline?.difference(_now()) ??
           session.effectiveDuration(this.keepaliveDuration);
-      if (duration != null) _backgroundSession(session, duration);
+      if (duration != null) {
+        if (previous != null && !samePeer && duration > Duration.zero) {
+          _androidNotifiedBackgrounded = true;
+          unawaited(_safeCall(
+              () => _setAndroidBackgrounded(true, timeout: duration)));
+        }
+        _backgroundSession(session, duration);
+      }
     } else if (_bindLifecycleObserver) {
       final state = WidgetsBinding.instance.lifecycleState;
       if (state == AppLifecycleState.hidden ||

@@ -161,6 +161,25 @@ class OutgoingSessionServiceTest {
         assertEquals(0, notifications.activeNotifications.size)
     }
 
+    @Test fun replacementAt29SecondsGetsItsOwnBackgroundDeadline() {
+        OutgoingSessionService.beginSession(app, "e1:a") { assertTrue(it) }
+        deliverNextCommand()
+        OutgoingSessionService.setAppBackgrounded(app, "e1:", true)
+        ShadowLooper.idleMainLooper(29, TimeUnit.SECONDS)
+        OutgoingSessionService.beginSession(app, "e1:b") { assertTrue(it) }
+        ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS)
+        assertEquals(listOf("a"), OutgoingSessionService.consumeExpiredSessions("e1:"))
+        assertTrue(service.isWifiLockHeldForTest)
+        // A repeated background notification must not extend B's deadline.
+        OutgoingSessionService.setAppBackgrounded(app, "e1:", true)
+        ShadowLooper.idleMainLooper(28, TimeUnit.SECONDS)
+        assertFalse(shadowOf(service).isStoppedBySelf)
+        ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS)
+        assertEquals(listOf("b"), OutgoingSessionService.consumeExpiredSessions("e1:"))
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertFalse(service.isWifiLockHeldForTest)
+    }
+
     @Test fun returningToForegroundBeforeTimeoutCancelsShutdown() {
         OutgoingSessionService.beginSession(app, "e1:a") { assertTrue(it) }
         deliverNextCommand()
