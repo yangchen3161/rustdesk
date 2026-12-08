@@ -3505,7 +3505,8 @@ class CursorModel with ChangeNotifier {
   Future<bool> move(double x, double y) async {
     final pos = prepareTouchMove(x, y);
     if (pos == null) return false;
-    await parent.target?.inputModel.moveMouse(pos.dx, pos.dy);
+    // A stationary tap relies on this pre-hover as its only cursor move.
+    await parent.target?.inputModel.moveMouse(pos.dx, pos.dy, touchMove: true);
     return true;
   }
 

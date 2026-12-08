@@ -40,8 +40,8 @@ class _RecordingImeSink {
 }
 
 class _InputBinding extends Fake implements RustdeskImpl {
-  _InputBinding(this.events, {this.mouseDown});
-  final Future<void> Function()? mouseDown;
+  _InputBinding(this.events, {this.onMouse});
+  final Future<void> Function(Map<String, dynamic>)? onMouse;
   final List<String> events;
 
   @override
@@ -78,8 +78,8 @@ class _InputBinding extends Fake implements RustdeskImpl {
     }
     if (event.containsKey('buttons')) {
       events.add(event['type'] == '' ? 'mouse:move' : 'mouse:${event["type"]}');
-      if (event['type'] == 'down') await mouseDown?.call();
     }
+    await onMouse?.call(event);
   }
 
   @override
@@ -830,6 +830,7 @@ void main() {
       bool Function()? allowed,
       MacImeSendKeyCallback? sendKey,
       MacImeModifiers Function()? captureModifiers,
+      DateTime Function() now = DateTime.now,
       MacImeSendStringCallback? sendString,
       void Function(Object, StackTrace)? onSendError,
       VoidCallback? onAutoPairReset,
@@ -842,6 +843,7 @@ void main() {
         isAllowed: allowed,
         sendKey: sendKey ?? (key, modifiers) => sink.sendKey(key, modifiers),
         captureModifiers: captureModifiers,
+        now: now,
         sendString: sendString ?? sink.sendString,
         onSendError: onSendError,
         onAutoPairReset: onAutoPairReset,
@@ -1004,9 +1006,9 @@ void main() {
     });
 
     InputModel connect(_InputSession session,
-        {Future<void> Function()? mouseDown}) {
-      platformFFI.setBindingForTesting(
-          _InputBinding(sink.events, mouseDown: mouseDown));
+        {Future<void> Function(Map<String, dynamic>)? onMouse}) {
+      platformFFI
+          .setBindingForTesting(_InputBinding(sink.events, onMouse: onMouse));
       final input = InputModel(WeakReference(session))..mobileIme = bridge;
       session.inputModel = input;
       addTearDown(() {
@@ -1085,22 +1087,33 @@ void main() {
         await sink.sendString(text);
       });
       final session = _InputSession();
-      connect(session);
+      final clickModifiers = <bool>[];
+      final input = connect(session, onMouse: (msg) async {
+        if (msg.containsKey('buttons')) {
+          clickModifiers.add(msg['ctrl'] == 'true');
+        }
+      });
+      bool dispatch(KeyEvent e) =>
+          input.handleKeyEvent(e) == KeyEventResult.handled;
+      HardwareKeyboard.instance.addHandler(dispatch);
+      addTearDown(() => HardwareKeyboard.instance.removeHandler(dispatch));
       await tester.pumpWidget(MaterialApp(
           home: MacTouchGestureSurface(
         ffi: session,
         child: const ColoredBox(color: Colors.white),
       )));
+      edit('今天');
       final finger = await tester.startGesture(const Offset(100, 100));
       await tester.pump();
       expect(sink.events, ['mouse:move']); // Pre-hover on finger down.
+      expect(bridge.hasPendingStreamingInput, isTrue);
       sink.events.clear();
-      edit('今天');
       bridge.flushPending();
       await tester.pump();
       await finger.moveBy(const Offset(4, 0));
       await finger.up();
       edit('x');
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
       await tester.pump();
       expect(sink.events, isEmpty);
       delivery.complete();
@@ -1109,10 +1122,65 @@ void main() {
       await tester.pump(const Duration(milliseconds: 12));
       expect(sink.events.last, 'mouse:down');
       await tester.pump(const Duration(milliseconds: 25));
-      expect(sink.events,
-          ['str:今天', 'mouse:move', 'mouse:down', 'mouse:up', 'key:x']);
+      expect(sink.events, [
+        'str:今天',
+        'mouse:move',
+        'mouse:down',
+        'mouse:up',
+        'key:x',
+        endsWith(':down')
+      ]);
+      expect(clickModifiers, [false, false]);
+      expect(input.ctrl, isTrue);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
       await tester.pumpWidget(const SizedBox.shrink());
     });
+
+    for (final failDown in [false, true]) {
+      testWidgets(
+          failDown
+              ? 'failed enhanced tap sends up and cancels field B typing'
+              : 'stationary tap waits for the finger-down move before clicking and typing',
+          (tester) async {
+        final moved = Completer<void>();
+        final down = Completer<void>();
+        if (failDown) moved.complete();
+        attach(onSendError: (_, __) => sink.events.add('failed'));
+        final session = _InputSession();
+        connect(session, onMouse: (msg) async {
+          if (msg.containsKey('x')) await moved.future;
+          if (failDown && msg['type'] == 'down') {
+            await down.future;
+            throw StateError('down failed');
+          }
+        });
+        await tester.pumpWidget(MaterialApp(
+            home: MacTouchGestureSurface(
+          ffi: session,
+          child: const ColoredBox(color: Colors.white),
+        )));
+        final finger = await tester.startGesture(const Offset(100, 100));
+        await tester.pump();
+        await finger.up();
+        edit('x');
+        await tester.pump();
+        if (failDown) {
+          down.complete();
+        } else {
+          expect(sink.events, ['mouse:move']);
+          moved.complete();
+          await tester.pump();
+        }
+        await tester.pump(const Duration(milliseconds: 25));
+        expect(sink.events, [
+          'mouse:move',
+          'mouse:down',
+          'mouse:up',
+          if (failDown) 'failed' else 'key:x'
+        ]);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
 
     test('buffered correction and trailing Enter retain their own modifiers',
         () async {
@@ -1137,6 +1205,30 @@ void main() {
     });
 
     for (final boundary in ['\n', ' ']) {
+      test(
+          'a corrected word appends a new boundary, restoring the host emits nothing (${boundary == '\n' ? 'Enter' : 'Space'})',
+          () async {
+        attach();
+        edit('old$boundary');
+        await bridge.flushPendingAndDrain();
+        sink.events.clear();
+        edit('old${boundary}teh');
+        edit('old${boundary}the$boundary');
+        await bridge.queue.idle;
+        expect(sink.events,
+            ['str:the', boundary == '\n' ? 'key:VK_RETURN' : 'key:VK_SPACE']);
+
+        bridge.reset();
+        edit('first$boundary');
+        await bridge.flushPendingAndDrain();
+        sink.events.clear();
+        edit('');
+        expect(bridge.hasPendingStreamingInput, isTrue);
+        edit('first$boundary');
+        expect(bridge.hasPendingStreamingInput, isFalse);
+        await bridge.queue.idle;
+        expect(sink.events, isEmpty);
+      });
       test(
           'a correction before retained ${boundary == '\n' ? 'newline' : 'space'} stays text',
           () async {
@@ -1177,9 +1269,29 @@ void main() {
       });
     }
 
-    for (final appendSuffix in [false, true]) {
+    testWidgets(
+        'restoring the host cancels settling and a later Backspace is immediate',
+        (tester) async {
+      attach(now: tester.binding.clock.now);
+      edit('ab');
+      await tester.pump(kMacImeStreamingSettleDelay);
+      edit('abcd');
+      edit('ab');
+      expect(bridge.hasPendingStreamingInput, isFalse);
+      await tester.pump(kMacImeStreamingSettleDelay);
+      edit('a');
+      await tester.pump();
+      expect(sink.events, ['str:ab', 'key:VK_BACK']);
+    });
+
+    for (final (remarkFirst, text, markedText, markStart) in [
+      (true, 'n', 'n', 1),
+      (true, 'ni!', 'ni', 1),
+      (false, 'ni!', 'ni', 1),
+      (true, 'ni', 'i', 2),
+    ]) {
       testWidgets(
-          're-marked host span survives blur after ${appendSuffix ? "suffix insertion" : "shortening"}',
+          'host ni survives blur after ${remarkFirst ? "re-marking then" : "directly"} marking $markedText in $text',
           (tester) async {
         final focus = FocusNode();
         addTearDown(focus.dispose);
@@ -1195,17 +1307,15 @@ void main() {
         edit('ni');
         await tester.pump(kMacImeStreamingSettleDelay);
         const marked = TextRange(start: 1, end: 3);
-        edit('ni', composing: marked);
-        if (appendSuffix) {
-          edit('ni!', composing: marked);
-        } else {
-          edit('n', composing: const TextRange(start: 1, end: 2));
-        }
+        if (remarkFirst) edit('ni', composing: marked);
+        edit(text,
+            composing: TextRange(
+                start: markStart, end: markStart + markedText.length));
         await tester.pump();
-        expect(bridge.previewText.value.text, appendSuffix ? 'ni' : 'n');
+        expect(bridge.previewText.value.text, markedText);
         focus.unfocus();
         await tester.pump();
-        expect(sink.events, ['str:ni', if (appendSuffix) 'key:!']);
+        expect(sink.events, ['str:ni', if (text.endsWith('!')) 'key:!']);
         expect(controller.text, kMacImeSentinel);
         await tester.pumpWidget(const SizedBox.shrink());
       });
@@ -1274,7 +1384,9 @@ void main() {
               await sink.sendString(text);
             },
             onSendError: (_, __) => sink.events.add('failed'));
-        final input = connect(_InputSession(), mouseDown: () => click.future);
+        final input = connect(_InputSession(), onMouse: (msg) async {
+          if (msg['type'] == 'down') await click.future;
+        });
         // Hold the desktop pointer-lock frame lookup while exercising the mobile FIFO.
         const channel = MethodChannel('mixin.one/flutter_multi_window');
         final frame = Completer<Map<String, double>>();

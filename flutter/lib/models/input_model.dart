@@ -333,9 +333,13 @@ class ToReleaseKeys {
   }
 }
 
+typedef _PointerSequence = ({MacImeInputBridge ime, MacImeModifiers modifiers});
+
 class InputModel {
   MacImeInputBridge? mobileIme;
   final _pointerSequenceSlot = Object();
+  _PointerSequence? get _pointerSequence =>
+      Zone.current[_pointerSequenceSlot] as _PointerSequence?;
   MacImeModifiers get imeModifiers =>
       (alt: alt, ctrl: ctrl, shift: shift, command: command);
 
@@ -364,11 +368,12 @@ class InputModel {
 
   Future<void> runRemotePointerSequence(Future<void> Function() action) {
     final ime = mobileIme;
-    if (ime != null &&
-        ime.enqueueRemoteAfterPendingIme(
-            () => runZoned(action, zoneValues: {_pointerSequenceSlot: ime}),
-            resetBaseline: true,
-            serializeEvenWhenIdle: true)) {
+    if (ime == null) return action();
+    final slot = (ime: ime, modifiers: imeModifiers);
+    if (ime.enqueueRemoteAfterPendingIme(
+        () => runZoned(action, zoneValues: {_pointerSequenceSlot: slot}),
+        resetBaseline: true,
+        serializeEvenWhenIdle: true)) {
       return ime.queue.idle;
     }
     return action();
@@ -1655,10 +1660,11 @@ class InputModel {
 
   /// Modify the given modifier map [evt] based on current modifier key status.
   Map<String, dynamic> modify(Map<String, dynamic> evt) {
-    if (ctrl) evt['ctrl'] = 'true';
-    if (shift) evt['shift'] = 'true';
-    if (alt) evt['alt'] = 'true';
-    if (command) evt['command'] = 'true';
+    final mods = _pointerSequence?.modifiers ?? imeModifiers;
+    if (mods.ctrl) evt['ctrl'] = 'true';
+    if (mods.shift) evt['shift'] = 'true';
+    if (mods.alt) evt['alt'] = 'true';
+    if (mods.command) evt['command'] = 'true';
     return evt;
   }
 
@@ -1671,19 +1677,23 @@ class InputModel {
         type, () => bind.sessionSendMouse(sessionId: sessionId, msg: msg));
   }
 
-  Future<void> _dispatchMouseInput(String type, Future<void> Function() send) {
+  Future<void> _dispatchMouseInput(String type, Future<void> Function() send,
+      {bool touchMove = false}) {
     final ime = mobileIme;
     // Only mouse sends originating inside this tap own its FIFO slot, even
     // across the gesture's move and button-hold delays.
-    final slot = Zone.current[_pointerSequenceSlot];
-    if (slot is MacImeInputBridge) {
-      if (slot != ime || slot.queue.isDisposed) return Future<void>.value();
+    final slot = _pointerSequence;
+    if (slot != null) {
+      if (slot.ime != ime || slot.ime.queue.isDisposed) {
+        return Future<void>.value();
+      }
       return send();
     }
     final down = type == kMouseEventTypeDown;
     final up = type == kMouseEventTypeUp;
-    if (ime == null ||
-        (!down && !up && _lastButtons == 0 && ime.queue.pendingCount == 0)) {
+    if (ime == null) return send();
+    if (touchMove) return ime.sendTouchMove(send);
+    if (!down && !up && _lastButtons == 0 && ime.queue.pendingCount == 0) {
       return send();
     }
     return _sendAfterIme(send,
@@ -1695,7 +1705,21 @@ class InputModel {
   /// Send mouse press event.
   Future<void> sendMouse(String type, MouseButtons button) async {
     if (!keyboardPerm || isViewCamera) return;
-    await _sendMouseUnchecked(type, button);
+    try {
+      await _sendMouseUnchecked(type, button);
+    } catch (_) {
+      // A failed down may already have reached the peer. Release in the same
+      // slot before the FIFO cancels typing that depended on this click.
+      try {
+        if (type == kMouseEventTypeDown &&
+            _pointerSequence != null &&
+            parent.target?.closed == false) {
+          await _sendMouseUnchecked(kMouseEventTypeUp, button);
+        }
+      } finally {
+        rethrow;
+      }
+    }
   }
 
   void enterOrLeave(bool enter) {
@@ -1727,14 +1751,15 @@ class InputModel {
   }
 
   /// Send mouse movement event with distance in [x] and [y].
-  Future<void> moveMouse(double x, double y) async {
+  Future<void> moveMouse(double x, double y, {bool touchMove = false}) async {
     if (!keyboardPerm) return;
     if (isViewCamera) return;
     var x2 = x.toInt();
     var y2 = y.toInt();
     final msg = json.encode(modify({'x': '$x2', 'y': '$y2'}));
     await _dispatchMouseInput(kMouseEventTypeDefault,
-        () => bind.sessionSendMouse(sessionId: sessionId, msg: msg));
+        () => bind.sessionSendMouse(sessionId: sessionId, msg: msg),
+        touchMove: touchMove);
   }
 
   /// Send relative mouse movement for mobile clients (virtual joystick).
