@@ -1493,6 +1493,8 @@ void main() {
       expect(
           events, [('down', MouseButtons.left), ('down', MouseButtons.right)]);
       silent.value = true;
+      await Future<void>.value();
+      await Future<void>.value();
       final released = [
         ('down', MouseButtons.left),
         ('down', MouseButtons.right),
