@@ -251,7 +251,7 @@ void main() {
       );
       await bridge.queue.idle;
 
-      expect(sink.events, ['str:吃放', 'key:VK_BACK', 'key:饭']);
+      expect(sink.events, ['str:吃饭']);
       expect(bridge.previewText.value.text, 'ma');
 
       bridge.dispose();
@@ -705,13 +705,229 @@ void main() {
       bridge.flushPending();
       await bridge.queue.idle;
       expect(sink.events, isEmpty);
-      bridge.reset();
+      expect(controller.text, kMacImeSentinel);
       active = true;
       controller.value = _val('$kMacImeSentinel好');
       await bridge.queue.idle;
       expect(sink.events, ['key:好']);
       bridge.dispose();
       controller.dispose();
+    });
+  });
+
+  group('IME transitions at the remote cursor', () {
+    late TextEditingController controller;
+    late _RecordingImeSink sink;
+    late MacImeInputBridge bridge;
+    void attach({
+      FocusNode? focusNode,
+      bool Function()? allowed,
+      MacImeSendKeyCallback? sendKey,
+      MacImeSendStringCallback? sendString,
+      void Function(Object, StackTrace)? onSendError,
+      VoidCallback? onAutoPairReset,
+    }) {
+      controller = TextEditingController();
+      sink = _RecordingImeSink();
+      bridge = MacImeInputBridge(
+        controller: controller,
+        focusNode: focusNode,
+        isAllowed: allowed,
+        sendKey: sendKey ?? sink.sendKey,
+        sendString: sendString ?? sink.sendString,
+        onSendError: onSendError,
+        onAutoPairReset: onAutoPairReset,
+      );
+      addTearDown(() {
+        bridge.dispose();
+        controller.dispose();
+      });
+    }
+
+    void edit(String text,
+            {TextRange composing = TextRange.empty, int? cursor}) =>
+        controller.value =
+            _val('$kMacImeSentinel$text', composing: composing, cursor: cursor);
+
+    for (final sent in [false, true]) {
+      testWidgets(
+          'marking an ${sent ? "already sent" : "unsettled"} word holds the host cursor',
+          (tester) async {
+        attach();
+        edit('ni');
+        if (sent) {
+          await tester.pump(kMacImeStreamingSettleDelay);
+          expect(sink.events, ['str:ni']);
+          sink.events.clear();
+        }
+        edit('ni', composing: const TextRange(start: 1, end: 3));
+        await tester.pump(kMacImeStreamingSettleDelay);
+        expect(sink.events, isEmpty);
+        expect(bridge.previewText.value.text, 'ni');
+        edit('你');
+        await tester.pump();
+        expect(sink.events, [
+          if (sent) ...['key:VK_BACK', 'key:VK_BACK'],
+          'key:你'
+        ]);
+      });
+    }
+
+    testWidgets(
+        'focus loss discards marked Pinyin and flushes unmarked dictation',
+        (tester) async {
+      final focus = FocusNode();
+      addTearDown(focus.dispose);
+      attach(focusNode: focus);
+      await tester.pumpWidget(MaterialApp(
+          home: Material(
+              child: TextFormField(
+        controller: controller,
+        focusNode: focus,
+        autofocus: true,
+      ))));
+      await tester.showKeyboard(find.byType(TextFormField));
+      tester.testTextInput.updateEditingValue(_val('${kMacImeSentinel}ni',
+          composing: const TextRange(start: 1, end: 3)));
+      await tester.pump();
+      expect(bridge.previewText.value.text, 'ni');
+      focus.unfocus();
+      await tester.pump();
+      expect(sink.events, isEmpty);
+      expect(controller.text, kMacImeSentinel);
+      expect(bridge.previewText.value.text, isEmpty);
+
+      await tester.showKeyboard(find.byType(TextFormField));
+      tester.testTextInput.updateEditingValue(_val('$kMacImeSentinel今天'));
+      await tester.pump();
+      focus.unfocus();
+      await tester.pump();
+      expect(sink.events, ['str:今天']);
+      expect(controller.text, kMacImeSentinel);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    test('Backspace past a fully erased provisional word reaches the host',
+        () async {
+      attach();
+      edit('ab');
+      edit('a');
+      edit('');
+      controller.value = _val('');
+      expect(controller.text, kMacImeSentinel);
+      await bridge.queue.idle;
+      expect(sink.events, ['key:VK_BACK']);
+      controller.value = _val('');
+      await bridge.queue.idle;
+      expect(sink.events, ['key:VK_BACK', 'key:VK_BACK']);
+    });
+
+    for (final stringFailure in [true, false]) {
+      test(
+          'failed ${stringFailure ? "text" : "key"} invalidates dependent input and its Backspace',
+          () async {
+        final delivery = Completer<void>();
+        final errors = <Object>[];
+        Future<void> send(String text) async {
+          if (text == 'a') await delivery.future;
+          await sink.sendKey(text);
+        }
+
+        attach(
+            sendString: stringFailure ? send : null,
+            sendKey: stringFailure ? null : send,
+            onSendError: (err, _) => errors.add(err));
+        if (stringFailure) edit('ab');
+        edit('a');
+        bridge.flushPending();
+        edit('ax');
+        final dependentKey = bridge.drainBeforeRemoteInput()!;
+        await Future<void>.delayed(Duration.zero);
+        delivery.completeError(StateError('send failed'));
+        expect(await dependentKey, isFalse);
+        expect(errors, hasLength(1));
+        expect(controller.text, kMacImeSentinel);
+        controller.value = _val('');
+        await bridge.queue.idle;
+        expect(sink.events, isEmpty);
+        edit('z');
+        await bridge.queue.idle;
+        expect(sink.events, ['key:z']);
+      });
+    }
+
+    test('permission changes discard denied text before typing resumes',
+        () async {
+      var allowed = true;
+      attach(allowed: () => allowed);
+      edit('ab');
+      allowed = false;
+      edit('abc');
+      expect(controller.text, kMacImeSentinel);
+      allowed = true;
+      controller.value = _val('${controller.text}x');
+      await bridge.queue.idle;
+      expect(sink.events, ['key:x']);
+    });
+
+    test('word boundaries use Space and Return after the final revision',
+        () async {
+      attach();
+      edit('明天');
+      edit('明天 ');
+      await bridge.queue.idle;
+      expect(sink.events, ['str:明天', 'key:VK_SPACE']);
+      bridge.reset();
+      sink.events.clear();
+      edit('明天');
+      edit('今天\n');
+      await bridge.queue.idle;
+      expect(sink.events, ['str:今天', 'key:VK_RETURN']);
+      edit('今天\n公司 开会\n回家');
+      await bridge.queue.idle;
+      expect(sink.events.sublist(2),
+          ['str:公司', 'key:VK_SPACE', 'str:开会', 'key:VK_RETURN', 'str:回家']);
+    });
+
+    test('navigation waits for in-flight remote text delivery', () async {
+      final delivery = Completer<void>();
+      attach(sendString: (text) async {
+        await delivery.future;
+        await sink.sendString(text);
+      });
+      edit('今天');
+      final tab = bridge.drainBeforeRemoteInput()!.then((active) async {
+        if (active) await sink.sendKey('VK_TAB');
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(sink.events, isEmpty);
+      delivery.complete();
+      await tab;
+      expect(sink.events, ['str:今天', 'key:VK_TAB']);
+      expect(bridge.drainBeforeRemoteInput(), isNull);
+    });
+
+    test('Android resets paired Chinese quotes immediately', () async {
+      var resets = 0;
+      attach(onAutoPairReset: () => resets++);
+      edit('“”', cursor: 2);
+      expect(resets, 1);
+      expect(controller.text, kMacImeSentinel);
+      await bridge.queue.idle;
+      expect(sink.events, ['str:“”']);
+    });
+
+    test('iOS keeps its caret inside a pair and inserts at that position',
+        () async {
+      attach();
+      edit('()', cursor: 2);
+      expect(controller.selection.extentOffset, 2);
+      expect(controller.text, '$kMacImeSentinel()');
+      await bridge.queue.idle;
+      expect(sink.events, ['str:()']);
+      edit('(a)', cursor: 3);
+      await bridge.queue.idle;
+      expect(sink.events, ['str:()', 'key:VK_BACK', 'str:a)']);
     });
   });
 

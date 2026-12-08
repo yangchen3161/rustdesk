@@ -21,6 +21,7 @@ const Set<String> kMacImeAutoPairedPunctuation = {
   '<>',
   '{}',
   '”“',
+  '“”',
   '《》',
   '（）',
   '【】',
@@ -130,11 +131,9 @@ class MacImeInputEngine {
     if (rangeValid) {
       final rawBefore = raw.substring(0, composing.start);
       final rawComp = raw.substring(composing.start, composing.end);
-      final rawAfter = raw.substring(composing.end);
       currentComposing = stripMacImeSentinel(rawComp);
       if (currentComposing.isNotEmpty) {
-        stableText =
-            stripMacImeSentinel(rawBefore) + stripMacImeSentinel(rawAfter);
+        stableText = stripMacImeSentinel(rawBefore);
       } else {
         stableText = stripMacImeSentinel(raw);
       }
@@ -169,10 +168,12 @@ typedef MacImeSendStringCallback = Future<void> Function(String text);
 /// and supports cancellation via [clear] or [dispose] so stale queued inputs
 /// never leak after a session ends.
 class MacImeInputQueue {
+  static final _textSegments = RegExp(r'[^ \n]+|[ \n]');
   final MacImeSendKeyCallback sendKey;
   final MacImeSendStringCallback sendString;
   final bool Function()? isAllowed;
   final void Function(Object error, StackTrace stackTrace)? onError;
+  final VoidCallback? onDenied;
 
   Future<void> _tail = Future<void>.value();
   int _generation = 0;
@@ -184,6 +185,7 @@ class MacImeInputQueue {
     required this.sendString,
     this.isAllowed,
     this.onError,
+    this.onDenied,
   });
 
   bool get isDisposed => _disposed;
@@ -194,7 +196,11 @@ class MacImeInputQueue {
 
   bool _canExecute(int generation) {
     if (_disposed || _generation != generation) return false;
-    if (isAllowed != null && !isAllowed!()) return false;
+    if (isAllowed?.call() == false) {
+      clear();
+      onDenied?.call();
+      return false;
+    }
     return true;
   }
 
@@ -207,26 +213,34 @@ class MacImeInputQueue {
       await task(gen);
     });
     _tail = next.catchError((Object error, StackTrace stackTrace) {
-      onError?.call(error, stackTrace);
+      if (_disposed || gen != _generation) return;
+      clear();
+      if (onError != null) {
+        onError!(error, stackTrace);
+      } else {
+        debugPrint('Mobile IME send failed: ${error.runtimeType}');
+      }
     }).whenComplete(() {
       if (_pendingCount > 0) _pendingCount--;
     });
     return _tail;
   }
 
-  Future<void> _dispatchSanitized(String sanitized) async {
-    if (sanitized.isEmpty) return;
-    if (sanitized.length == 1) {
-      if (sanitized == '\n') {
+  Future<void> _dispatchSanitized(String text, int generation,
+      {bool asText = false}) async {
+    for (final match in _textSegments.allMatches(text)) {
+      if (!_canExecute(generation)) return;
+      final segment = match[0]!;
+      if (segment == '\n') {
         await sendKey('VK_RETURN');
-      } else if (sanitized == ' ') {
+      } else if (segment == ' ') {
         await sendKey('VK_SPACE');
+      } else if (!asText && segment.length == 1) {
+        await sendKey(segment);
       } else {
-        await sendKey(sanitized);
+        await sendString(segment);
       }
-      return;
     }
-    await sendString(sanitized);
   }
 
   /// Enqueues a single key press by name (e.g. `'VK_BACK'`, `'VK_RETURN'`).
@@ -246,7 +260,7 @@ class MacImeInputQueue {
     if (sanitized.isEmpty) return Future<void>.value();
     return _enqueue((gen) async {
       if (!_canExecute(gen)) return;
-      await _dispatchSanitized(sanitized);
+      await _dispatchSanitized(sanitized, gen);
     });
   }
 
@@ -256,7 +270,7 @@ class MacImeInputQueue {
     if (sanitized.isEmpty) return Future<void>.value();
     return _enqueue((gen) async {
       if (!_canExecute(gen)) return;
-      await _dispatchSanitized(sanitized);
+      await _dispatchSanitized(sanitized, gen);
     });
   }
 
@@ -265,6 +279,7 @@ class MacImeInputQueue {
   Future<void> enqueueDiff({
     required int deleteCount,
     required String insertText,
+    bool asText = false,
   }) {
     final sanitized = stripMacImeSentinel(insertText);
     if (deleteCount <= 0 && sanitized.isEmpty) {
@@ -277,7 +292,7 @@ class MacImeInputQueue {
       }
       if (sanitized.isNotEmpty) {
         if (!_canExecute(gen)) return;
-        await _dispatchSanitized(sanitized);
+        await _dispatchSanitized(sanitized, gen, asText: asText);
       }
     });
   }
@@ -299,10 +314,10 @@ typedef MacImePreviewState = ({String text, bool isStreamingVoice});
 class MacImeInputBridge {
   final TextEditingController controller;
   final MacImeInputEngine engine;
-  final MacImeInputQueue queue;
+  late final MacImeInputQueue queue;
   final bool Function()? isInputActive;
   final VoidCallback? onAutoPairReset;
-  final VoidCallback? onStateChanged;
+  final FocusNode? focusNode;
   final Duration settleDelay;
 
   static const _emptyPreview = (text: '', isStreamingVoice: false);
@@ -311,6 +326,7 @@ class MacImeInputBridge {
   // Includes diffs already handed to the FIFO, even if an FFI call is in flight.
   String _lastSentText = '';
   Timer? _settleTimer;
+  bool _discardFailedBackspace = false;
   bool _reentrantReset = false;
   bool _disposed = false;
 
@@ -321,22 +337,40 @@ class MacImeInputBridge {
     bool Function()? isAllowed,
     this.isInputActive,
     this.onAutoPairReset,
-    this.onStateChanged,
+    this.focusNode,
     this.settleDelay = kMacImeStreamingSettleDelay,
-    void Function(Object error, StackTrace stackTrace)? onError,
+    void Function(Object error, StackTrace stackTrace)? onSendError,
     int maxBufferLength = MacImeInputEngine.defaultMaxBufferLength,
-  })  : engine = MacImeInputEngine(maxBufferLength: maxBufferLength),
-        queue = MacImeInputQueue(
-          sendKey: sendKey,
-          sendString: sendString,
-          isAllowed: isAllowed,
-          onError: onError,
-        ) {
+  }) : engine = MacImeInputEngine(maxBufferLength: maxBufferLength) {
+    queue = MacImeInputQueue(
+      sendKey: sendKey,
+      sendString: sendString,
+      isAllowed: isAllowed,
+      onDenied: reset,
+      onError: (error, stackTrace) {
+        reset();
+        _discardFailedBackspace = true;
+        if (onSendError != null) {
+          onSendError(error, stackTrace);
+        } else {
+          debugPrint('Mobile IME send failed: ${error.runtimeType}');
+        }
+      },
+    );
     _applySentinelValue();
+    focusNode?.addListener(_onFocusChanged);
     controller.addListener(_onControllerChanged);
   }
 
   String get committedText => engine.committedText;
+  bool get hasPendingStreamingInput => _settleTimer != null;
+
+  void _onFocusChanged() {
+    if (focusNode?.hasFocus == false) {
+      flushPending();
+      reset();
+    }
+  }
 
   void _applySentinelValue() {
     _reentrantReset = true;
@@ -352,72 +386,129 @@ class MacImeInputBridge {
     _settleTimer?.cancel();
     _settleTimer = null;
     _lastSentText = '';
+    _discardFailedBackspace = false;
     engine.reset();
     _applySentinelValue();
     previewText.value = _emptyPreview;
-    onStateChanged?.call();
   }
 
-  void _send(MacImeInputDiff diff, String target) {
+  void _send(MacImeInputDiff diff, String target, {bool asText = false}) {
     unawaited(queue.enqueueDiff(
       deleteCount: diff.deleteCount,
       insertText: diff.insertText,
+      asText: asText,
     ));
     _lastSentText = target;
   }
 
-  void _flushStreaming(String target) {
+  void flushPending() {
+    if (!hasPendingStreamingInput) return;
+    if (queue.isAllowed?.call() == false) {
+      queue.clear();
+      reset();
+      return;
+    }
     _settleTimer!.cancel();
     _settleTimer = null;
-    _send(MacImeInputDiff.between(_lastSentText, target), target);
-  }
-
-  void flushPending() {
-    if (_settleTimer == null) return;
-    _flushStreaming(committedText);
+    _send(MacImeInputDiff.between(_lastSentText, committedText), committedText,
+        asText: true);
     _finishUpdate();
   }
 
+  Future<void> flushPendingAndDrain() {
+    flushPending();
+    return queue.idle;
+  }
+
+  Future<bool>? drainBeforeRemoteInput() {
+    if (!hasPendingStreamingInput && queue.pendingCount == 0) return null;
+    final generation = queue._generation;
+    return flushPendingAndDrain()
+        .then((_) => !_disposed && generation == queue._generation);
+  }
+
   void _finishUpdate({bool autoPair = false}) {
+    final resetPair = autoPair && onAutoPairReset != null;
     final composing = engine.composingText;
     if (composing.isEmpty &&
-        (autoPair ||
+        (resetPair ||
             controller.text.isEmpty ||
-            committedText.length >= engine.maxBufferLength)) {
+            (committedText.length >= engine.maxBufferLength &&
+                (!controller.selection.isValid ||
+                    controller.selection.extentOffset ==
+                        controller.text.length)))) {
       reset();
-      if (autoPair) onAutoPairReset?.call();
+      if (resetPair) onAutoPairReset!();
     } else {
       previewText.value = (text: composing, isStreamingVoice: false);
-      onStateChanged?.call();
     }
   }
 
   void _onControllerChanged() {
-    if (_disposed || _reentrantReset || isInputActive?.call() == false) return;
-    final previous = committedText;
+    if (_disposed || _reentrantReset) return;
+    if (queue.isAllowed?.call() == false) {
+      queue.clear();
+      reset();
+      return;
+    }
+    if (focusNode?.hasFocus == false) {
+      _onFocusChanged();
+      return;
+    }
+    if (isInputActive?.call() == false) {
+      reset();
+      return;
+    }
+
     final wasComposing = engine.composingText.isNotEmpty;
+    final previous = committedText;
     final edit = engine.processValue(controller.value);
     if (edit == null) return;
-
-    final isComposing = engine.composingText.isNotEmpty;
-    if (!isComposing &&
+    final sentinelBackspace =
+        previous.isEmpty && controller.text.isEmpty && edit.deleteCount == 1;
+    final discardBackspace = _discardFailedBackspace;
+    final composing = engine.composingText.isNotEmpty;
+    if (sentinelBackspace || committedText.isNotEmpty || composing) {
+      _discardFailedBackspace = false;
+    }
+    final delimiter = edit.insertText.contains('\n') || edit.insertText == ' ';
+    // An insertion at the iOS caret inside a pair must also replay the
+    // unchanged right suffix because the remote cursor is at the end.
+    final inlineInsertion = edit.deleteCount > 0 &&
+        edit.insertText.isNotEmpty &&
+        controller.selection.isCollapsed &&
+        controller.selection.extentOffset < controller.text.length &&
+        edit.insertText.characters.skip(1) ==
+            previous.characters.takeLast(edit.deleteCount);
+    if (!composing &&
         !wasComposing &&
+        !sentinelBackspace &&
         !edit.isAutoPair &&
-        !edit.insertText.contains('\n') &&
-        (_settleTimer != null || edit.startsStreaming)) {
+        !delimiter &&
+        (hasPendingStreamingInput ||
+            (edit.startsStreaming && !inlineInsertion))) {
       _settleTimer?.cancel();
       _settleTimer = Timer(settleDelay, flushPending);
       final pending = MacImeInputDiff.between(_lastSentText, committedText);
       previewText.value = (text: pending.insertText, isStreamingVoice: true);
-      onStateChanged?.call();
       return;
     }
 
-    // The new edit is relative to the previous IME snapshot. Queue that
-    // snapshot first without compacting the field underneath the new edit.
-    if (_settleTimer != null) _flushStreaming(previous);
-    _send(edit, committedText);
-    _finishUpdate(autoPair: !isComposing && edit.isAutoPair);
+    if (hasPendingStreamingInput && edit.isAutoPair && !composing) {
+      _send(MacImeInputDiff.between(_lastSentText, previous), previous);
+    }
+    _settleTimer?.cancel();
+    _settleTimer = null;
+    // Re-marking a sent word can temporarily shorten the committed prefix.
+    // Keep that suffix on the host until the IME actually commits or deletes it.
+    if (!composing || !_lastSentText.startsWith(committedText)) {
+      _send(
+          MacImeInputDiff.between(_lastSentText, committedText), committedText);
+    }
+    if (sentinelBackspace && !discardBackspace) {
+      unawaited(queue.enqueueKey('VK_BACK'));
+    }
+    _finishUpdate(autoPair: !composing && edit.isAutoPair);
   }
 
   void dispose() {
@@ -425,6 +516,7 @@ class MacImeInputBridge {
     _disposed = true;
     _settleTimer?.cancel();
     _settleTimer = null;
+    focusNode?.removeListener(_onFocusChanged);
     controller.removeListener(_onControllerChanged);
     queue.dispose();
     previewText.dispose();

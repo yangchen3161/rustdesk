@@ -333,6 +333,10 @@ class ToReleaseKeys {
 }
 
 class InputModel {
+  // Returns a barrier only while mobile IME input is pending. A false result
+  // means the session closed or the preceding send was invalidated.
+  Future<bool>? Function()? drainPendingMobileIme;
+
   // Side mouse button support for Linux.
   // Flutter's Linux embedder drops X11 button 8/9 events, so we capture them
   // natively via GDK and forward through the platform channel.
@@ -844,6 +848,17 @@ class InputModel {
   }
 
   KeyEventResult handleKeyEvent(KeyEvent e) {
+    final pending = drainPendingMobileIme?.call();
+    if (pending != null) {
+      unawaited(pending.then((active) {
+        if (active) _handleKeyEvent(e);
+      }));
+      return KeyEventResult.handled;
+    }
+    return _handleKeyEvent(e);
+  }
+
+  KeyEventResult _handleKeyEvent(KeyEvent e) {
     if (_localFlutterShortcuts.tryDispatch(e)) return KeyEventResult.handled;
     if (isViewOnly) {
       if (isWeb && !isInputSourceFlutter) return KeyEventResult.ignored;
@@ -1339,7 +1354,11 @@ class InputModel {
   /// Send key stroke event.
   /// [down] indicates the key's state(down or up).
   /// [press] indicates a click event(down and up).
-  void inputKey(String name, {bool? down, bool? press}) {
+  void inputKey(String name, {bool? down, bool? press}) async {
+    final pending = drainPendingMobileIme?.call();
+    // Toolbar shortcuts restore their modifiers as soon as inputKey returns.
+    final keyAlt = alt, keyCtrl = ctrl, keyShift = shift, keyCommand = command;
+    if (pending != null && !await pending) return;
     if (!keyboardPerm) return;
     if (isViewCamera) return;
     bind.sessionInputKey(
@@ -1347,10 +1366,10 @@ class InputModel {
         name: name,
         down: down ?? false,
         press: press ?? true,
-        alt: alt,
-        ctrl: ctrl,
-        shift: shift,
-        command: command);
+        alt: keyAlt,
+        ctrl: keyCtrl,
+        shift: keyShift,
+        command: keyCommand);
   }
 
   static Map<String, dynamic> getMouseEventMove() => {
@@ -1444,6 +1463,8 @@ class InputModel {
     bool shift = false,
     bool command = false,
   }) async {
+    final pending = drainPendingMobileIme?.call();
+    if (pending != null && !await pending) return;
     if (!keyboardPerm) return;
     if (isViewCamera) return;
     final peerPlatform = parent.target?.ffiModel.pi.platform ?? '';
@@ -1556,6 +1577,8 @@ class InputModel {
 
   /// Send mouse press event.
   Future<void> sendMouse(String type, MouseButtons button) async {
+    final pending = drainPendingMobileIme?.call();
+    if (pending != null && !await pending) return;
     if (!keyboardPerm) return;
     if (isViewCamera) return;
     await _sendMouseUnchecked(type, button);
@@ -1932,7 +1955,11 @@ class InputModel {
     return dt >= 0 && dt < kTouchAfterMouseWindowMs;
   }
 
-  void onPointDownImage(PointerDownEvent e) {
+  void onPointDownImage(PointerDownEvent e) async {
+    if (e.kind == ui.PointerDeviceKind.mouse) {
+      final pending = drainPendingMobileIme?.call();
+      if (pending != null && !await pending) return;
+    }
     debugPrint("onPointDownImage ${e.kind}");
     _stopFling = true;
     if (isDesktop) _queryOtherWindowCoords = true;
@@ -1977,7 +2004,11 @@ class InputModel {
     }
   }
 
-  void onPointUpImage(PointerUpEvent e) {
+  void onPointUpImage(PointerUpEvent e) async {
+    if (e.kind == ui.PointerDeviceKind.mouse) {
+      final pending = drainPendingMobileIme?.call();
+      if (pending != null && !await pending) return;
+    }
     if (isDesktop) _queryOtherWindowCoords = false;
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
@@ -2000,7 +2031,11 @@ class InputModel {
     }
   }
 
-  void onPointMoveImage(PointerMoveEvent e) {
+  void onPointMoveImage(PointerMoveEvent e) async {
+    if (e.kind == ui.PointerDeviceKind.mouse && e.buttons != 0) {
+      final pending = drainPendingMobileIme?.call();
+      if (pending != null && !await pending) return;
+    }
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
     if (e.kind != ui.PointerDeviceKind.mouse) return;

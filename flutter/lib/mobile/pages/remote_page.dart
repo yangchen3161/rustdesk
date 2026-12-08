@@ -136,16 +136,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           inputModel.keyboardInputAllowed &&
           inputModel.keyboardPerm &&
           !inputModel.isViewCamera,
-      isInputActive: () =>
-          _showEdit &&
-          inputModel.keyboardInputAllowed &&
-          inputModel.keyboardPerm &&
-          !inputModel.isViewCamera,
-      sendKey: inputChar,
+      isInputActive: () => _showEdit,
+      focusNode: _mobileFocusNode,
+      sendKey: _sendImeKeyAsync,
       sendString: _sendImeStringAsync,
-      onAutoPairReset: isIOS ? null : _openKeyboardUnlocked,
-      onStateChanged: _syncLegacyImeMirror,
+      onAutoPairReset: isAndroid ? _openKeyboardUnlocked : null,
     );
+    inputModel.drainPendingMobileIme = _imeBridge.drainBeforeRemoteInput;
+    assert(_value.isEmpty);
   }
 
   @override
@@ -278,6 +276,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     gFFI.inputModel.listenToMouse(false);
     gFFI.imageModel.disposeImage();
     gFFI.cursorModel.disposeImages();
+    if (inputModel.drainPendingMobileIme == _imeBridge.drainBeforeRemoteInput) {
+      inputModel.drainPendingMobileIme = null;
+    }
     _imeBridge.dispose();
     await gFFI.invokeMethod("enable_soft_keyboard", true);
     _textController.dispose();
@@ -480,25 +481,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       return;
     }
     await bind.sessionInputString(sessionId: sessionId, value: text);
-  }
-
-  void _syncLegacyImeMirror() {
-    final committed = _imeBridge.committedText;
-    if (_value != committed) {
-      _value = committed;
-    }
-  }
-
-  Future<void> inputChar(String char) async {
-    if (!inputModel.keyboardInputAllowed) {
-      return;
-    }
-    if (char == '\n') {
-      char = 'VK_RETURN';
-    } else if (char == ' ') {
-      char = 'VK_SPACE';
-    }
-    await _sendImeKeyAsync(char);
   }
 
   void openKeyboard() {
