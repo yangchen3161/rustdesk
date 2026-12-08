@@ -1081,9 +1081,13 @@ class FfiModel with ChangeNotifier {
         (title == "Connection Error" || type == "restarting");
     final showNoteEdit = noteAllowed && !hasRetry;
     if (showNoteEdit) {
+      final ffi = parent.target!;
+      final auditEpoch = ffi.mobileStartEpoch;
       await showConnEndAuditDialogCloseCanceled(
-          ffi: parent.target!, type: type, title: title, text: text);
-      closeConnection();
+          ffi: ffi, type: type, title: title, text: text);
+      if (ffi.mobileStartEpoch == auditEpoch) {
+        closeConnection();
+      }
     } else {
       VoidCallback? onSubmit;
       if (noteAllowed && hasRetry) {
@@ -1091,9 +1095,12 @@ class FfiModel with ChangeNotifier {
         onSubmit = () async {
           _timer?.cancel();
           _timer = null;
+          final auditEpoch = ffi.mobileStartEpoch;
           await showConnEndAuditDialogCloseCanceled(
               ffi: ffi, type: type, title: title, text: text);
-          closeConnection();
+          if (ffi.mobileStartEpoch == auditEpoch) {
+            closeConnection();
+          }
         };
       }
       msgBox(sessionId, type, title, text, link, dialogManager,
@@ -1123,6 +1130,11 @@ class FfiModel with ChangeNotifier {
   void cancelPendingRestoreTimer() {
     _pendingRestoreTimer?.cancel();
     _pendingRestoreTimer = null;
+  }
+
+  void cancelPendingReconnectTimer() {
+    _timer?.cancel();
+    _timer = null;
   }
 
   void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
@@ -1847,6 +1859,7 @@ class FfiModel with ChangeNotifier {
       onWaitingForImageShown;
   bool Function()? isFirstFrameDiagnosticActive;
   VoidCallback? onSilentReconnectStarted;
+  void Function({bool? forceRelay})? onAuditDialogCanceledWhileClosed;
 
   handleFollowCurrentDisplay(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) async {

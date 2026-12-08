@@ -144,8 +144,20 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool get _ownsStart => _startEpoch == gFFI.mobileStartEpoch;
   FirstFrameTimeoutRecoveryController? _firstFrameRecovery;
   AdaptiveP2pUpgradeCoordinator? _adaptiveP2pUpgrade;
+  KeepaliveResumeReconnectController? _keepaliveResumeReconnect;
+  Completer<bool>? _keepaliveHandoffCompleter;
+  Future<bool>? _iosKeepaliveReleaseFuture;
+  bool? _keepaliveReconnectForceRelayOverride;
+  int _openOwnedPopupCount = 0;
   VoidCallback? _adaptiveImageListener;
   final RxBool _adaptiveP2pInputGuarded = false.obs;
+
+  void _completeKeepaliveHandoff(bool completedCleanly) {
+    final completer = _keepaliveHandoffCompleter;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(completedCleanly);
+    }
+  }
 
   @override
   void initState() {
@@ -244,15 +256,35 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       },
       onTimeoutDisconnect: () async {
         if (!isStillActive()) return;
+        _firstFrameRecovery?.dispose();
+        _firstFrameRecovery = null;
+        _adaptiveP2pUpgrade?.dispose();
+        _adaptiveP2pUpgrade = null;
+        model.waitForImageTimer?.cancel();
+        model.waitForImageTimer = null;
+        model.cancelPendingRestoreTimer();
+        model.cancelPendingReconnectTimer();
+        model.resetRestartReconnectState();
+        _timer?.cancel();
+        _iosKeyboardWorkaroundTimer?.cancel();
+        WakelockManager.disable(_uniqueKey);
+        gFFI.chatModel.hideChatOverlay();
+        gFFI.chatModel.onVoiceCallClosed("End connection");
+        _iosKeepaliveReleaseFuture =
+            releaseIosBackgroundKeepaliveSession(sessionId.toString());
+        final hasAuditDialog =
+            gFFI.dialogManager.existing(connEndAuditDialogTag(sessionId));
+        if (!hasAuditDialog) {
+          gFFI.dialogManager.dismissAll();
+        }
+        gFFI.closed = true;
         await bind.sessionClose(sessionId: sessionId);
         if (!isStillActive()) return;
-        await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-            overlays: SystemUiOverlay.values);
-        final navigator = globalKey.currentState;
-        if (!isStillActive() || navigator == null) return;
-        gFFI.chatModel.hideChatOverlay();
-        navigator.popUntil(ModalRoute.withName('/'));
-        stateGlobal.isInMainPage = true;
+        if (hasAuditDialog ||
+            gFFI.dialogManager.existing(connEndAuditDialogTag(sessionId))) {
+          return;
+        }
+        _keepaliveResumeReconnect?.onKeepaliveTimedOut();
       },
     );
     model.pauseFollowedDisplay = (display) =>
@@ -432,6 +464,66 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         }
       },
     );
+    _keepaliveResumeReconnect = KeepaliveResumeReconnectController(
+      isSessionActive: isStillActive,
+      onReconnect: () {
+        if (!isStillActive()) return false;
+        final route = ModalRoute.of(context);
+        final nav = route?.navigator ?? Navigator.maybeOf(context);
+        if (route == null || nav == null || !route.isActive) return false;
+        if (!route.isCurrent) {
+          if (_openOwnedPopupCount <= 0) {
+            return false;
+          }
+          nav.popUntil((r) => identical(r, route) || r is! PopupRoute);
+          if (!isStillActive() || !route.isActive || !route.isCurrent) {
+            return false;
+          }
+        }
+        final handoff = _keepaliveHandoffCompleter ??= Completer<bool>();
+        final expectedStartEpoch = _startEpoch;
+        final reconnectForceRelay =
+            _keepaliveReconnectForceRelayOverride ?? widget.forceRelay;
+        nav.replace<void>(
+          oldRoute: route,
+          newRoute: PageRouteBuilder<void>(
+            transitionDuration: Duration.zero,
+            reverseTransitionDuration: Duration.zero,
+            pageBuilder: (_, __, ___) => KeepaliveReconnectBridgePage(
+              waitForTeardown: handoff.future,
+              isSuperseded: () => gFFI.mobileStartEpoch != expectedStartEpoch,
+              buildTarget: () => RemotePage(
+                id: widget.id,
+                loginMethod: widget.loginMethod,
+                password: widget.password,
+                isSharedPassword: widget.isSharedPassword,
+                forceRelay: reconnectForceRelay,
+              ),
+              onCancel: closeConnection,
+              onAborted: () {
+                if (gFFI.mobileStartEpoch != expectedStartEpoch) return;
+                if (nav.mounted && nav.canPop()) return;
+                unawaited(SystemChrome.setEnabledSystemUIMode(
+                    SystemUiMode.manual,
+                    overlays: SystemUiOverlay.values));
+                stateGlobal.isInMainPage = true;
+              },
+              label: translate('Connecting...'),
+              cancelLabel: translate('Cancel'),
+              backgroundColor: MyTheme.canvasColor,
+            ),
+          ),
+        );
+        return true;
+      },
+    );
+    model.onAuditDialogCanceledWhileClosed = ({bool? forceRelay}) {
+      if (!isStillActive()) return;
+      if (forceRelay != null) {
+        _keepaliveReconnectForceRelayOverride = forceRelay;
+      }
+      _keepaliveResumeReconnect?.onKeepaliveTimedOut();
+    };
     model.isFirstFrameDiagnosticActive =
         () => isStillActive() && (_firstFrameRecovery?.isDiagnosticShown ?? false);
     model.onWaitingForImageShown = (dialogManager, sid) {
@@ -591,6 +683,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _firstFrameRecovery = null;
     _adaptiveP2pUpgrade?.dispose();
     _adaptiveP2pUpgrade = null;
+    _keepaliveResumeReconnect?.dispose();
+    _keepaliveResumeReconnect = null;
     inputModel.adaptiveHandoffInputGuarded = false;
     for (final worker in _keepaliveWorkers) {
       worker.dispose();
@@ -604,6 +698,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       gFFI.ffiModel.onAdaptiveP2pUpgradeReady = null;
       gFFI.ffiModel.isFirstFrameDiagnosticActive = null;
       gFFI.ffiModel.onSilentReconnectStarted = null;
+      gFFI.ffiModel.onAuditDialogCanceledWhileClosed = null;
     }
     final restore = keepalive.detachSession(_keepaliveToken,
         closed: gFFI.closed || !_ownsStart);
@@ -666,6 +761,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _mobileFocusNode.dispose();
       _physicalFocusNode.dispose();
       _timer?.cancel();
+      _completeKeepaliveHandoff(false);
       return;
     }
     gFFI.dialogManager.hideMobileActionsOverlay(store: false);
@@ -677,19 +773,36 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _physicalFocusNode.dispose();
     if (!mayClose()) {
       _timer?.cancel();
+      _completeKeepaliveHandoff(false);
       return;
     }
     clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
     inputModel.keyboardInputAllowed = true;
     await gFFI.close(closeSession: !shouldAutoLockOnClose);
     _timer?.cancel();
-    if (!mayClose()) return;
+    if (!mayClose()) {
+      _completeKeepaliveHandoff(false);
+      return;
+    }
     gFFI.dialogManager.dismissAll();
-    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-        overlays: SystemUiOverlay.values);
-    if (!mayClose()) return;
+    if (_keepaliveHandoffCompleter == null) {
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+          overlays: SystemUiOverlay.values);
+    }
+    if (!mayClose()) {
+      _completeKeepaliveHandoff(false);
+      return;
+    }
     removeSharedStates(widget.id);
     gFFI.chatModel.onVoiceCallClosed("End connection");
+    final iosRelease = _iosKeepaliveReleaseFuture;
+    _iosKeepaliveReleaseFuture = null;
+    final iosReleased = iosRelease == null ? true : await iosRelease;
+    if (!mayClose() || !iosReleased) {
+      _completeKeepaliveHandoff(false);
+      return;
+    }
+    _completeKeepaliveHandoff(true);
   }
 
   @override
@@ -1194,7 +1307,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         bind.mainGetLocalOption(key: kOptionHideRecordingButton) != 'Y' &&
             (gFFI.recordingModel.start || perms['recording'] != false);
 
-    await showMacActionDrawer(
+    _openOwnedPopupCount++;
+    try {
+      await showMacActionDrawer(
       context: context,
       sink: _macDockSink,
       initialPage: initialPage,
@@ -1371,6 +1486,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             sessionId: sessionId, value: 'disable-clipboard'));
       },
     );
+    } finally {
+      _openOwnedPopupCount--;
+    }
   }
 
   Widget _bottomWidget(Orientation orientation, bool useMacUnified) {
@@ -1882,12 +2000,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           .toList(),
     ];
     () async {
-      var index = await showMenu(
-        context: context,
-        position: RelativeRect.fromLTRB(x, y, x, y),
-        items: more,
-        elevation: 8,
-      );
+      _openOwnedPopupCount++;
+      int? index;
+      try {
+        index = await showMenu(
+          context: context,
+          position: RelativeRect.fromLTRB(x, y, x, y),
+          items: more,
+          elevation: 8,
+        );
+      } finally {
+        _openOwnedPopupCount--;
+      }
       if (index != null) {
         if (index < mobileActionMenus.length) {
           mobileActionMenus[index].onPressed?.call();
@@ -1967,12 +2091,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       final size = MediaQuery.of(context).size;
       final x = 120.0;
       final y = size.height;
-      var index = await showMenu(
-        context: context,
-        position: RelativeRect.fromLTRB(x, y, x, y),
-        items: menuItems,
-        elevation: 8,
-      );
+      _openOwnedPopupCount++;
+      int? index;
+      try {
+        index = await showMenu(
+          context: context,
+          position: RelativeRect.fromLTRB(x, y, x, y),
+          items: menuItems,
+          elevation: 8,
+        );
+      } finally {
+        _openOwnedPopupCount--;
+      }
       if (index != null && index < menus.length) {
         menus[index].onPressed?.call();
       }

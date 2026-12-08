@@ -1,17 +1,22 @@
+import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart' show ever;
 import 'package:flutter_hbb/common.dart' as common;
+import 'package:flutter_hbb/common/widgets/dialog.dart'
+    show showConnEndAuditDialogCloseCanceled;
 import 'package:flutter_hbb/common/widgets/overlay.dart';
 import 'package:flutter_hbb/common/widgets/remote_input.dart'
     show RawKeyFocusScope;
-import 'package:flutter_hbb/consts.dart' show kMsgboxTextWaitingForImage;
+import 'package:flutter_hbb/consts.dart'
+    show kMsgboxTextWaitingForImage, kOptionAllowAskForNoteAtEndOfConnection;
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl, UuidValue;
 import 'package:flutter_hbb/mobile/mobile_adaptive_connect.dart';
+import 'package:flutter_hbb/mobile/mobile_power_keepalive.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart' show stateGlobal;
@@ -20,6 +25,13 @@ import 'package:flutter_test/flutter_test.dart';
 class _AdaptiveFakeBinding extends Fake implements RustdeskImpl {
   bool showQualityMonitor = true;
   int sentKeyEvents = 0;
+  bool allowAuditNote = false;
+  String auditServer = '';
+  String auditGuid = '';
+  String lastAuditNote = '';
+  bool willCloseSession = true;
+  Completer<String>? pendingApiServer;
+  final Map<String, String> localOptions = <String, String>{};
 
   @override
   Future<bool> sessionGetToggleOption({
@@ -51,7 +63,57 @@ class _AdaptiveFakeBinding extends Fake implements RustdeskImpl {
   String getLocalFlutterOption({required String k, dynamic hint}) => '';
 
   @override
-  String mainGetLocalOption({required String key, dynamic hint}) => '';
+  String mainGetLocalOption({required String key, dynamic hint}) {
+    if (key == kOptionAllowAskForNoteAtEndOfConnection) {
+      return allowAuditNote ? 'Y' : '';
+    }
+    return localOptions[key] ?? '';
+  }
+
+  @override
+  Future<void> mainSetLocalOption({
+    required String key,
+    required String value,
+    dynamic hint,
+  }) async {
+    localOptions[key] = value;
+  }
+
+  @override
+  String sessionGetAuditServerSync({
+    required UuidValue sessionId,
+    required String typ,
+    dynamic hint,
+  }) =>
+      auditServer;
+
+  @override
+  String sessionGetAuditGuid({
+    required UuidValue sessionId,
+    dynamic hint,
+  }) =>
+      auditGuid;
+
+  @override
+  String sessionGetLastAuditNote({
+    required UuidValue sessionId,
+    dynamic hint,
+  }) =>
+      lastAuditNote;
+
+  @override
+  bool willSessionCloseCloseSession({
+    required UuidValue sessionId,
+    dynamic hint,
+  }) =>
+      willCloseSession;
+
+  @override
+  bool mainIsOptionFixed({required String key, dynamic hint}) => false;
+
+  @override
+  Future<String> mainGetApiServer({dynamic hint}) async =>
+      pendingApiServer != null ? await pendingApiServer!.future : '';
 
   @override
   Future<String> mainGetOption({required String key, dynamic hint}) async => '';
@@ -142,14 +204,6 @@ class _AdaptiveFakeBinding extends Fake implements RustdeskImpl {
     required String value,
     dynamic hint,
   }) async {}
-
-  @override
-  String sessionGetAuditServerSync({
-    required UuidValue sessionId,
-    required String typ,
-    dynamic hint,
-  }) =>
-      '';
 
   @override
   String mainGetPeerOptionSync({
@@ -1812,6 +1866,1164 @@ void main() {
       expect(ffi.imageModel.hasFrame, isFalse);
     });
   });
+
+  group('KeepaliveResumeReconnectController', () {
+    test(
+        'suspends quietly on background timeout, ignores inactive peeks, and reconnects once on resumed',
+        () {
+      var active = true;
+      var reconnects = 0;
+      final controller = KeepaliveResumeReconnectController(
+        isSessionActive: () => active,
+        onReconnect: () {
+          reconnects++;
+          return true;
+        },
+        observeAppLifecycle: false,
+      );
+
+      controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+      final immediate = controller.onKeepaliveTimedOut();
+      expect(immediate, isFalse);
+      expect(controller.isSuspendedInBackground, isTrue);
+      expect(reconnects, 0);
+
+      // App-switcher peek (`inactive`) or `hidden` must not trigger background work.
+      controller.didChangeAppLifecycleState(AppLifecycleState.hidden);
+      controller.didChangeAppLifecycleState(AppLifecycleState.inactive);
+      controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+      expect(reconnects, 0);
+      expect(controller.isSuspendedInBackground, isTrue);
+
+      // Returning to foreground triggers reconnect exactly once.
+      controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      expect(reconnects, 1);
+      expect(controller.hasTriggeredReconnect, isTrue);
+      expect(controller.reconnectTriggerCount, 1);
+
+      // Repeated resumed or duplicate timeout calls are no-ops.
+      controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      expect(controller.onKeepaliveTimedOut(), isFalse);
+      expect(reconnects, 1);
+
+      controller.dispose();
+    });
+
+    test(
+        'reconnects immediately when keepalive expiry is reconciled already in foreground',
+        () {
+      var reconnects = 0;
+      final controller = KeepaliveResumeReconnectController(
+        isSessionActive: () => true,
+        onReconnect: () {
+          reconnects++;
+          return true;
+        },
+        observeAppLifecycle: false,
+      );
+
+      // App entered background, Dart was frozen past 30s, then resumed before
+      // MobilePowerKeepalive reconciled the expired deadline/native token.
+      controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+      controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+
+      final immediate = controller.onKeepaliveTimedOut();
+      expect(immediate, isTrue);
+      expect(reconnects, 1);
+      expect(controller.hasTriggeredReconnect, isTrue);
+
+      // Duplicate timeout notifications cannot re-trigger.
+      expect(controller.onKeepaliveTimedOut(), isFalse);
+      expect(reconnects, 1);
+
+      controller.dispose();
+    });
+
+    test(
+        'stays suspended and retries on later resume when onReconnect yields (returns false)',
+        () {
+      var allowReconnect = false;
+      var attempts = 0;
+      final controller = KeepaliveResumeReconnectController(
+        isSessionActive: () => true,
+        onReconnect: () {
+          attempts++;
+          return allowReconnect;
+        },
+        observeAppLifecycle: false,
+      );
+
+      controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+      expect(controller.onKeepaliveTimedOut(), isFalse);
+
+      // First resume yields (e.g. covered by an unowned route): must NOT burn
+      // state to `reconnecting`.
+      controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      expect(attempts, 1);
+      expect(controller.isSuspendedInBackground, isTrue);
+      expect(controller.hasTriggeredReconnect, isFalse);
+
+      // Subsequent resume after route becomes current succeeds.
+      allowReconnect = true;
+      controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+      controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      expect(attempts, 2);
+      expect(controller.hasTriggeredReconnect, isTrue);
+      expect(controller.reconnectTriggerCount, 1);
+
+      controller.dispose();
+    });
+
+    test(
+        'handles reverse async race where user backgrounds again right before onKeepaliveTimedOut runs',
+        () {
+      var reconnects = 0;
+      final controller = KeepaliveResumeReconnectController(
+        isSessionActive: () => true,
+        onReconnect: () {
+          reconnects++;
+          return true;
+        },
+        observeAppLifecycle: false,
+      );
+
+      controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      // User locks phone again while sessionClose is awaiting.
+      controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+      expect(controller.onKeepaliveTimedOut(), isFalse);
+      expect(controller.isSuspendedInBackground, isTrue);
+      expect(reconnects, 0);
+
+      controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      expect(reconnects, 1);
+      controller.dispose();
+    });
+
+    test('never reconnects after dispose or when session becomes inactive', () {
+      var active = true;
+      var reconnects = 0;
+      final controller = KeepaliveResumeReconnectController(
+        isSessionActive: () => active,
+        onReconnect: () {
+          reconnects++;
+          return true;
+        },
+        observeAppLifecycle: false,
+      );
+
+      controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+      expect(controller.onKeepaliveTimedOut(), isFalse);
+
+      active = false;
+      controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      expect(reconnects, 0);
+
+      active = true;
+      controller.dispose();
+      controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      expect(controller.onKeepaliveTimedOut(), isFalse);
+      expect(reconnects, 0);
+    });
+
+    testWidgets(
+      'integrates with MobilePowerKeepalive across repeated >30s background cycles without infinite expiry loop',
+      (tester) async {
+        var now = DateTime(2026, 12, 8, 12, 0, 0);
+        final keepalive = MobilePowerKeepaliveCoordinator(
+          keepaliveDuration: const Duration(seconds: 30),
+          now: () => now,
+          bindLifecycleObserver: false,
+          setAndroidBackgrounded: (_, {required timeout}) async {},
+          endAndroidSession: (_, [__]) async {},
+          reconcileExpiredNativeTokens: () async => const <String>{},
+        );
+
+        final closedTokens = <String>[];
+        final reconnectedFromTokens = <String>[];
+        KeepaliveResumeReconnectController? activeController;
+        var activeToken = '';
+
+        void attachCycle(String token) {
+          activeToken = token;
+          late final KeepaliveResumeReconnectController ctrl;
+          ctrl = KeepaliveResumeReconnectController(
+            isSessionActive: () =>
+                activeToken == token && keepalive.isCurrentOwner(token),
+            onReconnect: () {
+              reconnectedFromTokens.add(token);
+              ctrl.dispose();
+              // Departing RemotePage.dispose() detaches the timed-out token
+              // BEFORE the replacement RemotePage attaches its fresh token.
+              keepalive.detachSession(token, closed: true);
+              attachCycle('token-${reconnectedFromTokens.length + 1}');
+              return true;
+            },
+            observeAppLifecycle: false,
+          );
+          activeController = ctrl;
+          keepalive.attachSession(
+            token: token,
+            sessionId: 'mobile-const-session',
+            getActiveDisplays: () => const [0],
+            pauseVideo: () async {},
+            resumeVideo: (_) async {},
+            refreshVideo: (_) async {},
+            getAudioDisabled: () async => true,
+            toggleAudio: () async {},
+            onTimeoutDisconnect: () async {
+              closedTokens.add(token);
+              ctrl.onKeepaliveTimedOut();
+            },
+          );
+        }
+
+        attachCycle('token-1');
+
+        // Cycle 1: background > 30s -> disconnects in background, zero reconnects yet.
+        keepalive.handleAppLifecycleState(AppLifecycleState.paused);
+        activeController!.didChangeAppLifecycleState(AppLifecycleState.paused);
+        now = now.add(const Duration(seconds: 31));
+        await tester.pump(const Duration(seconds: 31));
+
+        expect(closedTokens, ['token-1']);
+        expect(reconnectedFromTokens, isEmpty);
+        expect(activeController!.isSuspendedInBackground, isTrue);
+
+        // Return to foreground -> auto-reconnects to fresh token-2 (no instant re-expire!).
+        keepalive.handleAppLifecycleState(AppLifecycleState.resumed);
+        activeController!.didChangeAppLifecycleState(AppLifecycleState.resumed);
+        await tester.pump();
+
+        expect(reconnectedFromTokens, ['token-1']);
+        expect(activeToken, 'token-2');
+        expect(closedTokens, ['token-1']);
+        expect(keepalive.isCurrentOwner('token-2'), isTrue);
+
+        // Cycle 2: background > 30s again -> cleanly disconnects token-2 and
+        // auto-reconnects to token-3 on foreground return.
+        keepalive.handleAppLifecycleState(AppLifecycleState.paused);
+        activeController!.didChangeAppLifecycleState(AppLifecycleState.paused);
+        now = now.add(const Duration(seconds: 31));
+        await tester.pump(const Duration(seconds: 31));
+
+        expect(closedTokens, ['token-1', 'token-2']);
+        expect(reconnectedFromTokens, ['token-1']);
+
+        keepalive.handleAppLifecycleState(AppLifecycleState.resumed);
+        activeController!.didChangeAppLifecycleState(AppLifecycleState.resumed);
+        await tester.pump();
+
+        expect(reconnectedFromTokens, ['token-1', 'token-2']);
+        expect(activeToken, 'token-3');
+        expect(closedTokens, ['token-1', 'token-2']);
+
+        activeController?.dispose();
+        keepalive.detachSession(activeToken, closed: true);
+      },
+      variant: const TargetPlatformVariant(<TargetPlatform>{
+        TargetPlatform.iOS,
+        TargetPlatform.android,
+      }),
+    );
+  });
+
+  group('KeepaliveReconnectBridgePage', () {
+    testWidgets(
+        'waits for departing page full async teardown before mounting replacement without flashing home',
+        (tester) async {
+      final events = <String>[];
+      final teardownCompleter = Completer<bool>();
+      var aborted = false;
+      final navKey = GlobalKey<NavigatorState>();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          routes: {
+            '/': (_) => const Scaffold(body: Text('HOME_SCREEN')),
+          },
+        ),
+      );
+
+      navKey.currentState!.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => _MockDepartingRemotePage(
+            onDisposeStarted: () => events.add('old_dispose_start'),
+            teardownCompleter: teardownCompleter,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('OLD_REMOTE'), findsOneWidget);
+
+      final oldRoute = ModalRoute.of(tester.element(find.text('OLD_REMOTE')))!;
+      navKey.currentState!.replace<void>(
+        oldRoute: oldRoute,
+        newRoute: PageRouteBuilder<void>(
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+          pageBuilder: (_, __, ___) => KeepaliveReconnectBridgePage(
+            waitForTeardown: teardownCompleter.future,
+            buildTarget: () {
+              events.add('new_target_built');
+              return const Scaffold(body: Text('NEW_REMOTE'));
+            },
+            onCancel: () => navKey.currentState!.popUntil(
+              ModalRoute.withName('/'),
+            ),
+            onAborted: () => aborted = true,
+          ),
+        ),
+      );
+
+      // Frame 1: bridge is visible, old page is disposing, home never flashes,
+      // and new target must NOT mount before async teardown finishes.
+      await tester.pump();
+      expect(find.text(kKeepaliveResumeReconnectingText), findsOneWidget);
+      expect(find.text('HOME_SCREEN'), findsNothing);
+      expect(find.text('NEW_REMOTE'), findsNothing);
+      expect(events, ['old_dispose_start']);
+
+      // Complete async teardown (simulating GPU texture & FFI.close completion).
+      events.add('old_dispose_done');
+      teardownCompleter.complete(true);
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.text('NEW_REMOTE'), findsOneWidget);
+      expect(find.text('HOME_SCREEN'), findsNothing);
+      expect(aborted, isFalse);
+      expect(
+        events,
+        ['old_dispose_start', 'old_dispose_done', 'new_target_built'],
+      );
+    });
+
+    testWidgets(
+        'holds target launch if app backgrounds or enters inactive right before target build frame',
+        (tester) async {
+      final teardownCompleter = Completer<bool>();
+      final navKey = GlobalKey<NavigatorState>();
+      var targetBuilt = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          routes: {
+            '/': (_) => const Scaffold(body: Text('HOME_SCREEN')),
+          },
+        ),
+      );
+
+      navKey.currentState!.push<void>(
+        PageRouteBuilder<void>(
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+          pageBuilder: (_, __, ___) => KeepaliveReconnectBridgePage(
+            waitForTeardown: teardownCompleter.future,
+            buildTarget: () {
+              targetBuilt++;
+              return const Scaffold(body: Text('NEW_REMOTE'));
+            },
+            onCancel: () =>
+                navKey.currentState!.popUntil(ModalRoute.withName('/')),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text(kKeepaliveResumeReconnectingText), findsOneWidget);
+
+      // Teardown completes while resumed, scheduling the target launch frame;
+      // before that frame renders, the user pulls down the notification shade
+      // (`inactive`). build() must re-check foreground eligibility synchronously
+      // and hold mounting the replacement until `resumed` returns.
+      teardownCompleter.complete(true);
+      await Future<void>.microtask(() {});
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      await tester.pump();
+
+      expect(targetBuilt, 0);
+      expect(find.text('NEW_REMOTE'), findsNothing);
+
+      // Also holds through `paused`.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      expect(targetBuilt, 0);
+
+      // User returns to foreground -> now replacement mounts synchronously in build().
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await tester.pump();
+
+      expect(targetBuilt, 1);
+      expect(find.text('NEW_REMOTE'), findsOneWidget);
+    });
+
+    testWidgets(
+        'user tapping cancel returns to home and never mounts replacement after late teardown',
+        (tester) async {
+      final teardownCompleter = Completer<bool>();
+      final navKey = GlobalKey<NavigatorState>();
+      var targetBuilt = 0;
+      var cancelCalls = 0;
+      var abortedCalls = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          routes: {
+            '/': (_) => const Scaffold(body: Text('HOME_SCREEN')),
+          },
+        ),
+      );
+
+      navKey.currentState!.push<void>(
+        PageRouteBuilder<void>(
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+          pageBuilder: (_, __, ___) => KeepaliveReconnectBridgePage(
+            waitForTeardown: teardownCompleter.future,
+            buildTarget: () {
+              targetBuilt++;
+              return const Scaffold(body: Text('NEW_REMOTE'));
+            },
+            onCancel: () {
+              cancelCalls++;
+              navKey.currentState!.popUntil(ModalRoute.withName('/'));
+            },
+            onAborted: () => abortedCalls++,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+
+      expect(cancelCalls, 1);
+      expect(abortedCalls, 1);
+      expect(find.text('HOME_SCREEN'), findsOneWidget);
+
+      // Late teardown completion must not resurrect the remote page.
+      teardownCompleter.complete(true);
+      await tester.pump();
+      expect(targetBuilt, 0);
+      expect(find.text('HOME_SCREEN'), findsOneWidget);
+    });
+
+    testWidgets(
+        'system back (maybePop) on bridge cancels cleanly and never launches replacement',
+        (tester) async {
+      final teardownCompleter = Completer<bool>();
+      final navKey = GlobalKey<NavigatorState>();
+      var targetBuilt = 0;
+      var cancelCalls = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          routes: {
+            '/': (_) => const Scaffold(body: Text('HOME_SCREEN')),
+          },
+        ),
+      );
+
+      navKey.currentState!.push<void>(
+        PageRouteBuilder<void>(
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+          pageBuilder: (_, __, ___) => KeepaliveReconnectBridgePage(
+            waitForTeardown: teardownCompleter.future,
+            buildTarget: () {
+              targetBuilt++;
+              return const Scaffold(body: Text('NEW_REMOTE'));
+            },
+            onCancel: () {
+              cancelCalls++;
+              navKey.currentState!.popUntil(ModalRoute.withName('/'));
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await navKey.currentState!.maybePop();
+      await tester.pumpAndSettle();
+
+      expect(cancelCalls, 1);
+      expect(find.text('HOME_SCREEN'), findsOneWidget);
+
+      teardownCompleter.complete(true);
+      await tester.pump();
+      expect(targetBuilt, 0);
+    });
+
+    testWidgets(
+        'removes itself without launching target or calling onAborted when superseded by a newer session',
+        (tester) async {
+      final teardownCompleter = Completer<bool>();
+      final navKey = GlobalKey<NavigatorState>();
+      var superseded = false;
+      var targetBuilt = 0;
+      var abortedCalls = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          routes: {
+            '/': (_) => const Scaffold(body: Text('HOME_SCREEN')),
+          },
+        ),
+      );
+
+      navKey.currentState!.push<void>(
+        PageRouteBuilder<void>(
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+          pageBuilder: (_, __, ___) => KeepaliveReconnectBridgePage(
+            waitForTeardown: teardownCompleter.future,
+            isSuperseded: () => superseded,
+            buildTarget: () {
+              targetBuilt++;
+              return const Scaffold(body: Text('NEW_REMOTE'));
+            },
+            onCancel: () {},
+            onAborted: () => abortedCalls++,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      superseded = true;
+      teardownCompleter.complete(true);
+      await tester.pump();
+      await tester.pump();
+
+      expect(targetBuilt, 0);
+      expect(abortedCalls, 0);
+      expect(find.text('HOME_SCREEN'), findsOneWidget);
+    });
+
+    testWidgets(
+        'pops owned modal sheet above remote route but never pops another pushed PageRoute (Peer B)',
+        (tester) async {
+      final teardownCompleter = Completer<bool>();
+      final navKey = GlobalKey<NavigatorState>();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          routes: {
+            '/': (_) => const Scaffold(body: Text('HOME_SCREEN')),
+          },
+        ),
+      );
+
+      navKey.currentState!.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => _MockDepartingRemotePage(
+            onDisposeStarted: () {},
+            teardownCompleter: teardownCompleter,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final remoteCtx = tester.element(find.text('OLD_REMOTE'));
+      final remoteRoute = ModalRoute.of(remoteCtx)!;
+      final nav = remoteRoute.navigator!;
+
+      // Scenario 1: Explicit deep-link connection pushes Peer B PageRoute on top
+      // of expired Peer A BEFORE Peer B's first frame bumps mobileStartEpoch.
+      nav.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('PEER_B_REMOTE')),
+        ),
+      );
+      expect(remoteRoute.isCurrent, isFalse);
+      nav.popUntil((r) => identical(r, remoteRoute) || r is! PopupRoute);
+      expect(remoteRoute.isCurrent, isFalse);
+      await tester.pumpAndSettle();
+      expect(find.text('PEER_B_REMOTE'), findsOneWidget);
+
+      // Pop Peer B so we can verify owned PopupRoute dismissal next.
+      nav.pop();
+      await tester.pumpAndSettle();
+      expect(remoteRoute.isCurrent, isTrue);
+
+      // Scenario 2: Owned ModalBottomSheet (PopupRoute) above Peer A IS popped.
+      unawaited(
+        showModalBottomSheet<void>(
+          context: remoteCtx,
+          builder: (_) => const SizedBox(
+            height: 120,
+            child: Center(child: Text('ACTION_DRAWER')),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('ACTION_DRAWER'), findsOneWidget);
+      expect(remoteRoute.isCurrent, isFalse);
+
+      nav.popUntil((r) => identical(r, remoteRoute) || r is! PopupRoute);
+      expect(remoteRoute.isCurrent, isTrue);
+      nav.replace<void>(
+        oldRoute: remoteRoute,
+        newRoute: PageRouteBuilder<void>(
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+          pageBuilder: (_, __, ___) => KeepaliveReconnectBridgePage(
+            waitForTeardown: teardownCompleter.future,
+            buildTarget: () => const Scaffold(body: Text('NEW_REMOTE')),
+            onCancel: () => nav.popUntil(ModalRoute.withName('/')),
+          ),
+        ),
+      );
+
+      await tester.pump();
+      teardownCompleter.complete(true);
+      await tester.pumpAndSettle();
+
+      expect(find.text('ACTION_DRAWER'), findsNothing);
+      expect(find.text('NEW_REMOTE'), findsOneWidget);
+    });
+
+    testWidgets(
+        'never launches target when teardown fails, rejects, or exceeds teardownTimeout',
+        (tester) async {
+      final navKey = GlobalKey<NavigatorState>();
+      var targetBuilt = 0;
+      var cancelCalls = 0;
+      var abortedCalls = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          routes: {
+            '/': (_) => const Scaffold(body: Text('HOME_SCREEN')),
+          },
+        ),
+      );
+
+      // Case 1: teardownTimeout expires while teardown is still in flight.
+      // Default failure path removes ONLY the bridge route synchronously (never
+      // invoking global popUntil) and fires onAborted.
+      final stuckCompleter = Completer<bool>();
+      navKey.currentState!.push<void>(
+        PageRouteBuilder<void>(
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+          pageBuilder: (_, __, ___) => KeepaliveReconnectBridgePage(
+            waitForTeardown: stuckCompleter.future,
+            teardownTimeout: const Duration(milliseconds: 50),
+            buildTarget: () {
+              targetBuilt++;
+              return const Scaffold(body: Text('NEW_REMOTE'));
+            },
+            onCancel: () {
+              cancelCalls++;
+              navKey.currentState!.popUntil(ModalRoute.withName('/'));
+            },
+            onAborted: () => abortedCalls++,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.pumpAndSettle();
+      expect(targetBuilt, 0);
+      expect(cancelCalls, 0);
+      expect(abortedCalls, 1);
+      expect(find.text('HOME_SCREEN'), findsOneWidget);
+
+      // Case 2: teardown completes with `false` (aborted/incomplete).
+      navKey.currentState!.push<void>(
+        PageRouteBuilder<void>(
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+          pageBuilder: (_, __, ___) => KeepaliveReconnectBridgePage(
+            waitForTeardown: Future<bool>.value(false),
+            buildTarget: () {
+              targetBuilt++;
+              return const Scaffold(body: Text('NEW_REMOTE'));
+            },
+            onCancel: () => cancelCalls++,
+            onAborted: () => abortedCalls++,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(targetBuilt, 0);
+      expect(cancelCalls, 0);
+      expect(abortedCalls, 2);
+      expect(find.text('HOME_SCREEN'), findsOneWidget);
+
+      // Case 3: teardown future completes with an error.
+      final errorCompleter = Completer<bool>();
+      navKey.currentState!.push<void>(
+        PageRouteBuilder<void>(
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+          pageBuilder: (_, __, ___) => KeepaliveReconnectBridgePage(
+            waitForTeardown: errorCompleter.future,
+            buildTarget: () {
+              targetBuilt++;
+              return const Scaffold(body: Text('NEW_REMOTE'));
+            },
+            onCancel: () => cancelCalls++,
+            onAborted: () => abortedCalls++,
+          ),
+        ),
+      );
+      await tester.pump();
+      errorCompleter.completeError(StateError('dispose failed'));
+      await tester.pumpAndSettle();
+      expect(targetBuilt, 0);
+      expect(cancelCalls, 0);
+      expect(abortedCalls, 3);
+      expect(find.text('HOME_SCREEN'), findsOneWidget);
+    });
+
+    testWidgets(
+        're-evaluates and launches target automatically when a covering route dismisses after successful teardown',
+        (tester) async {
+      final teardownCompleter = Completer<bool>();
+      final navKey = GlobalKey<NavigatorState>();
+      var targetBuilt = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          routes: {
+            '/': (_) => const Scaffold(body: Text('HOME_SCREEN')),
+          },
+        ),
+      );
+
+      navKey.currentState!.push<void>(
+        PageRouteBuilder<void>(
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+          pageBuilder: (_, __, ___) => KeepaliveReconnectBridgePage(
+            waitForTeardown: teardownCompleter.future,
+            buildTarget: () {
+              targetBuilt++;
+              return const Scaffold(body: Text('NEW_REMOTE'));
+            },
+            onCancel: () {},
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Cover the bridge with a temporary route, complete teardown while covered.
+      navKey.currentState!.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('TEMP_COVER')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      teardownCompleter.complete(true);
+      await tester.pump();
+      await tester.pump();
+      expect(targetBuilt, 0);
+      expect(find.text('TEMP_COVER'), findsOneWidget);
+
+      // Dismiss the covering route while still foregrounded: bridge must
+      // automatically launch NEW_REMOTE without waiting for another app resume.
+      navKey.currentState!.pop();
+      await tester.pumpAndSettle();
+      expect(targetBuilt, 1);
+      expect(find.text('NEW_REMOTE'), findsOneWidget);
+    });
+
+    testWidgets(
+        'default teardown failure clears an expired remote page underneath back to home while keeping any Peer C pushed after untouched',
+        (tester) async {
+      final stuckCompleter = Completer<bool>();
+      final navKey = GlobalKey<NavigatorState>();
+      var targetBuilt = 0;
+      var cancelCalls = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          routes: {
+            '/': (_) => const Scaffold(body: Text('HOME_SCREEN')),
+          },
+        ),
+      );
+
+      // Push an expired Peer A route underneath Peer B's bridge.
+      navKey.currentState!.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('EXPIRED_PEER_A')),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      navKey.currentState!.push<void>(
+        PageRouteBuilder<void>(
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+          pageBuilder: (_, __, ___) => KeepaliveReconnectBridgePage(
+            waitForTeardown: stuckCompleter.future,
+            teardownTimeout: const Duration(milliseconds: 50),
+            buildTarget: () {
+              targetBuilt++;
+              return const Scaffold(body: Text('PEER_B_REPLACEMENT'));
+            },
+            onCancel: () => cancelCalls++,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Timeout fires while B's bridge is current -> synchronously pops back to
+      // Home, clearing both B's bridge and expired Peer A underneath.
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.pumpAndSettle();
+      expect(targetBuilt, 0);
+      expect(cancelCalls, 0);
+      expect(find.text('EXPIRED_PEER_A'), findsNothing);
+      expect(find.text('HOME_SCREEN'), findsOneWidget);
+
+      // Now verify Peer C pushed immediately after timeout is never popped.
+      final stuckCompleter2 = Completer<bool>();
+      navKey.currentState!.push<void>(
+        PageRouteBuilder<void>(
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+          pageBuilder: (_, __, ___) => KeepaliveReconnectBridgePage(
+            waitForTeardown: stuckCompleter2.future,
+            teardownTimeout: const Duration(milliseconds: 50),
+            buildTarget: () {
+              targetBuilt++;
+              return const Scaffold(body: Text('PEER_B_REPLACEMENT'));
+            },
+            onCancel: () => cancelCalls++,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      navKey.currentState!.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('PEER_C_REMOTE')),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(targetBuilt, 0);
+      expect(cancelCalls, 0);
+      expect(find.text('PEER_C_REMOTE'), findsOneWidget);
+    });
+
+    testWidgets(
+        'bridge covered by newly pushed Peer B removes only itself on timeout without popping Peer B',
+        (tester) async {
+      final stuckCompleter = Completer<bool>();
+      final navKey = GlobalKey<NavigatorState>();
+      var targetBuilt = 0;
+      var cancelCalls = 0;
+      var abortedCalls = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          routes: {
+            '/': (_) => const Scaffold(body: Text('HOME_SCREEN')),
+          },
+        ),
+      );
+
+      navKey.currentState!.push<void>(
+        PageRouteBuilder<void>(
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+          pageBuilder: (_, __, ___) => KeepaliveReconnectBridgePage(
+            waitForTeardown: stuckCompleter.future,
+            teardownTimeout: const Duration(milliseconds: 50),
+            isSuperseded: () => false,
+            buildTarget: () {
+              targetBuilt++;
+              return const Scaffold(body: Text('PEER_A_REPLACEMENT'));
+            },
+            onCancel: () {
+              cancelCalls++;
+              navKey.currentState!.popUntil(ModalRoute.withName('/'));
+            },
+            onAborted: () => abortedCalls++,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Push Peer B on top of A's bridge BEFORE Peer B's initState advances
+      // mobileStartEpoch (so isSuperseded() is still false!).
+      navKey.currentState!.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('PEER_B_REMOTE')),
+        ),
+      );
+
+      // Let A's teardown timeout expire while Peer B is covering A's bridge.
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.pumpAndSettle();
+
+      expect(targetBuilt, 0);
+      expect(cancelCalls, 0);
+      expect(abortedCalls, 0);
+      expect(find.text('PEER_B_REMOTE'), findsOneWidget);
+    });
+  });
+
+  group('Keepalive expiry resource cleanup helpers', () {
+    testWidgets(
+      'releaseIosBackgroundKeepaliveSession invokes endSession on iOS, returns false on PlatformException, and is a no-op on Android',
+      (tester) async {
+        const channel =
+            MethodChannel('com.orbilume.lumedesk/background_keepalive');
+        final calls = <MethodCall>[];
+        var shouldFail = false;
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          (call) async {
+            calls.add(call);
+            if (shouldFail) {
+              throw PlatformException(code: 'failed', message: 'boom');
+            }
+            return null;
+          },
+        );
+        addTearDown(() {
+          tester.binding.defaultBinaryMessenger
+              .setMockMethodCallHandler(channel, null);
+        });
+
+        final ok = await releaseIosBackgroundKeepaliveSession('sid-42');
+        expect(ok, isTrue);
+        if (defaultTargetPlatform == TargetPlatform.iOS) {
+          expect(calls, hasLength(1));
+          expect(calls.single.method, 'endSession');
+          expect(calls.single.arguments, {'sessionId': 'sid-42'});
+
+          shouldFail = true;
+          final failed = await releaseIosBackgroundKeepaliveSession('sid-42');
+          expect(failed, isFalse);
+        } else {
+          expect(calls, isEmpty);
+        }
+      },
+      variant: const TargetPlatformVariant(<TargetPlatform>{
+        TargetPlatform.iOS,
+        TargetPlatform.android,
+      }),
+    );
+
+    testWidgets(
+        'FfiModel.cancelPendingReconnectTimer stops a scheduled showMsgBox retry timer',
+        (tester) async {
+      final ffi = FFI(null);
+      final overlayKeyState = common.OverlayKeyState();
+      ffi.dialogManager.setOverlayState(overlayKeyState);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Overlay(
+            key: overlayKeyState.key,
+            initialEntries: [
+              OverlayEntry(builder: (_) => const SizedBox.shrink()),
+            ],
+          ),
+        ),
+      );
+
+      // Schedule a 1s retry timer via showMsgBox(hasRetry: true).
+      await ffi.ffiModel.showMsgBox(
+        ffi.sessionId,
+        'error',
+        'Connection Error',
+        'timeout',
+        '',
+        true,
+        ffi.dialogManager,
+      );
+      ffi.dialogManager.dismissAll();
+
+      // Canceling the model retry timer at keepalive expiry ensures no
+      // background reconnect timer fires or recreates a Connecting dialog.
+      ffi.ffiModel.cancelPendingReconnectTimer();
+      await tester.pump(const Duration(seconds: 5));
+      expect(find.byType(common.CustomAlertDialog), findsNothing);
+    });
+
+    test(
+        'resolvePreservedAuditGuid always prefers opening session GUID over later live session GUID',
+        () {
+      expect(
+        resolvePreservedAuditGuid(
+          initialGuid: 'guid-session-A',
+          liveGuid: 'guid-session-B',
+        ),
+        'guid-session-A',
+      );
+      expect(
+        resolvePreservedAuditGuid(
+          initialGuid: 'guid-session-A',
+          liveGuid: '',
+        ),
+        'guid-session-A',
+      );
+      expect(
+        resolvePreservedAuditGuid(
+          initialGuid: '',
+          liveGuid: 'guid-session-B',
+        ),
+        'guid-session-B',
+      );
+    });
+
+    testWidgets(
+        'showConnEndAuditDialogCloseCanceled claims action before async note save so Escape cannot trigger a second reconnect',
+        (tester) async {
+      final fake = bind as _AdaptiveFakeBinding;
+      fake.allowAuditNote = true;
+      fake.auditServer = 'https://audit.example.com';
+      fake.auditGuid = 'guid-live-1';
+      fake.lastAuditNote = '';
+      addTearDown(() {
+        fake.allowAuditNote = false;
+        fake.auditServer = '';
+        fake.auditGuid = '';
+        fake.lastAuditNote = '';
+        fake.pendingApiServer = null;
+      });
+
+      final ffi = FFI(null);
+      final overlayKeyState = common.OverlayKeyState();
+      ffi.dialogManager.setOverlayState(overlayKeyState);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Overlay(
+            key: overlayKeyState.key,
+            initialEntries: [
+              OverlayEntry(builder: (_) => const SizedBox.shrink()),
+            ],
+          ),
+        ),
+      );
+
+      final reconnectOverrides = <bool?>[];
+      ffi.ffiModel.onAuditDialogCanceledWhileClosed = ({bool? forceRelay}) {
+        reconnectOverrides.add(forceRelay);
+      };
+
+      // Case 1: relay-hint2 opens -> user enters a note -> keepalive closes
+      // session -> user taps "Connect via relay" while note save is pending ->
+      // pressing Escape during pending save must NOT fire a competing reconnect.
+      final apiCompleter = Completer<String>();
+      fake.pendingApiServer = apiCompleter;
+      final relayFuture = showConnEndAuditDialogCloseCanceled(
+        ffi: ffi,
+        type: 'relay-hint2',
+        title: 'Connection Error',
+        text: 'direct failed',
+      );
+      await tester.pumpAndSettle();
+      expect(
+        ffi.dialogManager.existing(connEndAuditDialogTag(ffi.sessionId)),
+        isTrue,
+      );
+
+      await tester.enterText(find.byType(TextField), 'ticket #123');
+      ffi.closed = true;
+      fake.auditGuid = 'guid-other-session-B';
+
+      await tester.tap(find.text('Connect via relay'));
+      // Activate Retry in the same frame BEFORE pump rebuilds the buttons:
+      // synchronous claim guard must prevent Retry from firing forceRelay: false.
+      await tester.tap(find.text('Retry'));
+      await tester.pump();
+      // Escape while save is still awaiting must also be ignored.
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(reconnectOverrides, isEmpty);
+
+      apiCompleter.complete('');
+      await tester.pumpAndSettle();
+      expect(await relayFuture, isTrue);
+      expect(reconnectOverrides, [true]);
+
+      // Case 2: relay-hint opens -> keepalive closes session -> user cancels
+      // via Escape -> callback fires once so the closed page does not strand.
+      fake.pendingApiServer = null;
+      fake.auditGuid = 'guid-live-2';
+      ffi.closed = false;
+      final escFuture = showConnEndAuditDialogCloseCanceled(
+        ffi: ffi,
+        type: 'relay-hint',
+        title: 'Connection Error',
+        text: 'direct failed',
+      );
+      await tester.pumpAndSettle();
+      ffi.closed = true;
+      fake.auditGuid = '';
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(await escFuture, isTrue);
+      expect(reconnectOverrides, [true, null]);
+
+      // Case 3: Peer A has an open relay-hint2 audit dialog; Peer B starts
+      // (advancing mobileStartEpoch) and calls dismissAll(). Peer A's audit
+      // dialog must return `true` (close canceled) so Peer A's caller never
+      // invokes closeConnection() and pops Peer B to Home.
+      fake.auditGuid = 'guid-live-3';
+      ffi.closed = false;
+      final supersededFuture = showConnEndAuditDialogCloseCanceled(
+        ffi: ffi,
+        type: 'relay-hint2',
+        title: 'Connection Error',
+        text: 'direct failed',
+      );
+      await tester.pumpAndSettle();
+      ffi.closed = true;
+      // Simulate Peer B starting and dismissing dialogs on the shared manager.
+      ffi.mobileReset();
+      ffi.dialogManager.dismissAll();
+      await tester.pumpAndSettle();
+      expect(await supersededFuture, isTrue);
+      expect(reconnectOverrides, [true, null]);
+    });
+  });
+}
+
+class _MockDepartingRemotePage extends StatefulWidget {
+  const _MockDepartingRemotePage({
+    required this.onDisposeStarted,
+    required this.teardownCompleter,
+  });
+
+  final VoidCallback onDisposeStarted;
+  final Completer<bool> teardownCompleter;
+
+  @override
+  State<_MockDepartingRemotePage> createState() =>
+      _MockDepartingRemotePageState();
+}
+
+class _MockDepartingRemotePageState extends State<_MockDepartingRemotePage> {
+  @override
+  void dispose() {
+    widget.onDisposeStarted();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return const Scaffold(body: Text('OLD_REMOTE'));
+  }
 }
 
 // ignore: deprecated_member_use

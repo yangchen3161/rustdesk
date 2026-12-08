@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 /// Session event emitted by Rust with 4-stage connection timing telemetry.
 const String kAdaptiveConnectTimingEventName = 'connect_timing_stages';
@@ -18,11 +20,54 @@ const String kOptionMobileAdaptiveRecoveryRelay =
 
 const Duration kDefaultFirstFrameRecoveryTimeout = Duration(seconds: 9);
 const Duration kDefaultP2pUpgradeGuardTimeout = Duration(seconds: 4);
+const Duration kDefaultKeepaliveHandoffTimeout = Duration(seconds: 5);
 
 const String kFirstFrameRecoveryStatusText = '正在切换稳定通道恢复画面...';
 const String kFirstFrameDiagnosticTitle = '暂未收到远端画面';
 const String kFirstFrameDiagnosticMessage =
     '已连接但长时间未收到画面。被控端可能已息屏/盒盖，或缺少录屏权限，请检查被控端状态后重试。';
+const String kKeepaliveResumeReconnectingText = 'Connecting...';
+
+/// Selects the audit GUID for an end-of-connection note submission, preferring
+/// [initialGuid] captured while the session was still live so a retained audit
+/// dialog can never attach its note to a different session that later reused
+/// the mobile session ID.
+String resolvePreservedAuditGuid({
+  required String initialGuid,
+  required String liveGuid,
+}) =>
+    initialGuid.isNotEmpty ? initialGuid : liveGuid;
+
+/// Dedicated OverlayDialogManager tag for the end-of-connection audit-note
+/// dialog so background keepalive expiry does not dismiss it behind the user's
+/// back (which would resolve its future with null and pop the route to Home).
+String connEndAuditDialogTag(Object sessionId) => '$sessionId-conn-end-audit';
+
+const MethodChannel _iosBackgroundKeepaliveChannel =
+    MethodChannel('com.orbilume.lumedesk/background_keepalive');
+
+/// Releases any iOS native background keepalive registration for [sessionId]
+/// (present when merged with iOS background keepalive branches) at keepalive
+/// expiry so an already-closed session never re-acquires a UIBackgroundTask
+/// while retained on the navigator stack.
+///
+/// Returns `true` when release succeeded or is not applicable (non-iOS or
+/// standalone runner without the channel), and `false` if the iOS channel
+/// rejected the release with a [PlatformException].
+Future<bool> releaseIosBackgroundKeepaliveSession(String sessionId) async {
+  if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS) return true;
+  try {
+    await _iosBackgroundKeepaliveChannel
+        .invokeMethod<void>('endSession', {'sessionId': sessionId});
+    return true;
+  } on MissingPluginException {
+    // Standalone build or older runner without the iOS keepalive channel.
+    return true;
+  } on PlatformException catch (error) {
+    debugPrint('Keepalive expiry iOS endSession failed: ${error.code}');
+    return false;
+  }
+}
 
 /// Dedicated OverlayDialogManager tag for the 18s actionable first-frame
 /// diagnostic dialog so late waiting-for-image / PeerInfo events never
@@ -756,5 +801,430 @@ void handleMobileWaitForFirstImageChanged({
   onBeginConnectRound();
   if (waitForImageDialogShow && !hasFrame) {
     firstFrameRecovery?.onWaitingForImageShown();
+  }
+}
+
+enum KeepaliveResumeReconnectState {
+  idle,
+  suspendedInBackground,
+  reconnecting,
+  disposed,
+}
+
+/// Coordinates automatic in-place reconnect when mobile background keepalive
+/// (>30s, or shorter on screen lock) expires:
+/// - If expiry happens while still in background (`paused`/`hidden`/`inactive`),
+///   stays completely idle (zero background network/CPU) until the app returns
+///   to `AppLifecycleState.resumed`, then invokes [onReconnect] once.
+/// - If expiry is detected only after returning to foreground (e.g. Dart was
+///   frozen past the 30s deadline or Android native watchdog expired it while
+///   asleep), invokes [onReconnect] immediately without waiting for another
+///   `resumed` lifecycle transition.
+/// - Never fires after [dispose] or when [isSessionActive] is false.
+class KeepaliveResumeReconnectController with WidgetsBindingObserver {
+  KeepaliveResumeReconnectController({
+    required this.isSessionActive,
+    required this.onReconnect,
+    this.isForegrounded,
+    bool observeAppLifecycle = true,
+    AppLifecycleState? initialLifecycleState,
+  }) : _observeAppLifecycle = observeAppLifecycle {
+    _lifecycleState = initialLifecycleState ??
+        (observeAppLifecycle
+            ? (WidgetsBinding.instance.lifecycleState ??
+                AppLifecycleState.resumed)
+            : AppLifecycleState.resumed);
+    if (_observeAppLifecycle) {
+      WidgetsBinding.instance.addObserver(this);
+    }
+  }
+
+  final bool Function() isSessionActive;
+  final bool Function() onReconnect;
+  final bool Function()? isForegrounded;
+  final bool _observeAppLifecycle;
+
+  late AppLifecycleState _lifecycleState;
+  KeepaliveResumeReconnectState _state = KeepaliveResumeReconnectState.idle;
+  int _reconnectTriggerCount = 0;
+
+  KeepaliveResumeReconnectState get state => _state;
+  bool get isSuspendedInBackground =>
+      _state == KeepaliveResumeReconnectState.suspendedInBackground;
+  bool get hasTriggeredReconnect =>
+      _state == KeepaliveResumeReconnectState.reconnecting;
+  int get reconnectTriggerCount => _reconnectTriggerCount;
+
+  bool _isCurrentlyForegrounded() {
+    if (isForegrounded != null && !isForegrounded!()) {
+      return false;
+    }
+    if (_lifecycleState != AppLifecycleState.resumed) {
+      return false;
+    }
+    if (_observeAppLifecycle) {
+      final bindingState = WidgetsBinding.instance.lifecycleState;
+      if (bindingState != null && bindingState != AppLifecycleState.resumed) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Called after `MobilePowerKeepalive` timeout has cleanly closed the native
+  /// session in background (or during foreground expiry reconciliation).
+  ///
+  /// Returns `true` if reconnect was triggered immediately, or `false` if
+  /// suspended awaiting foreground resume (or ignored because inactive/already
+  /// handled).
+  bool onKeepaliveTimedOut() {
+    if (_state != KeepaliveResumeReconnectState.idle || !isSessionActive()) {
+      return false;
+    }
+    if (_isCurrentlyForegrounded()) {
+      if (_tryTriggerReconnectNow()) {
+        return true;
+      }
+      if (_state == KeepaliveResumeReconnectState.idle) {
+        _state = KeepaliveResumeReconnectState.suspendedInBackground;
+      }
+      return false;
+    }
+    _state = KeepaliveResumeReconnectState.suspendedInBackground;
+    return false;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _lifecycleState = state;
+    if (_state != KeepaliveResumeReconnectState.suspendedInBackground) {
+      return;
+    }
+    if (state != AppLifecycleState.resumed) {
+      return;
+    }
+    if (!isSessionActive() || !_isCurrentlyForegrounded()) {
+      return;
+    }
+    _tryTriggerReconnectNow();
+  }
+
+  bool _tryTriggerReconnectNow() {
+    final started = onReconnect();
+    if (!started || _state == KeepaliveResumeReconnectState.disposed) {
+      return false;
+    }
+    _state = KeepaliveResumeReconnectState.reconnecting;
+    _reconnectTriggerCount++;
+    return true;
+  }
+
+  void dispose() {
+    if (_state == KeepaliveResumeReconnectState.disposed) return;
+    _state = KeepaliveResumeReconnectState.disposed;
+    if (_observeAppLifecycle) {
+      WidgetsBinding.instance.removeObserver(this);
+    }
+  }
+}
+
+/// Zero-animation opaque bridge route used during post-keepalive-timeout
+/// reconnect so the departing `RemotePage` completes its full teardown
+/// (detaching keepalive tokens, disposing mobile GPU textures, and releasing
+/// native/iOS keepalive handles) BEFORE the replacement `RemotePage` mounts,
+/// without flashing the home screen.
+///
+/// Safety invariants:
+/// - Only mounts [buildTarget] when [waitForTeardown] completes with `true`.
+///   On `false`, error, or [teardownTimeout], never launches a new session over
+///   incomplete teardown; instead yields if superseded or invokes
+///   [onTeardownFailed] / [onCancel].
+/// - Mounts [buildTarget] synchronously inside [build] after re-checking
+///   foreground eligibility, eliminating any frame gap where the app could
+///   enter `inactive`/`paused` between route replacement and `initState`.
+class KeepaliveReconnectBridgePage extends StatefulWidget {
+  const KeepaliveReconnectBridgePage({
+    super.key,
+    required this.waitForTeardown,
+    required this.buildTarget,
+    required this.onCancel,
+    this.onTeardownFailed,
+    this.isSuperseded,
+    this.onAborted,
+    this.teardownTimeout = kDefaultKeepaliveHandoffTimeout,
+    this.label = kKeepaliveResumeReconnectingText,
+    this.cancelLabel = 'Cancel',
+    this.backgroundColor = const Color(0xFF212121),
+    this.initialLifecycleState,
+  });
+
+  final Future<bool> waitForTeardown;
+  final Widget Function() buildTarget;
+  final VoidCallback onCancel;
+  final VoidCallback? onTeardownFailed;
+  final bool Function()? isSuperseded;
+  final VoidCallback? onAborted;
+  final Duration teardownTimeout;
+  final String label;
+  final String cancelLabel;
+  final Color backgroundColor;
+  final AppLifecycleState? initialLifecycleState;
+
+  @override
+  State<KeepaliveReconnectBridgePage> createState() =>
+      _KeepaliveReconnectBridgePageState();
+}
+
+class _KeepaliveReconnectBridgePageState
+    extends State<KeepaliveReconnectBridgePage> with WidgetsBindingObserver {
+  late AppLifecycleState _lifecycleState;
+  Timer? _teardownTimeoutTimer;
+  bool _frameReady = false;
+  bool _teardownSucceeded = false;
+  bool _teardownFailed = false;
+  bool _readyToLaunch = false;
+  bool _cancelled = false;
+  bool _launched = false;
+  bool _coveredByNewerRoute = false;
+  bool _supersededRemovalScheduled = false;
+  Widget? _launchedTarget;
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycleState = widget.initialLifecycleState ??
+        WidgetsBinding.instance.lifecycleState ??
+        AppLifecycleState.resumed;
+    WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _frameReady = true;
+      _evaluateTransition();
+    });
+    _teardownTimeoutTimer = Timer(widget.teardownTimeout, () {
+      _teardownTimeoutTimer = null;
+      _markTeardownFailed();
+    });
+    unawaited(widget.waitForTeardown.then<void>(
+      (completedCleanly) {
+        if (completedCleanly) {
+          _markTeardownSucceeded();
+        } else {
+          _markTeardownFailed();
+        }
+      },
+      onError: (_) => _markTeardownFailed(),
+    ));
+  }
+
+  void _markTeardownSucceeded() {
+    if (_teardownSucceeded || _teardownFailed) return;
+    _teardownSucceeded = true;
+    _teardownTimeoutTimer?.cancel();
+    _teardownTimeoutTimer = null;
+    _evaluateTransition();
+  }
+
+  void _markTeardownFailed() {
+    if (_teardownSucceeded || _teardownFailed) return;
+    _teardownFailed = true;
+    _teardownTimeoutTimer?.cancel();
+    _teardownTimeoutTimer = null;
+    _evaluateTransition();
+  }
+
+  bool _isForegrounded() {
+    if (_lifecycleState != AppLifecycleState.resumed) {
+      return false;
+    }
+    final bindingState = WidgetsBinding.instance.lifecycleState;
+    if (bindingState != null && bindingState != AppLifecycleState.resumed) {
+      return false;
+    }
+    return true;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Subscribe to ModalRoute's isCurrent updates so uncovering this bridge
+    // after a temporary route dismisses re-evaluates a pending launch.
+    ModalRoute.of(context);
+    if (_frameReady && _teardownSucceeded && !_launched && !_cancelled) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _evaluateTransition();
+        }
+      });
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _lifecycleState = state;
+    if (state == AppLifecycleState.resumed) {
+      _evaluateTransition();
+    }
+  }
+
+  void _removeSelfIfSuperseded() {
+    if (!mounted) return;
+    final route = ModalRoute.of(context);
+    final nav = route?.navigator ?? Navigator.maybeOf(context);
+    if (route != null && nav != null && route.isActive) {
+      nav.removeRoute(route);
+    }
+  }
+
+  bool _isCoveredByNewerRoute() {
+    final route = ModalRoute.of(context);
+    return route != null && !route.isCurrent;
+  }
+
+  void _evaluateTransition() {
+    if (!mounted || _cancelled || _launched || !_frameReady) {
+      return;
+    }
+    if (widget.isSuperseded?.call() == true || _isCoveredByNewerRoute()) {
+      if (_teardownFailed || widget.isSuperseded?.call() == true) {
+        _cancelled = true;
+        _coveredByNewerRoute = true;
+        _teardownTimeoutTimer?.cancel();
+        _teardownTimeoutTimer = null;
+        _removeSelfIfSuperseded();
+      }
+      return;
+    }
+    if (_teardownFailed) {
+      _cancelled = true;
+      final onFailed = widget.onTeardownFailed;
+      if (onFailed != null) {
+        onFailed();
+        return;
+      }
+      final route = ModalRoute.of(context);
+      final nav = route?.navigator ?? Navigator.maybeOf(context);
+      if (route != null && nav != null && route.isActive) {
+        // This bridge is current (no newer route sits above it). Synchronously
+        // pop back to Home so any expired remote page underneath is also
+        // cleared, with zero async window for a later route to be popped.
+        nav.popUntil((r) => r.settings.name == '/' || r.isFirst);
+      } else {
+        widget.onCancel();
+      }
+      return;
+    }
+    if (!_teardownSucceeded || !_isForegrounded()) {
+      return;
+    }
+    if (!_readyToLaunch) {
+      setState(() => _readyToLaunch = true);
+    }
+  }
+
+  void _handleCancel() {
+    if (_cancelled || _launched) return;
+    _cancelled = true;
+    _teardownTimeoutTimer?.cancel();
+    _teardownTimeoutTimer = null;
+    widget.onCancel();
+  }
+
+  @override
+  void dispose() {
+    _teardownTimeoutTimer?.cancel();
+    _teardownTimeoutTimer = null;
+    WidgetsBinding.instance.removeObserver(this);
+    if (!_launched &&
+        !_coveredByNewerRoute &&
+        widget.isSuperseded?.call() != true) {
+      widget.onAborted?.call();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_launched && _launchedTarget != null) {
+      return _launchedTarget!;
+    }
+    if (_readyToLaunch && !_cancelled) {
+      if (widget.isSuperseded?.call() == true) {
+        _cancelled = true;
+        _coveredByNewerRoute = true;
+        if (!_supersededRemovalScheduled) {
+          _supersededRemovalScheduled = true;
+          WidgetsBinding.instance
+              .addPostFrameCallback((_) => _removeSelfIfSuperseded());
+        }
+        return ColoredBox(color: widget.backgroundColor);
+      }
+      if (_isCoveredByNewerRoute()) {
+        _readyToLaunch = false;
+      } else if (_isForegrounded()) {
+        _launched = true;
+        _teardownTimeoutTimer?.cancel();
+        _teardownTimeoutTimer = null;
+        _launchedTarget = widget.buildTarget();
+        return _launchedTarget!;
+      } else {
+        // App left `resumed` (e.g. notification shade / lock screen) before this
+        // frame built; stay on the bridge and re-arm on the next `resumed`.
+        _readyToLaunch = false;
+      }
+    }
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          _handleCancel();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: widget.backgroundColor,
+        body: Center(
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+            decoration: BoxDecoration(
+              color: const Color(0xB8000000),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SizedBox(
+                  width: 28,
+                  height: 28,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2.6,
+                    valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  widget.label,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextButton(
+                  onPressed: _handleCancel,
+                  child: Text(
+                    widget.cancelLabel,
+                    style: const TextStyle(
+                      color: Colors.white70,
+                      fontSize: 14,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
