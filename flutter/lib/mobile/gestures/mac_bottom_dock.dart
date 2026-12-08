@@ -1860,16 +1860,6 @@ Future<void> showMacActionDrawer({
                   child: Column(
                     children: [
                       _switchTile(
-                        title: '长按精准微调松手自动点击',
-                        value: cfg.precisionAutoClickOnRelease,
-                        onChanged: (v) {
-                          unawaited(store.update(
-                              cfg.copyWith(precisionAutoClickOnRelease: v)));
-                          setSheetState(() {});
-                        },
-                      ),
-                      _divider(),
-                      _switchTile(
                         title: '自然滚动方向',
                         value: cfg.naturalScroll,
                         onChanged: (v) {

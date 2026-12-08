@@ -132,10 +132,10 @@ class MacTouchRipple {
 
 /// Shared visual state for native-feeling mobile touch feedback:
 /// - Short tap / right-click ripples (replaces permanent PC cursor arrow)
-/// - Touch-and-hold charging ring before right-click / precision cursor activates
-/// - Dragging halo during tap-and-drag
-/// - On-demand iPadOS-style frosted dot reticle during precision-tuning,
-///   capsule one-handed trackpad, or enhanced trackpad cursor motion
+/// - Touch-and-hold charging ring before right-click / drag-select activates
+/// - Dragging halo during long-press drag-select and tap-and-drag
+/// - On-demand iPadOS-style frosted dot reticle during
+///   capsule one-handed trackpad or enhanced trackpad cursor motion
 class MacTouchFeedbackBus extends ChangeNotifier {
   static final MacTouchFeedbackBus instance = MacTouchFeedbackBus();
 
@@ -147,7 +147,6 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   DateTime? _holdStartedAt;
   bool _holdArmed = false;
   Offset? _dragPosition;
-  Offset? _precisionFingerPosition;
   bool _reticleVisible = false;
   bool _reticleSticky = false;
   final _input = MacInputQueue();
@@ -171,7 +170,6 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   DateTime? get holdStartedAt => _holdStartedAt;
   bool get holdArmed => _holdArmed;
   Offset? get dragPosition => _dragPosition;
-  Offset? get precisionFingerPosition => _precisionFingerPosition;
   bool get reticleVisible => _reticleVisible;
   bool get virtualLeftButtonHeld =>
       _activeHoldTokens.containsKey(MacLeftHolder.virtualLeft);
@@ -492,12 +490,6 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     notifyListeners();
   }
 
-  void updatePrecisionFinger(Offset? position) {
-    if (_precisionFingerPosition == position) return;
-    _precisionFingerPosition = position;
-    notifyListeners();
-  }
-
   /// Shows the iPadOS-style dot reticle. If [sticky] is false, it auto-fades
   /// after [kReticleIdleFadeDelay] of inactivity.
   void showReticle({bool sticky = false}) {
@@ -548,7 +540,6 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     _holdStartedAt = null;
     _holdArmed = false;
     _dragPosition = null;
-    _precisionFingerPosition = null;
     _reticleVisible = false;
     _reticleSticky = false;
     // The canvas resets these visuals on disposal. Its sibling overlay can
@@ -579,16 +570,6 @@ Offset computeRemoteCursorScreenPos({
     cursorX * canvasScale + canvasX,
     cursorY * canvasScale + canvasY + adjustY,
   );
-}
-
-/// Pure helper computing the upward-offset precision anchor so the user's finger
-/// never obscures tiny macOS window buttons or text characters.
-Offset computePrecisionOffsetOrigin(
-  Offset fingerDownPos, {
-  double upwardOffset = 36.0,
-}) {
-  final y = math.max(4.0, fingerDownPos.dy - upwardOffset);
-  return Offset(fingerDownPos.dx, y);
 }
 
 /// Non-interactive overlay rendering mobile-native touch ripples, hold rings,
@@ -695,7 +676,7 @@ class _MacTouchVisualOverlayState extends State<MacTouchVisualOverlay>
 
   void _onCursorOrCanvasChanged() {
     if (!mounted) return;
-    if (!_bus.reticleVisible && _bus.precisionFingerPosition == null) {
+    if (!_bus.reticleVisible) {
       return;
     }
     setState(() {});
@@ -739,9 +720,6 @@ class _MacTouchVisualOverlayState extends State<MacTouchVisualOverlay>
               holdStartedAt: _bus.holdStartedAt,
               holdArmed: _bus.holdArmed,
               dragPosition: _bus.dragPosition,
-              precisionFingerPosition:
-                  showReticle ? _bus.precisionFingerPosition : null,
-              reticlePosition: showReticle ? cursorPos : null,
               now: DateTime.now(),
             ),
           ),
@@ -765,8 +743,6 @@ class _MacTouchFeedbackPainter extends CustomPainter {
   final DateTime? holdStartedAt;
   final bool holdArmed;
   final Offset? dragPosition;
-  final Offset? precisionFingerPosition;
-  final Offset? reticlePosition;
   final DateTime now;
 
   static const int _holdDelayShowMs = 110;
@@ -778,8 +754,6 @@ class _MacTouchFeedbackPainter extends CustomPainter {
     required this.holdStartedAt,
     required this.holdArmed,
     required this.dragPosition,
-    required this.precisionFingerPosition,
-    required this.reticlePosition,
     required this.now,
   });
 
@@ -857,7 +831,7 @@ class _MacTouchFeedbackPainter extends CustomPainter {
       }
     }
 
-    // 3. Dragging halo during tap-and-drag.
+    // 3. Dragging halo during long-press drag-select and tap-and-drag.
     if (dragPosition != null) {
       canvas.drawCircle(
         dragPosition!,
@@ -875,24 +849,6 @@ class _MacTouchFeedbackPainter extends CustomPainter {
           ..strokeWidth = 1.8,
       );
     }
-
-    // 4. Subtle guide tether connecting finger to offset precision reticle.
-    if (precisionFingerPosition != null && reticlePosition != null) {
-      canvas.drawLine(
-        precisionFingerPosition!,
-        reticlePosition!,
-        Paint()
-          ..color = Colors.white.withOpacity(0.32)
-          ..strokeWidth = 1.2,
-      );
-      canvas.drawCircle(
-        precisionFingerPosition!,
-        5.0,
-        Paint()
-          ..color = Colors.white.withOpacity(0.35)
-          ..style = PaintingStyle.fill,
-      );
-    }
   }
 
   @override
@@ -905,9 +861,7 @@ class _MacTouchFeedbackPainter extends CustomPainter {
     }
     return oldDelegate.holdOrigin != holdOrigin ||
         oldDelegate.holdArmed != holdArmed ||
-        oldDelegate.dragPosition != dragPosition ||
-        oldDelegate.precisionFingerPosition != precisionFingerPosition ||
-        oldDelegate.reticlePosition != reticlePosition;
+        oldDelegate.dragPosition != dragPosition;
   }
 }
 

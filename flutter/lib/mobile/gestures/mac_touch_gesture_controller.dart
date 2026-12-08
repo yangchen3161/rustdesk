@@ -12,7 +12,6 @@ enum MacGesturePhase {
   idle,
   singlePending,
   longPressArmed,
-  precisionCursor,
   dragging,
   panningCanvas,
   scrolling,
@@ -49,23 +48,12 @@ class _ActivePointer {
         velocityTracker = VelocityTracker.withKind(kind);
 }
 
-class _PrecisionMotion {
-  bool canceled = false;
-  bool committed = false;
-  // The bus uses callback identity to coalesce deltas from this gesture.
-  late final bool Function() isCanceled;
-
-  _PrecisionMotion(MacTouchGestureController controller) {
-    isCanceled = () => canceled || (!committed && controller._disposed);
-  }
-}
-
 /// Zero-latency multi-touch gesture engine tuned for controlling macOS from Android phones.
 ///
 /// Key properties:
 /// - Eliminates the legacy 200ms debounce timer in [CustomTouchGestureRecognizer].
 /// - Feeds macOS pixel-level bidirectional trackpad scrolling (`type: 'trackpad'`) with inertial fling.
-/// - Separates single-finger scroll, tap-and-drag, long-press right-click, and long-press precision cursor.
+/// - Separates single-finger scroll, tap-and-drag, long-press right-click, and long-press drag-select.
 /// - Prevents accidental single-finger taps/drags when lifting multi-finger gestures asynchronously.
 class MacTouchGestureController {
   // Matches Android's natural thumb tap tolerance so tiny finger-pad jitter
@@ -109,8 +97,6 @@ class MacTouchGestureController {
 
   late final _leftHold = feedback ?? MacTouchFeedbackBus();
   MacGesturePreset? _activeGesturePreset;
-  _PrecisionMotion? _precisionMotion;
-  bool _disposed = false;
   bool _suppressTwoFingerTap = false;
 
   Timer? _longPressTimer;
@@ -233,9 +219,7 @@ class MacTouchGestureController {
 
   void handlePointerCancel(PointerCancelEvent event) {
     if (!kTouchBasedDeviceKinds.contains(event.kind)) return;
-    if (_pointers.remove(event.pointer) != null) {
-      _precisionMotion?.canceled = true;
-    }
+    _pointers.remove(event.pointer);
     _cancelLongPressTimer();
     _releaseLeftButtonIfHeld(interrupted: true);
     if (_pointers.isEmpty) {
@@ -252,8 +236,6 @@ class MacTouchGestureController {
   }
 
   void dispose() {
-    _disposed = true;
-    _precisionMotion = null;
     stopFling();
     _cancelLongPressTimer();
     _leftButtonHeld = false;
@@ -310,12 +292,9 @@ class MacTouchGestureController {
       _phase = MacGesturePhase.longPressArmed;
       feedback?.markHoldArmed();
       sink.triggerHaptic(MacHapticType.medium);
-      final isDirect = _effectivePreset == MacGesturePreset.directTouchScroll;
-      sink.showStatusHint(
-        isDirect ? '松手右键 · 移动微调光标' : '松手右键 · 拖动左键框选',
-        transient: false,
-      );
-      if (isDirect && sink.isInRemoteRect(armedPos)) {
+      sink.showStatusHint('松手右键 · 拖动左键框选', transient: false);
+      if (_effectivePreset == MacGesturePreset.directTouchScroll &&
+          sink.isInRemoteRect(armedPos)) {
         unawaited(_moveDirectCursor(armedPos));
       }
     });
@@ -367,33 +346,23 @@ class MacTouchGestureController {
         final armedOrigin = _longPressArmedPos ?? track.downPosition;
         final armedDist = (track.position - armedOrigin).distance;
         if (armedDist >= kPrecisionMoveSlop) {
+          feedback?.clearHold();
           if (_effectivePreset == MacGesturePreset.directTouchScroll) {
-            _phase = MacGesturePhase.precisionCursor;
-            final motion = _precisionMotion = _PrecisionMotion(this);
-            feedback?.clearHold();
-            feedback?.showReticle(sticky: true);
-            feedback?.updatePrecisionFinger(track.position);
-            sink.triggerHaptic(MacHapticType.selection);
-            sink.showStatusHint(
-              _config.precisionAutoClickOnRelease
-                  ? '精准微调 · 松手点击'
-                  : '精准微调光标',
-              transient: false,
-            );
-            final offsetAnchor =
-                computePrecisionOffsetOrigin(track.downPosition);
-            final firstDelta = delta * _config.precisionCursorFactor;
-            unawaited(_leftHold.queueLeftInput(() async {
-              if (motion.isCanceled()) return;
-              if (sink.isInRemoteRect(offsetAnchor)) {
-                await sink.moveCursorToLocal(offsetAnchor);
-              }
-              if (motion.isCanceled()) return;
-              await sink.moveCursorByDelta(firstDelta, isTouchMode: false);
-            }));
+            if (!sink.isInRemoteRect(armedOrigin)) {
+              _phase = MacGesturePhase.settled;
+              sink.showStatusHint(null);
+              break;
+            }
+            _phase = MacGesturePhase.dragging;
+            feedback?.updateDrag(track.position);
+            sink.triggerHaptic(MacHapticType.light);
+            sink.showStatusHint('拖拽中', transient: false);
+            _acquireCanvasDrag(origin: armedOrigin);
+            if (sink.isInRemoteRect(track.position)) {
+              _leftHold.moveHeldCursorToLocal(sink, track.position);
+            }
           } else {
             _phase = MacGesturePhase.dragging;
-            feedback?.clearHold();
             feedback?.updateDrag(track.position);
             feedback?.showReticle(sticky: false);
             sink.triggerHaptic(MacHapticType.light);
@@ -405,10 +374,6 @@ class MacTouchGestureController {
             );
           }
         }
-        break;
-      case MacGesturePhase.precisionCursor:
-        feedback?.updatePrecisionFinger(track.position);
-        _moveCursorPrecision(delta);
         break;
       case MacGesturePhase.dragging:
         feedback?.updateDrag(track.position);
@@ -508,15 +473,6 @@ class MacTouchGestureController {
           unawaited(_performPulsedClick(MouseButtons.right));
         }
         break;
-      case MacGesturePhase.precisionCursor:
-        _precisionMotion?.committed = true;
-        feedback?.updatePrecisionFinger(null);
-        sink.showStatusHint(null);
-        if (_config.precisionAutoClickOnRelease) {
-          unawaited(_performPulsedClick(MouseButtons.left));
-        }
-        feedback?.hideReticle(delay: const Duration(milliseconds: 220));
-        break;
       case MacGesturePhase.dragging:
         _releaseLeftButtonIfHeld();
         sink.showStatusHint(null);
@@ -586,14 +542,7 @@ class MacTouchGestureController {
     _releaseLeftButtonIfHeld(interrupted: true);
     feedback?.clearHold();
     feedback?.updateDrag(null);
-    feedback?.updatePrecisionFinger(null);
-    if (_phase == MacGesturePhase.precisionCursor) {
-      _precisionMotion?.canceled = true;
-      _precisionMotion = null;
-      feedback?.hideReticle();
-    }
     if (_phase == MacGesturePhase.longPressArmed ||
-        _phase == MacGesturePhase.precisionCursor ||
         _phase == MacGesturePhase.dragging) {
       sink.showStatusHint(null);
     }
@@ -801,13 +750,6 @@ class MacTouchGestureController {
     }
   }
 
-  void _moveCursorPrecision(Offset delta) {
-    if (delta == Offset.zero) return;
-    final scaled = delta * _config.precisionCursorFactor;
-    _leftHold.moveHeldCursor(sink, scaled,
-        bindHold: false, isCanceled: _precisionMotion?.isCanceled);
-  }
-
   void _resetScrollAxisState() {
     _scrollRemX = 0.0;
     _scrollRemY = 0.0;
@@ -959,10 +901,8 @@ class MacTouchGestureController {
     _releaseLeftButtonIfHeld();
     feedback?.clearHold();
     feedback?.updateDrag(null);
-    feedback?.updatePrecisionFinger(null);
     _phase = MacGesturePhase.idle;
     _activeGesturePreset = null;
-    _precisionMotion = null;
     _suppressTwoFingerTap = false;
     _maxPointersInGesture = 0;
     _isSecondTapCandidate = false;

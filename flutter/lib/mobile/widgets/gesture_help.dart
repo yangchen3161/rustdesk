@@ -205,13 +205,6 @@ class _GestureHelpState extends State<GestureHelp> {
               ),
             ),
             const SizedBox(height: 6),
-            if (cfg.preset == MacGesturePreset.directTouchScroll)
-              _macSwitchRow(
-                '长按精准微调松手自动点击',
-                cfg.precisionAutoClickOnRelease,
-                (v) => unawaited(_macStore
-                    .update(cfg.copyWith(precisionAutoClickOnRelease: v))),
-              ),
             _macSwitchRow(
               '自然滚动方向',
               cfg.naturalScroll,
@@ -284,8 +277,8 @@ class _GestureHelpState extends State<GestureHelp> {
       GestureInfo(
         width,
         GestureIcons.iconGesturePressHold,
-        '长按抬手 / 移动',
-        isDirect ? '右键 / 精准微调' : '右键 / 左键拖选',
+        '长按抬手 / 拖动',
+        '右键 / 左键拖选',
       ),
       GestureInfo(
         width,

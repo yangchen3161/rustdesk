@@ -655,7 +655,7 @@ void main() {
     });
 
     testWidgets(
-        'same-packet precision move and lift click at the adjusted anchor',
+        'same-packet direct long-press move and lift drags from armed origin',
         (tester) async {
       final sink = _RecordingSink();
       final controller = MacTouchGestureController(
@@ -668,26 +668,29 @@ void main() {
       addTearDown(controller.dispose);
       controller.handlePointerDown(_down(1, const Offset(100, 50), 0));
       await tester.pump(const Duration(milliseconds: 450));
-      final anchor = sink.absoluteGate = Completer<void>();
-      final delta = sink.moveGate = Completer<void>();
+      sink.clear();
+      final originGate = sink.absoluteGate = Completer<void>();
+      final downGate = sink.downGate = Completer<void>();
       controller.handlePointerMove(_move(1, const Offset(120, 50), 460));
       controller.handlePointerUp(_up(1, const Offset(120, 50), 460));
       await tester.pump();
-      expect(sink.cursorMovesTo.last, const Offset(100, 14));
-      expect(sink.cursorDeltas, isEmpty);
-      anchor.complete();
-      await tester.pump();
-      expect(sink.cursorDeltas, [const Offset(7, 0)]);
+      expect(sink.cursorMovesTo, [const Offset(100, 50)]);
       expect(sink.mouseEvents, isEmpty);
-      delta.complete();
+      sink.absoluteGate = null;
+      originGate.complete();
       await tester.pump();
-      expect(sink.downPositions, [const Offset(107, 14)]);
+      expect(sink.mouseEvents, [('down', MouseButtons.left)]);
+      expect(sink.downPositions.last, const Offset(100, 50));
+      downGate.complete();
+      await tester.pump();
+      expect(sink.cursorMovesTo, [const Offset(100, 50), const Offset(120, 50)]);
+      expect(sink.cursor, const Offset(120, 50));
       expect(sink.mouseEvents,
           [('down', MouseButtons.left), ('up', MouseButtons.left)]);
     });
 
     testWidgets(
-        'a canceled virtual Left preserves the precision auto-click position',
+        'a canceled virtual Left preserves an active direct long-press drag',
         (tester) async {
       final bus = MacTouchFeedbackBus();
       final sink = _RecordingSink();
@@ -704,19 +707,21 @@ void main() {
       await tester.pump(const Duration(milliseconds: 450));
       controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
       await tester.pump();
-      expect(sink.cursor, const Offset(107, 64));
+      expect(sink.cursor, const Offset(120, 100));
+      expect(sink.mouseEvents, [('down', MouseButtons.left)]);
 
       bus.acquireLeftHold(MacLeftHolder.virtualLeft, sink);
       controller.handlePointerMove(_move(1, const Offset(180, 100), 470));
       bus.cancelLeftHold(MacLeftHolder.virtualLeft, sink);
       controller.handlePointerUp(_up(1, const Offset(180, 100), 470));
       await tester.pump(const Duration(milliseconds: 250));
-      expect(sink.downPositions, [const Offset(128, 64)]);
+      expect(sink.cursor, const Offset(180, 100));
+      expect(sink.downPositions.last, const Offset(100, 100));
       expect(sink.mouseEvents,
           [('down', MouseButtons.left), ('up', MouseButtons.left)]);
     });
 
-    testWidgets('canceling both pointers discards queued precision motion',
+    testWidgets('canceling both pointers discards queued direct long-press motion',
         (tester) async {
       final bus = MacTouchFeedbackBus();
       final sink = _RecordingSink();
@@ -730,9 +735,6 @@ void main() {
       addTearDown(controller.dispose);
       controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
       await tester.pump(const Duration(milliseconds: 450));
-      controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
-      await tester.pump();
-      expect(sink.cursor, const Offset(107, 64));
       sink.clear();
 
       final down = sink.downGate = Completer<void>();
@@ -744,7 +746,7 @@ void main() {
       down.complete();
       await tester.pump();
       expect(sink.eventLog, ['down:left', 'downComplete', 'up:left']);
-      expect(sink.cursor, const Offset(107, 64));
+      expect(sink.cursor, const Offset(100, 100));
     });
 
     for (final liftEarly in [false, true]) {
@@ -1565,7 +1567,7 @@ void main() {
     });
 
     testWidgets(
-        'disposing after a normal precision lift preserves committed movement and click',
+        'disposing before direct long-press origin finishes never leaves a stuck press',
         (tester) async {
       final bus = MacTouchFeedbackBus();
       final sink = _RecordingSink();
@@ -1580,15 +1582,15 @@ void main() {
       );
       controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
       await tester.pump(const Duration(milliseconds: 450));
+      sink.clear();
       final anchor = sink.absoluteGate = Completer<void>();
       controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
       controller.handlePointerUp(_up(1, const Offset(120, 100), 470));
       controller.dispose();
       anchor.complete();
       await tester.pump();
-      expect(sink.downPositions, [const Offset(107, 64)]);
-      expect(sink.mouseEvents,
-          [('down', MouseButtons.left), ('up', MouseButtons.left)]);
+      expect(sink.mouseEvents, isEmpty);
+      expect(bus.leftButtonHeld, isFalse);
       bus.resetAll();
     });
 
@@ -1893,7 +1895,7 @@ void main() {
     }
 
     testWidgets(
-      'directTouchScroll preserves 0.35x precision cursor mode on long press and move',
+      'directTouchScroll unifies long-press drag with left-button hold and ignores precisionAutoClickOnRelease',
       (tester) async {
         final sink = _RecordingSink();
         final bus = MacTouchFeedbackBus.instance..resetAll();
@@ -1910,32 +1912,43 @@ void main() {
           await tester.pump(const Duration(milliseconds: 450));
 
           expect(controller.phase, MacGesturePhase.longPressArmed);
-          expect(sink.hints.last, '松手右键 · 移动微调光标');
+          expect(sink.hints.last, '松手右键 · 拖动左键框选');
+          sink.clear();
 
           controller.handlePointerMove(_move(1, const Offset(170, 200), 470));
-          expect(controller.phase, MacGesturePhase.precisionCursor);
-          expect(controller.isLeftButtonHeld, isFalse);
-          expect(sink.mouseEvents, isEmpty);
-          expect(
-            sink.cursorMovesTo.last,
-            computePrecisionOffsetOrigin(const Offset(150, 200)),
-          );
+          expect(controller.phase, MacGesturePhase.dragging);
+          expect(controller.isLeftButtonHeld, isTrue);
+          expect(bus.holdOrigin, isNull);
+          expect(bus.dragPosition, const Offset(170, 200));
+          expect(sink.hints.last, '拖拽中');
           await tester.pump();
-          expect(sink.cursorDeltas.first.dx, closeTo(20.0 * 0.35, 0.01));
+          expect(
+            sink.cursorMovesTo,
+            [const Offset(150, 200), const Offset(170, 200)],
+          );
+          expect(sink.downPositions.last, const Offset(150, 200));
+          expect(sink.mouseEvents, [('down', MouseButtons.left)]);
+          expect(sink.cursorDeltas, isEmpty);
 
           controller.handlePointerMove(_move(1, const Offset(190, 200), 490));
-          expect(sink.mouseEvents, isEmpty);
-          expect(sink.cursorDeltas.last.dx, closeTo(20.0 * 0.35, 0.01));
+          await tester.pump();
+          expect(sink.cursorMovesTo.last, const Offset(190, 200));
+          expect(sink.mouseEvents, [('down', MouseButtons.left)]);
 
           controller.handlePointerUp(_up(1, const Offset(190, 200), 510));
           await tester.pump(const Duration(milliseconds: 50));
+          expect(controller.phase, MacGesturePhase.idle);
+          expect(controller.isLeftButtonHeld, isFalse);
+          expect(bus.dragPosition, isNull);
+          expect(sink.hints.last, isNull);
           expect(
             sink.mouseEvents,
             [('down', MouseButtons.left), ('up', MouseButtons.left)],
           );
-
-          await tester.pump(const Duration(milliseconds: 260));
-          expect(bus.reticleVisible, isFalse);
+          expect(
+            sink.eventLog,
+            ['moveTo', 'down:left', 'moveTo', 'moveTo', 'up:left'],
+          );
         } finally {
           controller.dispose();
           bus.resetAll();
