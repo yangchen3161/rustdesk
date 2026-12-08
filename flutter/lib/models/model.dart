@@ -4846,7 +4846,9 @@ class FFI {
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }
-    if (isMobile && _closingAttemptToken == null) {
+    if (isMobile &&
+        _closingAttemptToken == null &&
+        _warmupAttemptToken != null) {
       return closeAttempt(closeSession: closeSession);
     }
     final closingToken = _closingAttemptToken ?? _warmupAttemptToken;
