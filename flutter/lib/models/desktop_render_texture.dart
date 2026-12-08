@@ -146,11 +146,14 @@ class _MobileGpuTexture {
       MethodChannel('com.orbilume.lumedesk/video_texture');
 
   int _handle = 0;
+  int _textureId = -1;
   int _display = 0;
-  SessionID? _sessionId;
+  late SessionID _sessionId;
+  Future<void>? _decoderDrain;
 
   Future<void> create(
-      int d, SessionID sessionId, FFI ffi, int generation) async {
+      int d, SessionID sessionId, FFI ffi, int generation,
+      {bool deferPublish = false}) async {
     _display = d;
     _sessionId = sessionId;
     try {
@@ -168,7 +171,8 @@ class _MobileGpuTexture {
         return;
       }
       _handle = handle;
-      ffi.textureModel.setMobileTextureId(tid);
+      _textureId = tid;
+      if (!deferPublish) ffi.textureModel.setMobileTextureId(tid);
       ffi.textureModel.setGpuTextureId(display: d, id: tid);
       if (isIOS) {
         ffi.textureModel.setRgbaTextureId(display: d, id: tid);
@@ -181,15 +185,18 @@ class _MobileGpuTexture {
     }
   }
 
+  void unregister() {
+    if (_handle == 0 || _decoderDrain != null) return;
+    platformFFI.registerGpuTexture(_sessionId, _display, 0);
+    _decoderDrain = Future<void>.delayed(const Duration(milliseconds: 50));
+  }
+
   Future<void> destroy(bool unregisterTexture) async {
+    if (unregisterTexture) unregister();
     final handle = _handle;
-    final sid = _sessionId;
     _handle = 0;
-    if (unregisterTexture && sid != null && handle != 0) {
-      platformFFI.registerGpuTexture(sid, _display, 0);
-      await Future.delayed(const Duration(milliseconds: 50));
-    }
     if (handle != 0) {
+      await _decoderDrain;
       try {
         await _channel.invokeMethod('disposeTexture', {'handle': handle});
       } catch (e) {
@@ -205,6 +212,7 @@ class TextureModel {
   final Map<int, _PixelbufferTexture> _pixelbufferRenderTextures = {};
   final Map<int, _GpuTexture> _gpuRenderTextures = {};
   _MobileGpuTexture? _mobileRenderTexture;
+  _MobileGpuTexture? _retiringMobileTexture;
   int _mobileRecreateGen = 0;
   final RxInt mobileTextureId = (-1).obs;
 
@@ -218,15 +226,29 @@ class TextureModel {
       final generation = ++_mobileRecreateGen;
       final replacement = _MobileGpuTexture();
       _mobileRenderTexture = replacement;
-      // Unregister synchronously before a decoder can attribute an old callback
-      // to the restored display. Only the new surface publishes its texture ID.
-      final retiring = old.destroy(true);
-      setMobileTextureId(-1);
-      await Future.wait([
-        replacement.create(display, ffi.sessionId, ffi, generation),
-        retiring,
-      ]);
+      // Keep the last painted surface alive after detaching it from the decoder.
+      if (old._handle != 0 && mobileTextureId.value == old._textureId) {
+        old.unregister();
+        _retiringMobileTexture = old;
+      } else {
+        old.destroy(true); // An unpublished allocation was superseded.
+      }
+      await replacement.create(display, ffi.sessionId, ffi, generation,
+          deferPublish: true);
       if (generation != _mobileRecreateGen || ffi.closed) return;
+    } else if (defaultTargetPlatform == TargetPlatform.iOS) {
+      final target =
+          ffi.ffiModel.pi.tryGetDisplayIfNotAllDisplay(display: display);
+      if (target != null && target.width > 0 && target.height > 0) {
+        // Even unchanged dimensions rearm the native render-type notification.
+        await bind.sessionSetSize(
+          sessionId: ffi.sessionId,
+          display: display,
+          width: target.width,
+          height: target.height,
+        );
+        if (ffi.closed) return;
+      }
     }
     await bind.sessionRefresh(sessionId: ffi.sessionId, display: display);
   }
@@ -236,7 +258,27 @@ class TextureModel {
     final texture = _mobileRenderTexture;
     _mobileRenderTexture = null;
     setMobileTextureId(-1);
+    final retiring = releaseRetiredMobileTexture();
     await texture?.destroy(unregister);
+    await retiring;
+  }
+
+  void commitPendingMobileGpuTexture(int display) {
+    final texture = _mobileRenderTexture;
+    if (texture == null ||
+        texture._display != display ||
+        texture._handle == 0 ||
+        texture._textureId == mobileTextureId.value) return;
+    setMobileTextureId(texture._textureId);
+    releaseRetiredMobileTexture();
+  }
+
+  Future<void>? releaseRetiredMobileTexture() {
+    final retired = _retiringMobileTexture;
+    if (retired == null) return null;
+    _retiringMobileTexture = null;
+    if (mobileTextureId.value == retired._textureId) setMobileTextureId(-1);
+    return retired.destroy(false);
   }
 
   void setMobileTextureId(int id) {

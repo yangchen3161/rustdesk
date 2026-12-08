@@ -9,6 +9,7 @@ import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/mobile/mobile_background_keepalive.dart';
 import 'package:flutter_hbb/mobile/mobile_network_readiness.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
+import 'package:flutter_hbb/models/desktop_render_texture.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -177,6 +178,8 @@ class _Session extends Fake implements FFI {
   final _Input inputModel = _Input();
   @override
   final _Frames imageModel = _Frames();
+  @override
+  late final textureModel = TextureModel(WeakReference(this));
   @override
   final _Canvas canvasModel = _Canvas();
   @override

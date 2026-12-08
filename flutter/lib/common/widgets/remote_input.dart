@@ -263,6 +263,8 @@ class _RawTouchGestureDetectorRegionState
         return;
       }
     }
+    // The double-tap recognizer owns both releases once it wins the arena.
+    _touchLeftButtonDown = false;
     await inputModel.tap(MouseButtons.left);
     await inputModel.tap(MouseButtons.left);
   }

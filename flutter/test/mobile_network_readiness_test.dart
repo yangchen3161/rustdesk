@@ -37,6 +37,7 @@ class _Binding extends Fake implements RustdeskImpl {
   final inputs = <String>[];
   final gpuRegistrations = <(int, int)>[];
   final refreshedDisplays = <int>[];
+  final displayUpdates = <String>[];
 
   @override
   void sessionRegisterGpuTexture({
@@ -94,12 +95,24 @@ class _Binding extends Fake implements RustdeskImpl {
       name;
 
   @override
+  Future<void> sessionSetSize({
+    required common.SessionID sessionId,
+    required int display,
+    required int width,
+    required int height,
+    dynamic hint,
+  }) async {
+    displayUpdates.add('size $display ${width}x$height');
+  }
+
+  @override
   Future<void> sessionRefresh({
     required common.SessionID sessionId,
     required int display,
     dynamic hint,
   }) async {
     refreshedDisplays.add(display);
+    displayUpdates.add('refresh $display');
   }
 
   @override
@@ -239,6 +252,8 @@ class _Canvas extends Fake implements CanvasModel {
 
 class _Cursor extends Fake implements CursorModel {
   @override
+  bool get lastIsBlocked => false;
+  @override
   Rect? get keyHelpToolsRectToAdjustCanvas => null;
   @override
   bool get gotMouseControl => true;
@@ -312,7 +327,7 @@ class _Session extends Fake implements FFI {
   @override
   final lanPeersModel = _LanPeers();
   @override
-  final _Frames imageModel = _Frames();
+  ImageModel imageModel = _Frames();
   @override
   final _Canvas canvasModel = _Canvas();
   @override
@@ -1045,7 +1060,7 @@ void main() {
       ]);
     }
 
-    for (final interruption in ['none', 'close', 'switch again']) {
+    for (final interruption in ['none', 'close', 'switch again', 'fallback']) {
       testWidgets(
           'Android GPU display restore during allocation: $interruption',
           (tester) async {
@@ -1065,6 +1080,7 @@ void main() {
         });
         addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
         final textures = session.textureModel;
+        final images = ImageModel(WeakReference(session));
         textures.updateCurrentDisplay(0);
         await tester.pump();
         expect(binding.gpuRegistrations, [(0, 42)]);
@@ -1074,6 +1090,8 @@ void main() {
         await tester.pump();
         expect(created, 2);
         expect(binding.gpuRegistrations, [(0, 42), (0, 0)]);
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(textures.mobileTextureId.value, 7);
         expect(disposed, isEmpty);
         if (interruption == 'close') {
           model.clearSilentResumeReconnect(leavingSession: true);
@@ -1084,8 +1102,6 @@ void main() {
 
         replacement.complete({'textureId': 8, 'handle': 43});
         await tester.pump();
-        expect(disposed, isNot(contains(42)));
-        await tester.pump(const Duration(milliseconds: 50));
         await switching;
         if (interruption == 'close') {
           expect(disposed, unorderedEquals([42, 43]));
@@ -1093,23 +1109,82 @@ void main() {
           expect(textures.mobileTextureId.value, -1);
           expect(binding.refreshedDisplays, isEmpty);
         } else if (interruption == 'switch again') {
-          expect(disposed, unorderedEquals([42, 43]));
+          expect(disposed, [43]);
           expect(binding.gpuRegistrations, [(0, 42), (0, 0), (0, 44)]);
-          expect(textures.mobileTextureId.value, 9);
+          expect(textures.mobileTextureId.value, 7);
           expect(binding.refreshedDisplays, [0]);
           model.clearSilentResumeReconnect();
+          await images.onMobileTextureEvent(const EventToUI_Texture(0, true));
+          expect(textures.mobileTextureId.value, 9);
+          expect(disposed, [43, 42]);
         } else {
-          expect(disposed, [42]);
+          expect(disposed, isEmpty);
           expect(binding.gpuRegistrations, [(0, 42), (0, 0), (1, 43)]);
-          expect(textures.mobileTextureId.value, 8);
           expect(binding.refreshedDisplays, [1]);
+          await images.onMobileTextureEvent(const EventToUI_Texture(0, true));
+          expect(textures.mobileTextureId.value, 7);
           expect(model.onVideoFrame(const EventToUI.texture(0, true)), isFalse);
           expect(model.silentResumeReconnecting.value, isTrue);
+          if (interruption == 'fallback') {
+            await images.onMobileTextureEvent(const EventToUI_Texture(1, false));
+            expect(textures.mobileTextureId.value, -1);
+            expect(disposed, [42]);
+            expect(model.silentResumeReconnecting.value, isTrue);
+          }
+          await images.onMobileTextureEvent(const EventToUI_Texture(1, true));
+          expect(textures.mobileTextureId.value, 8);
+          expect(disposed, [42]);
           expect(model.onVideoFrame(const EventToUI.texture(1, true)), isTrue);
           expect(model.silentResumeReconnecting.value, isFalse);
         }
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
     }
+
+    testWidgets(
+        'pending retry preserves the GPU-only frame across a stale fallback',
+        (tester) async {
+      final images = session.imageModel = ImageModel(WeakReference(session));
+      await images.onMobileTextureEvent(const EventToUI_Texture(0, true));
+      model.markMobileForegroundResumed();
+      await event(disconnect);
+      await event(transientErr);
+      expect(model.silentResumeRetryPolicy.hasPendingAttempt, isTrue);
+      await images.onMobileTextureEvent(const EventToUI_Texture(0, false));
+      expect(images.hasTextureFrame, isTrue);
+      expect(images.image, isNull);
+      await event(transientErr);
+      expect(model.silentResumeReconnecting.value, isTrue);
+      expect(session.dialogManager.tags, isEmpty);
+      model.clearSilentResumeReconnect();
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('a newer GPU frame discards an in-flight decoded image',
+        (tester) async {
+      final images = ImageModel(WeakReference(session));
+      model.pi.displays.value = [
+        Display()
+          ..width = 1
+          ..height = 1
+      ];
+      await tester.runAsync(() async {
+        late ui.Image decoded;
+        final previous = ui.Image.onCreate;
+        ui.Image.onCreate = (image) {
+          previous?.call(image);
+          decoded = image;
+        };
+        try {
+          final pending = images.decodeAndUpdate(0, Uint8List(4));
+          await images.onMobileTextureEvent(const EventToUI_Texture(0, true));
+          await pending;
+          expect(images.hasTextureFrame, isTrue);
+          expect(images.image, isNull);
+          expect(decoded.debugDisposed, isTrue);
+        } finally {
+          ui.Image.onCreate = previous;
+        }
+      });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
     testWidgets(
         'Android fallback paints decoded RGBA and waits for the restored display',
@@ -1204,8 +1279,9 @@ void main() {
         expect(model.onVideoFrame(const EventToUI.rgba(0)), isFalse);
         expect(model.silentResumeReconnecting.value, isTrue);
         expect(model.onVideoFrame(const EventToUI.rgba(1)), isFalse);
+        expect(model.onVideoFrame(const EventToUI.texture(1, true)), isFalse);
         await event(switchToDisplay1);
-        expect(binding.refreshedDisplays, [1]);
+        expect(binding.displayUpdates, ['size 1 2560x1440', 'refresh 1']);
         expect(model.silentResumeReconnecting.value, isTrue);
         expect(model.onVideoFrame(const EventToUI.rgba(1)), isTrue);
         expect(model.silentResumeReconnecting.value, isFalse);
@@ -1431,6 +1507,28 @@ void main() {
       await tester.tap(find.text('Toolbar'));
       await tester.tap(find.byTooltip('Cancel'));
       expect(localTaps, 2);
+    });
+
+    testWidgets('a long press after an Android double-tap sends down and up',
+        (tester) async {
+      session.ffiModel.toggleTouchMode();
+      session.ffiModel.pi.platform = 'Android';
+      await tester.pumpWidget(MaterialApp(home: canvas(RawTouchGestureDetectorRegion(
+        ffi: session, child: const ColoredBox(color: Colors.black),
+      ))));
+      const point = Offset(100, 100);
+      await tester.tapAt(point);
+      await tester.pump(const Duration(milliseconds: 75));
+      await tester.tapAt(point);
+      final events = session.inputModel.mouseEvents;
+      final click = [('down', MouseButtons.left), ('up', MouseButtons.left)];
+      expect(events, [('down', MouseButtons.left), ...click, ...click]);
+      events.clear();
+      final finger = await tester.startGesture(point);
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(events, [click.first]);
+      await finger.up();
+      expect(events, click);
     });
 
     testWidgets('silent resume releases an established mouse hold-drag once',

@@ -2274,16 +2274,28 @@ class ImageModel with ChangeNotifier {
     // Android sends a renderer change, without a video frame, on GPU fallback.
     final active = isIOS || frame.field1;
     final ffi = parent.target;
-    if (ffi == null || (active && ffi.ffiModel._ignoreResumeFrame(frame))) {
+    if (ffi == null ||
+        ffi.ffiModel._silentResumeRetryPolicy.hasPendingAttempt ||
+        (active && ffi.ffiModel._ignoreResumeFrame(frame))) {
       return false;
     }
     final wasReady = hasFrame;
     _hasTextureFrame = active;
+    if (active) {
+      _imageEpoch++;
+      ffi.textureModel.commitPendingMobileGpuTexture(frame.field0);
+    } else {
+      ffi.textureModel.releaseRetiredMobileTexture();
+    }
     if (active && !wasReady) {
       await initializeCursorAndCanvas(ffi);
     }
     notifyListeners();
     return active;
+  }
+
+  Future<void> onTextureFrame(int display, {required bool gpuTexture}) async {
+    await onMobileTextureEvent(EventToUI_Texture(display, gpuTexture));
   }
 
   void notifyFrameLayoutChanged() {
@@ -2370,6 +2382,7 @@ class ImageModel with ChangeNotifier {
     if (image != null) {
       if (isMobile && defaultTargetPlatform == TargetPlatform.android) {
         _hasTextureFrame = false;
+        parent.target?.textureModel.releaseRetiredMobileTexture();
       }
       notifyListeners();
     }
