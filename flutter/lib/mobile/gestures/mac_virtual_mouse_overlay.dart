@@ -1,11 +1,8 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_controller.dart';
-import 'package:flutter_hbb/models/input_model.dart';
 
 /// Optional, draggable floating Left/Right virtual mouse buttons mounted above
 /// [MacTouchGestureSurface].
@@ -39,48 +36,6 @@ class MacVirtualMouseOverlay extends StatefulWidget {
   State<MacVirtualMouseOverlay> createState() => _MacVirtualMouseOverlayState();
 }
 
-class _RightPress {
-  final MacGestureActionSink sink;
-  final _heldFor = WidgetsBinding.instance.samplingClock.stopwatch();
-  final _released = Completer<void>();
-  Timer? _pulseTimer;
-  bool _canceled = false;
-
-  _RightPress(this.sink);
-
-  Future<void> sendDown() async {
-    // Match the virtual Left dispatch boundary within a pointer packet.
-    await Future<void>.value();
-    if (_canceled) return;
-    await sink.mouseDown(MouseButtons.right);
-    _heldFor.start();
-    if (_canceled) _sendUp();
-  }
-
-  Future<void> release(Duration minimum) {
-    if (!_heldFor.isRunning) return Future<void>.value();
-    final remaining = minimum - _heldFor.elapsed;
-    if (!_canceled && remaining > Duration.zero) {
-      _pulseTimer = Timer(remaining, _sendUp);
-    } else {
-      _sendUp();
-    }
-    return _released.future;
-  }
-
-  void cancel() {
-    _canceled = true;
-    _pulseTimer?.cancel();
-    if (_heldFor.isRunning) _sendUp();
-  }
-
-  void _sendUp() {
-    if (!_released.isCompleted) {
-      _released.complete(sink.mouseUp(MouseButtons.right));
-    }
-  }
-}
-
 class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
     with WidgetsBindingObserver {
   static const double _kPillWidth = 152.0;
@@ -92,9 +47,6 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
   int? _leftPointerId;
 
   int? _rightPointerId;
-  final _rightInput = MacInputQueue();
-  _RightPress? _rightPress;
-  final _releasingRight = <_RightPress>{};
 
   MacGestureConfigStore get _store =>
       widget.configStore ?? MacGestureConfigStore.instance;
@@ -186,52 +138,29 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
   void _onRightPointerDown(PointerDownEvent event) {
     if (_rightPointerId != null) return;
     _rightPointerId = event.pointer;
-    final press = _rightPress = _RightPress(widget.sink);
+    _feedback.acquireRightHold(widget.sink);
     widget.sink.triggerHaptic(MacHapticType.light);
-    unawaited(_rightInput.run(press.sendDown));
     if (mounted) setState(() {});
   }
 
-  void _onRightPointerUp(PointerUpEvent event) {
+  Future<void> _onRightPointerUp(PointerUpEvent event) async {
     if (_rightPointerId != event.pointer) return;
-    _commitRightRelease();
+    _rightPointerId = null;
+    await _feedback.releaseRightHold(minHoldDuration: widget.clickPulseDuration);
+    if (mounted) setState(() {});
   }
 
   void _onRightPointerCancel(PointerCancelEvent event) {
     if (_rightPointerId != event.pointer) return;
-    _commitRightRelease(cancelPointer: true);
-  }
-
-  void _commitRightRelease({bool notifyUi = true, bool cancelPointer = false}) {
-    final press = _rightPress;
-    _rightPress = null;
     _rightPointerId = null;
-    if (press != null) {
-      if (cancelPointer) {
-        press.cancel();
-      } else {
-        _releasingRight.add(press);
-      }
-      final pulse = widget.clickPulseDuration;
-      unawaited(_rightInput.run(() async {
-        try {
-          await press.release(pulse);
-        } finally {
-          if (_releasingRight.remove(press) && mounted) setState(() {});
-        }
-      }));
-    }
-    if (notifyUi && mounted) setState(() {});
+    _feedback.cancelRightHold();
+    if (mounted) setState(() {});
   }
 
   void _forceReleaseAll({bool notifyUi = true}) {
+    _rightPointerId = null;
+    _feedback.forceReleaseRightHold();
     _commitLeftRelease(notifyUi: notifyUi, teardown: true);
-
-    for (final press in _releasingRight) {
-      press.cancel();
-    }
-    _releasingRight.clear();
-    _commitRightRelease(notifyUi: notifyUi, cancelPointer: true);
   }
 
   Offset _clampedPosition(Size viewport) {
@@ -265,7 +194,7 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
           }
           final pos = _clampedPosition(viewport);
           final leftActive = _leftPointerId != null;
-          final rightActive = _rightPointerId != null || _releasingRight.isNotEmpty;
+          final rightActive = _feedback.virtualRightButtonActive;
 
           return Stack(
             fit: StackFit.expand,

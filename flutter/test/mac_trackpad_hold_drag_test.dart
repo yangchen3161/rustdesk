@@ -881,6 +881,94 @@ void main() {
             minHoldDuration: const Duration(milliseconds: 25));
       }
 
+      testWidgets(
+          'queued virtual taps keep their position before the next canvas tap',
+          (tester) async {
+        await secondTapDown(tester);
+        canvas.downPositions.clear();
+        final gate = canvas.absoluteGate = Completer<void>();
+        controller.handlePointerMove(_move(2, end, 30));
+        for (var i = 0; i < 2; i++) {
+          bus.acquireLeftHold(MacLeftHolder.virtualLeft, canvas);
+          bus.releaseLeftHold(MacLeftHolder.virtualLeft, canvas,
+              minHoldDuration: const Duration(milliseconds: 25));
+        }
+        controller.handlePointerUp(_up(2, end, 40));
+        const next = Offset(300, 100);
+        controller.handlePointerDown(_down(3, next, 50));
+        controller.handlePointerUp(_up(3, next, 60));
+        canvas.canPosition = false;
+        gate.complete();
+        await tester.pump();
+        canvas.canPosition = true;
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(canvas.downPositions, [origin, origin, next]);
+        expect(canvas.mouseEvents, [
+          for (var i = 0; i < 3; i++) ...[
+            ('down', MouseButtons.left),
+            ('up', MouseButtons.left)
+          ],
+        ]);
+      });
+
+      for (final accepted in [false, true]) {
+        testWidgets(
+            'virtual taps across canvas positioning (accepted: $accepted)',
+            (tester) async {
+          await secondTapDown(tester);
+          bus.acquireLeftHold(MacLeftHolder.virtualLeft, virtual);
+          await tester.pump();
+          canvas.canPosition = accepted;
+          final gate = canvas.absoluteGate = Completer<void>();
+          controller.handlePointerMove(_move(2, end, 30));
+          void liftVirtual() =>
+              bus.releaseLeftHold(MacLeftHolder.virtualLeft, virtual,
+                  minHoldDuration: const Duration(milliseconds: 25));
+          liftVirtual();
+          await tester.pump(const Duration(milliseconds: 100));
+          bus.acquireLeftHold(MacLeftHolder.virtualLeft, virtual);
+          gate.complete();
+          await tester.pump();
+          liftVirtual();
+          await tester.pump(const Duration(milliseconds: 25));
+          expect(
+              virtual.eventLog,
+              accepted
+                  ? ['down:left']
+                  : ['down:left', 'up:left', 'down:left', 'up:left']);
+          controller.handlePointerUp(_up(2, end, 160));
+          await tester.pump();
+          expect(canvas.mouseEvents, isEmpty);
+          if (accepted) expect(virtual.eventLog, ['down:left', 'up:left']);
+        });
+      }
+
+      for (final teardown in [false, true]) {
+        testWidgets(
+            'pending canvas origin with virtual ${teardown ? "teardown" : "pointer cancel"}',
+            (tester) async {
+          await secondTapDown(tester);
+          canvas.canPosition = false;
+          final gate = canvas.absoluteGate = Completer<void>();
+          controller.handlePointerMove(_move(2, end, 30));
+          tapVirtualLeft();
+          if (teardown) {
+            tapVirtualLeft();
+            bus.forceReleaseLeftHold(MacLeftHolder.virtualLeft);
+            controller.handlePointerUp(_up(2, end, 40));
+          } else {
+            bus.acquireLeftHold(MacLeftHolder.virtualLeft, virtual);
+            controller.handlePointerUp(_up(2, end, 40));
+            bus.cancelLeftHold(MacLeftHolder.virtualLeft, virtual);
+          }
+          gate.complete();
+          await tester.pump(const Duration(milliseconds: 50));
+          expect(
+              virtual.eventLog, teardown ? isEmpty : ['down:left', 'up:left']);
+          expect(canvas.mouseEvents, isEmpty);
+        });
+      }
+
       for (final cancelSecond in [false, true]) {
         testWidgets('rejected origin preserves first virtual tap (cancel second: $cancelSecond)',
             (tester) async {
@@ -1235,6 +1323,60 @@ void main() {
         bus.resetAll();
         await store.update(saved);
       }
+    });
+
+    testWidgets(
+        'only virtual Left teardown interrupts its pending native pulse',
+        (tester) async {
+      final bus = MacTouchFeedbackBus();
+      final sink = _RecordingSink();
+      bus.acquireLeftHold(MacLeftHolder.virtualLeft, sink);
+      bus.releaseLeftHold(MacLeftHolder.virtualLeft, sink,
+          minHoldDuration: const Duration(milliseconds: 25));
+      await tester.pump(const Duration(milliseconds: 5));
+      bus.forceReleaseLeftHold(MacLeftHolder.canvasDrag);
+      await tester.pump(const Duration(milliseconds: 5));
+      expect(sink.eventLog, ['down:left']);
+      final up = sink.upGate = Completer<void>();
+      bus.forceReleaseLeftHold(MacLeftHolder.virtualLeft);
+      expect(sink.eventLog, ['down:left', 'up:left']);
+      bus.acquireLeftHold(MacLeftHolder.canvasDrag, sink);
+      bus.releaseLeftHold(MacLeftHolder.canvasDrag, sink);
+      await tester.pump(const Duration(milliseconds: 25));
+      expect(sink.eventLog, ['down:left', 'up:left']);
+      up.complete();
+      await tester.pump();
+      expect(sink.eventLog, ['down:left', 'up:left', 'down:left', 'up:left']);
+    });
+
+    testWidgets(
+        'a pending Right pulse preserves button order across the next packet',
+        (tester) async {
+      final sink = _RecordingSink();
+      await _withVirtualMouse(tester, MacTouchFeedbackBus(), sink,
+          (left, right) async {
+        final send = tester.binding.handlePointerEvent;
+        send(_down(1, right, 0));
+        send(_up(1, right, 0));
+        await tester.pump(const Duration(milliseconds: 5));
+        send(_down(2, right, 5));
+        send(_down(3, left, 5));
+        await tester.pump();
+        expect(sink.eventLog, ['down:right']);
+        await tester.pump(const Duration(milliseconds: 20));
+        expect(sink.eventLog,
+            ['down:right', 'up:right', 'down:right', 'down:left']);
+        send(_up(2, right, 25));
+        await tester.pump(const Duration(milliseconds: 25));
+        sink.clear();
+        send(_down(4, right, 50));
+        send(_up(4, right, 50));
+        await tester.pump(const Duration(milliseconds: 25));
+        expect(sink.eventLog, ['down:right', 'up:right']);
+        send(_up(3, left, 75));
+        await tester.pump();
+        expect(sink.eventLog.last, 'up:left');
+      });
     });
 
     for (final button in [MouseButtons.left, MouseButtons.right]) {
