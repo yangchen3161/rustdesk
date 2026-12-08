@@ -1,4 +1,8 @@
+import 'dart:async';
+
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_key_repeat.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_keyboard_panel.dart';
@@ -6,6 +10,10 @@ import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _TestSink implements MacGestureActionSink {
+  _TestSink({this.firstDispatch});
+
+  final Future<void>? firstDispatch;
+
   @override
   bool isCanvasLocked = false;
 
@@ -64,6 +72,7 @@ class _TestSink implements MacGestureActionSink {
       if (command) 'Cmd',
     ];
     combos.add(mods.isEmpty ? vkName : '${mods.join('+')}+$vkName');
+    if (combos.length == 1 && firstDispatch != null) await firstDispatch;
   }
 
   @override
@@ -314,6 +323,22 @@ void main() {
       expect(isRepeatFlags.skip(1).every((f) => f), isTrue);
     });
 
+    testWidgets('a delayed first Backspace tick uses the actual hold duration',
+        (tester) async {
+      var elapsed = Duration.zero;
+      final controller = MacKeyRepeatController(elapsedClock: () => elapsed);
+      final fires = <bool>[];
+      controller.start(profile: kMacBackspaceRepeatProfile, onFire: fires.add);
+      elapsed = const Duration(milliseconds: 1300);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(fires, [false, true]);
+      await tester.pump(const Duration(milliseconds: 44));
+      expect(fires, [false, true]);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(fires, [false, true, true]);
+      controller.dispose();
+    });
+
     testWidgets(
         'steady profile (VK_LEFT) stays strictly 75ms over 2000ms hold without acceleration',
         (tester) async {
@@ -389,6 +414,57 @@ void main() {
   });
 
   group('MacKeyboardPanel repeat behavior & anti-stuck-key guarantees', () {
+    testWidgets('a pending Backspace shortcut queues no repeats across release',
+        (tester) async {
+      _configurePhoneViewport(tester);
+      final first = Completer<void>();
+      final sink = _TestSink(firstDispatch: first.future);
+      await tester.pumpWidget(_buildPanelHarness(sink: sink));
+      final hold = await tester.startGesture(tester.getCenter(find.text('⌫')));
+      await tester.pump(const Duration(milliseconds: 1500));
+      expect(sink.combos, ['VK_BACK']);
+      await hold.up();
+      first.complete();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(sink.combos, ['VK_BACK']);
+    });
+
+    testWidgets('secondary mouse button leaves Backspace idle', (tester) async {
+      _configurePhoneViewport(tester);
+      final sink = _TestSink();
+      await tester.pumpWidget(_buildPanelHarness(sink: sink));
+      final hold = await tester.startGesture(
+        tester.getCenter(find.text('⌫')),
+        kind: PointerDeviceKind.mouse,
+        buttons: kSecondaryMouseButton,
+      );
+      await tester.pump(const Duration(milliseconds: 550));
+      expect(_buttonMaterial(tester, 'VK_BACK').color, const Color(0xFF2D313C));
+      await hold.up();
+      expect(sink.combos, isEmpty);
+    });
+
+    testWidgets('Tab reaches Backspace and Space for single keyboard activation',
+        (tester) async {
+      _configurePhoneViewport(tester);
+      final sink = _TestSink();
+      await tester.pumpWidget(_buildPanelHarness(sink: sink));
+      for (final (previous, label, key) in [
+        ('L', '⌫', LogicalKeyboardKey.enter),
+        ('M', 'Space', LogicalKeyboardKey.space),
+      ]) {
+        Focus.of(tester.element(find.text(previous))).requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pump();
+        expect(Focus.of(tester.element(find.text(label))).hasPrimaryFocus, isTrue);
+        await tester.sendKeyDownEvent(key);
+        await tester.pump(const Duration(milliseconds: 600));
+        await tester.sendKeyUpEvent(key);
+      }
+      expect(sink.combos, ['VK_BACK', 'VK_SPACE']);
+    });
+
     testWidgets(
         'VK_RETURN (Enter) held for 2000ms fires strictly once on release and NEVER repeats',
         (tester) async {
@@ -484,12 +560,15 @@ void main() {
 
       final backFinder = find.byKey(const ValueKey('mac-kb-repeat-VK_BACK'));
       final backRect = tester.getRect(backFinder);
-      final gesture = await tester.startGesture(backRect.center);
+      // Start near the edge so these moves test hit slop without losing the
+      // tap arena to PageView.
+      final start = backRect.topCenter + const Offset(0, 2);
+      final gesture = await tester.startGesture(start);
 
       // Small tremor (4px) within bounds keeps repeating cleanly.
       await tester.pump(const Duration(milliseconds: 400));
       expect(sink.combos.length, 2);
-      await gesture.moveTo(backRect.center + const Offset(4, -3));
+      await gesture.moveTo(start + const Offset(4, 0));
       await tester.pump(const Duration(milliseconds: 150));
       expect(sink.combos.length, 4);
 
@@ -499,7 +578,7 @@ void main() {
       expect(sink.combos.length, 5);
 
       // Slide past hitSlop (> 12px outside edge) -> cancels immediately.
-      await gesture.moveTo(Offset(backRect.center.dx, backRect.top - 20));
+      await gesture.moveTo(Offset(backRect.center.dx, backRect.top - 13));
       await tester.pump();
       final countAfterSlideOut = sink.combos.length;
       expect(_buttonMaterial(tester, 'VK_BACK').color, const Color(0xFF2D313C));
@@ -716,7 +795,7 @@ void main() {
     });
 
     testWidgets(
-        'PageView horizontal swipe starting on Space cancels repeat when scrolling begins',
+        'PageView cancels Space on the first horizontal drag inside its bounds',
         (tester) async {
       _configurePhoneViewport(tester);
       final sink = _TestSink();
@@ -728,10 +807,10 @@ void main() {
       // Press #1 fires on pointer down.
       expect(sink.combos, ['VK_SPACE']);
 
-      // Drag left enough for PageView to take over horizontal scroll, then hold.
-      await gesture.moveBy(const Offset(-40, 0));
-      await tester.pump();
-      await gesture.moveBy(const Offset(-80, 0));
+      const move = Offset(-24, 0);
+      final space = find.byKey(const ValueKey('mac-kb-repeat-VK_SPACE'));
+      expect(tester.getRect(space).contains(spaceCenter + move), isTrue);
+      await gesture.moveBy(move);
       await tester.pump(const Duration(milliseconds: 1000));
 
       // Holding mid-swipe must NOT trigger any repeat fires.

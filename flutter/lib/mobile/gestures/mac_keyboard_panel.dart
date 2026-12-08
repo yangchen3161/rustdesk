@@ -561,11 +561,14 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
     );
   }
 
-  void _pressRepeatableKey(String vkName, {required bool isRepeat}) {
-    unawaited(_ctrl.dispatchKey(widget.sink, vkName, haptic: !isRepeat));
-    if (mounted) {
+  Future<void> _pressRepeatableKey(String vkName,
+      {required bool isRepeat}) async {
+    final clearsModifiers = !_ctrl.comboMode && _ctrl.hasAnyModifier;
+    final dispatch = _ctrl.dispatchKey(widget.sink, vkName, haptic: !isRepeat);
+    if (clearsModifiers && mounted) {
       setState(() {});
     }
+    await dispatch;
   }
 
   Widget _buildKeyRow(List<_KeySpec> keys) {

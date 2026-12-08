@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
 /// Default initial hold delay before a repeatable key starts auto-repeating.
@@ -117,18 +118,25 @@ MacKeyRepeatProfile? macKeyRepeatProfileFor(String vkName) {
   }
 }
 
-/// Pure, deterministic timer state machine for virtual key auto-repeat.
+typedef MacKeyRepeatFireCallback = FutureOr<void> Function(bool isRepeat);
+
+/// Timer state machine for virtual key auto-repeat.
 ///
 /// Uses a single chained one-shot [Timer] and a monotonic session token so
 /// cancellation, disposal, and re-entrant callbacks can never leak timers or
 /// trigger stuck-key repeats.
 class MacKeyRepeatController {
+  final Duration Function()? elapsedClock;
+  final Stopwatch _stopwatch = Stopwatch();
   Timer? _timer;
   int _sessionId = 0;
   bool _active = false;
-  Duration _elapsed = Duration.zero;
+  bool _inFlight = false;
+  Duration _scheduledElapsed = Duration.zero;
   MacKeyRepeatProfile? _profile;
-  void Function(bool isRepeat)? _onFire;
+  MacKeyRepeatFireCallback? _onFire;
+
+  MacKeyRepeatController({this.elapsedClock});
 
   /// Whether a repeat session is currently active.
   bool get isActive => _active;
@@ -140,7 +148,7 @@ class MacKeyRepeatController {
   /// session is cancelled first.
   void start({
     required MacKeyRepeatProfile profile,
-    required void Function(bool isRepeat) onFire,
+    required MacKeyRepeatFireCallback onFire,
   }) {
     assert(profile.initialDelay > Duration.zero);
     assert(profile.repeatInterval > Duration.zero);
@@ -151,16 +159,34 @@ class MacKeyRepeatController {
     cancel();
     final sessionId = ++_sessionId;
     _active = true;
-    _elapsed = Duration.zero;
+    _stopwatch
+      ..reset()
+      ..start();
     _profile = profile;
     _onFire = onFire;
 
-    onFire(false);
+    _fire(false, sessionId);
 
     if (!_active || _sessionId != sessionId) {
       return;
     }
     _scheduleNext(profile.initialDelay, sessionId);
+  }
+
+  void _fire(bool isRepeat, int sessionId) {
+    if (_inFlight) return;
+    final result = _onFire?.call(isRepeat);
+    if (result is Future<void>) {
+      // The callback can synchronously cancel or replace this session.
+      if (_sessionId == sessionId) _inFlight = true;
+      unawaited(result.whenComplete(() {
+        if (_sessionId == sessionId) _inFlight = false;
+      }).catchError((Object error, StackTrace stack) {
+        FlutterError.reportError(
+          FlutterErrorDetails(exception: error, stack: stack),
+        );
+      }));
+    }
   }
 
   void _scheduleNext(Duration delay, int sessionId) {
@@ -169,8 +195,8 @@ class MacKeyRepeatController {
       if (!_active || _sessionId != sessionId) {
         return;
       }
-      _elapsed += delay;
-      _onFire?.call(true);
+      _scheduledElapsed += delay;
+      _fire(true, sessionId);
       if (!_active || _sessionId != sessionId) {
         return;
       }
@@ -178,7 +204,13 @@ class MacKeyRepeatController {
       if (profile == null) {
         return;
       }
-      _scheduleNext(profile.intervalForHoldDuration(_elapsed), sessionId);
+      final actualElapsed = elapsedClock?.call() ?? _stopwatch.elapsed;
+      final effectiveElapsed =
+          actualElapsed > _scheduledElapsed ? actualElapsed : _scheduledElapsed;
+      _scheduleNext(
+        profile.intervalForHoldDuration(effectiveElapsed),
+        sessionId,
+      );
     });
   }
 
@@ -188,7 +220,9 @@ class MacKeyRepeatController {
     _active = false;
     _timer?.cancel();
     _timer = null;
-    _elapsed = Duration.zero;
+    _inFlight = false;
+    _stopwatch.stop();
+    _scheduledElapsed = Duration.zero;
     _profile = null;
     _onFire = null;
   }
@@ -210,7 +244,7 @@ class MacKeyRepeatController {
 class MacRepeatableKeyButton extends StatefulWidget {
   final String vkName;
   final MacKeyRepeatProfile profile;
-  final void Function(bool isRepeat) onFire;
+  final MacKeyRepeatFireCallback onFire;
   final Widget child;
   final Color backgroundColor;
   final Color pressedColor;
@@ -242,6 +276,7 @@ class _MacRepeatableKeyButtonState extends State<MacRepeatableKeyButton>
   double? _scrollPixelsAtDown;
   int? _activePointer;
   bool _isPressed = false;
+  bool _showFocusHighlight = false;
 
   @override
   void initState() {
@@ -255,6 +290,7 @@ class _MacRepeatableKeyButtonState extends State<MacRepeatableKeyButton>
     _detachScrollListener();
     _scrollPosition = Scrollable.maybeOf(context)?.position;
     _scrollPosition?.addListener(_onScrollPixelsChanged);
+    _scrollPosition?.isScrollingNotifier.addListener(_onScrollingChanged);
   }
 
   @override
@@ -291,8 +327,15 @@ class _MacRepeatableKeyButtonState extends State<MacRepeatableKeyButton>
 
   void _detachScrollListener() {
     _scrollPosition?.removeListener(_onScrollPixelsChanged);
+    _scrollPosition?.isScrollingNotifier.removeListener(_onScrollingChanged);
     _scrollPosition = null;
     _scrollPixelsAtDown = null;
+  }
+
+  void _onScrollingChanged() {
+    if (_activePointer != null && _scrollPosition!.isScrollingNotifier.value) {
+      _cancelSession();
+    }
   }
 
   void _onScrollPixelsChanged() {
@@ -306,16 +349,15 @@ class _MacRepeatableKeyButtonState extends State<MacRepeatableKeyButton>
     }
   }
 
-  void _dispatchFire(bool isRepeat) {
-    if (!mounted) {
-      return;
-    }
-    widget.onFire(isRepeat);
+  FutureOr<void> _dispatchFire(bool isRepeat) {
+    if (mounted) return widget.onFire(isRepeat);
   }
 
   void _handlePointerDown(PointerDownEvent event) {
     // Ignore secondary pointers while a repeat pointer is already active.
-    if (_activePointer != null) {
+    if (_activePointer != null ||
+        (event.kind == PointerDeviceKind.mouse &&
+            (event.buttons & kPrimaryMouseButton) == 0)) {
       return;
     }
     _activePointer = event.pointer;
@@ -375,6 +417,7 @@ class _MacRepeatableKeyButtonState extends State<MacRepeatableKeyButton>
   }
 
   void _cancelSession({bool notifyUi = true}) {
+    if (_activePointer == null) return;
     final wasPressed = _isPressed;
     _activePointer = null;
     _scrollPixelsAtDown = null;
@@ -390,6 +433,8 @@ class _MacRepeatableKeyButtonState extends State<MacRepeatableKeyButton>
   @override
   Widget build(BuildContext context) {
     final fillColor = _isPressed ? widget.pressedColor : widget.backgroundColor;
+    final activate =
+        CallbackAction<Intent>(onInvoke: (_) => _dispatchFire(false));
     return Semantics(
       button: true,
       onTap: () => _dispatchFire(false),
@@ -406,18 +451,26 @@ class _MacRepeatableKeyButtonState extends State<MacRepeatableKeyButton>
           behavior: HitTestBehavior.opaque,
           excludeFromSemantics: true,
           onTap: () {},
-          child: Material(
-            color: fillColor,
-            shape: RoundedRectangleBorder(
-              borderRadius: widget.borderRadius,
-              side: _isPressed
-                  ? BorderSide(
-                      color: Colors.white.withOpacity(0.18),
-                      width: 0.8,
-                    )
-                  : BorderSide.none,
+          onTapCancel: _cancelSession,
+          child: FocusableActionDetector(
+            actions: {ActivateIntent: activate, ButtonActivateIntent: activate},
+            onShowFocusHighlight: (show) =>
+                setState(() => _showFocusHighlight = show),
+            child: Material(
+              color: fillColor,
+              shape: RoundedRectangleBorder(
+                borderRadius: widget.borderRadius,
+                side: _showFocusHighlight
+                    ? const BorderSide(color: Colors.white54)
+                    : _isPressed
+                        ? BorderSide(
+                            color: Colors.white.withOpacity(0.18),
+                            width: 0.8,
+                          )
+                        : BorderSide.none,
+              ),
+              child: widget.child,
             ),
-            child: widget.child,
           ),
         ),
       ),
