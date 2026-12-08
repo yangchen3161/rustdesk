@@ -138,6 +138,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   bool _audioMigrationComplete = false;
+  late final int _startEpoch;
+  bool get _ownsStart => _startEpoch == gFFI.mobileStartEpoch;
 
   @override
   void initState() {
@@ -145,22 +147,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _connectStopwatch
       ..reset()
       ..start();
-    gFFI.mobilePageToken = _keepaliveToken;
     final peerId = widget.id;
-    const marker = 'mobile-keepalive-temp-muted';
-    final peerAudio = KeepalivePeerAudio(
-      peerId: peerId,
-      hasPendingKeepaliveMuteMarker: () =>
-          bind.mainGetPeerFlutterOptionSync(id: peerId, k: marker) == '1',
-      markKeepaliveMute: () =>
-          bind.mainSetPeerFlutterOptionSync(id: peerId, k: marker, v: '1'),
-      clearKeepaliveMute: () =>
-          bind.mainSetPeerFlutterOptionSync(id: peerId, k: marker, v: ''),
-      restoreClosedPeerAudio: () => bind.mainSetPeerOptionSync(
-          id: peerId, key: 'disable-audio', value: ''),
-    );
+    final peerAudio = KeepalivePeerAudio.forSession(peerId, sessionId,
+        currentPeerId: () => gFFI.id);
     final keepalive = MobilePowerKeepalive.instance;
-    keepalive.recoverPeerAudioBeforeOpen(sessionId.toString(), peerAudio);
+    peerAudio.recoverIfClosed();
     _audioMigrationComplete = parseMigratedAudioPeerIds(
             bind.mainGetLocalOption(key: kOptionMacAudioMigratedPeers))
         .contains(peerId);
@@ -184,12 +175,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     WakelockManager.enable(_uniqueKey);
     unawaited(AndroidSessionKeepalive.beginSession(_keepaliveToken,
         sessionId: sessionId.toString()));
+    _startEpoch = gFFI.mobileStartEpoch;
+    bool isStillActive() =>
+        mounted && _ownsStart && keepalive.isCurrentOwner(_keepaliveToken);
     final model = gFFI.ffiModel;
+    bool supportsCapture() =>
+        _ownsStart && model.pi.isSet.isTrue && model.pi.isSupportMultiUiSession;
     List<int> currentDisplays([int? display]) => resolveActiveMobileDisplays(
           // Legacy peers do not implement CaptureDisplays. Audio and the
           // disconnect deadline still apply while their video is streaming.
-          isPeerInfoSet:
-              model.pi.isSet.isTrue && model.pi.isSupportMultiUiSession,
+          isPeerInfoSet: supportsCapture(),
           waitingForFirstImage: model.waitForFirstImage.isTrue,
           currentDisplay: display ?? model.pi.currentDisplay,
           displayCount: model.pi.displays.length,
@@ -198,11 +193,19 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       token: _keepaliveToken,
       sessionId: sessionId.toString(),
       getActiveDisplays: currentDisplays,
-      pauseVideo: () => bind.sessionSwitchDisplay(
-        isDesktop: false,
-        sessionId: sessionId,
-        value: encodeMobileDisplayList(const <int>[]),
-      ),
+      getRestoreDisplays: (saved) => resolveMobileRestoreDisplays(
+          isPeerInfoSet: supportsCapture(),
+          currentDisplay: model.pi.currentDisplay,
+          displayCount: model.pi.displays.length,
+          savedDisplays: saved),
+      pauseVideo: () async {
+        if (isStillActive()) {
+          await bind.sessionSwitchDisplay(
+              isDesktop: false,
+              sessionId: sessionId,
+              value: encodeMobileDisplayList(const <int>[]));
+        }
+      },
       resumeVideo: (displays) {
         final display =
             displays.length == 1 ? displays.single : kAllDisplayValue;
@@ -216,41 +219,44 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         );
       },
       refreshVideo: (displays) => Future.wait([
-        for (final display in displays)
-          bind.sessionRefresh(sessionId: sessionId, display: display),
+        if (_ownsStart)
+          for (final display in displays)
+            bind.sessionRefresh(sessionId: sessionId, display: display),
       ]),
       peerAudio: peerAudio,
-      canMuteAudio: () => _audioMigrationComplete,
+      canMuteAudio: () => _ownsStart && _audioMigrationComplete,
       getAudioDisabled: () => model.pi.isSet.isTrue && !gFFI.closed
           ? bind.sessionGetToggleOption(
               sessionId: sessionId, arg: 'disable-audio')
           : null,
       toggleAudio: () async {
-        if (!gFFI.closed) {
+        if (_ownsStart && !gFFI.closed) {
           await bind.sessionToggleOption(
               sessionId: sessionId, value: 'disable-audio');
         }
       },
       onTimeoutDisconnect: () async {
-        if (!keepalive.isCurrentOwner(_keepaliveToken)) return;
+        if (!isStillActive()) return;
         await bind.sessionClose(sessionId: sessionId);
-        if (!keepalive.isCurrentOwner(_keepaliveToken) || !mounted) return;
+        if (!isStillActive()) return;
         await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
             overlays: SystemUiOverlay.values);
         final navigator = globalKey.currentState;
-        if (!keepalive.isCurrentOwner(_keepaliveToken) ||
-            !mounted ||
-            navigator == null) return;
+        if (!isStillActive() || navigator == null) return;
         gFFI.chatModel.hideChatOverlay();
         navigator.popUntil(ModalRoute.withName('/'));
         stateGlobal.isInMainPage = true;
       },
     );
-    model.pauseFollowedDisplay = (display) => keepalive.notifyDisplayChanged(
-        _keepaliveToken, currentDisplays(display));
+    model.pauseFollowedDisplay = (display) =>
+        isStillActive() &&
+        keepalive.notifyDisplayChanged(
+            _keepaliveToken, currentDisplays(display));
     void ready(bool _) => keepalive.notifySessionReady(_keepaliveToken);
     _keepaliveWorkers = [
       ever(model.pi.isSet, ready),
+      ever(model.pi.displays,
+          (_) => keepalive.notifySessionReady(_keepaliveToken)),
       ever(model.waitForFirstImage, ready),
     ];
     _physicalFocusNode.requestFocus();
@@ -263,7 +269,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         .changeCurrentKey(MessageKey(widget.id, ChatModel.clientModeID));
     _blockableOverlayState.applyFfi(gFFI);
     gFFI.imageModel.addCallbackOnFirstImage((String peerId) {
-      if (!MobilePowerKeepalive.instance.isCurrentOwner(_keepaliveToken)) return;
+      if (!isStillActive()) return;
       if (_connectStopwatch.isRunning) {
         _connectStopwatch.stop();
         gFFI.qualityMonitorModel
@@ -278,11 +284,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           isKeyboardVisible: keyboardVisibilityController.isVisible);
       unawaited(ensureSessionPeerDefaultAudioMuted(
         peerId: widget.id,
+        isStillActive: isStillActive,
         currentlyMuted: bind.sessionGetToggleOptionSync(
             sessionId: sessionId, arg: 'disable-audio'),
         toggleDisableAudio: () => bind.sessionToggleOption(
             sessionId: sessionId, value: 'disable-audio'),
-      ).then((_) {
+      ).then((completed) {
+        if (!completed || !isStillActive()) return;
         _audioMigrationComplete = true;
         MobilePowerKeepalive.instance.notifySessionReady(_keepaliveToken);
       }));
@@ -327,14 +335,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
     final keepalive = MobilePowerKeepalive.instance;
     final owner = keepalive.isCurrentOwner(_keepaliveToken);
-    if (owner) {
+    if (owner && _ownsStart) {
       gFFI.ffiModel.pauseFollowedDisplay = null;
     }
-    final restore = keepalive.detachSession(_keepaliveToken, closed: gFFI.closed);
+    final restore = keepalive.detachSession(_keepaliveToken,
+        closed: gFFI.closed || !_ownsStart);
     final native = platformFFI.ffiBind;
     // State.dispose must reach super.dispose synchronously. Only the native
     // close waits when a peer audio preference still needs to be written.
-    bool mayClose() => owner && gFFI.mobilePageToken == _keepaliveToken;
+    bool mayClose() => owner && _ownsStart;
     final bind = (
       sessionGetToggleOptionSync: native.sessionGetToggleOptionSync,
       sessionLockScreen: native.sessionLockScreen,

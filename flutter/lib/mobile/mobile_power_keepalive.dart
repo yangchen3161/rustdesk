@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
+import '../common.dart' show SessionID;
 import '../consts.dart';
+import '../models/platform_model.dart' show bind;
 import 'android_session_keepalive.dart';
 
 /// Unified bounded background keepalive window for iOS and Android sessions.
@@ -49,6 +51,34 @@ List<int> resolveActiveMobileDisplays({
   return const <int>[];
 }
 
+/// LoginConfigHandler::initialize uses the first server component and strips
+/// the relay suffix from the ID portion before loading PeerConfig.
+String canonicalKeepalivePeerConfigId(String rawId) {
+  final parts = rawId.split('@');
+  var id = parts.first;
+  if (id.endsWith('/r') || id.endsWith(r'\r')) {
+    id = id.substring(0, id.length - 2);
+  }
+  return parts.length == 1 ? id : '$id@${parts[1].split('?').first}';
+}
+
+List<int> resolveMobileRestoreDisplays({
+  required bool isPeerInfoSet,
+  required int currentDisplay,
+  required int displayCount,
+  required List<int> savedDisplays,
+}) {
+  if (!isPeerInfoSet || displayCount == 0) return const [];
+  final selected = resolveActiveMobileDisplays(
+      isPeerInfoSet: true,
+      waitingForFirstImage: false,
+      currentDisplay: currentDisplay,
+      displayCount: displayCount);
+  if (selected.isNotEmpty) return selected;
+  final valid = savedDisplays.where((d) => d >= 0 && d < displayCount).toList();
+  return valid.isEmpty ? [0] : valid;
+}
+
 /// Converts display indices to the [Int32List] payload required by
 /// `bind.sessionSwitchDisplay`.
 Int32List encodeMobileDisplayList(List<int> displays) =>
@@ -57,24 +87,70 @@ Int32List encodeMobileDisplayList(List<int> displays) =>
 /// The marker survives process death. Recovery runs synchronously before the
 /// native session opens and caches the peer's audio preference.
 class KeepalivePeerAudio {
-  const KeepalivePeerAudio({
-    required this.peerId,
+  KeepalivePeerAudio({
+    required String peerId,
     required this.hasPendingKeepaliveMuteMarker,
     required this.markKeepaliveMute,
     required this.clearKeepaliveMute,
     required this.restoreClosedPeerAudio,
-  });
+    required this.restoreLivePeerAudio,
+    required this.isLivePeer,
+  }) : peerId = canonicalKeepalivePeerConfigId(peerId);
+
+  factory KeepalivePeerAudio.forSession(String rawId, SessionID sessionId,
+      {required String Function() currentPeerId}) {
+    final id = canonicalKeepalivePeerConfigId(rawId);
+    const marker = 'mobile-keepalive-temp-muted';
+    return KeepalivePeerAudio(
+      peerId: rawId,
+      isLivePeer: () =>
+          canonicalKeepalivePeerConfigId(currentPeerId()) == id &&
+          bind.sessionGetConnSessionId(sessionId: sessionId).isNotEmpty,
+      hasPendingKeepaliveMuteMarker: () =>
+          bind.mainGetPeerFlutterOptionSync(id: id, k: marker) == '1',
+      markKeepaliveMute: () =>
+          bind.sessionSetFlutterOption(sessionId: sessionId, k: marker, v: '1'),
+      clearKeepaliveMute: () =>
+          bind.sessionSetFlutterOption(sessionId: sessionId, k: marker, v: ''),
+      restoreLivePeerAudio: () async {
+        if (bind.sessionGetToggleOptionSync(
+            sessionId: sessionId, arg: 'disable-audio')) {
+          await bind.sessionToggleOption(
+              sessionId: sessionId, value: 'disable-audio');
+        }
+      },
+      restoreClosedPeerAudio: () {
+        bind.mainSetPeerOptionSync(id: id, key: 'disable-audio', value: '');
+        bind.mainSetPeerFlutterOptionSync(id: id, k: marker, v: '');
+      },
+    );
+  }
 
   final String peerId;
+  final bool Function() isLivePeer;
   final bool Function() hasPendingKeepaliveMuteMarker;
-  final VoidCallback markKeepaliveMute;
-  final VoidCallback clearKeepaliveMute;
+  final FutureOr<void> Function() markKeepaliveMute;
+  final FutureOr<void> Function() clearKeepaliveMute;
+  final FutureOr<void> Function() restoreLivePeerAudio;
   final VoidCallback restoreClosedPeerAudio;
 
-  void recover() {
+  void recoverIfClosed() {
+    if (!isLivePeer() && hasPendingKeepaliveMuteMarker()) {
+      restoreClosedPeerAudio();
+    }
+  }
+
+  Future<void> restore({bool unmute = true}) async {
     if (!hasPendingKeepaliveMuteMarker()) return;
-    restoreClosedPeerAudio();
-    clearKeepaliveMute();
+    try {
+      if (isLivePeer()) {
+        if (unmute) await restoreLivePeerAudio();
+        if (isLivePeer()) await clearKeepaliveMute();
+      }
+    } finally {
+      // The native watchdog can close the session during either live write.
+      recoverIfClosed();
+    }
   }
 }
 
@@ -86,14 +162,30 @@ class _KeepaliveAudio {
   Future<void>? pending;
 
   Future<void> setMuted(
-      bool value, bool Function() allowed, ToggleAudioCallback toggle) async {
+      bool value, bool Function() allowed, ToggleAudioCallback toggle,
+      {KeepalivePeerAudio? markBeforeMute}) async {
     while (pending != null) {
       await pending;
     }
     if (muted == value || !allowed()) return;
-    final write = Future<void>.sync(toggle).then((_) {
-      muted = value;
-    }, onError: (Object error) {
+    Future<void> writePreference() async {
+      if (markBeforeMute != null) {
+        await markBeforeMute.markKeepaliveMute();
+        if (!allowed()) {
+          await markBeforeMute.restore(unmute: false);
+          return;
+        }
+      }
+      try {
+        await toggle();
+        muted = value;
+      } catch (_) {
+        await markBeforeMute?.restore();
+        rethrow;
+      }
+    }
+
+    final write = writePreference().catchError((Object error) {
       debugPrint('MobilePowerKeepalive toggleAudio failed: $error');
     });
     pending = write;
@@ -110,6 +202,7 @@ class _ManagedSession {
     required this.token,
     required this.sessionId,
     required this.getActiveDisplays,
+    required this.getRestoreDisplays,
     required this.pauseVideo,
     required this.resumeVideo,
     required this.refreshVideo,
@@ -124,6 +217,7 @@ class _ManagedSession {
   final String token;
   final String sessionId;
   final ActiveDisplaysGetter getActiveDisplays;
+  final List<int> Function(List<int>)? getRestoreDisplays;
   final PauseVideoCallback pauseVideo;
   final ResumeVideoCallback resumeVideo;
   final RefreshVideoCallback refreshVideo;
@@ -133,30 +227,13 @@ class _ManagedSession {
   final KeepalivePeerAudio? peerAudio;
   final retiredTokens = <String>{};
 
-  Future<void> muteAudio() async {
-    peerAudio?.markKeepaliveMute();
-    try {
-      await toggleAudio();
-    } catch (_) {
-      peerAudio?.recover();
-      rethrow;
-    }
-  }
-
   Future<void> restoreAudio({bool closed = false}) async {
     final peer = peerAudio;
-    if (peer != null && !peer.hasPendingKeepaliveMuteMarker()) return;
-    if (!closed) {
-      try {
-        await toggleAudio();
-      } catch (e) {
-        if (peer == null) rethrow;
-        debugPrint(
-            'MobilePowerKeepalive restoring stored audio after toggle failed: $e');
-      }
+    if (peer != null) {
+      await peer.restore();
+    } else if (!closed) {
+      await toggleAudio();
     }
-    // The live toggle can silently do nothing if native already closed.
-    peer?.recover();
   }
 
   final BackgroundTimeoutCallback onTimeoutDisconnect;
@@ -275,18 +352,11 @@ class MobilePowerKeepaliveCoordinator {
       (defaultTargetPlatform == TargetPlatform.android ||
           defaultTargetPlatform == TargetPlatform.iOS);
 
-  void recoverPeerAudioBeforeOpen(String sessionId, KeepalivePeerAudio peer) {
-    final owner = _sessions[_ownerBySessionId[sessionId]];
-    if (owner != null &&
-        owner.peerAudio?.peerId == peer.peerId &&
-        (owner.audio.muted || owner.audio.pending != null)) return;
-    peer.recover();
-  }
-
   void attachSession({
     required String token,
     required String sessionId,
     required ActiveDisplaysGetter getActiveDisplays,
+    List<int> Function(List<int>)? getRestoreDisplays,
     required PauseVideoCallback pauseVideo,
     required ResumeVideoCallback resumeVideo,
     required RefreshVideoCallback refreshVideo,
@@ -298,11 +368,11 @@ class MobilePowerKeepaliveCoordinator {
     bool Function() canMuteAudio = _canMute,
   }) {
     final previous = _sessions[_ownerBySessionId[sessionId]];
-    final deadline = previous?.timeoutDeadline;
     final session = _ManagedSession(
       token: token,
       sessionId: sessionId,
       getActiveDisplays: getActiveDisplays,
+      getRestoreDisplays: getRestoreDisplays,
       pauseVideo: pauseVideo,
       resumeVideo: resumeVideo,
       refreshVideo: refreshVideo,
@@ -315,21 +385,22 @@ class MobilePowerKeepaliveCoordinator {
     );
     final samePeer =
         previous != null && previous.peerAudio?.peerId == peerAudio?.peerId;
+    final deadline = samePeer ? previous.timeoutDeadline : null;
     final expiring =
         samePeer && !previous.detached && previous.timedOutInBackground;
-    if (peerAudio != null) recoverPeerAudioBeforeOpen(sessionId, peerAudio);
+    peerAudio?.recoverIfClosed();
     if (previous != null) {
       previous.detached = true;
       previous.cancelTimer();
       if (samePeer) {
+        session.retiredTokens.addAll(previous.retiredTokens);
+        if (previous.token != token) session.retiredTokens.add(previous.token);
         session.audio = previous.audio;
         session.pausedDisplays = previous.pausedDisplays;
       } else {
         unawaited(previous.audio.setMuted(
             false, () => true, () => previous.restoreAudio(closed: true)));
       }
-      session.retiredTokens.addAll(previous.retiredTokens);
-      if (previous.token != token) session.retiredTokens.add(previous.token);
       _sessions.remove(previous.token);
       if (previous.token != token) {
         unawaited(_safeCall(() => _endAndroidSession(previous.token)));
@@ -560,28 +631,38 @@ class MobilePowerKeepaliveCoordinator {
   }
 
   void _restoreForegroundMedia(_ManagedSession session) {
-    final saved = session.pausedDisplays;
-    session.pausedDisplays = null;
-    if (saved != null) {
-      final current = _safeGetDisplays(session);
-      if (current.isNotEmpty) {
-        unawaited(_restoreSessionVideo(
-            session, List<int>.unmodifiable(current), session.lifecycleEpoch));
-      }
-    }
+    _resumePausedVideo(session);
     unawaited(session.audio.setMuted(
         false,
         () => isCurrentOwner(session.token) && !_isBackgrounded,
         session.restoreAudio));
   }
 
+  void _resumePausedVideo(_ManagedSession session) {
+    final saved = session.pausedDisplays;
+    if (saved == null ||
+        session.detached ||
+        session.timedOutInBackground ||
+        _isBackgrounded ||
+        _foregroundCheck != null) return;
+    final current =
+        session.getRestoreDisplays?.call(saved) ?? _safeGetDisplays(session);
+    if (current.isEmpty) return;
+    session.pausedDisplays = null;
+    unawaited(_restoreSessionVideo(
+        session, List<int>.unmodifiable(current), session.lifecycleEpoch));
+  }
+
   void notifySessionReady(String token) {
     final session = _sessions[token];
-    if (!_isBackgrounded ||
-        session == null ||
-        session.timeoutDeadline == null ||
-        session.detached ||
-        session.timedOutInBackground) return;
+    if (session == null || session.detached || session.timedOutInBackground) {
+      return;
+    }
+    if (!_isBackgrounded) {
+      _resumePausedVideo(session);
+      return;
+    }
+    if (session.timeoutDeadline == null) return;
     if (!_now().isBefore(session.timeoutDeadline!)) {
       _expireSession(session);
       return;
@@ -598,7 +679,12 @@ class MobilePowerKeepaliveCoordinator {
       if (displays.isNotEmpty) {
         session.pausedDisplays = List<int>.unmodifiable(displays);
       }
-      unawaited(_safeCall(session.pauseVideo));
+      if (_isBackgrounded) {
+        unawaited(_safeCall(session.pauseVideo));
+      } else {
+        // The display event handler updates pi.currentDisplay before returning.
+        scheduleMicrotask(() => _resumePausedVideo(session));
+      }
     }
     return true;
   }
@@ -652,7 +738,8 @@ class MobilePowerKeepaliveCoordinator {
               session.lifecycleEpoch == epoch &&
               _isBackgrounded &&
               session.canMuteAudio(),
-          session.muteAudio);
+          session.toggleAudio,
+          markBeforeMute: session.peerAudio);
     }
   }
 

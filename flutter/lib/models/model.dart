@@ -4324,7 +4324,8 @@ class FFI {
   var connType = ConnType.defaultConn;
   var closed = false;
   // Mobile reuses this FFI even after the replacement page has itself closed.
-  String? mobilePageToken;
+  int _mobileStartEpoch = 0;
+  int get mobileStartEpoch => _mobileStartEpoch;
 
   /// dialogManager use late to ensure init after main page binding [globalKey]
   late final dialogManager = OverlayDialogManager();
@@ -4421,7 +4422,10 @@ class FFI {
     String loginMethod = '',
   }) {
     closed = false;
-    if (isMobile) mobileReset();
+    if (isMobile) {
+      _mobileStartEpoch++;
+      mobileReset();
+    }
     assert(
         (!(isPortForward && isViewCamera)) &&
             (!(isViewCamera && isPortForward)) &&
@@ -4711,10 +4715,10 @@ class FFI {
     final keepalive = isMobile && connType == ConnType.defaultConn
         ? MobilePowerKeepalive.instance
         : null;
-    final closingPage = mobilePageToken;
+    final closingEpoch = _mobileStartEpoch;
     final restore = keepalive?.pendingDetachRestore(sessionId.toString());
     if (restore != null) await restore;
-    bool hasLivePage() => closingPage != mobilePageToken ||
+    bool hasLivePage() => closingEpoch != _mobileStartEpoch ||
         keepalive?.hasLiveOwner(sessionId.toString()) == true;
     if (hasLivePage()) return;
     closed = true;
@@ -4744,7 +4748,7 @@ class FFI {
     if (hasLivePage()) return;
     imageModel.callbacksOnFirstImage.clear();
     shortcutModel.clear();
-    if (keepalive != null) {
+    if (isMobile) {
       await imageModel.update(null);
       if (hasLivePage()) return;
       cursorModel.clear();
