@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:get/get.dart' show ever;
 import 'package:flutter_hbb/common.dart' as common;
 import 'package:flutter_hbb/common/widgets/overlay.dart';
 import 'package:flutter_hbb/common/widgets/remote_input.dart'
@@ -1729,7 +1730,7 @@ void main() {
     });
 
     testWidgets(
-        'waitForFirstImage returning true during in-flight first RGBA decode preserves current-round frame',
+        'waitForFirstImage production listener preserves in-flight current-round first RGBA decode',
         (tester) async {
       final fake = _AdaptiveFakeBinding();
       platformFFI.setBindingForTesting(fake);
@@ -1740,6 +1741,21 @@ void main() {
           ..width = 2
           ..height = 2,
       );
+      final stopwatch = Stopwatch();
+      var beginRoundCalls = 0;
+      final worker = ever<bool>(ffi.ffiModel.waitForFirstImage, (waiting) {
+        handleMobileWaitForFirstImageChanged(
+          waiting: waiting,
+          firstFrameRecovery: null,
+          adaptiveP2pUpgrade: null,
+          connectStopwatch: stopwatch,
+          onBeginConnectRound: () => beginRoundCalls++,
+          waitForImageDialogShow: ffi.ffiModel.waitForImageDialogShow.value,
+          hasFrame: ffi.imageModel.hasFrame,
+        );
+      });
+      addTearDown(worker.dispose);
+
       final seqBefore = ffi.imageModel.renderedFrameSeq;
       final pixels = Uint8List(2 * 2 * 4);
 
@@ -1753,8 +1769,47 @@ void main() {
         await decodeFut;
       });
 
+      expect(beginRoundCalls, 1);
       expect(ffi.imageModel.renderedFrameSeq, greaterThan(seqBefore));
       expect(ffi.imageModel.hasFrame, isTrue);
+    });
+
+    testWidgets(
+        'ordinary FfiModel.reconnect advances decode epoch and discards departing-round RGBA decode',
+        (tester) async {
+      final fake = _AdaptiveFakeBinding();
+      platformFFI.setBindingForTesting(fake);
+      final ffi = FFI(null);
+      final overlayKeyState = common.OverlayKeyState();
+      ffi.dialogManager.setOverlayState(overlayKeyState);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Overlay(
+            key: overlayKeyState.key,
+            initialEntries: [
+              OverlayEntry(builder: (_) => const SizedBox.shrink()),
+            ],
+          ),
+        ),
+      );
+      ffi.id = 'mac-123';
+      ffi.ffiModel.pi.displays.add(
+        Display()
+          ..width = 2
+          ..height = 2,
+      );
+      final seqBefore = ffi.imageModel.renderedFrameSeq;
+      final pixels = Uint8List(2 * 2 * 4);
+
+      await tester.runAsync(() async {
+        final decodeFut = ffi.imageModel.onRgba(0, pixels);
+        ffi.ffiModel.reconnect(ffi.dialogManager, ffi.sessionId, false);
+        await decodeFut;
+      });
+      ffi.dialogManager.dismissAll();
+
+      expect(ffi.imageModel.renderedFrameSeq, seqBefore);
+      expect(ffi.imageModel.hasFrame, isFalse);
     });
   });
 }

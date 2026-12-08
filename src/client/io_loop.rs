@@ -938,6 +938,7 @@ impl<T: InvokeUiSession> Remote<T> {
             || received
             || stream_type != "Relay"
             || self.handler.is_closed()
+            || self.handler.is_restarting_remote_device()
         {
             return false;
         }

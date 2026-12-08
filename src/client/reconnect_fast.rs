@@ -1522,6 +1522,7 @@ mod tests {
             should_schedule_bg_p2p_probe: true,
             network_fp: Some("fp1".to_owned()),
             connect_relay_rtt_ms: Some(1), // keyless local send must NOT be used!
+            relay_server: None,
         });
         session.auth_proof = ok;
         session.probe_context = Some(BackgroundProbeContext {

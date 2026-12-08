@@ -180,6 +180,34 @@ pub(crate) fn is_rendezvous_auth_error_msg(msg: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+/// Typed marker attached ONLY to genuine rendezvous signature/key verification errors
+/// originating from `rendezvous_key_exchange` or `secure_tcp`. Using a typed error in
+/// `race_transports_prefer_webrtc` ensures untyped peer/transport errors (such as
+/// `PunchHoleResponse.other_failure` containing `"handshake failed"`) never cancel a
+/// healthy sibling leg or held relay.
+#[derive(Debug)]
+pub(crate) struct RendezvousAuthError(pub(crate) String);
+
+impl std::fmt::Display for RendezvousAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RendezvousAuthError {}
+
+#[inline]
+pub(crate) fn wrap_rendezvous_auth_error(
+    err: hbb_common::anyhow::Error,
+) -> hbb_common::anyhow::Error {
+    hbb_common::anyhow::Error::new(RendezvousAuthError(format!("{:#}", err)))
+}
+
+#[inline]
+pub(crate) fn is_typed_rendezvous_auth_error(err: &hbb_common::anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<RendezvousAuthError>())
+}
+
 #[inline]
 pub(crate) fn should_failover_to_wss_on_key_exchange_error(
     err: &hbb_common::anyhow::Error,
@@ -744,13 +772,78 @@ pub(crate) fn should_skip_webrtc_due_to_locked_turn(
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
+#[derive(Default)]
+struct MobileIceOptionState {
+    write_gen: u64,
+    /// While a `MobileIceServersRestoreGuard` temporarily holds a STUN-only list in
+    /// `Config::OPTION_ICE_SERVERS`, readers (`get_mobile_option_serialized`,
+    /// `get_mobile_options_serialized`) observe `active_full_ice` transparently so
+    /// unrelated UI reads/saves never snapshot the temporary STUN-only string.
+    active_full_ice: Option<String>,
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
 lazy_static::lazy_static! {
     static ref MOBILE_ICE_CONFIG_LOCK: TokioMutex<()> = TokioMutex::new(());
-    /// Serializes mobile `OPTION_ICE_SERVERS` / bulk-options writes against
-    /// `MobileIceServersRestoreGuard` and carries a monotonic generation counter bumped on
-    /// every user/bulk ICE write so even saving the exact temporary STUN-only value
-    /// suppresses restoration on guard drop.
-    static ref MOBILE_ICE_OPTION_WRITE_LOCK: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+    /// Serializes mobile `OPTION_ICE_SERVERS` / bulk-options reads and writes against
+    /// `MobileIceServersRestoreGuard` and carries a monotonic generation counter plus
+    /// read-through `active_full_ice` snapshot.
+    static ref MOBILE_ICE_OPTION_WRITE_LOCK: std::sync::Mutex<MobileIceOptionState> =
+        std::sync::Mutex::new(MobileIceOptionState::default());
+}
+
+/// Acquires the outer async mobile ICE configuration lock so async config sync paths
+/// (e.g. Android heartbeat `hbbs_http::sync::handle_config_options`) never overlap with
+/// a live `MobileIceServersRestoreGuard`.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) async fn lock_mobile_ice_config() -> hbb_common::tokio::sync::MutexGuard<'static, ()> {
+    MOBILE_ICE_CONFIG_LOCK.lock().await
+}
+
+/// Records that an external config sync explicitly touched `OPTION_ICE_SERVERS` so any
+/// stale crash backup is cleared and write generation advances.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) fn note_mobile_ice_options_synced() {
+    let mut state = MOBILE_ICE_OPTION_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    state.active_full_ice = None;
+    state.write_gen = state.write_gen.wrapping_add(1);
+    LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), String::new());
+}
+
+/// Serialized mobile single-key `Config::get_option` read that returns the pre-filter
+/// full ICE list transparently if a temporary STUN-only guard is currently active.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) fn get_mobile_option_serialized(key: &str) -> String {
+    if key == keys::OPTION_ICE_SERVERS {
+        let state = MOBILE_ICE_OPTION_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref full) = state.active_full_ice {
+            return full.clone();
+        }
+        return Config::get_option(key);
+    }
+    Config::get_option(key)
+}
+
+/// Serialized mobile `Config::get_options` read that substitutes `active_full_ice`
+/// transparently so unrelated bulk UI saves never snapshot the temporary STUN-only list.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) fn get_mobile_options_serialized() -> HashMap<String, String> {
+    let state = MOBILE_ICE_OPTION_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut options = Config::get_options();
+    if let Some(ref full) = state.active_full_ice {
+        if full.is_empty() {
+            options.remove(keys::OPTION_ICE_SERVERS);
+        } else {
+            options.insert(keys::OPTION_ICE_SERVERS.to_owned(), full.clone());
+        }
+    }
+    options
 }
 
 /// Serializes mobile single-key `Config::set_option` writes against
@@ -759,11 +852,12 @@ lazy_static::lazy_static! {
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) fn set_mobile_option_serialized(key: String, value: String) {
     if key == keys::OPTION_ICE_SERVERS {
-        let mut gen = MOBILE_ICE_OPTION_WRITE_LOCK
+        let mut state = MOBILE_ICE_OPTION_WRITE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         Config::set_option(key, value);
-        *gen = gen.wrapping_add(1);
+        state.active_full_ice = None;
+        state.write_gen = state.write_gen.wrapping_add(1);
         LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), String::new());
     } else {
         Config::set_option(key, value);
@@ -777,11 +871,12 @@ pub(crate) fn set_mobile_option_serialized(key: String, value: String) {
 pub(crate) fn try_set_mobile_options_serialized(
     m: HashMap<String, String>,
 ) -> ResultType<()> {
-    let mut gen = MOBILE_ICE_OPTION_WRITE_LOCK
+    let mut state = MOBILE_ICE_OPTION_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     crate::trusted_devices::config::set_options(m)?;
-    *gen = gen.wrapping_add(1);
+    state.active_full_ice = None;
+    state.write_gen = state.write_gen.wrapping_add(1);
     LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), String::new());
     Ok(())
 }
@@ -795,7 +890,7 @@ pub(crate) fn try_set_mobile_auth_option_serialized(
     key: String,
     value: String,
 ) -> ResultType<()> {
-    let _gen = MOBILE_ICE_OPTION_WRITE_LOCK
+    let _state = MOBILE_ICE_OPTION_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut options = Config::get_options();
@@ -818,14 +913,15 @@ struct MobileIceServersRestoreGuard {
 impl Drop for MobileIceServersRestoreGuard {
     fn drop(&mut self) {
         if let Some(original) = self.original.take() {
-            let gen = MOBILE_ICE_OPTION_WRITE_LOCK
+            let mut state = MOBILE_ICE_OPTION_WRITE_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            state.active_full_ice = None;
             let current = Config::get_option(keys::OPTION_ICE_SERVERS);
             if should_restore_ice_servers_on_drop(
                 &current,
                 &self.written_filtered,
-                *gen,
+                state.write_gen,
                 self.written_gen,
             ) {
                 Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), original);
@@ -839,9 +935,10 @@ impl Drop for MobileIceServersRestoreGuard {
 /// on healthy networks and Phase 1 direct P2P probes (`allow_turn == false`).
 ///
 /// Serialized under `MOBILE_ICE_CONFIG_LOCK` + synchronous `MOBILE_ICE_OPTION_WRITE_LOCK`
-/// with a crash-safe backup and RAII restore guard so concurrent connects/probes and
-/// mobile UI settings edits never race, concurrent user/sync edits are preserved on
-/// drop, and managed `OVERWRITE_SETTINGS` TURN locks cleanly return `Ok(None)` when
+/// with a crash-safe backup, read-through `active_full_ice`, and RAII restore guard so
+/// concurrent connects/probes, mobile UI settings reads/writes, and Android heartbeat sync
+/// never race or drop TURN, concurrent explicit user edits are preserved on drop, and
+/// managed `OVERWRITE_SETTINGS` TURN locks cleanly return `Ok(None)` when
 /// `allow_turn == false` instead of silently allocating TURN ports on healthy Wi-Fi.
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) async fn create_mobile_webrtc_stream(
@@ -851,7 +948,7 @@ pub(crate) async fn create_mobile_webrtc_stream(
 ) -> ResultType<Option<WebRTCStream>> {
     let _lock = MOBILE_ICE_CONFIG_LOCK.lock().await;
     let (_restore_guard, effective) = {
-        let gen = MOBILE_ICE_OPTION_WRITE_LOCK
+        let mut state = MOBILE_ICE_OPTION_WRITE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let backup_raw = LocalConfig::get_option(MOBILE_ICE_SERVERS_BACKUP_KEY);
@@ -875,10 +972,11 @@ pub(crate) async fn create_mobile_webrtc_stream(
                 LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), json);
             }
             Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), stun_only.clone());
+            state.active_full_ice = Some(original.clone());
             Some(MobileIceServersRestoreGuard {
                 original: Some(original),
                 written_filtered: stun_only,
-                written_gen: *gen,
+                written_gen: state.write_gen,
             })
         } else {
             None

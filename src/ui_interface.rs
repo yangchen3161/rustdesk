@@ -182,7 +182,7 @@ pub fn get_option<T: AsRef<str>>(key: T) -> String {
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        Config::get_option(key.as_ref())
+        crate::client::adaptive_connect::get_mobile_option_serialized(key.as_ref())
     }
 }
 
@@ -356,7 +356,7 @@ pub fn get_options() -> String {
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
-            Config::get_options()
+            crate::client::adaptive_connect::get_mobile_options_serialized()
         }
     };
     let mut m = serde_json::Map::new();

@@ -720,3 +720,37 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
     }
   }
 }
+
+/// Handles `FfiModel.waitForFirstImage` state transitions on mobile `RemotePage`.
+///
+/// Intentionally does NOT advance `ImageModel`'s decode epoch here: `handlePeerInfo`
+/// can transition `waitForFirstImage` back to `true` while the current round's first
+/// Android RGBA frame is already decoding in flight. Departing-round decode epoch
+/// invalidation happens strictly at reconnect initiation boundaries instead.
+void handleMobileWaitForFirstImageChanged({
+  required bool waiting,
+  required FirstFrameTimeoutRecoveryController? firstFrameRecovery,
+  required AdaptiveP2pUpgradeCoordinator? adaptiveP2pUpgrade,
+  required Stopwatch connectStopwatch,
+  required VoidCallback onBeginConnectRound,
+  required bool waitForImageDialogShow,
+  required bool hasFrame,
+}) {
+  if (!waiting) {
+    firstFrameRecovery?.onFirstFrameArrived();
+    return;
+  }
+  adaptiveP2pUpgrade?.onReconnectStarted();
+  if (firstFrameRecovery?.phase == FirstFrameRecoveryPhase.completed) {
+    firstFrameRecovery?.resetForNewRound();
+  }
+  if (!connectStopwatch.isRunning) {
+    connectStopwatch
+      ..reset()
+      ..start();
+  }
+  onBeginConnectRound();
+  if (waitForImageDialogShow && !hasFrame) {
+    firstFrameRecovery?.onWaitingForImageShown();
+  }
+}

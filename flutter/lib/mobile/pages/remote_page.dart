@@ -445,7 +445,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (round != null &&
           round > 0 &&
           round != _adaptiveP2pUpgrade?.activeRound) {
-        gFFI.imageModel.advanceDecodeEpoch();
+        // Do NOT advance decodeEpoch here: controlEventChain can deliver
+        // connect_timing_stages after the replacement round's first RGBA frame
+        // has already started decoding. Departing-round invalidation happens at
+        // reconnect initiation boundaries.
         if (_adaptiveP2pUpgrade?.isUpgrading != true &&
             model.waitForFirstImage.isTrue &&
             _firstFrameRecovery?.phase == FirstFrameRecoveryPhase.completed) {
@@ -487,27 +490,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           (_) => keepalive.notifySessionReady(_keepaliveToken)),
       ever(model.waitForFirstImage, (bool waiting) {
         ready(waiting);
-        if (!waiting) {
-          _firstFrameRecovery?.onFirstFrameArrived();
-        } else {
-          // Do NOT advance ImageModel decode epoch here: handlePeerInfo can set
-          // waitForFirstImage=true while the current round's first Android RGBA
-          // frame is already decoding in flight. Departing-round invalidation
-          // happens strictly at actual reconnect / round boundaries above.
-          _adaptiveP2pUpgrade?.onReconnectStarted();
-          if (_firstFrameRecovery?.phase == FirstFrameRecoveryPhase.completed) {
-            _firstFrameRecovery?.resetForNewRound();
-          }
-          if (!_connectStopwatch.isRunning) {
-            _connectStopwatch
-              ..reset()
-              ..start();
-          }
-          gFFI.qualityMonitorModel.beginConnectRound();
-          if (model.waitForImageDialogShow.isTrue && !gFFI.imageModel.hasFrame) {
-            _firstFrameRecovery?.onWaitingForImageShown();
-          }
-        }
+        handleMobileWaitForFirstImageChanged(
+          waiting: waiting,
+          firstFrameRecovery: _firstFrameRecovery,
+          adaptiveP2pUpgrade: _adaptiveP2pUpgrade,
+          connectStopwatch: _connectStopwatch,
+          onBeginConnectRound: gFFI.qualityMonitorModel.beginConnectRound,
+          waitForImageDialogShow: model.waitForImageDialogShow.isTrue,
+          hasFrame: gFFI.imageModel.hasFrame,
+        );
       }),
     ];
     _physicalFocusNode.requestFocus();
