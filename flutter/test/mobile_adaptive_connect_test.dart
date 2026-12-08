@@ -1318,8 +1318,12 @@ void main() {
       final ffi = FFI(null);
       final imageModel = ffi.imageModel;
 
-      // Render an initial Round-1 frame so hasFrame is true and seq == 1.
-      await imageModel.onTextureFrame(0, gpuTexture: true);
+      // Render an initial Round-1 RGBA frame so _image is preserved across
+      // silent reconnect (hasFrame == true, seq == 1).
+      final r1Recorder = ui.PictureRecorder();
+      Canvas(r1Recorder).drawRect(const Rect.fromLTWH(0, 0, 2, 2), Paint());
+      final r1Image = await r1Recorder.endRecording().toImage(2, 2);
+      await imageModel.update(r1Image);
       expect(imageModel.hasFrame, isTrue);
       expect(imageModel.renderedFrameSeq, 1);
 
@@ -1363,10 +1367,12 @@ void main() {
       expect(coordinator.isInputGuarded, isTrue);
 
       // Replacement round connects (including pre-decode `first_frame_ms`),
-      // and PeerInfo triggers a layout-only notification. Neither is a decoded
-      // frame, so handoff MUST remain guarded!
+      // PeerInfo triggers a layout-only notification, and Android emits a
+      // gpuTexture:false fallback signal while stale r1Image is still on screen.
+      // None of these is a new decoded frame, so handoff MUST remain guarded!
       coordinator.onConnectionReady(direct: true, round: 2);
       imageModel.notifyFrameLayoutChanged();
+      await imageModel.onTextureFrame(0, gpuTexture: false);
       expect(imageModel.renderedFrameSeq, 1);
       expect(coordinator.isUpgrading, isTrue);
       expect(coordinator.isInputGuarded, isTrue);
