@@ -60,10 +60,13 @@ class MacImeInputDiff {
   bool get isAutoPair =>
       deleteCount == 0 && kMacImeAutoPairedPunctuation.contains(insertText);
 
+  /// Only actual rewrites / multi-grapheme erasures enter streaming coalescing.
+  /// Pure multi-grapheme insertions (`deleteCount == 0`) commit immediately so
+  /// third-party iOS keyboards (whose `UITextDocumentProxy` lacks
+  /// `setMarkedText` composing ranges, e.g. WeChat/Sogou/Baidu) and next-word
+  /// predictions never stall behind the 650ms voice settle window.
   bool get startsStreaming =>
-      deleteCount >= 2 ||
-      (deleteCount == 1 && insertText.isNotEmpty) ||
-      insertText.characters.length >= 2;
+      deleteCount >= 2 || (deleteCount == 1 && insertText.isNotEmpty);
 }
 
 /// Pure, platform-unified IME state machine for mobile soft-keyboard input.
@@ -314,6 +317,7 @@ class MacImeInputBridge {
   String _lastSentText = '';
   ({int start, int end, String text})? _preservedMarkedSpan;
   ({MacImeModifiers modifiers, Timer timer})? _stream;
+  Timer? _compactTimer;
   DateTime? _continueEraseUntil;
   bool _discardFailedBackspace = false;
   bool _reentrantReset = false;
@@ -376,6 +380,8 @@ class MacImeInputBridge {
     if (_disposed) return;
     _stream?.timer.cancel();
     _stream = null;
+    _compactTimer?.cancel();
+    _compactTimer = null;
     _continueEraseUntil = null;
     _lastSentText = '';
     _preservedMarkedSpan = null;
@@ -396,7 +402,11 @@ class MacImeInputBridge {
     _lastSentText = target;
   }
 
-  void flushPending() {
+  void flushPending() => _flushPending(compactImmediately: false);
+
+  void _flushSettled() => _flushPending(compactImmediately: true);
+
+  void _flushPending({required bool compactImmediately}) {
     _continueEraseUntil = null;
     final stream = _stream;
     if (stream == null) return;
@@ -409,7 +419,7 @@ class MacImeInputBridge {
     }
     _send(MacImeInputDiff.between(_lastSentText, committedText), committedText,
         asText: true, modifiers: stream.modifiers);
-    _finishUpdate();
+    _finishUpdate(compactImmediately: compactImmediately);
   }
 
   Future<void> flushPendingAndDrain() {
@@ -460,20 +470,40 @@ class MacImeInputBridge {
         alwaysRunWhileLive: alwaysRunWhileLive);
   }
 
-  void _finishUpdate({bool autoPair = false}) {
+  bool get _canCompactCommittedBuffer =>
+      engine.composingText.isEmpty &&
+      !hasPendingStreamingInput &&
+      committedText.length >= engine.maxBufferLength &&
+      (!controller.selection.isValid ||
+          (controller.selection.isCollapsed &&
+              controller.selection.extentOffset == controller.text.length));
+
+  void _cancelCompactTimer() {
+    _compactTimer?.cancel();
+    _compactTimer = null;
+  }
+
+  void _compactIfIdle() {
+    _compactTimer = null;
+    if (_disposed || !_canCompactCommittedBuffer) return;
+    reset();
+  }
+
+  void _finishUpdate({bool autoPair = false, bool compactImmediately = false}) {
     final resetPair = autoPair && onAutoPairReset != null;
     final composing = engine.composingText;
+    _cancelCompactTimer();
     if (composing.isEmpty &&
         (resetPair ||
             controller.text.isEmpty ||
-            (committedText.length >= engine.maxBufferLength &&
-                (!controller.selection.isValid ||
-                    controller.selection.extentOffset ==
-                        controller.text.length)))) {
+            (compactImmediately && _canCompactCommittedBuffer))) {
       reset();
       if (resetPair) onAutoPairReset!();
     } else {
       previewText.value = (text: composing, isStreamingVoice: false);
+      if (_canCompactCommittedBuffer) {
+        _compactTimer = Timer(settleDelay, _compactIfIdle);
+      }
     }
   }
 
@@ -496,7 +526,15 @@ class MacImeInputBridge {
     final wasComposing = engine.composingText.isNotEmpty;
     final previous = committedText;
     final edit = engine.processValue(controller.value);
-    if (edit == null) return;
+    if (edit == null) {
+      if (!_canCompactCommittedBuffer) {
+        _cancelCompactTimer();
+      } else {
+        _compactTimer ??= Timer(settleDelay, _compactIfIdle);
+      }
+      return;
+    }
+    _cancelCompactTimer();
     final modifiers = captureModifiers?.call() ?? _noModifiers;
     final sentinelBackspace =
         previous.isEmpty && controller.text.isEmpty && edit.deleteCount == 1;
@@ -514,17 +552,6 @@ class MacImeInputBridge {
     var hostDiff = MacImeInputDiff.between(_lastSentText, target);
     final endsWithBoundary = inserted.endsWith('\n') || inserted.endsWith(' ');
     if (!composing && !sentinelBackspace && target == _lastSentText) {
-      if (stream != null && target.isEmpty) {
-        // Returning briefly to empty baseline during a voice rewrite
-        // (e.g. 今天 -> '' -> 明 -> 后天) keeps the active settle window open.
-        stream.timer.cancel();
-        _stream = (
-          modifiers: stream.modifiers,
-          timer: Timer(settleDelay, flushPending),
-        );
-        previewText.value = _emptyPreview;
-        return;
-      }
       stream?.timer.cancel();
       _stream = null;
       // A burst erasing through the host baseline can continue deleting on
@@ -555,7 +582,7 @@ class MacImeInputBridge {
                         _lastSentText.endsWith(boundary)))));
     final beforeBoundary =
         endsWithBoundary ? inserted.substring(0, inserted.length - 1) : '';
-    final streamingBoundary = hasPendingStreamingInput &&
+    final streamingBoundary = (hasPendingStreamingInput || edit.startsStreaming) &&
         !composing &&
         endsWithBoundary &&
         !retainedBoundary &&
@@ -583,7 +610,7 @@ class MacImeInputBridge {
                 now().isBefore(eraseUntil)) ||
             (edit.startsStreaming && !inlineInsertion && !inlineDeletion))) {
       stream?.timer.cancel();
-      _stream = (modifiers: modifiers, timer: Timer(settleDelay, flushPending));
+      _stream = (modifiers: modifiers, timer: Timer(settleDelay, _flushSettled));
       previewText.value = (text: hostDiff.insertText, isStreamingVoice: true);
       return;
     }
@@ -598,7 +625,7 @@ class MacImeInputBridge {
     if (streamingBoundary) {
       final target = committedText.substring(0, committedText.length - 1);
       _send(MacImeInputDiff.between(_lastSentText, target), target,
-          asText: true, modifiers: stream!.modifiers);
+          asText: true, modifiers: stream?.modifiers ?? modifiers);
       _send(MacImeInputDiff(0, boundary), committedText, modifiers: modifiers);
     } else {
       // A host diff can replay whitespace that the local edit never typed.
@@ -674,6 +701,7 @@ class MacImeInputBridge {
     _disposed = true;
     _stream?.timer.cancel();
     _stream = null;
+    _cancelCompactTimer();
     focusNode?.removeListener(_onFocusChanged);
     controller.removeListener(_onControllerChanged);
     queue.dispose();

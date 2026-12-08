@@ -349,7 +349,7 @@ void main() {
 
       controller.value = _val('$kMacImeSentinel吃放');
       await bridge.queue.idle;
-      expect(sink.events, isEmpty);
+      expect(sink.events, ['str:吃放']);
 
       controller.value = _val(
         '$kMacImeSentinel吃饭ma',
@@ -357,7 +357,7 @@ void main() {
       );
       await bridge.queue.idle;
 
-      expect(sink.events, ['str:吃饭']);
+      expect(sink.events, ['str:吃放', 'key:VK_BACK', 'key:饭']);
       expect(bridge.previewText.value.text, 'ma');
 
       bridge.dispose();
@@ -424,7 +424,9 @@ void main() {
       expect(sink.events, ['key:甲', 'str:🇨🇳', 'key:乙']);
       sink.events.clear();
 
-      edit('甲🇨🇳乙临时');
+      // A rewrite starts settling, erasing back through host baseline keeps
+      // coalescing, and the final replacement merges into one diff.
+      edit('甲🇨🇳丙丁');
       edit('甲🇨🇳乙临');
       edit('甲🇨🇳乙');
       expect(bridge.previewText.value.text, isEmpty);
@@ -473,7 +475,13 @@ void main() {
       edit('今天');
       edit('今天\n');
       await tester.pump();
-      expect(sink.events, ['str:今天', 'key:VK_RETURN']);
+      expect(sink.events, [
+        'str:明天',
+        'key:VK_BACK',
+        'key:VK_BACK',
+        'str:今天',
+        'key:VK_RETURN',
+      ]);
       expect(bridge.previewText.value.text, isEmpty);
 
       edit('今天\n出门');
@@ -488,8 +496,21 @@ void main() {
       bridge.flushPending();
       bridge.flushPending();
       await tester.pump();
-      expect(sink.events,
-          ['str:今天', 'key:VK_RETURN', 'str:回家', 'str:你好', 'str:小王']);
+      expect(sink.events, [
+        'str:明天',
+        'key:VK_BACK',
+        'key:VK_BACK',
+        'str:今天',
+        'key:VK_RETURN',
+        'str:出门',
+        'key:VK_BACK',
+        'key:VK_BACK',
+        'str:回家',
+        'str:你好',
+        'str:小张',
+        'key:VK_BACK',
+        'str:王',
+      ]);
       expect(bridge.previewText.value.text, isEmpty);
       bridge.dispose();
       controller.dispose();
@@ -504,16 +525,22 @@ void main() {
         sendString: sink.sendString,
         settleDelay: const Duration(milliseconds: 20),
       );
+      controller.value = _val('$kMacImeSentinel基线');
+      await tester.pump();
+      expect(sink.events, ['str:基线']);
+      sink.events.clear();
       controller.value = _val('$kMacImeSentinel重置');
+      expect(bridge.hasPendingStreamingInput, isTrue);
       bridge.reset();
       expect(controller.text, kMacImeSentinel);
       expect(bridge.previewText.value.text, isEmpty);
       await tester.pump(const Duration(milliseconds: 20));
       expect(sink.events, isEmpty);
+      controller.value = _val('$kMacImeSentinel旧词');
       controller.value = _val('$kMacImeSentinel保留');
       await tester.pump(const Duration(milliseconds: 20));
-      expect(sink.events, ['str:保留']);
-      controller.value = _val('$kMacImeSentinel保留关闭');
+      expect(sink.events, ['str:旧词', 'key:VK_BACK', 'key:VK_BACK', 'str:保留']);
+      controller.value = _val('$kMacImeSentinel关闭');
       bridge.dispose();
       controller.dispose();
       // End before the deadline: testWidgets also checks for uncanceled timers.
@@ -573,8 +600,9 @@ void main() {
       controller.dispose();
     });
 
-    test('compacts committed buffer at maxBufferLength only when not composing',
-        () async {
+    testWidgets(
+        'compacts committed buffer at maxBufferLength after quiet period and never while composing',
+        (tester) async {
       final sink = _RecordingImeSink();
       final controller = TextEditingController();
       final bridge = MacImeInputBridge(
@@ -584,19 +612,46 @@ void main() {
         maxBufferLength: 4,
       );
 
-      controller.value = _val('${kMacImeSentinel}12345');
-      expect(controller.text, '${kMacImeSentinel}12345');
+      controller.value = _val('${kMacImeSentinel}123');
+      await tester.pump();
+      expect(controller.text, '${kMacImeSentinel}123');
+      expect(sink.events, ['str:123']);
 
-      // While composing over threshold, do NOT compact yet.
+      // While composing over threshold, do NOT compact even after settleDelay.
       controller.value = _val(
-        '${kMacImeSentinel}12345ab',
-        composing: const TextRange(start: 6, end: 8),
+        '${kMacImeSentinel}123ab',
+        composing: const TextRange(start: 4, end: 6),
       );
-      expect(controller.text, '${kMacImeSentinel}12345ab');
+      await tester.pump(kMacImeStreamingSettleDelay);
+      expect(controller.text, '${kMacImeSentinel}123ab');
       expect(bridge.previewText.value.text, 'ab');
 
-      // Once committed above the limit, emit delta and compact back to sentinel.
-      controller.value = _val('${kMacImeSentinel}12345你好');
+      // Once committed above the limit, emit delta at 0ms and defer compaction
+      // until the burst goes quiet so an in-flight snapshot cannot replay text.
+      controller.value = _val('${kMacImeSentinel}123你好');
+      await tester.pump();
+      expect(sink.events, ['str:123', 'str:你好']);
+      expect(controller.text, '${kMacImeSentinel}123你好');
+
+      await tester.pump(const Duration(milliseconds: 649));
+      expect(controller.text, '${kMacImeSentinel}123你好');
+      // A non-collapsed selection reaching the end must NOT compact.
+      controller.value = controller.value.copyWith(
+        selection: TextSelection(
+          baseOffset: controller.text.length - 1,
+          extentOffset: controller.text.length,
+        ),
+      );
+      await tester.pump(kMacImeStreamingSettleDelay);
+      expect(controller.text, '${kMacImeSentinel}123你好');
+
+      // Collapsing back to the end resumes deferred quiet compaction.
+      controller.value = controller.value.copyWith(
+        selection: TextSelection.collapsed(offset: controller.text.length),
+      );
+      await tester.pump(const Duration(milliseconds: 649));
+      expect(controller.text, '${kMacImeSentinel}123你好');
+      await tester.pump(const Duration(milliseconds: 1));
       expect(controller.text, kMacImeSentinel);
       expect(bridge.committedText, '');
 
@@ -604,15 +659,78 @@ void main() {
       controller.value = _val('${kMacImeSentinel}z');
       controller.value = _val(kMacImeSentinel);
       controller.value = _val('');
-      await bridge.queue.idle;
+      await tester.pump();
 
       expect(sink.events, [
-        'str:12345',
+        'str:123',
         'str:你好',
         'key:z',
         'key:VK_BACK',
         'key:VK_BACK',
       ]);
+
+      bridge.dispose();
+      controller.dispose();
+    });
+
+    testWidgets(
+        'deferred size compaction prevents host duplication across burst snapshots',
+        (tester) async {
+      final sink = _RecordingImeSink();
+      final controller = TextEditingController();
+      final bridge = MacImeInputBridge(
+        controller: controller,
+        sendKey: sink.sendKey,
+        sendString: sink.sendString,
+        maxBufferLength: 4,
+      );
+
+      String applyHostEvents(List<String> events) {
+        final chars = <String>[];
+        for (final event in events) {
+          if (event == 'key:VK_BACK') {
+            if (chars.isNotEmpty) chars.removeLast();
+          } else if (event.startsWith('str:')) {
+            chars.addAll(event.substring(4).characters);
+          } else if (event.startsWith('key:')) {
+            chars.add(event.substring(4));
+          }
+        }
+        return chars.join();
+      }
+
+      // 1. Burst rewrite arriving before platform observes a reset must diff
+      // against the previous committed text rather than duplicating it.
+      controller.value = _val('$kMacImeSentinel明天开会');
+      await tester.pump();
+      expect(sink.events, ['str:明天开会']);
+      expect(controller.text, '$kMacImeSentinel明天开会');
+
+      controller.value = _val('$kMacImeSentinel明天下午开会');
+      await tester.pump(kMacImeStreamingSettleDelay);
+      expect(sink.events, [
+        'str:明天开会',
+        'key:VK_BACK',
+        'key:VK_BACK',
+        'str:下午开会',
+      ]);
+      expect(applyHostEvents(sink.events), '明天下午开会');
+      expect(controller.text, kMacImeSentinel);
+
+      // 2. Rapid pure-append burst crossing maxBufferLength sends each chunk
+      // at 0ms and compacts only after the burst goes quiet.
+      sink.events.clear();
+      controller.value = _val('$kMacImeSentinel明天开会');
+      await tester.pump();
+      expect(sink.events, ['str:明天开会']);
+      await tester.pump(const Duration(milliseconds: 200));
+      controller.value = _val('$kMacImeSentinel明天开会吧');
+      await tester.pump();
+      expect(sink.events, ['str:明天开会', 'key:吧']);
+      expect(applyHostEvents(sink.events), '明天开会吧');
+      expect(controller.text, '$kMacImeSentinel明天开会吧');
+      await tester.pump(kMacImeStreamingSettleDelay);
+      expect(controller.text, kMacImeSentinel);
 
       bridge.dispose();
       controller.dispose();
@@ -864,11 +982,18 @@ void main() {
           'marking an ${sent ? "already sent" : "unsettled"} word holds the host cursor',
           (tester) async {
         attach();
-        edit('ni');
         if (sent) {
-          await tester.pump(kMacImeStreamingSettleDelay);
+          edit('ni');
+          await tester.pump();
           expect(sink.events, ['str:ni']);
           sink.events.clear();
+        } else {
+          edit('ab');
+          await tester.pump();
+          expect(sink.events, ['str:ab']);
+          sink.events.clear();
+          edit('ni'); // Buffered rewrite, not yet sent to host.
+          expect(bridge.hasPendingStreamingInput, isTrue);
         }
         edit('ni', composing: const TextRange(start: 1, end: 3));
         await tester.pump(kMacImeStreamingSettleDelay);
@@ -876,10 +1001,7 @@ void main() {
         expect(bridge.previewText.value.text, 'ni');
         edit('你');
         await tester.pump();
-        expect(sink.events, [
-          if (sent) ...['key:VK_BACK', 'key:VK_BACK'],
-          'key:你'
-        ]);
+        expect(sink.events, ['key:VK_BACK', 'key:VK_BACK', 'key:你']);
       });
     }
 
@@ -921,15 +1043,21 @@ void main() {
         () async {
       attach();
       edit('ab');
-      edit('a');
+      await bridge.queue.idle;
+      expect(sink.events, ['str:ab']);
+      sink.events.clear();
+      edit('cd'); // Buffered rewrite.
+      edit('c');
       edit('');
+      expect(bridge.hasPendingStreamingInput, isTrue);
       controller.value = _val('');
       expect(controller.text, kMacImeSentinel);
       await bridge.queue.idle;
-      expect(sink.events, ['key:VK_BACK']);
+      expect(sink.events, ['key:VK_BACK', 'key:VK_BACK', 'key:VK_BACK']);
       controller.value = _val('');
       await bridge.queue.idle;
-      expect(sink.events, ['key:VK_BACK', 'key:VK_BACK']);
+      expect(sink.events,
+          ['key:VK_BACK', 'key:VK_BACK', 'key:VK_BACK', 'key:VK_BACK']);
     });
 
     for (final stringFailure in [true, false]) {
@@ -939,7 +1067,7 @@ void main() {
         final delivery = Completer<void>();
         final errors = <Object>[];
         Future<void> send(String text, [MacImeModifiers? modifiers]) async {
-          if (text == 'a') await delivery.future;
+          if (text == (stringFailure ? 'ab' : 'a')) await delivery.future;
           await sink.sendKey(text);
         }
 
@@ -947,10 +1075,13 @@ void main() {
             sendString: stringFailure ? send : null,
             sendKey: stringFailure ? null : send,
             onSendError: (err, _) => errors.add(err));
-        if (stringFailure) edit('ab');
-        edit('a');
-        bridge.flushPending();
-        edit('ax');
+        if (stringFailure) {
+          edit('ab');
+          edit('abx');
+        } else {
+          edit('a');
+          edit('ax');
+        }
         expect(
             bridge.enqueueRemoteAfterPendingIme(() => sink.sendKey('VK_TAB')),
             isTrue);
@@ -994,10 +1125,11 @@ void main() {
       edit('明天');
       edit('今天\n');
       await bridge.queue.idle;
-      expect(sink.events, ['str:今天', 'key:VK_RETURN']);
+      expect(sink.events,
+          ['str:明天', 'key:VK_BACK', 'key:VK_BACK', 'str:今天', 'key:VK_RETURN']);
       edit('今天\n公司 开会\n回家');
       await bridge.queue.idle;
-      expect(sink.events.sublist(2), ['str:公司 开会\n回家']);
+      expect(sink.events.sublist(5), ['str:公司 开会\n回家']);
       bridge.reset();
       sink.events.clear();
       edit('first\nsecond');
@@ -1083,7 +1215,7 @@ void main() {
         (tester) async {
       final delivery = Completer<void>();
       attach(sendString: (text) async {
-        await delivery.future;
+        if (text == '今天') await delivery.future;
         await sink.sendString(text);
       });
       final session = _InputSession();
@@ -1102,7 +1234,10 @@ void main() {
         ffi: session,
         child: const ColoredBox(color: Colors.white),
       )));
-      edit('今天');
+      edit('明天');
+      await tester.pump();
+      sink.events.clear();
+      edit('今天'); // Buffered rewrite pending before finger down.
       final finger = await tester.startGesture(const Offset(100, 100));
       await tester.pump();
       expect(sink.events, ['mouse:move']); // Pre-hover on finger down.
@@ -1115,14 +1250,16 @@ void main() {
       edit('x');
       await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
       await tester.pump();
-      expect(sink.events, isEmpty);
+      expect(sink.events, ['key:VK_BACK', 'key:VK_BACK']);
       delivery.complete();
       await tester.pump();
-      expect(sink.events, ['str:今天', 'mouse:move']);
+      expect(sink.events, ['key:VK_BACK', 'key:VK_BACK', 'str:今天', 'mouse:move']);
       await tester.pump(const Duration(milliseconds: 12));
       expect(sink.events.last, 'mouse:down');
       await tester.pump(const Duration(milliseconds: 25));
       expect(sink.events, [
+        'key:VK_BACK',
+        'key:VK_BACK',
         'str:今天',
         'mouse:move',
         'mouse:down',
@@ -1215,8 +1352,13 @@ void main() {
         edit('old${boundary}teh');
         edit('old${boundary}the$boundary');
         await bridge.queue.idle;
-        expect(sink.events,
-            ['str:the', boundary == '\n' ? 'key:VK_RETURN' : 'key:VK_SPACE']);
+        expect(sink.events, [
+          'str:teh',
+          'key:VK_BACK',
+          'key:VK_BACK',
+          'str:he',
+          boundary == '\n' ? 'key:VK_RETURN' : 'key:VK_SPACE',
+        ]);
 
         bridge.reset();
         edit('first$boundary');
@@ -1258,7 +1400,12 @@ void main() {
           edit(host);
           await bridge.flushPendingAndDrain();
           sink.events.clear();
-          edit('${host}xx');
+          if (hostSuffix.isEmpty) {
+            edit('firstx'); // Rewrite boundary char to enter streaming buffer.
+          } else {
+            edit('first${boundary}xx'); // Replace suffix to enter streaming rewrite.
+          }
+          expect(bridge.hasPendingStreamingInput, isTrue);
           edit('First$boundary', cursor: cursor);
           await bridge.flushPendingAndDrain();
           expect(sink.events, [
@@ -1274,8 +1421,10 @@ void main() {
         (tester) async {
       attach(now: tester.binding.clock.now);
       edit('ab');
-      await tester.pump(kMacImeStreamingSettleDelay);
-      edit('abcd');
+      await tester.pump();
+      expect(sink.events, ['str:ab']);
+      edit('xy');
+      expect(bridge.hasPendingStreamingInput, isTrue);
       edit('ab');
       expect(bridge.hasPendingStreamingInput, isFalse);
       await tester.pump(kMacImeStreamingSettleDelay);
@@ -1289,13 +1438,17 @@ void main() {
         (tester) async {
       attach(now: tester.binding.clock.now);
       edit('今天');
+      await tester.pump();
+      expect(sink.events, ['str:今天']);
+      sink.events.clear();
       edit('');
+      expect(bridge.hasPendingStreamingInput, isTrue);
       edit('明');
       edit('后天');
       await tester.pump();
       expect(sink.events, isEmpty);
       await tester.pump(kMacImeStreamingSettleDelay);
-      expect(sink.events, ['str:后天']);
+      expect(sink.events, ['key:VK_BACK', 'key:VK_BACK', 'str:后天']);
     });
 
     testWidgets(
@@ -1348,7 +1501,8 @@ void main() {
       edit('first\n');
       await tester.pump();
       sink.events.clear();
-      edit('first\nxx');
+      edit('firstx');
+      expect(bridge.hasPendingStreamingInput, isTrue);
       edit('Firsts\n');
       await tester.pump(kMacImeStreamingSettleDelay);
       expect(sink.events.where((e) => e == 'key:VK_RETURN'), isEmpty);
@@ -1790,7 +1944,8 @@ void main() {
 
       controller.value = _val('$kMacImeSentinel明天');
       await tester.pump();
-      expect(find.text('明天'), findsOneWidget);
+      expect(sink.events, ['str:明天']);
+      expect(tester.getSize(pill), Size.zero);
       await tester.pump(const Duration(milliseconds: 250));
       controller.value = _val('$kMacImeSentinel今天去');
       await tester.pump();
@@ -1803,14 +1958,89 @@ void main() {
       await tester.tapAt(tester.getCenter(find.text('今天去公司')));
       expect(canvasTaps, 2);
       await tester.pump(const Duration(milliseconds: 649));
-      expect(sink.events, isEmpty);
+      expect(sink.events, ['str:明天']);
       expect(controller.text, '$kMacImeSentinel今天去公司');
       await tester.pump(const Duration(milliseconds: 1));
-      expect(sink.events, ['str:今天去公司']);
+      expect(
+          sink.events, ['str:明天', 'key:VK_BACK', 'key:VK_BACK', 'str:今天去公司']);
       expect(tester.getSize(pill), Size.zero);
       expect(find.text('今天去公司'), findsNothing);
       expect(controller.text, kMacImeSentinel);
       await tester.pumpWidget(const SizedBox.shrink());
+      bridge.dispose();
+      controller.dispose();
+    });
+
+    testWidgets(
+        'unmarked multi-char commits (iOS third-party IMEs & next-word predictions) send at 0ms',
+        (tester) async {
+      final sink = _RecordingImeSink();
+      final controller = TextEditingController();
+      final bridge = MacImeInputBridge(
+        controller: controller,
+        sendKey: sink.sendKey,
+        sendString: sink.sendString,
+      );
+
+      // Third-party iOS keyboards (e.g. WeChat/Sogou/Baidu) commit whole
+      // Chinese phrases via UITextDocumentProxy.insertText with no composing range.
+      controller.value = _val('$kMacImeSentinel你好');
+      await tester.pump();
+      expect(sink.events, ['str:你好']);
+      expect(bridge.hasPendingStreamingInput, isFalse);
+      expect(bridge.previewText.value.text, isEmpty);
+
+      // Continuous rapid multi-word commits within <650ms never snowball or stall.
+      await tester.pump(const Duration(milliseconds: 120));
+      controller.value = _val('$kMacImeSentinel你好明天开会');
+      await tester.pump();
+      expect(sink.events, ['str:你好', 'str:明天开会']);
+      expect(bridge.hasPendingStreamingInput, isFalse);
+
+      // Multi-emoji and mixed CJK+ASCII unmarked commits also send at 0ms.
+      await tester.pump(const Duration(milliseconds: 80));
+      controller.value = _val('$kMacImeSentinel你好明天开会😀😁hello世界');
+      await tester.pump();
+      expect(sink.events, ['str:你好', 'str:明天开会', 'str:😀😁hello世界']);
+      expect(bridge.previewText.value.text, isEmpty);
+
+      // System Pinyin composing -> commit -> unmarked next-word prediction -> 0ms each.
+      bridge.reset();
+      sink.events.clear();
+      controller.value = _val(
+        '${kMacImeSentinel}nihao',
+        composing: const TextRange(start: 1, end: 6),
+      );
+      await tester.pump();
+      expect(sink.events, isEmpty);
+      expect(bridge.previewText.value, (text: 'nihao', isStreamingVoice: false));
+
+      controller.value = _val('$kMacImeSentinel你好');
+      await tester.pump();
+      expect(sink.events, ['str:你好']);
+
+      controller.value = _val('$kMacImeSentinel你好世界');
+      await tester.pump();
+      expect(sink.events, ['str:你好', 'str:世界']);
+      expect(bridge.hasPendingStreamingInput, isFalse);
+
+      // Single-step word-boundary rewrite sends VK_BACKs + replacement + VK_SPACE at 0ms.
+      bridge.reset();
+      sink.events.clear();
+      controller.value = _val('${kMacImeSentinel}teh');
+      await tester.pump();
+      expect(sink.events, ['str:teh']);
+      controller.value = _val('${kMacImeSentinel}the ');
+      await tester.pump();
+      expect(sink.events, [
+        'str:teh',
+        'key:VK_BACK',
+        'key:VK_BACK',
+        'str:he',
+        'key:VK_SPACE',
+      ]);
+      expect(bridge.hasPendingStreamingInput, isFalse);
+
       bridge.dispose();
       controller.dispose();
     });
