@@ -139,6 +139,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
   late final MacVirtualKeyboardController _ctrl;
   late final PageController _pageController;
   int _currentPage = 0;
+  int _inFlightDispatches = 0;
 
   static const List<_KeySpec> _symbolRow = [
     _KeySpec('-', 'VK_MINUS', shiftedLabel: '_'),
@@ -218,7 +219,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
   }
 
   void _pressKey(String vkName) {
-    unawaited(_ctrl.dispatchKey(widget.sink, vkName));
+    unawaited(_dispatchPanelKey(vkName));
     setState(() {});
   }
 
@@ -561,10 +562,19 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
     );
   }
 
+  Future<void> _dispatchPanelKey(String vkName, {bool haptic = true}) async {
+    _inFlightDispatches++;
+    try {
+      await _ctrl.dispatchKey(widget.sink, vkName, haptic: haptic);
+    } finally {
+      _inFlightDispatches--;
+    }
+  }
+
   Future<void> _pressRepeatableKey(String vkName,
       {required bool isRepeat}) async {
     final clearsModifiers = !_ctrl.comboMode && _ctrl.hasAnyModifier;
-    final dispatch = _ctrl.dispatchKey(widget.sink, vkName, haptic: !isRepeat);
+    final dispatch = _dispatchPanelKey(vkName, haptic: !isRepeat);
     if (clearsModifiers && mounted) {
       setState(() {});
     }
@@ -634,6 +644,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
                       key: ValueKey('mac-kb-repeat-${k.vkName}'),
                       vkName: k.vkName,
                       profile: repeatProfile,
+                      canFireRepeat: () => _inFlightDispatches == 0,
                       backgroundColor: keyColor,
                       borderRadius: BorderRadius.circular(5),
                       onFire: (isRepeat) =>

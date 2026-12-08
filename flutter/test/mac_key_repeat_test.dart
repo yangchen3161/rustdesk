@@ -10,9 +10,9 @@ import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _TestSink implements MacGestureActionSink {
-  _TestSink({this.firstDispatch});
+  _TestSink({this.nextDispatch});
 
-  final Future<void>? firstDispatch;
+  Future<void>? nextDispatch;
 
   @override
   bool isCanvasLocked = false;
@@ -72,7 +72,9 @@ class _TestSink implements MacGestureActionSink {
       if (command) 'Cmd',
     ];
     combos.add(mods.isEmpty ? vkName : '${mods.join('+')}+$vkName');
-    if (combos.length == 1 && firstDispatch != null) await firstDispatch;
+    final pending = nextDispatch;
+    nextDispatch = null;
+    if (pending != null) await pending;
   }
 
   @override
@@ -249,12 +251,14 @@ void main() {
     testWidgets(
         'VK_BACK holds cleanly through 399ms, 400ms, 75ms stage 1, and accelerates to 45ms after 1200ms',
         (tester) async {
-      final controller = MacKeyRepeatController();
+      var elapsedMs = 0;
+      final controller = MacKeyRepeatController(
+        elapsedClock: () => Duration(milliseconds: elapsedMs),
+      );
       addTearDown(controller.dispose);
 
       final firedAtMs = <int>[];
       final isRepeatFlags = <bool>[];
-      var elapsedMs = 0;
 
       controller.start(
         profile: kMacBackspaceRepeatProfile,
@@ -418,7 +422,7 @@ void main() {
         (tester) async {
       _configurePhoneViewport(tester);
       final first = Completer<void>();
-      final sink = _TestSink(firstDispatch: first.future);
+      final sink = _TestSink(nextDispatch: first.future);
       await tester.pumpWidget(_buildPanelHarness(sink: sink));
       final hold = await tester.startGesture(tester.getCenter(find.text('⌫')));
       await tester.pump(const Duration(milliseconds: 1500));
@@ -428,6 +432,33 @@ void main() {
       await tester.pump(const Duration(milliseconds: 500));
       expect(sink.combos, ['VK_BACK']);
     });
+
+    for (final (label, vkName) in [('▶', 'VK_RIGHT'), ('F1', 'VK_F1')]) {
+      testWidgets('held Left skips its repeat while $vkName is pending',
+          (tester) async {
+        _configurePhoneViewport(tester);
+        final sink = _TestSink();
+        await tester.pumpWidget(_buildPanelHarness(sink: sink));
+        await _swipeToPage2(tester);
+        await tester.tap(find.byKey(const ValueKey('mac-kb-combo-toggle')));
+        await tester.tap(find.text('Control'));
+        await tester.tap(find.text('Shift'));
+        await tester.pump();
+
+        final left = await tester.startGesture(tester.getCenter(find.text('◀')));
+        await tester.pump(const Duration(milliseconds: 350));
+        final pending = Completer<void>();
+        sink.nextDispatch = pending.future;
+        await tester.tap(find.text(label));
+        final expected = ['Ctrl+Shift+VK_LEFT', 'Ctrl+Shift+$vkName'];
+        expect(sink.combos, expected);
+        await tester.pump(const Duration(milliseconds: 60));
+        await left.up();
+        pending.complete();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(sink.combos, expected);
+      });
+    }
 
     testWidgets('secondary mouse button leaves Backspace idle', (tester) async {
       _configurePhoneViewport(tester);
@@ -451,6 +482,7 @@ void main() {
       await tester.pumpWidget(_buildPanelHarness(sink: sink));
       for (final (previous, label, key) in [
         ('L', '⌫', LogicalKeyboardKey.enter),
+        ('L', '⌫', LogicalKeyboardKey.numpadEnter),
         ('M', 'Space', LogicalKeyboardKey.space),
       ]) {
         Focus.of(tester.element(find.text(previous))).requestFocus();
@@ -459,10 +491,13 @@ void main() {
         await tester.pump();
         expect(Focus.of(tester.element(find.text(label))).hasPrimaryFocus, isTrue);
         await tester.sendKeyDownEvent(key);
+        await tester.sendKeyRepeatEvent(key);
+        await tester.sendKeyRepeatEvent(key);
         await tester.pump(const Duration(milliseconds: 600));
         await tester.sendKeyUpEvent(key);
+        expect(sink.combos, [label == '⌫' ? 'VK_BACK' : 'VK_SPACE']);
+        sink.combos.clear();
       }
-      expect(sink.combos, ['VK_BACK', 'VK_SPACE']);
     });
 
     testWidgets(
@@ -560,20 +595,19 @@ void main() {
 
       final backFinder = find.byKey(const ValueKey('mac-kb-repeat-VK_BACK'));
       final backRect = tester.getRect(backFinder);
-      // Start near the edge so these moves test hit slop without losing the
-      // tap arena to PageView.
-      final start = backRect.topCenter + const Offset(0, 2);
-      final gesture = await tester.startGesture(start);
+      final gesture = await tester.startGesture(backRect.center);
 
       // Small tremor (4px) within bounds keeps repeating cleanly.
       await tester.pump(const Duration(milliseconds: 400));
       expect(sink.combos.length, 2);
-      await gesture.moveTo(start + const Offset(4, 0));
+      await gesture.moveBy(const Offset(0, -4));
       await tester.pump(const Duration(milliseconds: 150));
       expect(sink.combos.length, 4);
 
       // Slightly outside edge (8px <= 12px hitSlop) still keeps repeating.
-      await gesture.moveTo(Offset(backRect.center.dx, backRect.top - 8));
+      final drift = backRect.topCenter - const Offset(0, 8);
+      expect(backRect.center.dy - drift.dy, greaterThan(kTouchSlop));
+      await gesture.moveTo(drift);
       await tester.pump(const Duration(milliseconds: 75));
       expect(sink.combos.length, 5);
 

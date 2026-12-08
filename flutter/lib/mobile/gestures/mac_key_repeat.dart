@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 /// Default initial hold delay before a repeatable key starts auto-repeating.
 const Duration kMacKeyRepeatInitialDelay = Duration(milliseconds: 400);
@@ -149,6 +150,7 @@ class MacKeyRepeatController {
   void start({
     required MacKeyRepeatProfile profile,
     required MacKeyRepeatFireCallback onFire,
+    bool Function()? canFireRepeat,
   }) {
     assert(profile.initialDelay > Duration.zero);
     assert(profile.repeatInterval > Duration.zero);
@@ -170,7 +172,7 @@ class MacKeyRepeatController {
     if (!_active || _sessionId != sessionId) {
       return;
     }
-    _scheduleNext(profile.initialDelay, sessionId);
+    _scheduleNext(profile.initialDelay, sessionId, canFireRepeat);
   }
 
   void _fire(bool isRepeat, int sessionId) {
@@ -189,14 +191,17 @@ class MacKeyRepeatController {
     }
   }
 
-  void _scheduleNext(Duration delay, int sessionId) {
+  void _scheduleNext(
+      Duration delay, int sessionId, bool Function()? canFireRepeat) {
     _timer?.cancel();
     _timer = Timer(delay, () {
       if (!_active || _sessionId != sessionId) {
         return;
       }
       _scheduledElapsed += delay;
-      _fire(true, sessionId);
+      if (canFireRepeat?.call() ?? true) {
+        _fire(true, sessionId);
+      }
       if (!_active || _sessionId != sessionId) {
         return;
       }
@@ -210,6 +215,7 @@ class MacKeyRepeatController {
       _scheduleNext(
         profile.intervalForHoldDuration(effectiveElapsed),
         sessionId,
+        canFireRepeat,
       );
     });
   }
@@ -245,6 +251,7 @@ class MacRepeatableKeyButton extends StatefulWidget {
   final String vkName;
   final MacKeyRepeatProfile profile;
   final MacKeyRepeatFireCallback onFire;
+  final bool Function()? canFireRepeat;
   final Widget child;
   final Color backgroundColor;
   final Color pressedColor;
@@ -257,6 +264,7 @@ class MacRepeatableKeyButton extends StatefulWidget {
     required this.vkName,
     required this.profile,
     required this.onFire,
+    this.canFireRepeat,
     required this.child,
     this.backgroundColor = const Color(0xFF2D313C),
     this.pressedColor = kMacKeyRepeatPressedColor,
@@ -269,12 +277,21 @@ class MacRepeatableKeyButton extends StatefulWidget {
   State<MacRepeatableKeyButton> createState() => _MacRepeatableKeyButtonState();
 }
 
+class _KeyTapGestureRecognizer extends TapGestureRecognizer {
+  // Rejecting a tap on vertical drift would give PageView the arena by
+  // default. The key checks its own bounds while PageView checks horizontal drag.
+  @override
+  double? get preAcceptSlopTolerance => null;
+}
+
 class _MacRepeatableKeyButtonState extends State<MacRepeatableKeyButton>
     with WidgetsBindingObserver {
   final MacKeyRepeatController _controller = MacKeyRepeatController();
   ScrollPosition? _scrollPosition;
   double? _scrollPixelsAtDown;
   int? _activePointer;
+  late Offset _pointerDownLocalPosition;
+  late Offset _lastPointerLocalPosition;
   bool _isPressed = false;
   bool _showFocusHighlight = false;
 
@@ -361,6 +378,7 @@ class _MacRepeatableKeyButtonState extends State<MacRepeatableKeyButton>
       return;
     }
     _activePointer = event.pointer;
+    _pointerDownLocalPosition = _lastPointerLocalPosition = event.localPosition;
     final scrollPos = _scrollPosition;
     _scrollPixelsAtDown =
         (scrollPos != null && scrollPos.hasPixels) ? scrollPos.pixels : null;
@@ -374,6 +392,7 @@ class _MacRepeatableKeyButtonState extends State<MacRepeatableKeyButton>
       _controller.start(
         profile: widget.profile,
         onFire: _dispatchFire,
+        canFireRepeat: widget.canFireRepeat,
       );
     } else {
       _dispatchFire(false);
@@ -384,7 +403,17 @@ class _MacRepeatableKeyButtonState extends State<MacRepeatableKeyButton>
     if (event.pointer != _activePointer) {
       return;
     }
+    _lastPointerLocalPosition = event.localPosition;
     if (!_isWithinHitBounds(event.localPosition)) {
+      _cancelSession();
+    }
+  }
+
+  void _handleTapCancel() {
+    if (_activePointer == null) return;
+    final delta = _lastPointerLocalPosition - _pointerDownLocalPosition;
+    if (_scrollPosition?.isScrollingNotifier.value == true ||
+        (delta.dx.abs() >= kTouchSlop && delta.dx.abs() >= delta.dy.abs())) {
       _cancelSession();
     }
   }
@@ -435,7 +464,7 @@ class _MacRepeatableKeyButtonState extends State<MacRepeatableKeyButton>
     final fillColor = _isPressed ? widget.pressedColor : widget.backgroundColor;
     final activate =
         CallbackAction<Intent>(onInvoke: (_) => _dispatchFire(false));
-    return Semantics(
+    final button = Semantics(
       button: true,
       onTap: () => _dispatchFire(false),
       child: Listener(
@@ -444,14 +473,16 @@ class _MacRepeatableKeyButtonState extends State<MacRepeatableKeyButton>
         onPointerMove: _handlePointerMove,
         onPointerUp: _handlePointerUp,
         onPointerCancel: _handlePointerCancel,
-        child: GestureDetector(
-          // Participates in the gesture arena so an enclosing PageView keeps
-          // its normal horizontal touch slop instead of claiming pointer-down
-          // immediately on a stationary key hold.
+        child: RawGestureDetector(
           behavior: HitTestBehavior.opaque,
           excludeFromSemantics: true,
-          onTap: () {},
-          onTapCancel: _cancelSession,
+          gestures: {
+            _KeyTapGestureRecognizer:
+                GestureRecognizerFactoryWithHandlers<_KeyTapGestureRecognizer>(
+              _KeyTapGestureRecognizer.new,
+              (tap) => tap.onTapCancel = _handleTapCancel,
+            ),
+          },
           child: FocusableActionDetector(
             actions: {ActivateIntent: activate, ButtonActivateIntent: activate},
             onShowFocusHighlight: (show) =>
@@ -474,6 +505,22 @@ class _MacRepeatableKeyButtonState extends State<MacRepeatableKeyButton>
           ),
         ),
       ),
+    );
+    return Focus(
+      canRequestFocus: false,
+      includeSemantics: false,
+      onKeyEvent: (_, event) {
+        const activationKeys = [
+          LogicalKeyboardKey.enter,
+          LogicalKeyboardKey.numpadEnter,
+          LogicalKeyboardKey.space,
+        ];
+        return event is KeyRepeatEvent &&
+                activationKeys.contains(event.logicalKey)
+            ? KeyEventResult.handled
+            : KeyEventResult.ignored;
+      },
+      child: button,
     );
   }
 }
