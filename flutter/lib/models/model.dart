@@ -4316,8 +4316,22 @@ class FFI {
   int? _warmupAttemptToken;
   int? get warmupAttemptToken => _warmupAttemptToken;
 
+  int? _registeredAttemptToken;
+  bool isNativeAttemptRegistered(int? attemptToken) =>
+      attemptToken != null && _registeredAttemptToken == attemptToken;
+
   // Mobile FFI instances share the native session ID.
   static Future<void>? _pendingNativeClose;
+
+  Future<void> closeRegisteredNativeSession(
+      int? attemptToken, Future<void> Function() closeNative) {
+    if (!isNativeAttemptRegistered(attemptToken)) return Future<void>.value();
+    // Claim the close before the first await, including any lock-screen delay.
+    _registeredAttemptToken = null;
+    final future = Future<void>.sync(closeNative);
+    registerPendingNativeClose(future);
+    return future;
+  }
 
   void registerPendingNativeClose(Future<void> future) {
     final previous = _pendingNativeClose;
@@ -4544,6 +4558,7 @@ class FFI {
           showStartError(addRes);
           return const Stream.empty();
         }
+        _registeredAttemptToken = attemptToken;
         if (connType == ConnType.defaultConn) {
           textureModel.updateCurrentDisplay(display ?? 0);
         }
@@ -4794,19 +4809,32 @@ class FFI {
     if (closingToken != null) {
       unawaited(MobileConnectWarmup.instance
           .onSessionClosed(attemptToken: closingToken));
-      if (closingToken != _warmupAttemptToken) return;
     }
-    _closingAttemptToken = closingToken;
-    try {
-      final closing = close(closeSession: closeSession);
-      if (closingToken != null && closeSession) {
-        registerPendingNativeClose(closing);
+    Future<void> closeNative() => bind.sessionClose(sessionId: sessionId);
+    final shouldCloseNative =
+        closeSession && isNativeAttemptRegistered(closingToken);
+    if (closingToken != _warmupAttemptToken) {
+      if (shouldCloseNative) {
+        await closeRegisteredNativeSession(closingToken, closeNative);
       }
-      await closing;
-    } finally {
-      if (_closingAttemptToken == closingToken) {
-        _closingAttemptToken = null;
+      return;
+    }
+    Future<void> runClose() async {
+      _closingAttemptToken = closingToken;
+      try {
+        await close(closeSession: !isMobile && closeSession);
+      } finally {
+        if (_closingAttemptToken == closingToken) {
+          _closingAttemptToken = null;
+        }
       }
+    }
+
+    if (shouldCloseNative) {
+      await closeRegisteredNativeSession(
+          closingToken, () => runClose().whenComplete(closeNative));
+    } else {
+      await runClose();
     }
   }
 
@@ -4817,6 +4845,9 @@ class FFI {
     closed = true;
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
+    }
+    if (isMobile && _closingAttemptToken == null) {
+      return closeAttempt(closeSession: closeSession);
     }
     final closingToken = _closingAttemptToken ?? _warmupAttemptToken;
     if (_closingAttemptToken == null && closingToken != null) {

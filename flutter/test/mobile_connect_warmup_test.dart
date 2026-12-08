@@ -14,10 +14,23 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _NativeSessionBinding extends Fake implements RustdeskImpl {
   final closed = Completer<void>();
+  final canvasSaved = Completer<void>();
   final firstSession = StreamController<EventToUI>();
   final calls = <String>[];
   bool rejectRegistration = true;
   bool unreadableOptions = false;
+
+  @override
+  Future<void> sessionSetFlutterOption(
+      {required UuidValue sessionId,
+      required String k,
+      required String v,
+      dynamic hint}) async {
+    if (k == 'canvas') {
+      calls.add('save canvas:$sessionId');
+      await canvasSaved.future;
+    }
+  }
 
   @override
   Future<void> sessionLockScreen(
@@ -84,6 +97,7 @@ class _NativeSessionBinding extends Fake implements RustdeskImpl {
       case #mainIsOptionFixed:
         return false;
       case #mainSetOption:
+      case #sessionSendMouse:
         return Future<void>.value();
       case #sessionGetToggleOption:
         return Future<bool?>.value(false);
@@ -92,6 +106,35 @@ class _NativeSessionBinding extends Fake implements RustdeskImpl {
     }
     return super.noSuchMethod(call);
   }
+}
+
+Future<void> _checkCameraCloseDuringCanvasSave(
+    WidgetTester tester, _NativeSessionBinding native) async {
+  final ffi = FFI(null);
+  final sid = ffi.sessionId;
+  ffi.start('A', isViewCamera: true);
+  await tester.pump();
+  await ffi.imageModel.onTextureFrame(0, gpuTexture: true);
+  final closing = ffi.closeAttempt(attemptToken: ffi.warmupAttemptToken);
+  await tester.pump();
+  expect(native.calls, ['add:$sid:A', 'start:$sid:A', 'save canvas:$sid']);
+  ffi.start('B', isFileTransfer: true);
+  await tester.pump();
+  expect(native.calls.last, 'save canvas:$sid');
+  native.canvasSaved.complete();
+  await tester.pump();
+  expect(native.calls.last, 'close:$sid');
+  native.closed.complete();
+  await tester.pumpAndSettle();
+  await closing;
+  expect(native.calls, [
+    'add:$sid:A',
+    'start:$sid:A',
+    'save canvas:$sid',
+    'close:$sid',
+    'add:$sid:B',
+    'start:$sid:B',
+  ]);
 }
 
 class _TestHarness {
@@ -1253,6 +1296,50 @@ void main() {
       expect(h.localOptions[kOptionMobileManagedRelayDelayMarker], '');
     });
 
+    test('an unreadable marker permits an unrelated delay after restart',
+        () async {
+      for (final delay in ['', '2.0']) {
+        final h = _TestHarness();
+        h.customGetLocalOption = (key) => key == kOptionRelayFallbackDelay
+            ? delay
+            : throw StateError('marker unavailable');
+        final w = h.create()..ensureStarted();
+        final token = w.nextAttemptToken();
+        final started = await w
+            .startAfterPreparation(
+                w.ensureRestoredBeforeNonDefaultSession(attemptToken: token),
+                attemptToken: token,
+                isClosed: () => false,
+                onRestoreFailed: () =>
+                    fail('unknown marker blocked a user delay'),
+                sessionStart: () => Stream.value('started'))
+            .single;
+        expect(started, 'started');
+        expect(h.localOptionWrites, isEmpty);
+      }
+    });
+
+    test('a fixed managed delay with a recovery marker permits native start',
+        () async {
+      final h = _TestHarness()..optionFixed = true;
+      h.localOptions[kOptionRelayFallbackDelay] = kFastRelayFallbackDelaySec;
+      h.localOptions[kOptionMobileManagedRelayDelayMarker] =
+          kFastRelayFallbackDelaySec;
+      final w = h.create()..ensureStarted();
+      final token = w.nextAttemptToken();
+      final started = await w
+          .startAfterPreparation(
+              w.ensureRestoredBeforeNonDefaultSession(attemptToken: token),
+              attemptToken: token,
+              isClosed: () => false,
+              onRestoreFailed: () => fail('policy blocked the session'),
+              sessionStart: () =>
+                  Stream.value(h.localOptions[kOptionRelayFallbackDelay]))
+          .single;
+      expect(started, kFastRelayFallbackDelaySec);
+      expect(h.localOptionWrites, isEmpty);
+    });
+
     for (final failedRead in ['delay', 'marker', 'policy']) {
       test('throwing $failedRead read prevents mutation and allows recovery',
           () async {
@@ -1281,9 +1368,8 @@ void main() {
                 onRestoreFailed: () => restoreFailures++,
                 sessionStart: () => Stream.value('started'))
             .toList();
-        // On restart the marker is the only evidence of an earlier write.
-        expect(restoreFailures, failedRead == 'marker' ? 0 : 1);
-        expect(starts, failedRead == 'marker' ? ['started'] : isEmpty);
+        expect(restoreFailures, 1);
+        expect(starts, isEmpty);
         expect(h.localOptionWrites, isEmpty);
         expect(h.localOptions[kOptionMobileManagedRelayDelayMarker],
             kFastRelayFallbackDelaySec);
@@ -1297,7 +1383,7 @@ void main() {
     }
 
     testWidgets(
-        'native registration waits for lock-on-close and a rejected add can be retried',
+        'native registration survives a delayed camera close, a canceled start and a rejected add',
         (tester) async {
       final wasMobile = app.isMobile;
       final wasTest = app.isTest;
@@ -1307,10 +1393,13 @@ void main() {
       });
       app.isMobile = true;
       app.isTest = true;
-      final native = _NativeSessionBinding();
-      platformFFI.setBindingForTesting(native);
+      final camera = _NativeSessionBinding()..rejectRegistration = false;
+      platformFFI.setBindingForTesting(camera);
       await tester.pumpWidget(
           MaterialApp(navigatorKey: app.globalKey, home: const Scaffold()));
+      await _checkCameraCloseDuringCanvasSave(tester, camera);
+      final native = _NativeSessionBinding();
+      platformFFI.setBindingForTesting(native);
       final ffi = FFI(null);
       final sid = ffi.sessionId;
       native.rejectRegistration = false;
@@ -1320,8 +1409,15 @@ void main() {
       expect(native.calls, ['add:$sid:A', 'start:$sid:A']);
       native.calls.clear();
       native.rejectRegistration = true;
-      ffi.registerPendingNativeClose(
-          closeMobileRemoteSession(sid, lockOnClose: true));
+      unawaited(ffi.closeRegisteredNativeSession(ffi.warmupAttemptToken,
+          () => closeMobileRemoteSession(sid, lockOnClose: true)));
+      ffi.start('popped', isFileTransfer: true);
+      final popped = ffi.warmupAttemptToken;
+      await tester.pump();
+      expect(ffi.isNativeAttemptRegistered(popped), isFalse);
+      await ffi.closeRegisteredNativeSession(
+          popped, () => closeMobileRemoteSession(sid, lockOnClose: false));
+      await ffi.closeAttempt(attemptToken: popped);
       ffi.start('B', isFileTransfer: true);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 179));

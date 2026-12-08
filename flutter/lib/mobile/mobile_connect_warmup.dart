@@ -430,15 +430,19 @@ class MobileConnectWarmup with WidgetsBindingObserver {
 
   bool? _readManagedRelayDelay() {
     String? marker;
+    String? delay;
     try {
       marker = _getLocalOption(kOptionMobileManagedRelayDelayMarker);
-      final delay = _getLocalOption(kOptionRelayFallbackDelay);
-      if (marker != null && delay != null) {
-        final active = marker == kFastRelayFallbackDelaySec && delay == marker;
-        if (active) _overrideMayBeActive = true;
-        return active;
-      }
     } catch (_) {}
+    try {
+      delay = _getLocalOption(kOptionRelayFallbackDelay);
+    } catch (_) {}
+    if (delay != null) {
+      if (delay != kFastRelayFallbackDelaySec) return false;
+      if (marker != null && marker != delay) return false;
+      _overrideMayBeActive = true;
+      return marker == null ? null : true;
+    }
     if (_relayDelayOwner == null && marker == kFastRelayFallbackDelaySec) {
       _overrideMayBeActive = true;
     }
@@ -884,7 +888,16 @@ class MobileConnectWarmup with WidgetsBindingObserver {
   }
 
   Future<bool> _restoreRelayDelay() async {
-    final restored = await _updateRelayDelay(fast: false);
+    bool? fixed;
+    try {
+      fixed = _isOptionFixed(kOptionRelayFallbackDelay);
+    } catch (_) {}
+    if (fixed == true) {
+      _overrideMayBeActive = false;
+      _relayDelayOwner = null;
+      return true;
+    }
+    final restored = fixed == false && await _updateRelayDelay(fast: false);
     if (_overrideMayBeActive) {
       if (_readManagedRelayDelay() != false) return false;
       _overrideMayBeActive = false;

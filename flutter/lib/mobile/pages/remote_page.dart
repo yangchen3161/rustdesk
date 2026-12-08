@@ -243,6 +243,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (_orientationLock != MacOrientationLock.system) {
       unawaited(applyMacOrientationLock(MacOrientationLock.system));
     }
+    final ownsNativeSession = gFFI.isNativeAttemptRegistered(_attemptToken);
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
     // after several awaits (canvas save, image update, the `enable_soft_keyboard`
     // platform call), so if the app is backgrounded while this page is disposing,
@@ -256,12 +257,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         gFFI.ffiModel.keyboard &&
         !gFFI.ffiModel.viewOnly &&
         !gFFI.ffiModel.isPeerAndroid &&
+        ownsNativeSession &&
         bind.sessionGetToggleOptionSync(
             sessionId: sid, arg: 'lock-after-session-end');
-    final isCurrentAttempt = _attemptToken == gFFI.warmupAttemptToken;
-    if (isCurrentAttempt) {
-      gFFI.registerPendingNativeClose(
-          closeMobileRemoteSession(sid, lockOnClose: shouldAutoLockOnClose));
+    if (ownsNativeSession) {
+      unawaited(gFFI.closeRegisteredNativeSession(
+          _attemptToken,
+          () => closeMobileRemoteSession(sid,
+              lockOnClose: shouldAutoLockOnClose)));
     }
     // https://github.com/flutter/flutter/issues/64935
     super.dispose();
