@@ -312,7 +312,7 @@ class MacImeInputBridge {
 
   // Includes diffs already handed to the FIFO, even if an FFI call is in flight.
   String _lastSentText = '';
-  ({int start, String text})? _preservedMarkedSpan;
+  ({int start, int end, String text})? _preservedMarkedSpan;
   ({MacImeModifiers modifiers, Timer timer})? _stream;
   DateTime? _continueEraseUntil;
   bool _discardFailedBackspace = false;
@@ -512,7 +512,19 @@ class MacImeInputBridge {
     _continueEraseUntil = null;
     final target = composing ? _hostTargetWhileComposing() : committedText;
     var hostDiff = MacImeInputDiff.between(_lastSentText, target);
+    final endsWithBoundary = inserted.endsWith('\n') || inserted.endsWith(' ');
     if (!composing && !sentinelBackspace && target == _lastSentText) {
+      if (stream != null && target.isEmpty) {
+        // Returning briefly to empty baseline during a voice rewrite
+        // (e.g. 今天 -> '' -> 明 -> 后天) keeps the active settle window open.
+        stream.timer.cancel();
+        _stream = (
+          modifiers: stream.modifiers,
+          timer: Timer(settleDelay, flushPending),
+        );
+        previewText.value = _emptyPreview;
+        return;
+      }
       stream?.timer.cancel();
       _stream = null;
       // A burst erasing through the host baseline can continue deleting on
@@ -526,22 +538,21 @@ class MacImeInputBridge {
       _finishUpdate();
       return;
     }
-    final endsWithBoundary = inserted.endsWith('\n') || inserted.endsWith(' ');
     final selection = controller.selection;
     final caretBeforeEnd = selection.isValid &&
         selection.isCollapsed &&
         selection.extentOffset < controller.text.length;
     final boundary = endsWithBoundary ? inserted[inserted.length - 1] : '';
+    final standaloneBoundaryAppend =
+        !caretBeforeEnd && edit.deleteCount == 0 && (inserted == '\n' || inserted == ' ');
     final retainedBoundary = endsWithBoundary &&
+        !standaloneBoundaryAppend &&
         (caretBeforeEnd ||
             !hostDiff.insertText.endsWith(boundary) ||
             (edit.deleteCount > 0 &&
-                previous.endsWith(boundary) &&
-                previous.length == target.length) ||
-            (hostDiff.deleteCount > 0 &&
-                _lastSentText.endsWith(boundary) &&
                 (previous.endsWith(boundary) ||
-                    _lastSentText.length == target.length)));
+                    (hostDiff.deleteCount > 0 &&
+                        _lastSentText.endsWith(boundary)))));
     final beforeBoundary =
         endsWithBoundary ? inserted.substring(0, inserted.length - 1) : '';
     final streamingBoundary = hasPendingStreamingInput &&
@@ -625,19 +636,30 @@ class MacImeInputBridge {
     final suffix = stripMacImeSentinel(value.composing.textAfter(value.text));
     final marked = engine.composingText;
     var span = _preservedMarkedSpan;
-    if (span == null && _lastSentText.startsWith(prefix + marked)) {
-      span = (start: prefix.length, text: marked);
+    if (span == null) {
+      // Fresh Pinyin inserted around untouched host text (e.g. "hi [n]name")
+      // must keep the host unchanged instead of matching suffix characters.
+      if (prefix + suffix == _lastSentText) {
+        return _lastSentText;
+      }
+      if (_lastSentText.startsWith(prefix + marked)) {
+        span = (
+          start: prefix.length,
+          end: prefix.length + marked.length,
+          text: marked,
+        );
+        _preservedMarkedSpan = span;
+      }
     }
     if (span != null) {
-      var text = span.text;
-      if (prefix.length > span.start) {
-        final newlyCommitted = prefix.substring(span.start);
-        if (text.startsWith(newlyCommitted)) {
-          text = text.substring(newlyCommitted.length);
+      var activeMarked = span.text;
+      if (prefix.length >= span.start && prefix.length <= span.end) {
+        final committedHead = prefix.substring(span.start);
+        if (activeMarked.startsWith(committedHead)) {
+          activeMarked = activeMarked.substring(committedHead.length);
         }
       }
-      _preservedMarkedSpan = (start: prefix.length, text: text);
-      return prefix + text + suffix;
+      return prefix + activeMarked + suffix;
     }
     if (_lastSentText.length >= prefix.length + suffix.length &&
         _lastSentText.startsWith(prefix) &&

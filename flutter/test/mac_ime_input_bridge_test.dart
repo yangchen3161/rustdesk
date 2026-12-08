@@ -1284,6 +1284,77 @@ void main() {
       expect(sink.events, ['str:ab', 'key:VK_BACK']);
     });
 
+    testWidgets(
+        'empty-baseline voice transition keeps settle window open for subsequent words',
+        (tester) async {
+      attach(now: tester.binding.clock.now);
+      edit('今天');
+      edit('');
+      edit('明');
+      edit('后天');
+      await tester.pump();
+      expect(sink.events, isEmpty);
+      await tester.pump(kMacImeStreamingSettleDelay);
+      expect(sink.events, ['str:后天']);
+    });
+
+    testWidgets(
+        'fresh Pinyin before existing word and re-expanded mark preserve host text',
+        (tester) async {
+      final focus = FocusNode();
+      addTearDown(focus.dispose);
+      attach(focusNode: focus);
+      edit('hi name');
+      await tester.pump(kMacImeStreamingSettleDelay);
+      sink.events.clear();
+      edit('hi nname', composing: const TextRange(start: 4, end: 5));
+      await tester.pump();
+      expect(sink.events, isEmpty);
+
+      bridge.reset();
+      sink.events.clear();
+      edit('ni');
+      await tester.pump(kMacImeStreamingSettleDelay);
+      sink.events.clear();
+      edit('ni', composing: const TextRange(start: 1, end: 3));
+      edit('ni', composing: const TextRange(start: 2, end: 3));
+      edit('ni', composing: const TextRange(start: 1, end: 3));
+      focus.unfocus();
+      await tester.pump();
+      expect(sink.events, isEmpty);
+    });
+
+    testWidgets(
+        'standalone Enter after replaced line sends VK_RETURN while retained edited line stays text',
+        (tester) async {
+      attach(now: tester.binding.clock.now);
+      edit('abc\n');
+      await tester.pump();
+      sink.events.clear();
+      edit('xyz');
+      edit('xyz\n');
+      await tester.pump();
+      expect(sink.events, [
+        'key:VK_BACK',
+        'key:VK_BACK',
+        'key:VK_BACK',
+        'key:VK_BACK',
+        'str:xyz',
+        'key:VK_RETURN',
+      ]);
+
+      bridge.reset();
+      sink.events.clear();
+      edit('first\n');
+      await tester.pump();
+      sink.events.clear();
+      edit('first\nxx');
+      edit('Firsts\n');
+      await tester.pump(kMacImeStreamingSettleDelay);
+      expect(sink.events.where((e) => e == 'key:VK_RETURN'), isEmpty);
+      expect(sink.events.last, 'str:Firsts\n');
+    });
+
     for (final (remarkFirst, text, markedText, markStart) in [
       (true, 'n', 'n', 1),
       (true, 'ni!', 'ni', 1),
