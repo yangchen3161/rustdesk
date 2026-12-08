@@ -11,6 +11,7 @@ import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_keyboard_panel.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_virtual_mouse_overlay.dart';
 import 'package:flutter_hbb/mobile/mobile_background_keepalive.dart';
+import 'package:flutter_hbb/mobile/mobile_network_readiness.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
 import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
@@ -149,6 +150,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       forceRelay: widget.forceRelay,
     );
     unawaited(MobileBackgroundKeepalive.beginSession(sessionId.toString()));
+    unawaited(MobileNetworkReadiness.instance.ensureInitialized());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       if (mounted &&
@@ -1186,6 +1188,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                             ),
                           ),
                         if (gFFI.ffiModel.silentResumeReconnecting.value)
+                          const SilentResumeTouchBarrier(),
+                        if (gFFI.ffiModel.silentResumeReconnecting.value)
                           _silentResumeStatus(),
                       ],
                     ),
@@ -1209,37 +1213,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   Widget _silentResumeStatus() {
-    final colors = Theme.of(context).colorScheme;
-    return Positioned(
-      top: 8,
-      left: 0,
-      right: 0,
-      child: SafeArea(
-        bottom: false,
-        child: Center(
-          child: Material(
-            color: colors.surface,
-            elevation: 2,
-            borderRadius: BorderRadius.circular(24),
-            child: Padding(
-              padding: const EdgeInsets.only(left: 14),
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                const SizedBox.square(
-                  dimension: 14,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-                const SizedBox(width: 8),
-                Text(translate('Connecting...')),
-                IconButton(
-                  icon: const Icon(Icons.close, size: 18),
-                  tooltip: translate('Cancel'),
-                  onPressed: closeConnection,
-                ),
-              ]),
-            ),
-          ),
-        ),
-      ),
+    return SilentResumeStatusBanner(
+      label: translate('Connecting...'),
+      cancelTooltip: translate('Cancel'),
+      onCancel: closeConnection,
     );
   }
 
@@ -2390,5 +2367,78 @@ class FABLocation extends FloatingActionButtonLocation {
   Offset getOffset(ScaffoldPrelayoutGeometry scaffoldGeometry) {
     final offset = location.getOffset(scaffoldGeometry);
     return Offset(offset.dx + offsetX, offset.dy + offsetY);
+  }
+}
+
+/// Opaque full-screen stack barrier that intercepts all pointer and hover
+/// events over the frozen remote canvas while a silent resume reconnect is in
+/// progress, leaving only overlays stacked above it (such as
+/// [SilentResumeStatusBanner]) interactive.
+class SilentResumeTouchBarrier extends StatelessWidget {
+  const SilentResumeTouchBarrier({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return const Positioned.fill(
+      child: MouseRegion(
+        opaque: true,
+        child: AbsorbPointer(
+          absorbing: true,
+          child: SizedBox.expand(
+            child: ColoredBox(color: Colors.transparent),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Non-blocking top status pill shown during silent mobile resume reconnect.
+class SilentResumeStatusBanner extends StatelessWidget {
+  const SilentResumeStatusBanner({
+    super.key,
+    required this.label,
+    required this.cancelTooltip,
+    required this.onCancel,
+  });
+
+  final String label;
+  final String cancelTooltip;
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Positioned(
+      top: 8,
+      left: 0,
+      right: 0,
+      child: SafeArea(
+        bottom: false,
+        child: Center(
+          child: Material(
+            color: colors.surface,
+            elevation: 2,
+            borderRadius: BorderRadius.circular(24),
+            child: Padding(
+              padding: const EdgeInsets.only(left: 14),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                const SizedBox.square(
+                  dimension: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: 8),
+                Text(label),
+                IconButton(
+                  icon: const Icon(Icons.close, size: 18),
+                  tooltip: cancelTooltip,
+                  onPressed: onCancel,
+                ),
+              ]),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }

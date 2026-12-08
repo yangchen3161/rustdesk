@@ -1,0 +1,939 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common.dart' as common;
+import 'package:flutter_hbb/consts.dart'
+    show kOptionAllowAskForNoteAtEndOfConnection, kOptionTouchMode;
+import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/mobile/mobile_network_readiness.dart';
+import 'package:flutter_hbb/mobile/pages/remote_page.dart'
+    show SilentResumeStatusBanner, SilentResumeTouchBarrier;
+import 'package:flutter_hbb/models/chat_model.dart';
+import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart' show Obx, Rx;
+import 'package:uuid/uuid.dart';
+
+class _Binding extends Fake implements RustdeskImpl {
+  final reconnects = <(common.SessionID, bool)>[];
+  final switchedDisplays = <List<int>>[];
+
+  @override
+  Future<void> sessionReconnect({
+    required common.SessionID sessionId,
+    required bool forceRelay,
+    dynamic hint,
+  }) async {
+    reconnects.add((sessionId, forceRelay));
+  }
+
+  @override
+  Future<void> sessionSwitchDisplay({
+    required bool isDesktop,
+    required common.SessionID sessionId,
+    required Int32List value,
+    dynamic hint,
+  }) async {
+    switchedDisplays.add(value.toList());
+  }
+
+  @override
+  String translate({
+    required String name,
+    required String locale,
+    dynamic hint,
+  }) =>
+      name;
+
+  @override
+  Future<void> sessionRefresh({
+    required common.SessionID sessionId,
+    required int display,
+    dynamic hint,
+  }) async {}
+
+  @override
+  Future<void> sessionOnWaitingForImageDialogShow({
+    required common.SessionID sessionId,
+    dynamic hint,
+  }) async {}
+
+  @override
+  Future<void> sessionInputOsPassword({
+    required common.SessionID sessionId,
+    required String value,
+    dynamic hint,
+  }) async {}
+
+  @override
+  bool isDisableAccount({dynamic hint}) => true;
+
+  @override
+  Future<void> mainLoadRecentPeers({dynamic hint}) async {}
+
+  @override
+  bool isSupportMultiUiSession({required String version, dynamic hint}) => true;
+
+  @override
+  int peerGetSessionsCount({
+    required String id,
+    required int connType,
+    dynamic hint,
+  }) =>
+      1;
+
+  @override
+  String mainGetLocalOption({required String key, dynamic hint}) =>
+      key == kOptionAllowAskForNoteAtEndOfConnection
+          ? 'N'
+          : (key == kOptionTouchMode ? 'Y' : 'Y');
+
+  @override
+  Future<bool?> sessionGetRemember({
+    required common.SessionID sessionId,
+    dynamic hint,
+  }) async =>
+      false;
+
+  @override
+  int versionToNumber({required String v, dynamic hint}) => 1;
+
+  @override
+  bool sessionGetToggleOptionSync({
+    required common.SessionID sessionId,
+    required String arg,
+    dynamic hint,
+  }) =>
+      false;
+
+  @override
+  String? sessionGetUseAllMyDisplaysForTheRemoteSession({
+    required common.SessionID sessionId,
+    dynamic hint,
+  }) =>
+      '';
+}
+
+class _Input extends Fake implements InputModel {
+  @override
+  bool setRelativeMouseMode(bool enabled) => true;
+
+  @override
+  Future<void> updateKeyboardMode() async {}
+}
+
+class _Chat extends Fake implements ChatModel {
+  @override
+  final voiceCallStatus = Rx(VoiceCallStatus.notStarted);
+}
+
+class _MobileModel extends FfiModel {
+  _MobileModel(FFI session) : super(WeakReference(session));
+
+  @override
+  Future<void> checkDesktopKeyboardMode() async {}
+
+  @override
+  Future<void> updateCurDisplay(
+    common.SessionID sessionId, {
+    updateCursorPos = false,
+  }) async {}
+}
+
+class _Frames extends Fake implements ImageModel {
+  @override
+  bool hasFrame = true;
+
+  @override
+  void clearImage() {
+    hasFrame = false;
+  }
+}
+
+class _Canvas extends Fake implements CanvasModel {
+  @override
+  Future<void> updateViewStyle({refreshMousePos = true, notify = true}) async {}
+
+  @override
+  Future<void> updateScrollStyle() async {}
+
+  @override
+  Future<void> initializeEdgeScrollEdgeThickness() async {}
+}
+
+class _Cursor extends Fake implements CursorModel {
+  @override
+  void updateDisplayOrigin(double x, double y, {updateCursorPos = true}) {}
+}
+
+class _Dialogs extends common.OverlayDialogManager {
+  final loading = <String>[];
+  final tags = <String?>[];
+
+  @override
+  void dismissAll() {
+    tags.clear();
+    super.dismissAll();
+  }
+
+  @override
+  Future<T?> show<T>(
+    common.DialogBuilder builder, {
+    bool clickMaskDismiss = false,
+    bool backDismiss = false,
+    String? tag,
+    bool useAnimation = true,
+    bool forceGlobal = false,
+  }) async {
+    tags.add(tag);
+    return null;
+  }
+
+  @override
+  String showLoading(
+    String text, {
+    bool clickMaskDismiss = false,
+    bool showCancel = true,
+    VoidCallback? onCancel,
+    String? tag,
+  }) {
+    loading.add(text);
+    return 'loading';
+  }
+}
+
+class _Session extends Fake implements FFI {
+  @override
+  String id = 'peer';
+  @override
+  final sessionId = const Uuid().v4obj();
+  @override
+  bool closed = false;
+  @override
+  final _Dialogs dialogManager = _Dialogs();
+  @override
+  final _Input inputModel = _Input();
+  @override
+  final _Frames imageModel = _Frames();
+  @override
+  final _Canvas canvasModel = _Canvas();
+  @override
+  final _Cursor cursorModel = _Cursor();
+  @override
+  final connType = ConnType.defaultConn;
+  @override
+  final _Chat chatModel = _Chat();
+  @override
+  late final elevationModel = ElevationModel(WeakReference(this));
+  @override
+  late final ffiModel = _MobileModel(this);
+  @override
+  late final qualityMonitorModel = QualityMonitorModel(WeakReference(this));
+}
+
+Future<void> _pushPathChanged(
+  TestDefaultBinaryMessenger messenger,
+  Map<String, Object> payload,
+) async {
+  final encoded = const StandardMethodCodec()
+      .encodeMethodCall(MethodCall('onPathChanged', payload));
+  await messenger.handlePlatformMessage(
+    MobileNetworkReadiness.defaultChannel.name,
+    encoded,
+    (_) {},
+  );
+}
+
+void main() {
+  final messenger =
+      TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
+
+  group('MobileNetworkReadiness MethodChannel', () {
+    setUp(() {
+      MobileNetworkReadiness.instance.resetForTest();
+    });
+
+    tearDown(() {
+      messenger.setMockMethodCallHandler(
+        MobileNetworkReadiness.defaultChannel,
+        null,
+      );
+      debugDefaultTargetPlatformOverride = null;
+      MobileNetworkReadiness.instance.resetForTest();
+    });
+
+    test('fetches getSnapshot, handles onPathChanged, and keeps monotonic epoch',
+        () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      final getSnapshotCompleter = Completer<Map<String, Object>>();
+      final calls = <String>[];
+      messenger.setMockMethodCallHandler(
+        MobileNetworkReadiness.defaultChannel,
+        (call) {
+          calls.add(call.method);
+          if (call.method == 'getSnapshot') {
+            return getSnapshotCompleter.future;
+          }
+          return Future<void>.value();
+        },
+      );
+
+      final readiness = MobileNetworkReadiness.instance;
+      expect(readiness.isSatisfied, isTrue);
+      expect(readiness.interfaceType, 'unknown');
+      expect(readiness.networkEpoch, 0);
+
+      final observed = <NetworkPathSnapshot>[];
+      void listener() => observed.add(readiness.snapshot.value);
+      readiness.addListener(listener);
+      addTearDown(() => readiness.removeListener(listener));
+
+      final initFuture = readiness.ensureInitialized();
+      expect(calls, ['getSnapshot']);
+
+      // Simulate a newer native push arriving before getSnapshot resolves.
+      await _pushPathChanged(messenger, {
+        'satisfied': false,
+        'interface': 'none',
+        'epoch': 2,
+      });
+      expect(readiness.isSatisfied, isFalse);
+      expect(readiness.interfaceType, 'none');
+      expect(readiness.networkEpoch, 2);
+
+      // Stale epoch 1 from getSnapshot must not regress epoch 2.
+      getSnapshotCompleter.complete({
+        'satisfied': true,
+        'interface': 'wifi',
+        'epoch': 1,
+      });
+      await initFuture;
+      expect(readiness.isSatisfied, isFalse);
+      expect(readiness.networkEpoch, 2);
+
+      // Duplicate identical event should not notify listeners again.
+      await _pushPathChanged(messenger, {
+        'satisfied': false,
+        'interface': 'none',
+        'epoch': 2,
+      });
+      expect(observed, hasLength(1));
+
+      // Transition to cellular bumps epoch and notifies listeners.
+      await _pushPathChanged(messenger, {
+        'satisfied': true,
+        'interface': 'cellular',
+        'epoch': 3,
+      });
+      expect(readiness.isSatisfied, isTrue);
+      expect(readiness.interfaceType, 'cellular');
+      expect(readiness.networkEpoch, 3);
+      expect(observed, hasLength(2));
+    });
+
+    test('gracefully falls back to satisfied=true on MissingPluginException and PlatformException',
+        () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      messenger.setMockMethodCallHandler(
+        MobileNetworkReadiness.defaultChannel,
+        null,
+      );
+
+      final readiness = MobileNetworkReadiness.instance;
+      await readiness.ensureInitialized();
+      expect(readiness.isSatisfied, isTrue);
+      expect(readiness.interfaceType, 'unknown');
+      expect(readiness.networkEpoch, 0);
+
+      readiness.resetForTest();
+      messenger.setMockMethodCallHandler(
+        MobileNetworkReadiness.defaultChannel,
+        (_) async => throw PlatformException(code: 'unavailable'),
+      );
+      await readiness.ensureInitialized();
+      expect(readiness.isSatisfied, isTrue);
+      expect(readiness.networkEpoch, 0);
+    });
+  });
+
+  group('isNonRetryableResumeError', () {
+    test('classifies auth, 2FA, denied, offline, and missing peer errors as non-retryable',
+        () {
+      for (final sample in [
+        (type: 'input-password', title: '', text: ''),
+        (type: 're-input-password', title: '', text: 'Wrong password'),
+        (type: 'input-2fa', title: '', text: ''),
+        (type: 'wait-remote-accept-nook', title: '', text: 'Waiting'),
+        (type: 'error', title: 'Connection Error', text: 'Authentication failed'),
+        (type: 'error', title: 'Connection Error', text: '2FA verification failed'),
+        (type: 'error', title: 'Connection Error', text: 'Permission denied'),
+        (type: 'error', title: 'Connection Error', text: 'Connection rejected'),
+        (type: 'error', title: 'Connection Error', text: 'Approval required'),
+        (type: 'error', title: 'Connection Error', text: 'Not allowed'),
+        (type: 'error', title: 'Connection Error', text: 'Remote desktop is offline'),
+        (type: 'error', title: 'Connection Error', text: 'Peer not found'),
+        (type: 'error', title: 'Connection Error', text: 'Peer does not exist'),
+        (type: 'error', title: 'Connection Error', text: 'ID not exist'),
+        (type: 'error', title: 'Connection Error', text: 'ID does not exist'),
+      ]) {
+        expect(
+          isNonRetryableResumeError(
+            type: sample.type,
+            title: sample.title,
+            text: sample.text,
+          ),
+          isTrue,
+          reason: '${sample.type} | ${sample.title} | ${sample.text}',
+        );
+      }
+
+      for (final transient in [
+        (type: 'restarting-show', title: 'Connecting...', text: 'Connection in progress.'),
+        (type: 'error', title: 'Connection Error', text: 'Reset by the peer'),
+        (type: 'error', title: 'Connection Error', text: 'Connection timed out'),
+        (type: 'error', title: 'Connection Error', text: 'Broken pipe'),
+        (type: 'error', title: 'Connection Error', text: 'Network is down'),
+        (type: 'error', title: 'Connection Error', text: 'Unexpected EOF'),
+      ]) {
+        expect(
+          isNonRetryableResumeError(
+            type: transient.type,
+            title: transient.title,
+            text: transient.text,
+          ),
+          isFalse,
+          reason: '${transient.type} | ${transient.title} | ${transient.text}',
+        );
+      }
+    });
+  });
+
+  group('silent mobile reconnect readiness, backoff, and display restore', () {
+    const disconnect = {
+      'name': 'msgbox',
+      'type': 'restarting-show',
+      'title': 'Connecting...',
+      'text': 'Connection in progress. Please wait.',
+      'link': '',
+    };
+    const transientErr = {
+      'name': 'msgbox',
+      'type': 'error',
+      'title': 'Connection Error',
+      'text': 'Reset by the peer',
+      'link': '',
+    };
+
+    late _Binding binding;
+    late _Session session;
+    late FfiModel model;
+    late common.StreamEventHandler event;
+
+    setUp(() {
+      final wasMobile = common.isMobile;
+      common.isMobile = true;
+      MobileNetworkReadiness.instance.resetForTest();
+      addTearDown(() {
+        model.clear();
+        common.isMobile = wasMobile;
+        debugDefaultTargetPlatformOverride = null;
+        messenger.setMockMethodCallHandler(
+          MobileNetworkReadiness.defaultChannel,
+          null,
+        );
+        MobileNetworkReadiness.instance.resetForTest();
+      });
+      binding = _Binding();
+      platformFFI.setBindingForTesting(binding);
+      session = _Session();
+      model = session.ffiModel;
+      event = model.startEventListener(session.sessionId, 'peer');
+      model.waitForFirstImage.value = false;
+      model.waitForImageDialogShow.value = false;
+    });
+
+    testWidgets(
+      'holds sessionReconnect while unsatisfied and fires immediately on onPathChanged(satisfied: true)',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        messenger.setMockMethodCallHandler(
+          MobileNetworkReadiness.defaultChannel,
+          (call) async => {
+            'satisfied': false,
+            'interface': 'none',
+            'epoch': 1,
+          },
+        );
+        await MobileNetworkReadiness.instance.ensureInitialized();
+        expect(MobileNetworkReadiness.instance.isSatisfied, isFalse);
+
+        model.markMobileForegroundResumed();
+        await event(disconnect);
+
+        expect(model.silentResumeReconnecting.value, isTrue);
+        expect(model.silentResumeRetryPolicy.waitingForNetwork, isTrue);
+        expect(binding.reconnects, isEmpty);
+
+        // Trailing disconnect from the dying socket is coalesced without firing.
+        await event(transientErr);
+        expect(model.silentResumeRetryPolicy.attemptCount, 0);
+        expect(binding.reconnects, isEmpty);
+
+        // OS reports path ready -> sessionReconnect fires immediately!
+        await _pushPathChanged(messenger, {
+          'satisfied': true,
+          'interface': 'wifi',
+          'epoch': 2,
+        });
+        expect(model.silentResumeRetryPolicy.waitingForNetwork, isFalse);
+        expect(binding.reconnects, [(session.sessionId, false)]);
+
+        debugDefaultTargetPlatformOverride = null;
+        model.clear();
+      },
+    );
+
+    testWidgets(
+      'retries transient disconnects with exact 200ms -> 500ms -> 1000ms backoff and exhausts on 4th failure',
+      (tester) async {
+        MobileNetworkReadiness.instance.debugSetSnapshot(
+          const NetworkPathSnapshot(
+            satisfied: true,
+            interfaceType: 'wifi',
+            epoch: 1,
+          ),
+        );
+
+        model.markMobileForegroundResumed();
+        await event(disconnect);
+        expect(binding.reconnects, hasLength(1));
+
+        // Failure 1 -> 200ms backoff
+        await event(transientErr);
+        expect(model.silentResumeReconnecting.value, isTrue);
+        expect(model.silentResumeRetryPolicy.attemptCount, 1);
+        await tester.pump(const Duration(milliseconds: 199));
+        expect(binding.reconnects, hasLength(1));
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(binding.reconnects, hasLength(2));
+
+        // Failure 2 -> 500ms backoff
+        await event(transientErr);
+        expect(model.silentResumeReconnecting.value, isTrue);
+        expect(model.silentResumeRetryPolicy.attemptCount, 2);
+        await tester.pump(const Duration(milliseconds: 499));
+        expect(binding.reconnects, hasLength(2));
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(binding.reconnects, hasLength(3));
+
+        // Failure 3 -> 1000ms backoff
+        await event(transientErr);
+        expect(model.silentResumeReconnecting.value, isTrue);
+        expect(model.silentResumeRetryPolicy.attemptCount, 3);
+        await tester.pump(const Duration(milliseconds: 999));
+        expect(binding.reconnects, hasLength(3));
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(binding.reconnects, hasLength(4));
+
+        // Failure 4 -> retry budget exhausted, exits immediately to error dialog
+        await event(transientErr);
+        expect(model.silentResumeReconnecting.value, isFalse);
+        expect(model.waitForFirstImage.value, isTrue);
+        expect(session.imageModel.hasFrame, isFalse);
+        expect(session.dialogManager.tags,
+            ['${session.sessionId}-error-Connection Error-Reset by the peer-']);
+        expect(binding.reconnects, hasLength(4));
+
+        await tester.pump(const Duration(seconds: 5));
+        expect(binding.reconnects, hasLength(4));
+      },
+    );
+
+    testWidgets(
+      'accelerates pending backoff immediately when network epoch advances to a new satisfied path',
+      (tester) async {
+        MobileNetworkReadiness.instance.debugSetSnapshot(
+          const NetworkPathSnapshot(
+            satisfied: true,
+            interfaceType: 'wifi',
+            epoch: 1,
+          ),
+        );
+
+        model.markMobileForegroundResumed();
+        await event(disconnect);
+        expect(binding.reconnects, hasLength(1));
+
+        // Failure 1 -> 200ms timer, fires normally
+        await event(transientErr);
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(binding.reconnects, hasLength(2));
+
+        // Failure 2 -> 500ms timer starts
+        await event(transientErr);
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(binding.reconnects, hasLength(2));
+
+        // Path switches Wi-Fi -> Cellular (epoch 1 -> 2): fires immediately!
+        MobileNetworkReadiness.instance.debugSetSnapshot(
+          const NetworkPathSnapshot(
+            satisfied: true,
+            interfaceType: 'cellular',
+            epoch: 2,
+          ),
+        );
+        expect(binding.reconnects, hasLength(3));
+
+        // Advancing past the original 500ms timer does NOT duplicate reconnect.
+        await tester.pump(const Duration(milliseconds: 600));
+        expect(binding.reconnects, hasLength(3));
+
+        model.clear();
+      },
+    );
+
+    testWidgets(
+      'pauses active backoff when network drops mid-delay and resumes when satisfied',
+      (tester) async {
+        MobileNetworkReadiness.instance.debugSetSnapshot(
+          const NetworkPathSnapshot(
+            satisfied: true,
+            interfaceType: 'wifi',
+            epoch: 1,
+          ),
+        );
+
+        model.markMobileForegroundResumed();
+        await event(disconnect);
+        expect(binding.reconnects, hasLength(1));
+
+        // Failure 1 starts 200ms timer
+        await event(transientErr);
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(binding.reconnects, hasLength(1));
+
+        // Network drops at 50ms -> timer cancelled, waits for network
+        MobileNetworkReadiness.instance.debugSetSnapshot(
+          const NetworkPathSnapshot(
+            satisfied: false,
+            interfaceType: 'none',
+            epoch: 2,
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(binding.reconnects, hasLength(1));
+        expect(model.silentResumeRetryPolicy.waitingForNetwork, isTrue);
+
+        // Network recovers -> fires immediately
+        MobileNetworkReadiness.instance.debugSetSnapshot(
+          const NetworkPathSnapshot(
+            satisfied: true,
+            interfaceType: 'wifi',
+            epoch: 3,
+          ),
+        );
+        expect(binding.reconnects, hasLength(2));
+        expect(model.silentResumeRetryPolicy.waitingForNetwork, isFalse);
+
+        model.clear();
+      },
+    );
+
+    for (final (label, errEvt) in [
+      (
+        'auth failure',
+        {
+          'name': 'msgbox',
+          'type': 'error',
+          'title': 'Connection Error',
+          'text': 'Authentication failed',
+          'link': '',
+        },
+      ),
+      (
+        'password prompt',
+        {
+          'name': 'msgbox',
+          'type': 'input-password',
+          'title': 'Password',
+          'text': '',
+          'link': '',
+        },
+      ),
+      (
+        '2FA prompt',
+        {
+          'name': 'msgbox',
+          'type': 'input-2fa',
+          'title': '2FA',
+          'text': '',
+          'link': '',
+        },
+      ),
+      (
+        'permission denied',
+        {
+          'name': 'msgbox',
+          'type': 'error',
+          'title': 'Connection Error',
+          'text': 'Permission denied',
+          'link': '',
+        },
+      ),
+      (
+        'peer offline',
+        {
+          'name': 'msgbox',
+          'type': 'error',
+          'title': 'Connection Error',
+          'text': 'Remote desktop is offline',
+          'link': '',
+        },
+      ),
+      (
+        'peer not found',
+        {
+          'name': 'msgbox',
+          'type': 'error',
+          'title': 'Connection Error',
+          'text': 'Peer not found',
+          'link': '',
+        },
+      ),
+    ]) {
+      testWidgets('exits silent resume immediately with zero retries on $label',
+          (tester) async {
+        model.markMobileForegroundResumed();
+        await event(disconnect);
+        expect(binding.reconnects, hasLength(1));
+
+        await event(errEvt);
+        expect(model.silentResumeReconnecting.value, isFalse);
+        expect(model.waitForFirstImage.value, isTrue);
+        expect(session.imageModel.hasFrame, isFalse);
+        expect(model.silentResumeRetryPolicy.attemptCount, 0);
+
+        await tester.pump(const Duration(seconds: 5));
+        expect(binding.reconnects, hasLength(1));
+        expect(session.dialogManager.tags, isNotEmpty);
+      });
+    }
+
+    testWidgets(
+      '4s foreground escalation exits silent resume and dispatches reconnect when held offline',
+      (tester) async {
+        MobileNetworkReadiness.instance.debugSetSnapshot(
+          const NetworkPathSnapshot(
+            satisfied: false,
+            interfaceType: 'none',
+            epoch: 1,
+          ),
+        );
+
+        model.markMobileForegroundResumed();
+        await event(disconnect);
+        expect(model.silentResumeReconnecting.value, isTrue);
+        expect(binding.reconnects, isEmpty);
+
+        await tester.pump(const Duration(seconds: 3));
+        expect(model.silentResumeReconnecting.value, isTrue);
+        expect(session.dialogManager.loading, isEmpty);
+
+        await tester.pump(const Duration(seconds: 1));
+        expect(model.silentResumeReconnecting.value, isFalse);
+        expect(model.waitForFirstImage.value, isTrue);
+        expect(session.imageModel.hasFrame, isFalse);
+        expect(session.dialogManager.loading, ['Connecting...']);
+        expect(binding.reconnects, [(session.sessionId, false)]);
+      },
+    );
+
+    testWidgets(
+      'transient failure outside foreground resume window exits immediately with zero retries',
+      (tester) async {
+        model.markMobileForegroundResumed();
+        await event(disconnect);
+        expect(binding.reconnects, hasLength(1));
+
+        // Simulate expired resume window while in foreground.
+        model.markMobileForegroundResumed(window: Duration.zero);
+        await event(transientErr);
+
+        expect(model.silentResumeReconnecting.value, isFalse);
+        expect(model.waitForFirstImage.value, isTrue);
+        expect(session.imageModel.hasFrame, isFalse);
+        expect(model.silentResumeRetryPolicy.attemptCount, 0);
+        expect(session.dialogManager.tags,
+            ['${session.sessionId}-error-Connection Error-Reset by the peer-']);
+        await tester.pump(const Duration(seconds: 5));
+        expect(binding.reconnects, hasLength(1));
+      },
+    );
+
+    testWidgets(
+      'restores previously active display 1 after multi-display silent reconnect',
+      (tester) async {
+        const twoDisplayPeerInfo = {
+          'name': 'peer_info',
+          'username': 'peer',
+          'hostname': 'host',
+          'platform': 'Linux',
+          'version': '1.5.3',
+          'current_display': '0',
+          'features': '{}',
+          'displays':
+              '[{"width":1920,"height":1080},{"width":2560,"height":1440}]',
+          'resolutions': '[]',
+        };
+
+        // Pre-disconnect state: connected on display 1 of 2.
+        model.pi.isSet.value = true;
+        model.pi.displays.value = [
+          Display()
+            ..width = 1920
+            ..height = 1080,
+          Display()
+            ..width = 2560
+            ..height = 1440,
+        ];
+        model.pi.currentDisplay = 1;
+
+        model.markMobileForegroundResumed();
+        await event(disconnect);
+        expect(model.silentResumeReconnecting.value, isTrue);
+
+        // Cached peer_info does not consume the saved display prematurely.
+        await model.handlePeerInfo(twoDisplayPeerInfo, 'peer', true);
+        expect(binding.switchedDisplays, isEmpty);
+
+        // Live peer_info arrives with current_display=0; saved display 1 is restored.
+        await model.handlePeerInfo(twoDisplayPeerInfo, 'peer', false);
+        expect(model.pi.currentDisplay, 1);
+        expect(binding.switchedDisplays, [
+          [1]
+        ]);
+
+        // Completing silent resume clears state cleanly.
+        expect(model.onVideoFrame(const EventToUI.rgba(1)), isTrue);
+        expect(model.silentResumeReconnecting.value, isFalse);
+      },
+    );
+
+    testWidgets(
+      'skips display restore if reconnected peer only exposes a single display',
+      (tester) async {
+        const singleDisplayPeerInfo = {
+          'name': 'peer_info',
+          'username': 'peer',
+          'hostname': 'host',
+          'platform': 'Linux',
+          'version': '1.5.3',
+          'current_display': '0',
+          'features': '{}',
+          'displays': '[{"width":1920,"height":1080}]',
+          'resolutions': '[]',
+        };
+
+        model.pi.isSet.value = true;
+        model.pi.displays.value = [
+          Display()
+            ..width = 1920
+            ..height = 1080,
+          Display()
+            ..width = 2560
+            ..height = 1440,
+        ];
+        model.pi.currentDisplay = 1;
+
+        model.markMobileForegroundResumed();
+        await event(disconnect);
+        await model.handlePeerInfo(singleDisplayPeerInfo, 'peer', false);
+
+        expect(model.pi.currentDisplay, 0);
+        expect(binding.switchedDisplays, isEmpty);
+
+        model.clear();
+      },
+    );
+  });
+
+  group('canvas touch guard widget', () {
+    testWidgets(
+      'blocks canvas taps while silentResumeReconnecting is true and keeps Cancel button tappable',
+      (tester) async {
+        final session = _Session();
+        final model = session.ffiModel;
+        addTearDown(model.clear);
+
+        var canvasTaps = 0;
+        var cancelTaps = 0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Obx(
+                () => Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => canvasTaps++,
+                      child: const ColoredBox(
+                        key: ValueKey('remote_canvas'),
+                        color: Colors.black,
+                        child: SizedBox.expand(),
+                      ),
+                    ),
+                    if (model.silentResumeReconnecting.value)
+                      const SilentResumeTouchBarrier(),
+                    if (model.silentResumeReconnecting.value)
+                      SilentResumeStatusBanner(
+                        label: 'Connecting...',
+                        cancelTooltip: 'Cancel',
+                        onCancel: () => cancelTaps++,
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // Normal mode: canvas receives taps, banner is absent.
+        expect(find.byTooltip('Cancel'), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('remote_canvas')));
+        await tester.pump();
+        expect(canvasTaps, 1);
+
+        // Silent resume active: opaque touch barrier blocks taps, Cancel works.
+        model.silentResumeReconnecting.value = true;
+        await tester.pump();
+
+        expect(find.byType(SilentResumeTouchBarrier), findsOneWidget);
+
+        await tester.tapAt(
+          tester.getCenter(find.byKey(const ValueKey('remote_canvas'))),
+        );
+        await tester.pump();
+        expect(canvasTaps, 1);
+
+        expect(find.byTooltip('Cancel'), findsOneWidget);
+        await tester.tap(find.byTooltip('Cancel'));
+        await tester.pump();
+        expect(cancelTaps, 1);
+
+        // Silent resume cleared: canvas receives taps again.
+        model.silentResumeReconnecting.value = false;
+        await tester.pump();
+        expect(find.byTooltip('Cancel'), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('remote_canvas')));
+        await tester.pump();
+        expect(canvasTaps, 2);
+      },
+    );
+  });
+}

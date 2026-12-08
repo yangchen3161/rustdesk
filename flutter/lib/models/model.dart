@@ -14,6 +14,7 @@ import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/mobile_background_keepalive.dart';
+import 'package:flutter_hbb/mobile/mobile_network_readiness.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
@@ -125,8 +126,15 @@ class FfiModel with ChangeNotifier {
   final RxBool silentResumeReconnecting = false.obs;
   bool _mobileInBackground = false;
   bool _silentResumePeerInfoReceived = false;
+  int? _silentResumeSavedDisplay;
   DateTime? _mobileResumedUntil;
   Timer? _silentResumeEscalationTimer;
+  final SilentResumeRetryPolicy _silentResumeRetryPolicy =
+      SilentResumeRetryPolicy();
+
+  @visibleForTesting
+  SilentResumeRetryPolicy get silentResumeRetryPolicy =>
+      _silentResumeRetryPolicy;
   var _reconnects = 1;
   DateTime? _offlineReconnectStartTime;
   bool _androidDocumentPickerActive = false;
@@ -1007,21 +1015,48 @@ class FfiModel with ChangeNotifier {
   bool _handleSilentResumeReconnect(
       Map<String, dynamic> evt, SessionID sessionId) {
     if (evt['text'] == kMsgboxTextWaitingForImage) return false;
+    final type = evt['type']?.toString();
+    final title = evt['title']?.toString();
+    final text = evt['text']?.toString();
+    final until = _mobileResumedUntil;
+    final withinWindow = until != null && DateTime.now().isBefore(until);
     if (silentResumeReconnecting.value) {
+      final canRetry = !isNonRetryableResumeError(
+            type: type,
+            title: title,
+            text: text,
+          ) &&
+          shouldUseSilentResumeReconnect(
+            isMobile: isMobile,
+            hasFrame: parent.target?.imageModel.hasFrame ?? false,
+            isBackgrounded: _mobileInBackground,
+            withinResumeWindow: withinWindow,
+            type: type,
+            title: title,
+            text: text,
+          );
+      if (canRetry &&
+          _silentResumeRetryPolicy.scheduleRetry(
+              () => _dispatchSilentResumeReconnect(sessionId))) {
+        _silentResumePeerInfoReceived = false;
+        _silentResumeSavedDisplay ??=
+            _pi.isSet.isTrue ? _pi.currentDisplay : null;
+        return true;
+      }
       _exitSilentResumeForInteractiveFlow();
       return false;
     }
-    final until = _mobileResumedUntil;
     if (!_mobileInBackground && until == null) return false;
-    if (!shouldUseSilentResumeReconnect(
-      isMobile: isMobile,
-      hasFrame: parent.target?.imageModel.hasFrame ?? false,
-      isBackgrounded: _mobileInBackground,
-      withinResumeWindow: until != null && DateTime.now().isBefore(until),
-      type: evt['type'],
-      title: evt['title'],
-      text: evt['text'],
-    )) {
+    if (isNonRetryableResumeError(type: type, title: title, text: text) ||
+        !shouldUseSilentResumeReconnect(
+          isMobile: isMobile,
+          hasFrame: parent.target?.imageModel.hasFrame ?? false,
+          isBackgrounded: _mobileInBackground,
+          withinResumeWindow: withinWindow,
+          type: type,
+          title: title,
+          text: text,
+        )) {
       clearSilentResumeReconnect();
       return false;
     }
@@ -1031,11 +1066,21 @@ class FfiModel with ChangeNotifier {
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
     _silentResumePeerInfoReceived = false;
+    _silentResumeSavedDisplay = _pi.isSet.isTrue ? _pi.currentDisplay : null;
     silentResumeReconnecting.value = true;
-    bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
-    clearPermissions();
+    _silentResumeRetryPolicy
+        .beginInitialAttempt(() => _dispatchSilentResumeReconnect(sessionId));
     _scheduleSilentResumeEscalation();
     return true;
+  }
+
+  void _dispatchSilentResumeReconnect(SessionID sessionId) {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed || !silentResumeReconnecting.value) {
+      return;
+    }
+    bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
+    clearPermissions();
   }
 
   void _scheduleSilentResumeEscalation() {
@@ -1044,7 +1089,8 @@ class FfiModel with ChangeNotifier {
         _silentResumeEscalationTimer != null) {
       return;
     }
-    _silentResumeEscalationTimer = Timer(const Duration(seconds: 4), () {
+    _silentResumeEscalationTimer =
+        Timer(SilentResumeRetryPolicy.escalationWindow, () {
       final ffi = parent.target;
       if (ffi != null && !ffi.closed && silentResumeReconnecting.value) {
         _escalateSilentResumeToDialog(ffi.dialogManager, sessionId);
@@ -1055,6 +1101,7 @@ class FfiModel with ChangeNotifier {
   void _escalateSilentResumeToDialog(
       OverlayDialogManager dialogManager, SessionID sessionId) {
     final waitingForVideo = _silentResumePeerInfoReceived;
+    final hadPendingAttempt = _silentResumeRetryPolicy.hasPendingAttempt;
     _exitSilentResumeForInteractiveFlow();
     dialogManager.dismissAll();
     if (waitingForVideo) {
@@ -1063,6 +1110,10 @@ class FfiModel with ChangeNotifier {
           kMsgboxTextWaitingForImage);
     } else {
       waitForImageDialogShow.value = true;
+      if (hadPendingAttempt) {
+        bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
+        clearPermissions();
+      }
       dialogManager.showLoading(translate('Connecting...'),
           onCancel: closeConnection);
     }
@@ -1081,7 +1132,9 @@ class FfiModel with ChangeNotifier {
     _mobileResumedUntil = null;
     _silentResumeEscalationTimer?.cancel();
     _silentResumeEscalationTimer = null;
+    _silentResumeRetryPolicy.reset();
     _silentResumePeerInfoReceived = false;
+    _silentResumeSavedDisplay = null;
     silentResumeReconnecting.value = false;
   }
 
@@ -1629,6 +1682,23 @@ class FfiModel with ChangeNotifier {
     }
     if (!isCache && silentResumeReconnecting.value) {
       _silentResumePeerInfoReceived = true;
+      final savedDisplay = _silentResumeSavedDisplay;
+      _silentResumeSavedDisplay = null;
+      if (savedDisplay != null &&
+          (connType == ConnType.defaultConn ||
+              connType == ConnType.viewCamera) &&
+          _pi.displays.length > 1 &&
+          savedDisplay >= 0 &&
+          savedDisplay < _pi.displays.length &&
+          _pi.currentDisplay != savedDisplay) {
+        _cancelPendingMonitorRestore();
+        bind.sessionSwitchDisplay(
+          isDesktop: isDesktop,
+          sessionId: sessionId,
+          value: Int32List.fromList([savedDisplay]),
+        );
+        switchToNewDisplay(savedDisplay, sessionId, peerId);
+      }
     }
     if (connType == ConnType.defaultConn) {
       setViewOnly(

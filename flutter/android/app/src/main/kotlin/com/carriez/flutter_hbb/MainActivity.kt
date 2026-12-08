@@ -79,6 +79,7 @@ class MainActivity : FlutterActivity() {
     private var isAudioStart = false
     private val audioRecordHandle = AudioRecordHandle(this, { false }, { isAudioStart })
     private var videoTextureManager: LumeVideoTextureManager? = null
+    private var networkPathMonitor: NetworkPathMonitor? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -98,6 +99,11 @@ class MainActivity : FlutterActivity() {
             channelTag
         )
         initFlutterChannel(flutterMethodChannel!!)
+        networkPathMonitor?.dispose()
+        networkPathMonitor = NetworkPathMonitor(
+            applicationContext,
+            flutterEngine.dartExecutor.binaryMessenger
+        ).also { it.start() }
         thread {
             try {
                 setCodecInfo()
@@ -265,6 +271,8 @@ class MainActivity : FlutterActivity() {
         FFI.registerVideoTextureManager(null)
         videoTextureManager?.disposeAll()
         videoTextureManager = null
+        networkPathMonitor?.dispose()
+        networkPathMonitor = null
         Log.e(logTag, "onDestroy")
         // The process can outlive the UI whenever something keeps it alive:
         // MainService, or the accessibility InputService on its own. Only the

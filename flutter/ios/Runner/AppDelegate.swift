@@ -1,6 +1,7 @@
 import UIKit
 import Flutter
 import AVFoundation
+import Network
 
 @main
 @objc class AppDelegate: FlutterAppDelegate {
@@ -18,6 +19,7 @@ import AVFoundation
     LumeVideoTextureManager.shared.registerRustCallbacks()
     if let controller = window?.rootViewController as? FlutterViewController {
       LumeBackgroundKeepaliveManager.shared.attach(messenger: controller.binaryMessenger)
+      LumeNetworkPathMonitor.shared.attach(messenger: controller.binaryMessenger)
       if let registry = controller.engine?.textureRegistry {
         LumeVideoTextureManager.shared.attach(
           messenger: controller.binaryMessenger,
@@ -36,9 +38,11 @@ import AVFoundation
     GeneratedPluginRegistrant.register(with: self)
     if let registrar = self.registrar(forPlugin: "LumeVideoTextureManager") {
       LumeBackgroundKeepaliveManager.shared.attach(messenger: registrar.messenger())
+      LumeNetworkPathMonitor.shared.attach(messenger: registrar.messenger())
       LumeVideoTextureManager.shared.attach(to: registrar)
     } else if let controller = window?.rootViewController as? FlutterViewController {
       LumeBackgroundKeepaliveManager.shared.attach(messenger: controller.binaryMessenger)
+      LumeNetworkPathMonitor.shared.attach(messenger: controller.binaryMessenger)
       if let registry = controller.engine?.textureRegistry {
         LumeVideoTextureManager.shared.attach(
           messenger: controller.binaryMessenger,
@@ -139,5 +143,91 @@ final class LumeBackgroundKeepaliveManager {
     guard backgroundTaskId != .invalid else { return }
     UIApplication.shared.endBackgroundTask(backgroundTaskId)
     backgroundTaskId = .invalid
+  }
+}
+
+@MainActor
+final class LumeNetworkPathMonitor {
+  static let shared = LumeNetworkPathMonitor()
+
+  private let queue = DispatchQueue(label: "com.orbilume.lumedesk.network_readiness")
+  private var monitor: NWPathMonitor?
+  private var monitorGeneration: Int = 0
+  private var channel: FlutterMethodChannel?
+  private var hasObservedPath = false
+  private var satisfied = true
+  private var interfaceType = "unknown"
+  private var epoch = 0
+
+  func attach(messenger: FlutterBinaryMessenger) {
+    channel?.setMethodCallHandler(nil)
+    let methodChannel = FlutterMethodChannel(
+      name: "com.orbilume.lumedesk/network_readiness",
+      binaryMessenger: messenger
+    )
+    methodChannel.setMethodCallHandler { call, result in
+      switch call.method {
+      case "getSnapshot":
+        result(self.snapshotPayload())
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    channel = methodChannel
+    restartMonitor()
+  }
+
+  private func restartMonitor() {
+    monitor?.cancel()
+    monitorGeneration += 1
+    let generation = monitorGeneration
+    let nextMonitor = NWPathMonitor()
+    nextMonitor.pathUpdateHandler = { [weak self] path in
+      let nextSatisfied = path.status == .satisfied
+      let nextInterface = Self.interfaceName(for: path)
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          self?.applyPathUpdate(
+            generation: generation,
+            satisfied: nextSatisfied,
+            interfaceType: nextInterface
+          )
+        }
+      }
+    }
+    monitor = nextMonitor
+    nextMonitor.start(queue: queue)
+  }
+
+  private func applyPathUpdate(
+    generation: Int,
+    satisfied nextSatisfied: Bool,
+    interfaceType nextInterface: String
+  ) {
+    guard generation == monitorGeneration else { return }
+    let changed = !hasObservedPath || satisfied != nextSatisfied || interfaceType != nextInterface
+    hasObservedPath = true
+    guard changed else { return }
+    satisfied = nextSatisfied
+    interfaceType = nextInterface
+    epoch += 1
+    channel?.invokeMethod("onPathChanged", arguments: snapshotPayload())
+  }
+
+  private func snapshotPayload() -> [String: Any] {
+    return [
+      "satisfied": satisfied,
+      "interface": interfaceType,
+      "epoch": epoch,
+    ]
+  }
+
+  private nonisolated static func interfaceName(for path: NWPath) -> String {
+    guard path.status == .satisfied else { return "none" }
+    if path.usesInterfaceType(.wifi) { return "wifi" }
+    if path.usesInterfaceType(.cellular) { return "cellular" }
+    if path.usesInterfaceType(.wiredEthernet) { return "wired" }
+    if path.usesInterfaceType(.other) { return "other" }
+    return "other"
   }
 }

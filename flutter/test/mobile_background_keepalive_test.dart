@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +7,7 @@ import 'package:flutter_hbb/consts.dart'
     show kMsgboxTextWaitingForImage, kOptionAllowAskForNoteAtEndOfConnection, kOptionTouchMode;
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/mobile/mobile_background_keepalive.dart';
+import 'package:flutter_hbb/mobile/mobile_network_readiness.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -157,8 +157,8 @@ class _Dialogs extends common.OverlayDialogManager {
       bool showCancel = true,
       VoidCallback? onCancel,
       String? tag}) {
-    expect(showCancel, isTrue);
-    expect(onCancel, isNotNull);
+    expectSync(showCancel, isTrue);
+    expectSync(onCancel, isNotNull);
     loading.add(text);
     return 'loading';
   }
@@ -172,15 +172,15 @@ class _Session extends Fake implements FFI {
   @override
   bool closed = false;
   @override
-  final dialogManager = _Dialogs();
+  final _Dialogs dialogManager = _Dialogs();
   @override
-  final inputModel = _Input();
+  final _Input inputModel = _Input();
   @override
-  final imageModel = _Frames();
+  final _Frames imageModel = _Frames();
   @override
-  final canvasModel = _Canvas();
+  final _Canvas canvasModel = _Canvas();
   @override
-  final cursorModel = _Cursor();
+  final _Cursor cursorModel = _Cursor();
   @override
   final connType = ConnType.defaultConn;
   @override
@@ -256,6 +256,7 @@ void main() {
     });
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
+      return null;
     });
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     await MobileBackgroundKeepalive.beginSession('one');
@@ -299,7 +300,11 @@ void main() {
     setUp(() {
       final wasMobile = common.isMobile;
       common.isMobile = true;
-      addTearDown(() => common.isMobile = wasMobile);
+      MobileNetworkReadiness.instance.resetForTest();
+      addTearDown(() {
+        common.isMobile = wasMobile;
+        MobileNetworkReadiness.instance.resetForTest();
+      });
       binding = _Binding();
       platformFFI.setBindingForTesting(binding);
       session = _Session();
@@ -364,14 +369,20 @@ void main() {
       expect(binding.reconnects, [(session.sessionId, false)]);
     });
 
-    testWidgets('a failed replacement surfaces its connection error',
+    testWidgets('a failed replacement surfaces its connection error after retry exhaustion',
         (tester) async {
       model.markMobileForegroundResumed();
       await event(disconnect);
-      await event({
+      const err = {
         'name': 'msgbox', 'type': 'error', 'title': 'Connection Error',
         'text': 'Reset by the peer', 'link': '',
-      });
+      };
+      for (final delay in SilentResumeRetryPolicy.retryDelays) {
+        await event(err);
+        expect(model.silentResumeReconnecting.value, isTrue);
+        await tester.pump(delay);
+      }
+      await event(err);
       expect(model.silentResumeReconnecting.value, isFalse);
       expect(model.waitForFirstImage.value, isTrue);
       expect(session.imageModel.hasFrame, isFalse);
@@ -379,21 +390,25 @@ void main() {
       expect(session.dialogManager.tags,
           ['${session.sessionId}-error-Connection Error-Reset by the peer-']);
       expect(session.dialogManager.loading, isEmpty);
-      expect(binding.reconnects, [(session.sessionId, false)]);
+      expect(binding.reconnects, List.filled(4, (session.sessionId, false)));
     });
 
-    testWidgets('a second restarting-show starts the normal reconnect',
+    testWidgets('restarting-show starts the normal reconnect after retry exhaustion',
         (tester) async {
       model.markMobileForegroundResumed();
       await event(disconnect);
+      for (final delay in SilentResumeRetryPolicy.retryDelays) {
+        await event(disconnect);
+        expect(model.silentResumeReconnecting.value, isTrue);
+        await tester.pump(delay);
+      }
       await event(disconnect);
       expect(model.silentResumeReconnecting.value, isFalse);
       expect(model.waitForFirstImage.value, isTrue);
       expect(session.imageModel.hasFrame, isFalse);
       await tester.pump(const Duration(seconds: 5));
       expect(session.dialogManager.loading, ['Connecting...']);
-      expect(binding.reconnects,
-          [(session.sessionId, false), (session.sessionId, false)]);
+      expect(binding.reconnects, List.filled(5, (session.sessionId, false)));
     });
 
     for (final (label, prompt) in [
