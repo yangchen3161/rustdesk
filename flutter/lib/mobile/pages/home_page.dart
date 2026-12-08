@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/mobile/mobile_connect_warmup.dart';
 import 'package:flutter_hbb/mobile/pages/server_page.dart';
 import 'package:flutter_hbb/mobile/pages/settings_page.dart';
 import 'package:flutter_hbb/web/settings_page.dart';
@@ -45,6 +46,17 @@ class HomePageState extends State<HomePage> {
   void initState() {
     super.initState();
     initPages();
+    if (isMobile) {
+      MobileConnectWarmup.instance.ensureStarted(owner: this);
+    }
+  }
+
+  @override
+  void dispose() {
+    if (isMobile) {
+      MobileConnectWarmup.instance.detachOwner(this);
+    }
+    super.dispose();
   }
 
   void initPages() {

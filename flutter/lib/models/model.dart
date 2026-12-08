@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/mobile/mobile_connect_warmup.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
@@ -281,6 +282,13 @@ class FfiModel with ChangeNotifier {
       //
     }
     parent.target?.qualityMonitorModel.notifyConnectionRouteChanged();
+    if (isMobile) {
+      MobileConnectWarmup.instance.recordConnectionRoute(
+        peerId: peerId,
+        direct: direct,
+        streamType: streamType,
+      );
+    }
   }
 
   Widget? getConnectionImageText() {
@@ -4433,6 +4441,10 @@ class FFI {
       canvasModel.id = id;
       imageModel.id = id;
       cursorModel.peerId = id;
+      if (isMobile) {
+        unawaited(MobileConnectWarmup.instance
+            .prepareConnectForPeer(id, forceRelay: forceRelay));
+      }
     }
 
     final isNewPeer = tabWindowId == null;
