@@ -681,10 +681,13 @@ impl Client {
                     crate::ensure_domestic_ice_servers();
                     // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket full
                     // ICE still allows direct P2P.
-                    WebRTCStream::new("", webrtc_relay_only, CONNECT_TIMEOUT).await
+                    WebRTCStream::new("", webrtc_relay_only, CONNECT_TIMEOUT)
+                        .await
+                        .map(Some)
                 };
                 match res {
-                    Ok(stream) => Some(OffererGuard::new(stream)),
+                    Ok(Some(stream)) => Some(OffererGuard::new(stream)),
+                    Ok(None) => None,
                     Err(err) => {
                         log::warn!("webrtc offerer setup failed: {}", err);
                         None
@@ -1067,6 +1070,8 @@ impl Client {
             use_ws(),
             Config::is_proxy(),
         );
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let mut wss_failover_attempted = rendezvous_used_wss;
         let mut punch_force_relay = effective_force_relay || rendezvous_used_wss;
         let mut my_addr = socket.local_addr();
         let mut signed_id_pk = Vec::new();
@@ -1121,19 +1126,26 @@ impl Client {
                     Ok(()) => exchanged = true,
                     Err(err) => {
                         #[cfg(any(target_os = "android", target_os = "ios"))]
-                        if let Some(ref wss) = mobile_wss_fallback_url {
-                            log::info!(
-                                "Native rendezvous key exchange to {} failed ({}); trying WSS-443 fallback {}",
-                                rendezvous_server,
-                                err,
-                                wss
-                            );
-                            if let Ok(ws_stream) = connect_tcp(wss.as_str(), CONNECT_TIMEOUT).await {
-                                socket = ws_stream;
-                                rendezvous_used_wss = true;
-                                punch_force_relay = true;
-                                my_addr = socket.local_addr();
-                                exchanged = true;
+                        if !wss_failover_attempted
+                            && adaptive_connect::should_failover_to_wss_on_key_exchange_error(&err)
+                        {
+                            if let Some(ref wss) = mobile_wss_fallback_url {
+                                wss_failover_attempted = true;
+                                log::info!(
+                                    "Native rendezvous key exchange to {} failed ({}); trying WSS-443 fallback {}",
+                                    rendezvous_server,
+                                    err,
+                                    wss
+                                );
+                                if let Ok(ws_stream) =
+                                    connect_tcp(wss.as_str(), CONNECT_TIMEOUT).await
+                                {
+                                    socket = ws_stream;
+                                    rendezvous_used_wss = true;
+                                    punch_force_relay = true;
+                                    my_addr = socket.local_addr();
+                                    exchanged = true;
+                                }
                             }
                         }
                         if !exchanged {
@@ -1189,19 +1201,24 @@ impl Client {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 let recovered_wss = false;
                 #[cfg(any(target_os = "android", target_os = "ios"))]
-                if let Some(ref wss) = mobile_wss_fallback_url {
-                    log::info!(
-                        "Native secure_tcp to {} failed ({}); trying WSS-443 fallback {}",
-                        rendezvous_server,
-                        e,
-                        wss
-                    );
-                    if let Ok(ws_stream) = connect_tcp(wss.as_str(), CONNECT_TIMEOUT).await {
-                        socket = ws_stream;
-                        rendezvous_used_wss = true;
-                        punch_force_relay = true;
-                        my_addr = socket.local_addr();
-                        recovered_wss = true;
+                if !wss_failover_attempted
+                    && adaptive_connect::should_failover_to_wss_on_key_exchange_error(&e)
+                {
+                    if let Some(ref wss) = mobile_wss_fallback_url {
+                        wss_failover_attempted = true;
+                        log::info!(
+                            "Native secure_tcp to {} failed ({}); trying WSS-443 fallback {}",
+                            rendezvous_server,
+                            e,
+                            wss
+                        );
+                        if let Ok(ws_stream) = connect_tcp(wss.as_str(), CONNECT_TIMEOUT).await {
+                            socket = ws_stream;
+                            rendezvous_used_wss = true;
+                            punch_force_relay = true;
+                            my_addr = socket.local_addr();
+                            recovered_wss = true;
+                        }
                     }
                 }
                 if !recovered_wss {
@@ -1326,13 +1343,16 @@ impl Client {
             let mut send_or_early_eof = false;
             #[cfg(any(target_os = "android", target_os = "ios"))]
             if let Err(send_err) = send_res {
-                if adaptive_connect::should_fallback_to_wss_after_signaling_failure(
-                    mobile_wss_fallback_url.is_some(),
-                    rendezvous_used_wss,
-                    true,
-                    attempts_without_reply + 1,
-                ) {
+                if !wss_failover_attempted
+                    && adaptive_connect::should_fallback_to_wss_after_signaling_failure(
+                        mobile_wss_fallback_url.is_some(),
+                        rendezvous_used_wss,
+                        true,
+                        attempts_without_reply + 1,
+                    )
+                {
                     if let Some(ref wss) = mobile_wss_fallback_url {
+                        wss_failover_attempted = true;
                         log::info!(
                             "Native rendezvous send failed ({}); failing over to WSS-443 {}",
                             send_err,
@@ -1607,14 +1627,49 @@ impl Client {
                         feedback = rr.feedback;
                         log::info!("{:?} used to establish {typ} connection", start.elapsed());
                         let secure_start = Instant::now();
-                        let pk = match Self::secure_connection(
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                        let secure_res = if typ == "Relay"
+                            && adaptive_connect::wss_443_fallback_url(
+                                &relay_server_rr,
+                                true,
+                                &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                                use_ws(),
+                                Config::is_proxy(),
+                            )
+                            .is_some()
+                        {
+                            match timeout(
+                                adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS,
+                                Self::secure_connection(
+                                    &peer,
+                                    signed_id_pk.clone(),
+                                    &key,
+                                    &mut conn,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => Err(anyhow!("relay secure_connection timed out")),
+                            }
+                        } else {
+                            Self::secure_connection(
+                                &peer,
+                                signed_id_pk.clone(),
+                                &key,
+                                &mut conn,
+                            )
+                            .await
+                        };
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        let secure_res = Self::secure_connection(
                             &peer,
                             signed_id_pk.clone(),
                             &key,
                             &mut conn,
                         )
-                        .await
-                        {
+                        .await;
+                        let pk = match secure_res {
                             Ok(pk) => pk,
                             Err(e) if typ == "WebRTC" => {
                                 // WebRTC won the race but identity/DTLS binding failed. Fall back
@@ -1664,6 +1719,58 @@ impl Client {
                                 // The transport is now a relay: the WebRTC win it replaced must
                                 // not carry its direct flag into the return, or the relay is
                                 // reported P2P and the outer race treats it as one.
+                                direct = false;
+                                pk
+                            }
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
+                            Err(e)
+                                if adaptive_connect::should_failover_relay_data_to_wss(
+                                    typ,
+                                    &relay_server_rr,
+                                    &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                                    use_ws(),
+                                    Config::is_proxy(),
+                                    &format!("{:#}", e),
+                                ) =>
+                            {
+                                log::info!(
+                                    "Native TCP relay data handshake failed ({}); trying 1-shot WSS-443 /ws/relay failover",
+                                    e
+                                );
+                                let (mut ws_relay_conn, used_wss) = Self::request_relay(
+                                    &peer,
+                                    relay_server_rr,
+                                    &rendezvous_server,
+                                    !signed_id_pk.is_empty(),
+                                    &key,
+                                    &token,
+                                    conn_type,
+                                    &interface.get_switch_code(),
+                                    true,
+                                )
+                                .await
+                                .map_err(|relay_e| {
+                                    anyhow!(
+                                        "Relay secure failed ({}); WSS-443 relay failover also failed: {}",
+                                        e,
+                                        relay_e
+                                    )
+                                })?;
+                                let pk = Self::secure_connection(
+                                    &peer,
+                                    signed_id_pk,
+                                    &key,
+                                    &mut ws_relay_conn,
+                                )
+                                .await?;
+                                conn = ws_relay_conn;
+                                typ = if used_wss {
+                                    "WSS-443"
+                                } else if use_ws() {
+                                    "WebSocket"
+                                } else {
+                                    "Relay"
+                                };
                                 direct = false;
                                 pk
                             }
@@ -1724,13 +1831,16 @@ impl Client {
             #[cfg(any(target_os = "android", target_os = "ios"))]
             if !got_any_reply {
                 attempts_without_reply += 1;
-                if adaptive_connect::should_fallback_to_wss_after_signaling_failure(
-                    mobile_wss_fallback_url.is_some(),
-                    rendezvous_used_wss,
-                    send_or_early_eof,
-                    attempts_without_reply,
-                ) {
+                if !wss_failover_attempted
+                    && adaptive_connect::should_fallback_to_wss_after_signaling_failure(
+                        mobile_wss_fallback_url.is_some(),
+                        rendezvous_used_wss,
+                        send_or_early_eof,
+                        attempts_without_reply,
+                    )
+                {
                     if let Some(ref wss) = mobile_wss_fallback_url {
+                        wss_failover_attempted = true;
                         log::info!(
                             "Rendezvous TCP signaling got no reply (eof={}, attempts={}); failing over to WSS-443 {}",
                             send_or_early_eof,
@@ -1947,6 +2057,13 @@ impl Client {
         } else {
             None
         };
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let udp_total_budget = adaptive_connect::mobile_udp_nat_connect_total_budget_ms(
+            connect_timeout,
+            mobile_direct_window_ms.is_some(),
+        );
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let udp_total_budget: Option<u64> = None;
         log::info!("peer address: {}, timeout: {}", peer, connect_timeout);
         let start = std::time::Instant::now();
 
@@ -1966,8 +2083,13 @@ impl Client {
         if let Some(udp_socket_nat) = udp_socket_nat {
             direct_futures.push(
                 async move {
-                    let (conn, kcp, typ) =
-                        udp_nat_connect(udp_socket_nat, "UDP", connect_timeout).await?;
+                    let (conn, kcp, typ) = udp_nat_connect_with_budget(
+                        udp_socket_nat,
+                        "UDP",
+                        connect_timeout,
+                        udp_total_budget,
+                    )
+                    .await?;
                     Ok((conn, kcp, typ, true))
                 }
                 .boxed(),
@@ -1976,8 +2098,13 @@ impl Client {
         if let Some(udp_socket_v6) = udp_socket_v6 {
             direct_futures.push(
                 async move {
-                    let (conn, kcp, typ) =
-                        udp_nat_connect(udp_socket_v6, "IPv6", connect_timeout).await?;
+                    let (conn, kcp, typ) = udp_nat_connect_with_budget(
+                        udp_socket_v6,
+                        "IPv6",
+                        connect_timeout,
+                        udp_total_budget,
+                    )
+                    .await?;
                     Ok((conn, kcp, typ, true))
                 }
                 .boxed(),
@@ -2088,6 +2215,30 @@ impl Client {
             punch_type
         );
         let secure_start = Instant::now();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let res = if typ == "Relay"
+            && adaptive_connect::wss_443_fallback_url(
+                relay_server,
+                true,
+                &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                use_ws(),
+                Config::is_proxy(),
+            )
+            .is_some()
+        {
+            match timeout(
+                adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS,
+                Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(anyhow!("relay secure_connection timed out")),
+            }
+        } else {
+            Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await
+        };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
@@ -2136,6 +2287,71 @@ impl Client {
                         interface.update_direct(Some(direct));
                         bail!(
                             "WebRTC secure failed ({}); relay fallback also failed: {}",
+                            e,
+                            relay_e
+                        );
+                    }
+                }
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            Err(e)
+                if adaptive_connect::should_failover_relay_data_to_wss(
+                    typ,
+                    relay_server,
+                    &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                    use_ws(),
+                    Config::is_proxy(),
+                    &format!("{:#}", e),
+                ) =>
+            {
+                log::info!(
+                    "Native TCP relay data handshake failed ({}); trying 1-shot WSS-443 /ws/relay failover",
+                    e
+                );
+                match Self::request_relay(
+                    peer_id,
+                    relay_server.to_owned(),
+                    rendezvous_server,
+                    !signed_id_pk.is_empty(),
+                    key,
+                    token,
+                    conn_type,
+                    &interface.get_switch_code(),
+                    true,
+                )
+                .await
+                {
+                    Ok((mut ws_relay_conn, used_wss)) => {
+                        match Self::secure_connection(
+                            peer_id,
+                            signed_id_pk,
+                            key,
+                            &mut ws_relay_conn,
+                        )
+                        .await
+                        {
+                            Ok(pk) => {
+                                conn = ws_relay_conn;
+                                typ = if used_wss {
+                                    "WSS-443"
+                                } else if use_ws() {
+                                    "WebSocket"
+                                } else {
+                                    "Relay"
+                                };
+                                direct = false;
+                                pk
+                            }
+                            Err(e) => {
+                                interface.update_direct(Some(false));
+                                bail!(e);
+                            }
+                        }
+                    }
+                    Err(relay_e) => {
+                        interface.update_direct(Some(false));
+                        bail!(
+                            "Relay secure failed ({}); WSS-443 relay failover also failed: {}",
                             e,
                             relay_e
                         );
@@ -2364,7 +2580,7 @@ impl Client {
         )
         .is_some();
         #[cfg(any(target_os = "android", target_os = "ios"))]
-        let mut wss_failover_used = false;
+        let mut wss_failover_used = prefer_wss;
         #[cfg_attr(
             not(any(target_os = "android", target_os = "ios")),
             allow(unused_mut)
@@ -2424,7 +2640,11 @@ impl Client {
 
                 if let Err(err) = sec_res {
                     #[cfg(any(target_os = "android", target_os = "ios"))]
-                    if !attempt_used_wss && !wss_failover_used && wss_fallback_available {
+                    if !attempt_used_wss
+                        && !wss_failover_used
+                        && wss_fallback_available
+                        && adaptive_connect::should_failover_to_wss_on_key_exchange_error(&err)
+                    {
                         log::info!(
                             "request_relay native secure_tcp failed ({}); failing over to WSS-443",
                             err
@@ -2529,7 +2749,11 @@ impl Client {
         if !succeed {
             bail!("Timeout");
         }
-        let (conn, used_wss) = match preconnected_relay {
+        #[cfg_attr(
+            not(any(target_os = "android", target_os = "ios")),
+            allow(unused_mut)
+        )]
+        let (conn, mut used_wss) = match preconnected_relay {
             Some(Ok(stream_pair)) => stream_pair,
             _ => {
                 Self::connect_relay_stream(
@@ -2541,7 +2765,34 @@ impl Client {
                 .await?
             }
         };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let conn = Self::finish_create_relay(conn, peer, uuid, key, conn_type).await?;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let conn = match Self::finish_create_relay(conn, peer, uuid.clone(), key, conn_type).await {
+            Ok(c) => c,
+            Err(err)
+                if !used_wss
+                    && !prefer_wss
+                    && adaptive_connect::wss_443_fallback_url(
+                        &relay_server,
+                        true,
+                        &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                        use_ws(),
+                        Config::is_proxy(),
+                    )
+                    .is_some() =>
+            {
+                log::info!(
+                    "Native TCP relay write failed ({}); trying 1-shot WSS-443 /ws/relay",
+                    err
+                );
+                let (ws_conn, ws_used) =
+                    Self::connect_relay_stream(&relay_server, ipv4, CONNECT_TIMEOUT, true).await?;
+                used_wss = ws_used;
+                Self::finish_create_relay(ws_conn, peer, uuid, key, conn_type).await?
+            }
+            Err(err) => return Err(err),
+        };
         Ok((conn, used_wss))
     }
 
@@ -2556,9 +2807,40 @@ impl Client {
         prefer_wss: bool,
     ) -> ResultType<(Stream, bool)> {
         crate::common::check_relay_uuid(&uuid)?;
-        let (conn, used_wss) =
+        #[cfg_attr(
+            not(any(target_os = "android", target_os = "ios")),
+            allow(unused_mut)
+        )]
+        let (conn, mut used_wss) =
             Self::connect_relay_stream(&relay_server, ipv4, CONNECT_TIMEOUT, prefer_wss).await?;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let conn = Self::finish_create_relay(conn, peer, uuid, key, conn_type).await?;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let conn = match Self::finish_create_relay(conn, peer, uuid.clone(), key, conn_type).await {
+            Ok(c) => c,
+            Err(err)
+                if !used_wss
+                    && !prefer_wss
+                    && adaptive_connect::wss_443_fallback_url(
+                        &relay_server,
+                        true,
+                        &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                        use_ws(),
+                        Config::is_proxy(),
+                    )
+                    .is_some() =>
+            {
+                log::info!(
+                    "Native TCP create_relay write failed ({}); trying 1-shot WSS-443 /ws/relay",
+                    err
+                );
+                let (ws_conn, ws_used) =
+                    Self::connect_relay_stream(&relay_server, ipv4, CONNECT_TIMEOUT, true).await?;
+                used_wss = ws_used;
+                Self::finish_create_relay(ws_conn, peer, uuid, key, conn_type).await?
+            }
+            Err(err) => return Err(err),
+        };
         Ok((conn, used_wss))
     }
 
@@ -2656,6 +2938,7 @@ impl Client {
                     )
                     .await
                     .ok()
+                    .flatten()
                     .map(OffererGuard::new)
                 } else {
                     None
@@ -6993,6 +7276,21 @@ async fn test_udp_uat(
 }
 
 #[inline]
+async fn udp_nat_connect_with_budget(
+    socket: Arc<UdpSocket>,
+    typ: &'static str,
+    ms_timeout: u64,
+    total_budget_ms: Option<u64>,
+) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
+    match total_budget_ms {
+        Some(budget_ms) => timeout(budget_ms, udp_nat_connect(socket, typ, budget_ms))
+            .await
+            .map_err(|_| anyhow!("UDP {} punch timed out after {}ms", typ, budget_ms))?,
+        None => udp_nat_connect(socket, typ, ms_timeout).await,
+    }
+}
+
+#[inline]
 async fn udp_nat_connect(
     socket: Arc<UdpSocket>,
     typ: &'static str,
@@ -7176,7 +7474,7 @@ async fn connect_tcp_with_mobile_wss_fallback(
             }
         }
     }
-    let tcp_timeout = if wss_url.is_some() {
+    let tcp_timeout = if wss_url.is_some() && !prefer_wss {
         ms_timeout.min(adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS)
     } else {
         ms_timeout
@@ -7184,17 +7482,19 @@ async fn connect_tcp_with_mobile_wss_fallback(
     match connect_tcp_happy_eyeballs(target, tcp_timeout).await {
         Ok(stream) => Ok((stream, false)),
         Err(tcp_err) => {
-            if let Some(wss) = wss_url {
-                log::info!(
-                    "Native TCP connect to {} failed ({}); trying WSS-443 fallback {}",
-                    target,
-                    tcp_err,
-                    wss
-                );
-                match connect_tcp(wss.as_str(), ms_timeout).await {
-                    Ok(ws_stream) => return Ok((ws_stream, true)),
-                    Err(ws_err) => {
-                        log::warn!("WSS-443 fallback {} also failed: {}", wss, ws_err);
+            if !prefer_wss {
+                if let Some(wss) = wss_url {
+                    log::info!(
+                        "Native TCP connect to {} failed ({}); trying WSS-443 fallback {}",
+                        target,
+                        tcp_err,
+                        wss
+                    );
+                    match connect_tcp(wss.as_str(), ms_timeout).await {
+                        Ok(ws_stream) => return Ok((ws_stream, true)),
+                        Err(ws_err) => {
+                            log::warn!("WSS-443 fallback {} also failed: {}", wss, ws_err);
+                        }
                     }
                 }
             }

@@ -488,6 +488,9 @@ class InputModel {
   // Local gate for clipboard-assisted input flows on mobile Wayland dialogs.
   // It should not block physical keyboard events.
   bool keyboardInputAllowed = true;
+  // Bounded guard active only during mobile silent P2P upgrade handoff; blocks
+  // physical/Bluetooth keyboard events as well so no keystrokes fire blindly.
+  bool adaptiveHandoffInputGuarded = false;
 
   bool get keyboardPerm => parent.target!.ffiModel.keyboard;
   String get id => parent.target?.id ?? '';
@@ -747,6 +750,7 @@ class InputModel {
   }
 
   KeyEventResult handleRawKeyEvent(RawKeyEvent e) {
+    if (adaptiveHandoffInputGuarded) return KeyEventResult.handled;
     if (_localFlutterShortcuts.tryDispatchRaw(e)) return KeyEventResult.handled;
     if (isViewOnly) {
       if (isWeb && !isInputSourceFlutter) return KeyEventResult.ignored;
@@ -843,6 +847,7 @@ class InputModel {
   }
 
   KeyEventResult handleKeyEvent(KeyEvent e) {
+    if (adaptiveHandoffInputGuarded) return KeyEventResult.handled;
     if (_localFlutterShortcuts.tryDispatch(e)) return KeyEventResult.handled;
     if (isViewOnly) {
       if (isWeb && !isInputSourceFlutter) return KeyEventResult.ignored;

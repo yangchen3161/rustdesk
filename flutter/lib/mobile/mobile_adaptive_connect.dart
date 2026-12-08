@@ -493,6 +493,7 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
     required this.hasOpenDialog,
     required this.performSilentReconnect,
     required this.onInputGuardChanged,
+    this.getRenderedFrameSeq,
     this.onHandoffTimedOutWithoutFrame,
     this.guardTimeout = kDefaultP2pUpgradeGuardTimeout,
     bool observeAppLifecycle = false,
@@ -513,6 +514,7 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
   final bool Function() hasOpenDialog;
   final Future<void> Function() performSilentReconnect;
   final void Function(bool guarded) onInputGuardChanged;
+  final int Function()? getRenderedFrameSeq;
   final VoidCallback? onHandoffTimedOutWithoutFrame;
   final Duration guardTimeout;
   final bool _observeAppLifecycle;
@@ -521,9 +523,12 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
   AdaptiveP2pUpgradeState _state = AdaptiveP2pUpgradeState.idle;
   final Set<int> _handledRounds = <int>{};
   int _activeRound = 0;
+  int _minAcceptedRound = 0;
   int _highestRoundSeen = 0;
+  bool _awaitingReconnectTiming = false;
   bool _inputGuarded = false;
   bool _postReconnectConnected = false;
+  int _postReconnectBaselineFrameSeq = 0;
   bool _upgradedToDirect = false;
   int _upgradeAttemptCount = 0;
   Timer? _guardTimer;
@@ -536,6 +541,23 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
   bool get upgradedToDirect => _upgradedToDirect;
   int get upgradeAttemptCount => _upgradeAttemptCount;
 
+  /// Invalidates queued older-round upgrade events immediately whenever a
+  /// non-upgrade reconnect begins (before the replacement round's
+  /// `connect_timing_stages` arrives).
+  void onReconnectStarted() {
+    if (_disposed) return;
+    _guardTimer?.cancel();
+    _guardTimer = null;
+    _state = AdaptiveP2pUpgradeState.idle;
+    _postReconnectConnected = false;
+    _upgradedToDirect = false;
+    _setInputGuarded(false);
+    _awaitingReconnectTiming = true;
+    if (_activeRound > 0 && _activeRound + 1 > _minAcceptedRound) {
+      _minAcceptedRound = _activeRound + 1;
+    }
+  }
+
   /// Tracks the latest session connection round from Rust (e.g. via
   /// `connect_timing_stages`), ensuring delayed upgrade events from earlier
   /// rounds are rejected even if those earlier rounds never triggered an upgrade.
@@ -546,6 +568,9 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
       if (_state == AdaptiveP2pUpgradeState.completed) {
         _state = AdaptiveP2pUpgradeState.idle;
       }
+    }
+    if (_awaitingReconnectTiming && round >= _minAcceptedRound) {
+      _awaitingReconnectTiming = false;
     }
   }
 
@@ -565,7 +590,9 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
   /// Evaluates all safety guardrails and, if permitted, performs a silent
   /// frame-preserving reconnect so the newly persisted `Direct` route takes over.
   bool handleUpgradeReadyEvent(Map<String, dynamic> evt) {
-    if (_disposed || _state != AdaptiveP2pUpgradeState.idle) {
+    if (_disposed ||
+        _state != AdaptiveP2pUpgradeState.idle ||
+        _awaitingReconnectTiming) {
       return false;
     }
     final parsed = AdaptiveP2pUpgradeEvent.tryParse(evt);
@@ -573,6 +600,9 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
       return false;
     }
     if (parsed.peer.isNotEmpty && parsed.peer != peerId) {
+      return false;
+    }
+    if (_minAcceptedRound > 0 && parsed.round < _minAcceptedRound) {
       return false;
     }
     if (_activeRound > 0 && parsed.round != _activeRound) {
@@ -602,6 +632,7 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
     }
     _state = AdaptiveP2pUpgradeState.upgrading;
     _postReconnectConnected = false;
+    _postReconnectBaselineFrameSeq = getRenderedFrameSeq?.call() ?? 0;
     _upgradedToDirect = false;
     _upgradeAttemptCount++;
     _setInputGuarded(true);
@@ -618,14 +649,27 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
       onActiveRoundChanged(round);
     }
     if (_state != AdaptiveP2pUpgradeState.upgrading) return;
+    if (!_postReconnectConnected) {
+      _postReconnectBaselineFrameSeq = getRenderedFrameSeq?.call() ??
+          _postReconnectBaselineFrameSeq;
+    }
     _postReconnectConnected = true;
     _upgradedToDirect = direct;
   }
 
-  /// Notified when a decoded video frame arrives after reconnect.
-  void onVideoFrameRendered() {
+  /// Notified when a decoded video frame/texture actually renders on Flutter.
+  ///
+  /// When [getRenderedFrameSeq] or [renderedFrameSeq] is supplied, requires the
+  /// rendered frame sequence to strictly advance past the post-reconnect
+  /// baseline so layout-only notifications or pre-decode packets never unlock
+  /// input over a frozen frame.
+  void onVideoFrameRendered({int? renderedFrameSeq}) {
     if (_disposed || _state != AdaptiveP2pUpgradeState.upgrading) return;
     if (!_postReconnectConnected) return;
+    final currentSeq = renderedFrameSeq ?? getRenderedFrameSeq?.call();
+    if (currentSeq != null && currentSeq <= _postReconnectBaselineFrameSeq) {
+      return;
+    }
     _guardTimer?.cancel();
     _guardTimer = null;
     _state = AdaptiveP2pUpgradeState.completed;

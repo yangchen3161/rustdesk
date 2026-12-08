@@ -1,18 +1,24 @@
 import 'dart:convert';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' as common;
 import 'package:flutter_hbb/common/widgets/overlay.dart';
+import 'package:flutter_hbb/common/widgets/remote_input.dart'
+    show RawKeyFocusScope;
 import 'package:flutter_hbb/consts.dart' show kMsgboxTextWaitingForImage;
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl, UuidValue;
 import 'package:flutter_hbb/mobile/mobile_adaptive_connect.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/models/state_model.dart' show stateGlobal;
 import 'package:flutter_test/flutter_test.dart';
 
 class _AdaptiveFakeBinding extends Fake implements RustdeskImpl {
   bool showQualityMonitor = true;
+  int sentKeyEvents = 0;
 
   @override
   Future<bool> sessionGetToggleOption({
@@ -203,7 +209,41 @@ class _AdaptiveFakeBinding extends Fake implements RustdeskImpl {
       true;
 
   @override
-  String mainGetInputSource({dynamic hint}) => '';
+  String mainGetInputSource({dynamic hint}) => 'Input source 2';
+
+  @override
+  Future<void> sessionSendMouse({
+    required UuidValue sessionId,
+    required String msg,
+    dynamic hint,
+  }) async {}
+
+  @override
+  Future<void> sessionInputKey({
+    required UuidValue sessionId,
+    required String name,
+    required bool down,
+    required bool press,
+    required bool alt,
+    required bool ctrl,
+    required bool shift,
+    required bool command,
+    dynamic hint,
+  }) async {
+    sentKeyEvents++;
+  }
+
+  @override
+  Future<void> sessionHandleFlutterKeyEvent({
+    required UuidValue sessionId,
+    required String character,
+    required int usbHid,
+    required int lockModes,
+    required bool downOrUp,
+    dynamic hint,
+  }) async {
+    sentKeyEvents++;
+  }
 
   @override
   int versionToNumber({required String v, dynamic hint}) {
@@ -1269,6 +1309,263 @@ void main() {
         qm.data.connectStages!.formatCompact(),
         'sig 200 / tr 300 / img 340',
       );
+    });
+
+    testWidgets(
+        'pre-decode timing event and layout-only notifyFrameLayoutChanged do NOT unlock handoff; real decoded frame DOES',
+        (tester) async {
+      platformFFI.setBindingForTesting(_AdaptiveFakeBinding());
+      final ffi = FFI(null);
+      final imageModel = ffi.imageModel;
+
+      // Render an initial Round-1 frame so hasFrame is true and seq == 1.
+      await imageModel.onTextureFrame(0, gpuTexture: true);
+      expect(imageModel.hasFrame, isTrue);
+      expect(imageModel.renderedFrameSeq, 1);
+
+      final coordinator = AdaptiveP2pUpgradeCoordinator(
+        peerId: 'mac-123',
+        isSessionActive: () => true,
+        isForceRelay: () => false,
+        isForegrounded: () => true,
+        hasFrame: () => imageModel.hasFrame,
+        hasActiveTransferOrVoice: () => false,
+        hasOpenDialog: () => false,
+        performSilentReconnect: () async {},
+        onInputGuardChanged: (_) {},
+        getRenderedFrameSeq: () => imageModel.renderedFrameSeq,
+      );
+      addTearDown(coordinator.dispose);
+
+      // Listen just like remote_page.dart does.
+      void onImageChange() {
+        if (imageModel.hasFrame) {
+          coordinator.onVideoFrameRendered(
+            renderedFrameSeq: imageModel.renderedFrameSeq,
+          );
+        }
+      }
+
+      imageModel.addListener(onImageChange);
+      addTearDown(() => imageModel.removeListener(onImageChange));
+
+      // Trigger silent handoff from Round 1 -> Round 2.
+      expect(
+        coordinator.handleUpgradeReadyEvent({
+          'peer': 'mac-123',
+          'direct_rtt_ms': '15',
+          'relay_rtt_ms': '45',
+          'transport': 'WebRTC',
+          'round': '1',
+        }),
+        isTrue,
+      );
+      expect(coordinator.isInputGuarded, isTrue);
+
+      // Replacement round connects (including pre-decode `first_frame_ms`),
+      // and PeerInfo triggers a layout-only notification. Neither is a decoded
+      // frame, so handoff MUST remain guarded!
+      coordinator.onConnectionReady(direct: true, round: 2);
+      imageModel.notifyFrameLayoutChanged();
+      expect(imageModel.renderedFrameSeq, 1);
+      expect(coordinator.isUpgrading, isTrue);
+      expect(coordinator.isInputGuarded, isTrue);
+
+      // Now a real decoded RGBA ui.Image lands in ImageModel.update ->
+      // renderedFrameSeq advances to 2 and completes the handoff cleanly!
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      canvas.drawRect(const Rect.fromLTWH(0, 0, 2, 2), Paint());
+      final picture = recorder.endRecording();
+      final decodedImage = await picture.toImage(2, 2);
+      addTearDown(decodedImage.dispose);
+      await imageModel.update(decodedImage);
+
+      expect(imageModel.renderedFrameSeq, 2);
+      expect(coordinator.state, AdaptiveP2pUpgradeState.completed);
+      expect(coordinator.isInputGuarded, isFalse);
+    });
+
+    testWidgets(
+        'physical Bluetooth keyboard KeyDownEvent is blocked during handoff guard and resumes after unlock',
+        (tester) async {
+      final fake = _AdaptiveFakeBinding();
+      platformFFI.setBindingForTesting(fake);
+      stateGlobal.getInputSource(force: true);
+      final ffi = FFI(null);
+      final guarded = ValueNotifier<bool>(false);
+      final focusNode = FocusNode();
+      addTearDown(guarded.dispose);
+      addTearDown(focusNode.dispose);
+
+      final coordinator = AdaptiveP2pUpgradeCoordinator(
+        peerId: 'mac-123',
+        isSessionActive: () => true,
+        isForceRelay: () => false,
+        isForegrounded: () => true,
+        hasFrame: () => true,
+        hasActiveTransferOrVoice: () => false,
+        hasOpenDialog: () => false,
+        performSilentReconnect: () async {},
+        onInputGuardChanged: (isGuarded) {
+          ffi.inputModel.adaptiveHandoffInputGuarded = isGuarded;
+          ffi.inputModel.keyboardInputAllowed = !isGuarded;
+          guarded.value = isGuarded;
+          if (isGuarded) {
+            FocusManager.instance.primaryFocus?.unfocus();
+          } else {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!guarded.value) {
+                focusNode.requestFocus();
+              }
+            });
+          }
+        },
+      );
+      addTearDown(coordinator.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ValueListenableBuilder<bool>(
+              valueListenable: guarded,
+              builder: (_, isGuarded, __) => Focus(
+                descendantsAreFocusable: !isGuarded,
+                skipTraversal: isGuarded,
+                onKeyEvent: (_, __) => isGuarded
+                    ? KeyEventResult.handled
+                    : KeyEventResult.ignored,
+                child: IgnorePointer(
+                  ignoring: isGuarded,
+                  child: RawKeyFocusScope(
+                    focusNode: focusNode,
+                    inputModel: ffi.inputModel,
+                    child: const SizedBox.expand(child: Text('RemoteSurface')),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      focusNode.requestFocus();
+      await tester.pump();
+
+      // Enter guarded handoff state: physical keyboard events MUST be blocked
+      // both at the Focus wrapper AND directly at InputModel.handleKeyEvent.
+      expect(
+        coordinator.handleUpgradeReadyEvent({
+          'peer': 'mac-123',
+          'direct_rtt_ms': '14',
+          'relay_rtt_ms': '45',
+          'transport': 'WebRTC',
+          'round': '1',
+        }),
+        isTrue,
+      );
+      await tester.pump();
+      expect(ffi.inputModel.adaptiveHandoffInputGuarded, isTrue);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+      // Direct InputModel call (simulating a lingering focused descendant)
+      // must also be swallowed while guarded.
+      final directResult = ffi.inputModel.handleKeyEvent(
+        const KeyDownEvent(
+          physicalKey: PhysicalKeyboardKey.keyA,
+          logicalKey: LogicalKeyboardKey.keyA,
+          timeStamp: Duration(milliseconds: 10),
+        ),
+      );
+      expect(directResult, KeyEventResult.handled);
+      expect(fake.sentKeyEvents, 0);
+
+      // Once replacement round connects + renders frame, guard releases and
+      // keyboard input resumes cleanly.
+      coordinator.onConnectionReady(direct: true, round: 2);
+      coordinator.onVideoFrameRendered();
+      await tester.pump();
+      await tester.pump();
+      expect(ffi.inputModel.adaptiveHandoffInputGuarded, isFalse);
+      expect(focusNode.hasFocus, isTrue);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+      expect(fake.sentKeyEvents, greaterThan(0));
+    });
+
+    test(
+        'onReconnectStarted invalidates queued stale older-round upgrade events before replacement timing arrives',
+        () {
+      var reconnects = 0;
+      final coordinator = AdaptiveP2pUpgradeCoordinator(
+        peerId: 'mac-123',
+        isSessionActive: () => true,
+        isForceRelay: () => false,
+        isForegrounded: () => true,
+        hasFrame: () => true,
+        hasActiveTransferOrVoice: () => false,
+        hasOpenDialog: () => false,
+        performSilentReconnect: () async => reconnects++,
+        onInputGuardChanged: (_) {},
+      );
+      addTearDown(coordinator.dispose);
+
+      // Round 1 is active, then an ordinary reconnect starts BEFORE Round 2's
+      // connect_timing_stages has arrived.
+      coordinator.onConnectionReady(direct: false, round: 1);
+      coordinator.onReconnectStarted();
+
+      // Queued stale round-1 upgrade event arriving during reconnect MUST fail!
+      expect(
+        coordinator.handleUpgradeReadyEvent({
+          'peer': 'mac-123',
+          'direct_rtt_ms': '14',
+          'relay_rtt_ms': '45',
+          'transport': 'WebRTC',
+          'round': '1',
+        }),
+        isFalse,
+      );
+      expect(reconnects, 0);
+
+      // Even a premature round-2 event before round-2 connect_timing_stages is blocked.
+      expect(
+        coordinator.handleUpgradeReadyEvent({
+          'peer': 'mac-123',
+          'direct_rtt_ms': '14',
+          'relay_rtt_ms': '45',
+          'transport': 'WebRTC',
+          'round': '2',
+        }),
+        isFalse,
+      );
+      expect(reconnects, 0);
+
+      // Once Round 2's connect_timing_stages arrives, stale round-1 is still
+      // rejected, while fresh round-2 IS accepted.
+      coordinator.onConnectionReady(direct: false, round: 2);
+      expect(
+        coordinator.handleUpgradeReadyEvent({
+          'peer': 'mac-123',
+          'direct_rtt_ms': '14',
+          'relay_rtt_ms': '45',
+          'transport': 'WebRTC',
+          'round': '1',
+        }),
+        isFalse,
+      );
+      expect(
+        coordinator.handleUpgradeReadyEvent({
+          'peer': 'mac-123',
+          'direct_rtt_ms': '14',
+          'relay_rtt_ms': '45',
+          'transport': 'WebRTC',
+          'round': '2',
+        }),
+        isTrue,
+      );
+      expect(reconnects, 1);
     });
   });
 }

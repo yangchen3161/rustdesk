@@ -2024,6 +2024,9 @@ class ImageModel with ChangeNotifier {
   late final SessionID sessionId;
 
   bool _useTextureRender = false;
+  bool _inFrameLayoutNotify = false;
+  int _renderedFrameSeq = 0;
+  ui.Image? _lastNotifiedImage;
 
   WeakReference<FFI> parent;
 
@@ -2034,6 +2037,7 @@ class ImageModel with ChangeNotifier {
   }
 
   get useTextureRender => _useTextureRender;
+  int get renderedFrameSeq => _renderedFrameSeq;
 
   addCallbackOnFirstImage(Function(String) cb) => callbacksOnFirstImage.add(cb);
 
@@ -2055,7 +2059,25 @@ class ImageModel with ChangeNotifier {
   }
 
   void notifyFrameLayoutChanged() {
-    notifyListeners();
+    _inFrameLayoutNotify = true;
+    try {
+      notifyListeners();
+    } finally {
+      _inFrameLayoutNotify = false;
+    }
+  }
+
+  @override
+  void notifyListeners() {
+    if (!_inFrameLayoutNotify) {
+      final hasNewDecodedImage =
+          _image != null && !identical(_image, _lastNotifiedImage);
+      if (_hasTextureFrame || hasNewDecodedImage) {
+        _renderedFrameSeq++;
+      }
+      _lastNotifiedImage = _image;
+    }
+    super.notifyListeners();
   }
 
   bool _webDecodingRgba = false;

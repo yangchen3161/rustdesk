@@ -141,6 +141,10 @@ impl ConnectionRoundState {
     pub fn is_connected(&self) -> bool {
         matches!(self.state, ConnectionState::Connected)
     }
+
+    pub fn current_round(&self) -> u32 {
+        self.round
+    }
 }
 
 impl Default for ConnectionRoundState {

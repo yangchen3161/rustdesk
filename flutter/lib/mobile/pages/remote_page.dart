@@ -272,7 +272,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           gFFI.dialogManager.existing('$sessionId-wait-uac'),
       onTriggerRelayRecovery: () async {
         if (!isStillActive() || gFFI.closed) return;
-        _adaptiveP2pUpgrade?.onDialogOrErrorShown();
+        _adaptiveP2pUpgrade?.onReconnectStarted();
         _connectStopwatch
           ..reset()
           ..start();
@@ -337,7 +337,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       },
       onManualRetry: () {
         if (!isStillActive() || gFFI.closed) return;
-        _adaptiveP2pUpgrade?.onDialogOrErrorShown();
+        _adaptiveP2pUpgrade?.onReconnectStarted();
         _connectStopwatch
           ..reset()
           ..start();
@@ -383,11 +383,28 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       },
       onInputGuardChanged: (guarded) {
         if (!mounted || !_ownsStart) return;
+        inputModel.adaptiveHandoffInputGuarded = guarded;
         inputModel.keyboardInputAllowed = !guarded;
         _adaptiveP2pInputGuarded.value = guarded;
+        if (guarded) {
+          FocusManager.instance.primaryFocus?.unfocus();
+        } else if (!_macLocalDialogInputActive && !_showEdit) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted ||
+                !_ownsStart ||
+                _adaptiveP2pInputGuarded.value ||
+                _macLocalDialogInputActive ||
+                _showEdit) {
+              return;
+            }
+            _physicalFocusNode.requestFocus();
+          });
+        }
       },
+      getRenderedFrameSeq: () => gFFI.imageModel.renderedFrameSeq,
       onHandoffTimedOutWithoutFrame: () {
         if (!isStillActive() || gFFI.closed) return;
+        _adaptiveP2pUpgrade?.onReconnectStarted();
         gFFI.imageModel.clearImage();
         _connectStopwatch
           ..reset()
@@ -428,12 +445,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         }
       }
       _adaptiveP2pUpgrade?.onConnectionReady(direct: direct, round: round);
-      // Only a real first VideoFrame from the replacement round carries
-      // `first_frame_ms`; layout-only `ImageModel.notifyFrameLayoutChanged()`
-      // during PeerInfo must never unlock input over a frozen pre-handoff frame.
-      if (evt['first_frame_ms'] != null) {
-        _adaptiveP2pUpgrade?.onVideoFrameRendered();
-      }
     };
     model.onAdaptiveP2pUpgradeReady = (evt) {
       if (!isStillActive()) return;
@@ -443,6 +454,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (!isStillActive()) return;
       if (gFFI.imageModel.hasFrame) {
         _firstFrameRecovery?.onFirstFrameArrived();
+        _adaptiveP2pUpgrade?.onVideoFrameRendered(
+          renderedFrameSeq: gFFI.imageModel.renderedFrameSeq,
+        );
       }
     };
     gFFI.imageModel.addListener(_adaptiveImageListener!);
@@ -463,6 +477,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         if (!waiting) {
           _firstFrameRecovery?.onFirstFrameArrived();
         } else {
+          _adaptiveP2pUpgrade?.onReconnectStarted();
           if (_firstFrameRecovery?.phase == FirstFrameRecoveryPhase.completed) {
             _firstFrameRecovery?.resetForNewRound();
           }
@@ -568,6 +583,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _firstFrameRecovery = null;
     _adaptiveP2pUpgrade?.dispose();
     _adaptiveP2pUpgrade = null;
+    inputModel.adaptiveHandoffInputGuarded = false;
     for (final worker in _keepaliveWorkers) {
       worker.dispose();
     }
@@ -1476,8 +1492,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               ],
             );
           }),
-          body: Obx(() => IgnorePointer(
-                ignoring: _adaptiveP2pInputGuarded.value,
+          body: Obx(() {
+            final guarded = _adaptiveP2pInputGuarded.value;
+            return Focus(
+              descendantsAreFocusable: !guarded,
+              skipTraversal: guarded,
+              onKeyEvent: (_, __) =>
+                  guarded ? KeyEventResult.handled : KeyEventResult.ignored,
+              child: IgnorePointer(
+                ignoring: guarded,
                 child: Obx(() {
             final unifiedNow = _useMacUnifiedChrome();
             final showLandscapeHandle = unifiedNow &&
@@ -1575,7 +1598,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   ),
               ],
             );
-          })))),
+          })),
+            );
+          })),
     );
   }
 

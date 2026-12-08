@@ -937,18 +937,31 @@ impl<T: InvokeUiSession> Remote<T> {
                 .probe_context
                 .as_ref()
                 .is_some_and(|c| c.round == outcome.round);
-            if outcome.qualified_for_upgrade && round_matches && self.is_connected && self.first_frame
+            let shared_round_active = {
+                let state = self.handler.connection_round_state.lock().unwrap();
+                state.is_connected() && state.current_round() == outcome.round
+            };
+            if outcome.qualified_for_upgrade
+                && round_matches
+                && shared_round_active
+                && self.is_connected
+                && self.first_frame
             {
-                // Re-verify the live physical network fingerprint right before emitting the
-                // Phase 2 handoff trigger so a Wi-Fi -> cellular switch between probe end and
-                // status_timer tick never tears down the active cellular relay.
+                // Re-verify the live physical network fingerprint AND shared session round right
+                // before emitting the Phase 2 handoff trigger so neither a Wi-Fi -> cellular
+                // switch nor a concurrent reconnect round can trigger a stale handoff.
                 let current_fp =
                     crate::client::reconnect_fast::mobile::current_network_fp_key().await;
+                let still_active_round = {
+                    let state = self.handler.connection_round_state.lock().unwrap();
+                    state.is_connected() && state.current_round() == outcome.round
+                };
                 let network_unchanged =
                     current_fp.as_deref() == Some(outcome.network_fp.as_str());
-                if self
-                    .current_background_probe_guard(current_fp.is_some())
-                    .can_upgrade(network_unchanged)
+                if still_active_round
+                    && self
+                        .current_background_probe_guard(current_fp.is_some())
+                        .can_upgrade(network_unchanged)
                 {
                     let direct_rtt = outcome.direct_rtt_ms.unwrap_or(0).to_string();
                     let relay_rtt = outcome.relay_rtt_ms.unwrap_or(0).to_string();

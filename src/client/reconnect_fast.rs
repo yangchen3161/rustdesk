@@ -1459,7 +1459,7 @@ mod tests {
         assert!(!lc.peer_relay);
         if !hbb_common::config::Config::is_proxy() {
             assert!(!lc.policy_relay);
-            if !crate::use_ws() {
+            if !hbb_common::config::use_ws() {
                 assert!(!lc.force_relay);
             }
         }
@@ -1583,5 +1583,143 @@ mod tests {
             recover_ice_servers_from_backup_if_needed(mixed, ""),
             (mixed.to_owned(), false)
         );
+    }
+
+    #[test]
+    fn unicode_ice_entries_never_panic_and_concurrent_or_managed_turn_is_safe() {
+        use crate::client::adaptive_connect::{
+            contains_turn_ice_server, is_turn_ice_entry, should_restore_ice_servers_on_drop,
+            should_skip_webrtc_due_to_locked_turn, strip_turn_ice_servers,
+        };
+        // Multi-byte UTF-8 right at byte index 5/6 (e.g. "stun:例子...") MUST NOT panic!
+        let unicode_mixed =
+            "stun:例子.example:3478,turn:turn.kapi.work:3478,TURNS:例子.cn:5349,例:bad,turns:ok.example:5349";
+        assert!(!is_turn_ice_entry("stun:例子.example:3478"));
+        assert!(!is_turn_ice_entry("例:bad"));
+        assert!(is_turn_ice_entry("turn:turn.kapi.work:3478"));
+        assert!(is_turn_ice_entry("TURNS:例子.cn:5349"));
+        assert!(contains_turn_ice_server(unicode_mixed));
+        let filtered = strip_turn_ice_servers(unicode_mixed);
+        assert!(!contains_turn_ice_server(&filtered));
+        assert_eq!(filtered, "stun:例子.example:3478,例:bad");
+
+        // Drop guard restores ONLY if OPTION_ICE_SERVERS still matches written_filtered.
+        assert!(should_restore_ice_servers_on_drop(&filtered, &filtered));
+        assert!(!should_restore_ice_servers_on_drop(
+            "stun:user.edited:3478,turn:new.turn:3478",
+            &filtered
+        ));
+
+        // Managed OVERWRITE_SETTINGS locking TURN skips WebRTC when allow_turn == false,
+        // and allows WebRTC when weak-network allow_turn == true.
+        let managed_turn = "stun:uu.kapi.work:21116,turn:managed@turn.kapi.work:3478";
+        assert!(should_skip_webrtc_due_to_locked_turn(false, managed_turn));
+        assert!(!should_skip_webrtc_due_to_locked_turn(true, managed_turn));
+        assert!(!should_skip_webrtc_due_to_locked_turn(false, &filtered));
+    }
+
+    #[test]
+    fn key_exchange_auth_errors_block_wss_failover_and_relay_data_and_udp_budget_guards() {
+        use crate::client::adaptive_connect::{
+            mobile_udp_nat_connect_total_budget_ms, should_failover_relay_data_to_wss,
+            should_failover_to_wss_on_key_exchange_error,
+        };
+        use crate::ui_session_interface::ConnectionRoundState;
+
+        // Auth/cryptographic errors from key_exchange MUST NOT fail over to WSS-443.
+        for msg in [
+            "Signature mismatch in key exchange",
+            "Handshake failed: invalid key exchange message",
+            "Wrong their public length in key exchange",
+            "Handshake failed: invalid public key from rendezvous server",
+            "Missing or invalid signed key exchange parameters",
+            "Key exchange version or public key does not match its signature",
+        ] {
+            let err = hbb_common::anyhow::anyhow!(msg);
+            assert!(
+                !should_failover_to_wss_on_key_exchange_error(&err),
+                "auth error must not failover to WSS: {msg}"
+            );
+        }
+        // Transport/middlebox errors MAY fail over to WSS-443.
+        for msg in [
+            "rendezvous key exchange timed out",
+            "the rendezvous server did not complete the key exchange",
+            "connection reset by peer",
+            "unexpected end of file",
+        ] {
+            let err = hbb_common::anyhow::anyhow!(msg);
+            assert!(
+                should_failover_to_wss_on_key_exchange_error(&err),
+                "transport error should allow WSS failover: {msg}"
+            );
+        }
+
+        // Native TCP Relay (`hbbr:21117`) SYN-then-drop fails over to /ws/relay; E2E MITM /
+        // already-WSS / raw IP / opt-out do NOT.
+        assert!(should_failover_relay_data_to_wss(
+            "Relay",
+            "desk.example.com:21117",
+            "",
+            false,
+            false,
+            "relay secure_connection timed out"
+        ));
+        assert!(should_failover_relay_data_to_wss(
+            "Relay",
+            "desk.example.com:21117",
+            "",
+            false,
+            false,
+            "Reset by the peer"
+        ));
+        assert!(!should_failover_relay_data_to_wss(
+            "Relay",
+            "desk.example.com:21117",
+            "",
+            false,
+            false,
+            "WebRTC handshake id mismatch (possible MITM)"
+        ));
+        assert!(!should_failover_relay_data_to_wss(
+            "WSS-443",
+            "desk.example.com:21117",
+            "",
+            false,
+            false,
+            "Reset by the peer"
+        ));
+        assert!(!should_failover_relay_data_to_wss(
+            "Relay",
+            "1.2.3.4:21117",
+            "",
+            false,
+            false,
+            "Reset by the peer"
+        ));
+        assert!(!should_failover_relay_data_to_wss(
+            "Relay",
+            "desk.example.com:21117",
+            "N",
+            false,
+            false,
+            "Reset by the peer"
+        ));
+
+        // Mobile UDP punch_udp + KCP total budget honors adaptive 150ms/600ms window.
+        assert_eq!(mobile_udp_nat_connect_total_budget_ms(150, true), Some(150));
+        assert_eq!(mobile_udp_nat_connect_total_budget_ms(600, true), Some(600));
+        assert_eq!(mobile_udp_nat_connect_total_budget_ms(4500, false), None);
+
+        // Shared ConnectionRoundState invalidates older probe round immediately on reconnect.
+        let mut crs = ConnectionRoundState::default();
+        let r1 = crs.new_round();
+        crs.set_connected();
+        assert!(crs.is_connected());
+        assert_eq!(crs.current_round(), r1);
+        let r2 = crs.new_round();
+        assert_ne!(r2, r1);
+        assert!(!crs.is_connected());
+        assert_eq!(crs.current_round(), r2);
     }
 }

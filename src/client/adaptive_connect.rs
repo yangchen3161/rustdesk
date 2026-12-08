@@ -146,6 +146,87 @@ pub(crate) fn should_run_native_rendezvous_key_exchange(
     !already_use_ws && !socket_used_wss_fallback
 }
 
+/// Bounds the combined `punch_udp` + `KcpStream::connect` budget on mobile when an
+/// adaptive race window (`150ms` / `600ms`) applies with a relay server available, so
+/// `punch_udp`'s internal 3-second deadline cannot outrun the adaptive fallback budget.
+#[inline]
+pub(crate) fn mobile_udp_nat_connect_total_budget_ms(
+    ms_timeout: u64,
+    bounded_adaptive_window: bool,
+) -> Option<u64> {
+    if bounded_adaptive_window && ms_timeout > 0 {
+        Some(ms_timeout)
+    } else {
+        None
+    }
+}
+
+/// Whether an error from `secure_tcp` / `secure_tcp_required` represents a cryptographic
+/// or rendezvous identity authentication failure (signature mismatch, invalid public key,
+/// malformed signed key-exchange parameters). We MUST NEVER fail over to WSS-443 on an
+/// authentication failure — only on transport/IO/timeout/EOF errors.
+pub(crate) fn is_rendezvous_auth_error_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "signature mismatch",
+        "invalid key exchange",
+        "wrong their public length",
+        "invalid public key",
+        "signed key exchange parameters",
+        "does not match its signature",
+        "handshake failed",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+#[inline]
+pub(crate) fn should_failover_to_wss_on_key_exchange_error(
+    err: &hbb_common::anyhow::Error,
+) -> bool {
+    !is_rendezvous_auth_error_msg(&format!("{:#}", err))
+}
+
+/// Whether an E2E `secure_connection` error is an identity/MITM authentication error
+/// rather than a transport drop/timeout on `hbbr:21117`.
+pub(crate) fn is_e2e_identity_error_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "possible mitm",
+        "signature mismatch",
+        "invalid public key",
+        "id mismatch",
+        "not bound to peer identity",
+        "refusing unbound channel",
+        "handshake failed",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Whether a mobile native TCP `Relay` (`hbbr:21117`) connection that failed during
+/// `secure_connection` (e.g. middlebox accepted TCP SYN and then dropped/reset frames)
+/// should perform a single bounded failover to `/ws/relay` over 443 WSS.
+pub(crate) fn should_failover_relay_data_to_wss(
+    stream_type: &str,
+    relay_server: &str,
+    allow_websocket_opt: &str,
+    already_use_ws: bool,
+    is_proxy: bool,
+    err_msg: &str,
+) -> bool {
+    stream_type == "Relay"
+        && wss_443_fallback_url(
+            relay_server,
+            true,
+            allow_websocket_opt,
+            already_use_ws,
+            is_proxy,
+        )
+        .is_some()
+        && !is_e2e_identity_error_msg(err_msg)
+}
+
 /// Whether a mobile rendezvous attempt that connected over native TCP should fail over once
 /// to WSS-443 because a middlebox accepted TCP SYN and then dropped/reset signaling frames.
 #[inline]
@@ -567,8 +648,12 @@ pub(crate) fn should_activate_turn_udp(
 #[inline]
 pub(crate) fn is_turn_ice_entry(entry: &str) -> bool {
     let trimmed = entry.trim();
-    trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("turn:")
-        || trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("turns:")
+    trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("turn:"))
+        || trimmed
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("turns:"))
 }
 
 pub(crate) fn contains_turn_ice_server(raw: &str) -> bool {
@@ -632,6 +717,28 @@ pub(crate) fn has_configured_turn_server() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether `MobileIceServersRestoreGuard::drop` should restore the pre-scope
+/// `OPTION_ICE_SERVERS` value. Returns `false` if a concurrent user edit or config sync
+/// changed `OPTION_ICE_SERVERS` away from `written_filtered`, preserving the new value.
+#[inline]
+pub(crate) fn should_restore_ice_servers_on_drop(
+    current: &str,
+    written_filtered: &str,
+) -> bool {
+    current == written_filtered
+}
+
+/// Whether mobile WebRTC creation should be skipped because `allow_turn == false` (healthy
+/// network or Phase 1 direct probe) yet `OPTION_ICE_SERVERS` STILL contains a TURN server
+/// after writing the STUN-only filter (e.g. managed `OVERWRITE_SETTINGS` precedence).
+#[inline]
+pub(crate) fn should_skip_webrtc_due_to_locked_turn(
+    allow_turn: bool,
+    effective_ice_servers: &str,
+) -> bool {
+    !allow_turn && contains_turn_ice_server(effective_ice_servers)
+}
+
 #[cfg(any(target_os = "android", target_os = "ios"))]
 lazy_static::lazy_static! {
     static ref MOBILE_ICE_CONFIG_LOCK: TokioMutex<()> = TokioMutex::new(());
@@ -640,13 +747,17 @@ lazy_static::lazy_static! {
 #[cfg(any(target_os = "android", target_os = "ios"))]
 struct MobileIceServersRestoreGuard {
     original: Option<String>,
+    written_filtered: String,
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 impl Drop for MobileIceServersRestoreGuard {
     fn drop(&mut self) {
         if let Some(original) = self.original.take() {
-            Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), original);
+            let current = Config::get_option(keys::OPTION_ICE_SERVERS);
+            if should_restore_ice_servers_on_drop(&current, &self.written_filtered) {
+                Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), original);
+            }
             LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), String::new());
         }
     }
@@ -656,14 +767,15 @@ impl Drop for MobileIceServersRestoreGuard {
 /// on healthy networks and Phase 1 direct P2P probes (`allow_turn == false`).
 ///
 /// Serialized under `MOBILE_ICE_CONFIG_LOCK` with a crash-safe backup and RAII restore guard
-/// so concurrent connects/probes never race and cancellation/drop restores `OPTION_ICE_SERVERS`
-/// unconditionally.
+/// so concurrent connects/probes never race, concurrent user/sync edits are preserved on
+/// drop, and managed `OVERWRITE_SETTINGS` TURN locks cleanly return `Ok(None)` when
+/// `allow_turn == false` instead of silently allocating TURN ports on healthy Wi-Fi.
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) async fn create_mobile_webrtc_stream(
     allow_turn: bool,
     relay_only: bool,
     timeout_ms: u64,
-) -> ResultType<WebRTCStream> {
+) -> ResultType<Option<WebRTCStream>> {
     let _lock = MOBILE_ICE_CONFIG_LOCK.lock().await;
     let backup_raw = LocalConfig::get_option(MOBILE_ICE_SERVERS_BACKUP_KEY);
     let current = Config::get_option(keys::OPTION_ICE_SERVERS);
@@ -684,14 +796,24 @@ pub(crate) async fn create_mobile_webrtc_stream(
         }) {
             LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), json);
         }
-        Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), stun_only);
+        Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), stun_only.clone());
         Some(MobileIceServersRestoreGuard {
             original: Some(original),
+            written_filtered: stun_only,
         })
     } else {
         None
     };
-    WebRTCStream::new("", relay_only, timeout_ms).await
+    let effective = Config::get_option(keys::OPTION_ICE_SERVERS);
+    if should_skip_webrtc_due_to_locked_turn(allow_turn, &effective) {
+        hbb_common::log::debug!(
+            "Skipping WebRTC offerer on healthy/probe path because managed ICE servers lock TURN"
+        );
+        return Ok(None);
+    }
+    WebRTCStream::new("", relay_only, timeout_ms)
+        .await
+        .map(Some)
 }
 
 /// 4-stage connection timing telemetry captured in `Client::_start` and `Remote::io_loop`.
