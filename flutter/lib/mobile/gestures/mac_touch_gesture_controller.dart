@@ -51,11 +51,12 @@ class _ActivePointer {
 
 class _PrecisionMotion {
   bool canceled = false;
+  bool committed = false;
   // The bus uses callback identity to coalesce deltas from this gesture.
   late final bool Function() isCanceled;
 
   _PrecisionMotion(MacTouchGestureController controller) {
-    isCanceled = () => canceled || controller._disposed;
+    isCanceled = () => canceled || (!committed && controller._disposed);
   }
 }
 
@@ -508,6 +509,7 @@ class MacTouchGestureController {
         }
         break;
       case MacGesturePhase.precisionCursor:
+        _precisionMotion?.committed = true;
         feedback?.updatePrecisionFinger(null);
         sink.showStatusHint(null);
         if (_config.precisionAutoClickOnRelease) {

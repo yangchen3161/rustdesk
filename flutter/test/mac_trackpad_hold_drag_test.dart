@@ -1564,6 +1564,34 @@ void main() {
       ]);
     });
 
+    testWidgets(
+        'disposing after a normal precision lift preserves committed movement and click',
+        (tester) async {
+      final bus = MacTouchFeedbackBus();
+      final sink = _RecordingSink();
+      final controller = MacTouchGestureController(
+        sink: sink,
+        feedback: bus,
+        configProvider: () => const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+          precisionAutoClickOnRelease: true,
+        ),
+        clickPulseDuration: Duration.zero,
+      );
+      controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
+      await tester.pump(const Duration(milliseconds: 450));
+      final anchor = sink.absoluteGate = Completer<void>();
+      controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
+      controller.handlePointerUp(_up(1, const Offset(120, 100), 470));
+      controller.dispose();
+      anchor.complete();
+      await tester.pump();
+      expect(sink.downPositions, [const Offset(107, 64)]);
+      expect(sink.mouseEvents,
+          [('down', MouseButtons.left), ('up', MouseButtons.left)]);
+      bus.resetAll();
+    });
+
     testWidgets('only the owner can interrupt a shared native click pulse',
         (tester) async {
       for (final teardownHolder in MacLeftHolder.values) {
