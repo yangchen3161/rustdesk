@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show InternetAddress;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -9,6 +10,8 @@ import 'package:flutter/services.dart';
 class NetworkPathSnapshot {
   const NetworkPathSnapshot({
     required this.satisfied,
+    this.localReachable = true,
+    this.monitorId = 0,
     required this.interfaceType,
     required this.epoch,
   });
@@ -22,6 +25,8 @@ class NetworkPathSnapshot {
   );
 
   final bool satisfied;
+  final bool localReachable;
+  final int monitorId;
   final String interfaceType;
   final int epoch;
 
@@ -31,11 +36,14 @@ class NetworkPathSnapshot {
     if (satisfied is! bool) return null;
     final rawInterface = raw['interface'];
     final rawEpoch = raw['epoch'];
+    final monitorId = raw['monitorId'];
     final parsedEpoch = rawEpoch is int
         ? rawEpoch
         : (rawEpoch is num ? rawEpoch.toInt() : 0);
     return NetworkPathSnapshot(
       satisfied: satisfied,
+      localReachable: raw['localReachable'] != false,
+      monitorId: monitorId is int ? monitorId : 0,
       interfaceType:
           rawInterface is String && rawInterface.isNotEmpty ? rawInterface : 'unknown',
       epoch: parsedEpoch,
@@ -46,11 +54,14 @@ class NetworkPathSnapshot {
   bool operator ==(Object other) =>
       other is NetworkPathSnapshot &&
       other.satisfied == satisfied &&
+      other.localReachable == localReachable &&
+      other.monitorId == monitorId &&
       other.interfaceType == interfaceType &&
       other.epoch == epoch;
 
   @override
-  int get hashCode => Object.hash(satisfied, interfaceType, epoch);
+  int get hashCode =>
+      Object.hash(satisfied, localReachable, monitorId, interfaceType, epoch);
 
   @override
   String toString() =>
@@ -101,7 +112,10 @@ class MobileNetworkReadiness {
       _handlerRegistered = true;
       _channel.setMethodCallHandler(_handleMethodCall);
     }
-    return _initFuture ??= _fetchInitialSnapshot();
+    // A new page may attach to a different native monitor on the same engine.
+    return _initFuture ??= _fetchInitialSnapshot().whenComplete(() {
+      _initFuture = null;
+    });
   }
 
   Future<void> _fetchInitialSnapshot() async {
@@ -130,7 +144,10 @@ class MobileNetworkReadiness {
   void _applyPlatformSnapshot(NetworkPathSnapshot next) {
     final current = _snapshot.value;
     // Ignore stale snapshots that resolve behind a newer onPathChanged event.
-    if (next.epoch < current.epoch) return;
+    if (next.monitorId < current.monitorId ||
+        (next.monitorId == current.monitorId && next.epoch < current.epoch)) {
+      return;
+    }
     if (next == current) return;
     _snapshot.value = next;
   }
@@ -173,6 +190,32 @@ bool isNonRetryableResumeError({
   return _nonRetryableResumeErrorPattern.hasMatch(combined);
 }
 
+/// RustDesk IDs (including IDs qualified with a rendezvous server) use the
+/// internet path. An explicit IP or local DNS name can use isolated Wi-Fi.
+bool isDirectIpOrLanPeer(String peerId) {
+  final target = peerId.trim().toLowerCase();
+  if (target.contains('@') || target.isEmpty) return false;
+  // Bare IPv6 literals have no URI brackets.
+  if (target.contains(':') && InternetAddress.tryParse(target) != null) {
+    return true;
+  }
+  final uri = Uri.tryParse('//$target');
+  if (uri == null ||
+      uri.host.isEmpty ||
+      uri.path.isNotEmpty ||
+      uri.hasQuery ||
+      uri.hasFragment) {
+    return false;
+  }
+  final host = uri.host.replaceFirst(RegExp(r'\.$'), '');
+  return host == 'localhost' ||
+      host.endsWith('.local') ||
+      host.endsWith('.lan') ||
+      host.endsWith('.home.arpa') ||
+      (host.contains('.') || host.contains(':')) &&
+          InternetAddress.tryParse(host) != null;
+}
+
 /// Coordinates network-readiness gating and bounded multi-step backoff retries
 /// (`200ms -> 500ms -> 1000ms`) inside the 4-second silent resume grace window.
 class SilentResumeRetryPolicy {
@@ -191,132 +234,118 @@ class SilentResumeRetryPolicy {
 
   int _attemptCount = 0;
   bool _initialDispatchPending = false;
-  bool _waitingForNetwork = false;
-  int? _armedEpoch;
+  bool _requireInternetValidation = true;
+  bool _deferredUntilForeground = false;
   Timer? _retryTimer;
   VoidCallback? _pendingAction;
-  bool _listeningToReadiness = false;
+  NetworkPathSnapshot? _armedPath;
 
   int get attemptCount => _attemptCount;
 
   int get maxRetries => retryDelays.length;
 
-  bool get hasRetriesRemaining => _attemptCount < retryDelays.length;
+  bool get hasRetriesRemaining => _attemptCount < maxRetries;
 
-  bool get waitingForNetwork => _waitingForNetwork;
+  bool get hasPendingAttempt => _pendingAction != null;
 
-  bool get hasPendingAttempt => _waitingForNetwork || _retryTimer != null;
+  bool get waitingForNetwork =>
+      hasPendingAttempt && _retryTimer == null && !_deferredUntilForeground;
 
-  /// Dispatches the initial silent reconnect immediately when the network path
-  /// is satisfied, or holds it until the OS reports a satisfied path.
-  void beginInitialAttempt(VoidCallback onReconnect) {
-    reset();
-    if (_readiness.isSatisfied) {
-      onReconnect();
-      return;
-    }
-    _initialDispatchPending = true;
-    _waitingForNetwork = true;
-    _pendingAction = onReconnect;
-    _armedEpoch = _readiness.networkEpoch;
-    _attachReadinessListener();
+  bool get _pathReady {
+    final path = _readiness.snapshot.value;
+    return path.satisfied ||
+        (!_requireInternetValidation && path.localReachable);
   }
 
-  /// Schedules the next silent retry with bounded backoff (`200ms`, `500ms`,
-  /// `1000ms`), gated by OS network readiness and accelerated immediately if
-  /// the network transitions to a new satisfied epoch during backoff.
-  ///
-  /// Returns `false` once the retry budget is exhausted.
-  bool scheduleRetry(VoidCallback onReconnect) {
-    if (_initialDispatchPending) {
-      // The initial reconnect is still waiting for a satisfied path; coalesce
-      // trailing disconnect events from the dying socket without burning retries.
-      _pendingAction = onReconnect;
-      return true;
-    }
-    if (_attemptCount >= retryDelays.length) {
-      return false;
-    }
-    final delay = retryDelays[_attemptCount];
-    _attemptCount++;
-    _retryTimer?.cancel();
-    _retryTimer = null;
+  void beginInitialAttempt(VoidCallback onReconnect,
+      {bool requireInternetValidation = true}) {
+    reset();
+    _requireInternetValidation = requireInternetValidation;
+    _initialDispatchPending = true;
     _pendingAction = onReconnect;
-    _armedEpoch = _readiness.networkEpoch;
-    _attachReadinessListener();
+    _dispatchWhenReady();
+  }
 
-    if (!_readiness.isSatisfied) {
-      _waitingForNetwork = true;
-      return true;
+  bool scheduleRetry(VoidCallback onReconnect, {bool allowInBackground = true}) {
+    if (hasPendingAttempt) return true;
+    if (!hasRetriesRemaining) return false;
+    _pendingAction = onReconnect;
+    if (!allowInBackground) {
+      _deferredUntilForeground = true;
+    } else {
+      _listenForPathChange();
+      if (_pathReady) {
+        _retryTimer = Timer(retryDelays[_attemptCount], _firePendingAction);
+      }
     }
-
-    _waitingForNetwork = false;
-    _retryTimer = Timer(delay, _firePendingAction);
     return true;
   }
 
-  void reset() {
-    _retryTimer?.cancel();
-    _retryTimer = null;
-    _attemptCount = 0;
-    _initialDispatchPending = false;
-    _waitingForNetwork = false;
-    _armedEpoch = null;
-    _pendingAction = null;
-    _detachReadinessListener();
+  void deferRetriesWhileBackgrounded() {
+    if (!hasPendingAttempt || _initialDispatchPending) return;
+    _stopBackoff();
+    _deferredUntilForeground = true;
   }
 
-  void _attachReadinessListener() {
-    if (_listeningToReadiness) return;
-    _listeningToReadiness = true;
+  void resumeDeferredRetry() {
+    if (!_deferredUntilForeground) return;
+    _deferredUntilForeground = false;
+    _dispatchWhenReady();
+  }
+
+  void _dispatchWhenReady() {
+    if (_pathReady) {
+      _firePendingAction();
+    } else {
+      _listenForPathChange();
+    }
+  }
+
+  void _listenForPathChange() {
+    _armedPath = _readiness.snapshot.value;
     _readiness.addListener(_onReadinessChanged);
   }
 
-  void _detachReadinessListener() {
-    if (!_listeningToReadiness) return;
-    _listeningToReadiness = false;
-    _readiness.removeListener(_onReadinessChanged);
+  void _stopBackoff() {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    if (_armedPath != null) {
+      _readiness.removeListener(_onReadinessChanged);
+      _armedPath = null;
+    }
+  }
+
+  void disarmPendingAttempt() {
+    _stopBackoff();
+    _initialDispatchPending = false;
+    _deferredUntilForeground = false;
+    _pendingAction = null;
+  }
+
+  void reset() {
+    disarmPendingAttempt();
+    _attemptCount = 0;
   }
 
   void _onReadinessChanged() {
-    if (_pendingAction == null) {
-      _detachReadinessListener();
+    if (!_pathReady) {
+      _retryTimer?.cancel();
+      _retryTimer = null;
       return;
     }
-    final snap = _readiness.snapshot.value;
-    if (_waitingForNetwork) {
-      if (snap.satisfied) {
-        _firePendingAction();
-      } else {
-        _armedEpoch = snap.epoch;
-      }
-      return;
-    }
-    if (_retryTimer != null) {
-      if (!snap.satisfied) {
-        // Network dropped during backoff; pause countdown and fire once ready.
-        _retryTimer?.cancel();
-        _retryTimer = null;
-        _waitingForNetwork = true;
-        _armedEpoch = snap.epoch;
-        return;
-      }
-      if (_armedEpoch == null || snap.epoch != _armedEpoch) {
-        // A new satisfied network path became available; accelerate immediately.
-        _firePendingAction();
-      }
+    final path = _readiness.snapshot.value;
+    if (waitingForNetwork ||
+        path.epoch != _armedPath?.epoch ||
+        path.monitorId != _armedPath?.monitorId) {
+      _firePendingAction();
     }
   }
 
   void _firePendingAction() {
-    _retryTimer?.cancel();
-    _retryTimer = null;
-    _waitingForNetwork = false;
-    _initialDispatchPending = false;
-    _armedEpoch = null;
-    _detachReadinessListener();
     final action = _pendingAction;
-    _pendingAction = null;
-    action?.call();
+    if (action == null) return;
+    if (!_initialDispatchPending) _attemptCount++;
+    disarmPendingAttempt();
+    action();
   }
 }

@@ -8,10 +8,12 @@ import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Monitors Android OS network path readiness via [ConnectivityManager] and reports
@@ -25,6 +27,7 @@ class NetworkPathMonitor(
     companion object {
         const val CHANNEL_NAME = "com.orbilume.lumedesk/network_readiness"
         private const val TAG = "NetworkPathMonitor"
+        private val globalEpoch = AtomicInteger(0)
     }
 
     private val appContext: Context = context.applicationContext
@@ -38,10 +41,10 @@ class NetworkPathMonitor(
     private var activeDefaultNetwork: Network? = null
     private val availableNetworks = LinkedHashMap<Network, NetworkCapabilities?>()
 
-    private var hasObservedPath = false
-    private var satisfied = true
-    private var interfaceType = "unknown"
-    private var epoch = 0
+    private data class Path(val satisfied: Boolean, val localReachable: Boolean, val iface: String)
+    private val monitorId = SystemClock.elapsedRealtimeNanos()
+    private var path: Path? = null
+    private var epoch = globalEpoch.incrementAndGet()
     @Volatile
     private var disposed = false
 
@@ -58,9 +61,7 @@ class NetworkPathMonitor(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 cm.registerDefaultNetworkCallback(callback)
             } else {
-                val request = NetworkRequest.Builder()
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .build()
+                val request = NetworkRequest.Builder().build()
                 cm.registerNetworkCallback(request, callback)
             }
             true
@@ -127,14 +128,11 @@ class NetworkPathMonitor(
         }
 
         val payload: Map<String, Any>? = synchronized(lock) {
-            if (disposed || hasObservedPath) return@synchronized null
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                activeDefaultNetwork = net
-            } else if (net != null) {
+            if (disposed || path != null) return@synchronized null
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N && net != null) {
                 availableNetworks[net] = caps
             }
-            val (nextSatisfied, nextInterface) = evaluateCapabilities(caps)
-            updateStateLocked(nextSatisfied, nextInterface)
+            updateStateLocked(net, evaluateCapabilities(caps))
         }
         if (payload != null) {
             postPathChanged(payload)
@@ -145,6 +143,8 @@ class NetworkPathMonitor(
         val isDefaultCallback = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
         return object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                // Android O+ delivers ordered capabilities immediately after onAvailable.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) return
                 val caps = safeGetCapabilities(cm, network)
                 handleNetworkUpdate(isDefaultCallback, network, caps)
             }
@@ -157,33 +157,17 @@ class NetworkPathMonitor(
             }
 
             override fun onLost(network: Network) {
-                val replacement = if (isDefaultCallback && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    val current = runCatching { cm.activeNetwork }.getOrNull()
-                    if (current != null && current != network) {
-                        current to safeGetCapabilities(cm, current)
-                    } else {
-                        null
-                    }
-                } else {
-                    null
-                }
                 val payload: Map<String, Any>? = synchronized(lock) {
                     if (disposed) return@synchronized null
                     if (isDefaultCallback) {
-                        if (replacement != null) {
-                            activeDefaultNetwork = replacement.first
-                            val (nextSat, nextIface) = evaluateCapabilities(replacement.second)
-                            updateStateLocked(nextSat, nextIface)
-                        } else if (activeDefaultNetwork == null || activeDefaultNetwork == network) {
-                            activeDefaultNetwork = null
-                            updateStateLocked(false, "none")
+                        if (activeDefaultNetwork == null || activeDefaultNetwork == network) {
+                            updateStateLocked(null, evaluateCapabilities(null))
                         } else {
                             null
                         }
                     } else {
                         availableNetworks.remove(network)
-                        val (nextSat, nextIface) = evaluateBestAvailableLocked()
-                        updateStateLocked(nextSat, nextIface)
+                        updateBestAvailableLocked()
                     }
                 }
                 if (payload != null) {
@@ -194,12 +178,8 @@ class NetworkPathMonitor(
             override fun onUnavailable() {
                 val payload: Map<String, Any>? = synchronized(lock) {
                     if (disposed) return@synchronized null
-                    if (isDefaultCallback) {
-                        activeDefaultNetwork = null
-                    } else {
-                        availableNetworks.clear()
-                    }
-                    updateStateLocked(false, "none")
+                    availableNetworks.clear()
+                    updateStateLocked(null, evaluateCapabilities(null))
                 }
                 if (payload != null) {
                     postPathChanged(payload)
@@ -216,13 +196,10 @@ class NetworkPathMonitor(
         val payload: Map<String, Any>? = synchronized(lock) {
             if (disposed) return@synchronized null
             if (isDefaultCallback) {
-                activeDefaultNetwork = network
-                val (nextSat, nextIface) = evaluateCapabilities(caps)
-                updateStateLocked(nextSat, nextIface)
+                updateStateLocked(network, evaluateCapabilities(caps))
             } else {
                 availableNetworks[network] = caps
-                val (nextSat, nextIface) = evaluateBestAvailableLocked()
-                updateStateLocked(nextSat, nextIface)
+                updateBestAvailableLocked()
             }
         }
         if (payload != null) {
@@ -243,17 +220,19 @@ class NetworkPathMonitor(
         }
     }
 
-    private fun evaluateBestAvailableLocked(): Pair<Boolean, String> {
-        var best: Pair<Boolean, String>? = null
-        for (caps in availableNetworks.values) {
+    private fun updateBestAvailableLocked(): Map<String, Any>? {
+        var bestNetwork: Network? = null
+        var best = evaluateCapabilities(null)
+        for ((network, caps) in availableNetworks) {
             val candidate = evaluateCapabilities(caps)
-            if (candidate.first) {
-                if (best == null || interfacePriority(candidate.second) > interfacePriority(best.second)) {
-                    best = candidate
-                }
+            if ((candidate.satisfied && !best.satisfied) ||
+                (candidate.satisfied == best.satisfied &&
+                    interfacePriority(candidate.iface) > interfacePriority(best.iface))) {
+                bestNetwork = network
+                best = candidate
             }
         }
-        return best ?: (false to "none")
+        return updateStateLocked(bestNetwork, best)
     }
 
     private fun interfacePriority(iface: String): Int = when (iface) {
@@ -264,49 +243,43 @@ class NetworkPathMonitor(
         else -> 0
     }
 
-    private fun evaluateCapabilities(caps: NetworkCapabilities?): Pair<Boolean, String> {
-        if (caps == null) return false to "none"
-        val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        val isValidated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        } else {
-            true
-        }
-        val isSatisfied = hasInternet && isValidated
-        if (!isSatisfied) return false to "none"
+    private fun evaluateCapabilities(caps: NetworkCapabilities?): Path {
+        if (caps == null) return Path(false, false, "none")
+        val satisfied = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+        val wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        val wired = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_USB))
+        val localReachable = satisfied || ((wifi || wired) &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.P ||
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)))
         val iface = when {
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            !localReachable -> "none"
+            wifi -> "wifi"
+            wired -> "wired"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "wired"
             else -> "other"
         }
-        return true to iface
+        return Path(satisfied, localReachable, iface)
     }
 
-    private fun updateStateLocked(
-        nextSatisfied: Boolean,
-        nextInterface: String
-    ): Map<String, Any>? {
-        val changed = !hasObservedPath ||
-            satisfied != nextSatisfied ||
-            interfaceType != nextInterface
-        hasObservedPath = true
-        if (!changed) return null
-        satisfied = nextSatisfied
-        interfaceType = nextInterface
-        epoch += 1
-        return mapOf(
-            "satisfied" to satisfied,
-            "interface" to interfaceType,
-            "epoch" to epoch
-        )
+    private fun updateStateLocked(network: Network?, next: Path): Map<String, Any>? {
+        if (activeDefaultNetwork == network && path == next) return null
+        activeDefaultNetwork = network
+        path = next
+        epoch = globalEpoch.incrementAndGet()
+        return currentSnapshotMap()
     }
 
     private fun currentSnapshotMap(): Map<String, Any> = synchronized(lock) {
         mapOf(
-            "satisfied" to satisfied,
-            "interface" to interfaceType,
-            "epoch" to epoch
+            "satisfied" to (path?.satisfied ?: true),
+            "localReachable" to (path?.localReachable ?: true),
+            "interface" to (path?.iface ?: "unknown"),
+            "epoch" to epoch,
+            "monitorId" to monitorId
         )
     }
 

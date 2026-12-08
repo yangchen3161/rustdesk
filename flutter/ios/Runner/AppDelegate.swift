@@ -155,6 +155,7 @@ final class LumeNetworkPathMonitor {
   private var monitorGeneration: Int = 0
   private var channel: FlutterMethodChannel?
   private var hasObservedPath = false
+  private var localReachable = true
   private var satisfied = true
   private var interfaceType = "unknown"
   private var epoch = 0
@@ -179,17 +180,20 @@ final class LumeNetworkPathMonitor {
 
   private func restartMonitor() {
     monitor?.cancel()
-    monitorGeneration += 1
+    monitorGeneration = Int(DispatchTime.now().uptimeNanoseconds)
+    hasObservedPath = false
     let generation = monitorGeneration
     let nextMonitor = NWPathMonitor()
     nextMonitor.pathUpdateHandler = { [weak self] path in
       let nextSatisfied = path.status == .satisfied
+      let nextLocal = nextSatisfied || path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
       let nextInterface = Self.interfaceName(for: path)
       DispatchQueue.main.async {
         MainActor.assumeIsolated {
           self?.applyPathUpdate(
             generation: generation,
             satisfied: nextSatisfied,
+            localReachable: nextLocal,
             interfaceType: nextInterface
           )
         }
@@ -202,12 +206,15 @@ final class LumeNetworkPathMonitor {
   private func applyPathUpdate(
     generation: Int,
     satisfied nextSatisfied: Bool,
+    localReachable nextLocal: Bool,
     interfaceType nextInterface: String
   ) {
     guard generation == monitorGeneration else { return }
-    let changed = !hasObservedPath || satisfied != nextSatisfied || interfaceType != nextInterface
+    let changed = !hasObservedPath || satisfied != nextSatisfied
+      || localReachable != nextLocal || interfaceType != nextInterface
     hasObservedPath = true
     guard changed else { return }
+    localReachable = nextLocal
     satisfied = nextSatisfied
     interfaceType = nextInterface
     epoch += 1
@@ -217,16 +224,18 @@ final class LumeNetworkPathMonitor {
   private func snapshotPayload() -> [String: Any] {
     return [
       "satisfied": satisfied,
+      "localReachable": localReachable,
+      "monitorId": monitorGeneration,
       "interface": interfaceType,
       "epoch": epoch,
     ]
   }
 
   private nonisolated static func interfaceName(for path: NWPath) -> String {
-    guard path.status == .satisfied else { return "none" }
     if path.usesInterfaceType(.wifi) { return "wifi" }
-    if path.usesInterfaceType(.cellular) { return "cellular" }
     if path.usesInterfaceType(.wiredEthernet) { return "wired" }
+    guard path.status == .satisfied else { return "none" }
+    if path.usesInterfaceType(.cellular) { return "cellular" }
     if path.usesInterfaceType(.other) { return "other" }
     return "other"
   }

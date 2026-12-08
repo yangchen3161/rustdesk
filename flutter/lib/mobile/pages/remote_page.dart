@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart' show GestureBinding;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
@@ -103,6 +104,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Orientation? _currentOrientation;
   final _uniqueKey = UniqueKey();
   Timer? _iosKeyboardWorkaroundTimer;
+  late final SilentResumePointerTracker _silentResumePointers;
 
   final _blockableOverlayState = BlockableOverlayState();
 
@@ -151,6 +153,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
     unawaited(MobileBackgroundKeepalive.beginSession(sessionId.toString()));
     unawaited(MobileNetworkReadiness.instance.ensureInitialized());
+    _silentResumePointers =
+        SilentResumePointerTracker(gFFI.ffiModel.silentResumeReconnecting);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       if (mounted &&
@@ -241,6 +245,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // pop; the `sessionClose` in `gFFI.close()` becomes a no-op once removed.
     final sid = sessionId;
     unawaited(MobileBackgroundKeepalive.endSession(sid.toString()));
+    _silentResumePointers.dispose();
     gFFI.ffiModel.clearSilentResumeReconnect(leavingSession: true);
     final shouldAutoLockOnClose = gFFI.ffiModel.pi.isSet.isTrue &&
         gFFI.ffiModel.waitForFirstImage.isFalse &&
@@ -2367,6 +2372,35 @@ class FABLocation extends FloatingActionButtonLocation {
   Offset getOffset(ScaffoldPrelayoutGeometry scaffoldGeometry) {
     final offset = location.getOffset(scaffoldGeometry);
     return Offset(offset.dx + offsetX, offset.dy + offsetY);
+  }
+}
+
+/// A barrier cannot change the hit-test path of a finger already down.
+class SilentResumePointerTracker {
+  final _downPointers = <int>{};
+  late final Worker _worker;
+
+  SilentResumePointerTracker(RxBool reconnecting) {
+    GestureBinding.instance.pointerRouter.addGlobalRoute(_trackPointer);
+    _worker = ever(reconnecting, (bool active) {
+      if (active) {
+        for (final pointer in _downPointers.toList()) {
+          GestureBinding.instance.cancelPointer(pointer);
+        }
+      }
+    });
+  }
+
+  void _trackPointer(PointerEvent event) {
+    if (event is PointerDownEvent) _downPointers.add(event.pointer);
+    if (event is PointerUpEvent || event is PointerCancelEvent) {
+      _downPointers.remove(event.pointer);
+    }
+  }
+
+  void dispose() {
+    _worker.dispose();
+    GestureBinding.instance.pointerRouter.removeGlobalRoute(_trackPointer);
   }
 }
 
