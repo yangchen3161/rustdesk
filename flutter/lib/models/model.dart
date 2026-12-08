@@ -40,6 +40,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:vector_math/vector_math.dart' show Vector2;
 
 import '../common.dart';
+import '../mobile/mobile_power_keepalive.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
 import 'input_model.dart';
@@ -1818,6 +1819,8 @@ class FfiModel with ChangeNotifier {
         json.encode(_pi.platformAdditions);
   }
 
+  bool Function()? pauseFollowedDisplay;
+
   handleFollowCurrentDisplay(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) async {
     if (evt['display_idx'] != null) {
@@ -1829,6 +1832,10 @@ class FfiModel with ChangeNotifier {
         CurrentDisplayState.find(peerId).value = _pi.currentDisplay;
       } catch (e) {
         //
+      }
+      if (pauseFollowedDisplay?.call() == true) {
+        notifyListeners();
+        return;
       }
       bind.sessionSwitchDisplay(
         isDesktop: isDesktop,
@@ -4682,6 +4689,15 @@ class FFI {
 
   /// Close the remote session.
   Future<void> close({bool closeSession = true}) async {
+    // A popped mobile page can reach this second close after another page
+    // attached to the same native session ID.
+    final keepalive = isMobile && connType == ConnType.defaultConn
+        ? MobilePowerKeepalive.instance
+        : null;
+    final restore = keepalive?.pendingDetachRestore(sessionId.toString());
+    if (restore != null) await restore;
+    bool hasLivePage() => keepalive?.hasLiveOwner(sessionId.toString()) == true;
+    if (hasLivePage()) return;
     closed = true;
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
@@ -4715,7 +4731,7 @@ class FFI {
     // Dispose relative mouse mode resources to ensure cursor is restored
     inputModel.disposeRelativeMouseMode();
     inputModel.disposeSideButtonTracking();
-    if (closeSession) {
+    if (closeSession && !hasLivePage()) {
       await bind.sessionClose(sessionId: sessionId);
     }
     debugPrint('model $id closed');

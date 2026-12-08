@@ -15,7 +15,7 @@ const Duration kScreenLockedKeepaliveDuration = Duration(seconds: 10);
 typedef ActiveDisplaysGetter = List<int> Function();
 typedef PauseVideoCallback = FutureOr<void> Function();
 typedef ResumeVideoCallback = FutureOr<void> Function(List<int> displays);
-typedef RefreshVideoCallback = FutureOr<void> Function();
+typedef RefreshVideoCallback = FutureOr<void> Function(List<int> displays);
 typedef AudioDisabledGetter = FutureOr<bool?> Function();
 typedef ToggleAudioCallback = FutureOr<void> Function();
 typedef BackgroundTimeoutCallback = FutureOr<void> Function();
@@ -41,18 +41,43 @@ List<int> resolveActiveMobileDisplays({
     if (displayCount > 0) {
       return List<int>.generate(displayCount, (i) => i, growable: false);
     }
-    return const <int>[0];
+    return const <int>[];
   }
-  if (currentDisplay >= 0) {
+  if (currentDisplay >= 0 && currentDisplay < displayCount) {
     return <int>[currentDisplay];
   }
-  return const <int>[0];
+  return const <int>[];
 }
 
 /// Converts display indices to the [Int32List] payload required by
 /// `bind.sessionSwitchDisplay`.
 Int32List encodeMobileDisplayList(List<int> displays) =>
     displays.isEmpty ? Int32List(0) : Int32List.fromList(displays);
+
+// A replacement page inherits both the preference and any native write in flight.
+class _KeepaliveAudio {
+  bool muted = false;
+  Future<void>? pending;
+
+  Future<void> setMuted(
+      bool value, bool Function() allowed, ToggleAudioCallback toggle) async {
+    while (pending != null) {
+      await pending;
+    }
+    if (muted == value || !allowed()) return;
+    final write = Future<void>.sync(toggle).then((_) {
+      muted = value;
+    }, onError: (Object error) {
+      debugPrint('MobilePowerKeepalive toggleAudio failed: $error');
+    });
+    pending = write;
+    try {
+      await write;
+    } finally {
+      pending = null;
+    }
+  }
+}
 
 class _ManagedSession {
   _ManagedSession({
@@ -80,9 +105,10 @@ class _ManagedSession {
   final Duration? keepaliveDurationOverride;
 
   List<int>? pausedDisplays;
-  bool mutedAudioByKeepalive = false;
+  _KeepaliveAudio audio = _KeepaliveAudio();
   bool timedOutInBackground = false;
   bool detached = false;
+  Future<void>? detachRestore;
   int lifecycleEpoch = 0;
   Timer? backgroundTimer;
   DateTime? timeoutDeadline;
@@ -125,6 +151,7 @@ class MobilePowerKeepaliveCoordinator {
     this.keepaliveDuration = kDefaultBackgroundKeepaliveDuration,
     SetAndroidBackgroundedCallback? setAndroidBackgrounded,
     EndAndroidSessionCallback? endAndroidSession,
+    Future<Set<String>> Function()? reconcileExpiredNativeTokens,
     DateTime Function()? now,
     bool bindLifecycleObserver = true,
   })  : _setAndroidBackgrounded = setAndroidBackgrounded ??
@@ -135,6 +162,8 @@ class MobilePowerKeepaliveCoordinator {
                 )),
         _endAndroidSession =
             endAndroidSession ?? AndroidSessionKeepalive.endSession,
+        _reconcileExpiredNativeTokens = reconcileExpiredNativeTokens ??
+            AndroidSessionKeepalive.consumeExpiredSessions,
         _now = now ?? DateTime.now,
         _bindLifecycleObserver = bindLifecycleObserver {
     _observer = _LifecycleObserver(this);
@@ -142,11 +171,15 @@ class MobilePowerKeepaliveCoordinator {
 
   final SetAndroidBackgroundedCallback _setAndroidBackgrounded;
   final EndAndroidSessionCallback _endAndroidSession;
+  final Future<Set<String>> Function() _reconcileExpiredNativeTokens;
   final DateTime Function() _now;
   final bool _bindLifecycleObserver;
 
   late final _LifecycleObserver _observer;
   final Map<String, _ManagedSession> _sessions = <String, _ManagedSession>{};
+
+  final Map<String, String> _ownerBySessionId = {};
+  Future<Set<String>>? _foregroundCheck;
 
   Duration? keepaliveDuration;
   bool _observerAttached = false;
@@ -158,11 +191,28 @@ class MobilePowerKeepaliveCoordinator {
   bool get hasAttachedSessions => _sessions.isNotEmpty;
   bool get isObserverAttached => _observerAttached;
 
-  bool isVideoPaused(String token) =>
-      _sessions[token]?.pausedDisplays != null;
+  bool isCurrentOwner(String token) {
+    final session = _sessions[token];
+    return session != null &&
+        !session.detached &&
+        _ownerBySessionId[session.sessionId] == token;
+  }
+
+  Future<void>? pendingDetachRestore(String sessionId) =>
+      _sessions[_ownerBySessionId[sessionId]]?.detachRestore;
+
+  bool hasLiveOwner(String sessionId) =>
+      _sessions[_ownerBySessionId[sessionId]]?.detached == false;
+
+  bool hasOtherOwner(String sessionId, String token) {
+    final current = _ownerBySessionId[sessionId];
+    return current != null && current != token;
+  }
+
+  bool isVideoPaused(String token) => _sessions[token]?.pausedDisplays != null;
 
   bool isAudioMutedByKeepalive(String token) =>
-      _sessions[token]?.mutedAudioByKeepalive == true;
+      _sessions[token]?.audio.muted == true;
 
   bool didTimeoutInBackground(String token) =>
       _sessions[token]?.timedOutInBackground == true;
@@ -184,12 +234,9 @@ class MobilePowerKeepaliveCoordinator {
     required BackgroundTimeoutCallback onTimeoutDisconnect,
     Duration? keepaliveDuration,
   }) {
-    final existing = _sessions.remove(token);
-    if (existing != null) {
-      existing.detached = true;
-      existing.cancelTimer();
-    }
-    _sessions[token] = _ManagedSession(
+    final previous = _sessions[_ownerBySessionId[sessionId]];
+    final deadline = previous?.timeoutDeadline;
+    final session = _ManagedSession(
       token: token,
       sessionId: sessionId,
       getActiveDisplays: getActiveDisplays,
@@ -201,18 +248,58 @@ class MobilePowerKeepaliveCoordinator {
       onTimeoutDisconnect: onTimeoutDisconnect,
       keepaliveDurationOverride: keepaliveDuration,
     );
+    if (previous != null) {
+      previous.detached = true;
+      previous.cancelTimer();
+      session.audio = previous.audio;
+      session.pausedDisplays = previous.pausedDisplays;
+      _sessions.remove(previous.token);
+      if (previous.token != token) {
+        unawaited(_safeCall(() => _endAndroidSession(previous.token)));
+      }
+    }
+    _sessions[token] = session;
+    _ownerBySessionId[sessionId] = token;
     _syncObserver();
+    if (_isBackgrounded) {
+      final duration = deadline?.difference(_now()) ??
+          session.effectiveDuration(this.keepaliveDuration);
+      if (duration != null) _backgroundSession(session, duration);
+    } else if (_bindLifecycleObserver) {
+      final state = WidgetsBinding.instance.lifecycleState;
+      if (state == AppLifecycleState.hidden ||
+          state == AppLifecycleState.paused) {
+        _onEnterBackground();
+      }
+    }
+    if (previous != null && !_isBackgrounded && _foregroundCheck == null) {
+      _restoreForegroundMedia(session);
+    }
   }
 
-  void detachSession(String token) {
-    final removed = _sessions.remove(token);
-    if (removed == null) return;
-    removed.detached = true;
-    removed.lifecycleEpoch++;
-    removed.cancelTimer();
-    removed.pausedDisplays = null;
-    removed.mutedAudioByKeepalive = false;
+  Future<void>? detachSession(String token, {bool closed = false}) {
+    final session = _sessions[token];
+    if (session == null || !isCurrentOwner(token)) return null;
+    session.detached = true;
+    session.lifecycleEpoch++;
+    session.cancelTimer();
+    if (!closed && (session.audio.muted || session.audio.pending != null)) {
+      return session.detachRestore = session.audio
+          .setMuted(false, () => identical(_sessions[token], session),
+              session.toggleAudio)
+          .whenComplete(() => _removeDetached(session));
+    }
+    _removeDetached(session);
+    return null;
+  }
+
+  void _removeDetached(_ManagedSession session) {
+    final token = session.token;
+    if (!identical(_sessions[token], session)) return;
+    _sessions.remove(token);
+    _ownerBySessionId.remove(session.sessionId);
     if (_sessions.isEmpty) {
+      _foregroundCheck = null;
       _isBackgrounded = false;
       _androidNotifiedBackgrounded = false;
     }
@@ -227,7 +314,7 @@ class MobilePowerKeepaliveCoordinator {
         _onEnterBackground();
         break;
       case AppLifecycleState.resumed:
-        _onReturnForeground();
+        unawaited(_onForegroundResumed());
         break;
       case AppLifecycleState.inactive:
       case AppLifecycleState.detached:
@@ -300,6 +387,7 @@ class MobilePowerKeepaliveCoordinator {
 
     if (!anyEnabled) return;
     _isBackgrounded = true;
+    _foregroundCheck = null;
 
     if (maxAndroidTimeout != null) {
       _androidNotifiedBackgrounded = true;
@@ -313,55 +401,115 @@ class MobilePowerKeepaliveCoordinator {
       if (session.detached) continue;
       final duration = session.effectiveDuration(keepaliveDuration);
       if (duration == null) continue;
-      session.lifecycleEpoch++;
-      if (duration <= Duration.zero) {
-        _pauseSessionMedia(session, checkAudio: false);
+      _backgroundSession(session, duration);
+    }
+  }
+
+  void _backgroundSession(_ManagedSession session, Duration duration) {
+    session.lifecycleEpoch++;
+    if (duration <= Duration.zero) {
+      _pauseSessionMedia(session, checkAudio: false);
+      _expireSession(session);
+      return;
+    }
+    _scheduleSessionTimeout(session, duration);
+    notifySessionReady(session.token);
+  }
+
+  Future<void> _onForegroundResumed() async {
+    // Android can deliver SCREEN_OFF to the service while Dart is suspended
+    // before its first background lifecycle notification.
+    final nativeOnly = !_isBackgrounded;
+    if (nativeOnly && _foregroundCheck != null) return;
+    if (nativeOnly &&
+        (kIsWeb ||
+            defaultTargetPlatform != TargetPlatform.android ||
+            !_sessions.values
+                .any((s) => s.effectiveDuration(keepaliveDuration) != null))) {
+      return;
+    }
+    _isBackgrounded = false;
+    for (final session in _sessions.values.toList()) {
+      final deadline = session.timeoutDeadline;
+      if (deadline != null && !_now().isBefore(deadline)) {
         _expireSession(session);
       } else {
-        _pauseSessionMedia(session, checkAudio: true);
-        _scheduleSessionTimeout(session, duration);
+        session.cancelTimer();
+        session.lifecycleEpoch++;
+      }
+    }
+
+    final returningTokens = _sessions.keys.toSet();
+    if (_androidNotifiedBackgrounded || nativeOnly) {
+      _androidNotifiedBackgrounded = false;
+      // The channel is FIFO. Enqueue cancellation and consumption in one turn
+      // before a start-denied reply can retry the same token.
+      unawaited(_safeCall(() => _setAndroidBackgrounded(false,
+          timeout: keepaliveDuration ?? kDefaultBackgroundKeepaliveDuration)));
+    }
+    final check = _foregroundCheck = Future.sync(_reconcileExpiredNativeTokens);
+    Set<String> expired;
+    try {
+      expired = await check;
+    } catch (e) {
+      debugPrint('MobilePowerKeepalive native expiry check failed: $e');
+      expired = returningTokens;
+    }
+    final stillForeground = identical(_foregroundCheck, check);
+    if (stillForeground) _foregroundCheck = null;
+    for (final session in _sessions.values.toList()) {
+      if (expired.contains(session.token)) {
+        _expireSession(session);
+        continue;
+      }
+      if (stillForeground &&
+          !session.detached &&
+          !session.timedOutInBackground) {
+        _restoreForegroundMedia(session);
       }
     }
   }
 
-  void _onReturnForeground() {
-    if (!_isBackgrounded) return;
-    _isBackgrounded = false;
-
-    if (_androidNotifiedBackgrounded) {
-      _androidNotifiedBackgrounded = false;
-      final defaultTimeout =
-          keepaliveDuration ?? kDefaultBackgroundKeepaliveDuration;
-      unawaited(_safeCall(
-        () => _setAndroidBackgrounded(false, timeout: defaultTimeout),
-      ));
+  void _restoreForegroundMedia(_ManagedSession session) {
+    final saved = session.pausedDisplays;
+    session.pausedDisplays = null;
+    if (saved != null) {
+      final current = _safeGetDisplays(session);
+      final target = current.isEmpty ? saved : List<int>.unmodifiable(current);
+      unawaited(_restoreSessionVideo(session, target, session.lifecycleEpoch));
     }
+    unawaited(session.audio.setMuted(
+        false,
+        () => isCurrentOwner(session.token) && !_isBackgrounded,
+        session.toggleAudio));
+  }
 
-    final activeSessions = _sessions.values.toList(growable: false);
-    for (final session in activeSessions) {
-      if (session.detached) continue;
-      session.cancelTimer();
-      session.lifecycleEpoch++;
-
-      if (session.timedOutInBackground) {
-        session.pausedDisplays = null;
-        session.mutedAudioByKeepalive = false;
-        continue;
-      }
-
-      final savedDisplays = session.pausedDisplays;
-      session.pausedDisplays = null;
-      if (savedDisplays != null && savedDisplays.isNotEmpty) {
-        unawaited(
-          _restoreSessionVideo(session, savedDisplays, session.lifecycleEpoch),
-        );
-      }
-
-      if (session.mutedAudioByKeepalive) {
-        session.mutedAudioByKeepalive = false;
-        unawaited(_safeCall(session.toggleAudio));
-      }
+  void notifySessionReady(String token) {
+    final session = _sessions[token];
+    if (!_isBackgrounded ||
+        session == null ||
+        session.timeoutDeadline == null ||
+        session.detached ||
+        session.timedOutInBackground) return;
+    if (!_now().isBefore(session.timeoutDeadline!)) {
+      _expireSession(session);
+      return;
     }
+    _pauseSessionMedia(session, checkAudio: true);
+  }
+
+  bool notifyDisplayChanged(String token, List<int> displays) {
+    final session = _sessions[token];
+    if (session == null || session.detached || session.pausedDisplays == null) {
+      return false;
+    }
+    if (!session.timedOutInBackground) {
+      if (displays.isNotEmpty) {
+        session.pausedDisplays = List<int>.unmodifiable(displays);
+      }
+      unawaited(_safeCall(session.pauseVideo));
+    }
+    return true;
   }
 
   void _pauseSessionMedia(
@@ -369,16 +517,16 @@ class MobilePowerKeepaliveCoordinator {
     required bool checkAudio,
   }) {
     if (session.detached || session.timedOutInBackground) return;
-    final displays = _safeGetDisplays(session);
-    if (displays.isEmpty) {
-      return;
+    if (session.pausedDisplays == null) {
+      final displays = _safeGetDisplays(session);
+      if (displays.isNotEmpty) {
+        session.pausedDisplays = List<int>.unmodifiable(displays);
+        unawaited(_safeCall(session.pauseVideo));
+      }
     }
-    session.pausedDisplays = List<int>.unmodifiable(displays);
-    unawaited(_safeCall(session.pauseVideo));
-
-    if (!checkAudio) return;
-    final epoch = session.lifecycleEpoch;
-    unawaited(_muteAudioIfEnabled(session, epoch));
+    if (checkAudio) {
+      unawaited(_muteAudioIfEnabled(session, session.lifecycleEpoch));
+    }
   }
 
   List<int> _safeGetDisplays(_ManagedSession session) {
@@ -391,6 +539,12 @@ class MobilePowerKeepaliveCoordinator {
   }
 
   Future<void> _muteAudioIfEnabled(_ManagedSession session, int epoch) async {
+    if (session.audio.pending != null) await session.audio.pending;
+    if (session.audio.muted ||
+        session.detached ||
+        session.timedOutInBackground ||
+        session.lifecycleEpoch != epoch ||
+        !_isBackgrounded) return;
     final bool? audioDisabled;
     try {
       audioDisabled = await session.getAudioDisabled();
@@ -398,16 +552,15 @@ class MobilePowerKeepaliveCoordinator {
       debugPrint('MobilePowerKeepalive getAudioDisabled failed: $e');
       return;
     }
-    if (session.detached ||
-        session.timedOutInBackground ||
-        session.lifecycleEpoch != epoch ||
-        !_isBackgrounded ||
-        session.mutedAudioByKeepalive) {
-      return;
-    }
     if (audioDisabled == false) {
-      session.mutedAudioByKeepalive = true;
-      await _safeCall(session.toggleAudio);
+      await session.audio.setMuted(
+          true,
+          () =>
+              !session.detached &&
+              !session.timedOutInBackground &&
+              session.lifecycleEpoch == epoch &&
+              _isBackgrounded,
+          session.toggleAudio);
     }
   }
 
@@ -422,7 +575,7 @@ class MobilePowerKeepaliveCoordinator {
         session.lifecycleEpoch != epoch) {
       return;
     }
-    await _safeCall(session.refreshVideo);
+    await _safeCall(() => session.refreshVideo(savedDisplays));
   }
 
   void _scheduleSessionTimeout(_ManagedSession session, Duration duration) {
@@ -436,13 +589,17 @@ class MobilePowerKeepaliveCoordinator {
     });
   }
 
-  void _expireSession(_ManagedSession session) {
+  Future<void> _expireSession(_ManagedSession session) async {
     if (session.detached || session.timedOutInBackground) return;
     session.cancelTimer();
     session.timedOutInBackground = true;
     session.lifecycleEpoch++;
     unawaited(_safeCall(() => _endAndroidSession(session.token)));
-    unawaited(_safeCall(session.onTimeoutDisconnect));
+    await session.audio.setMuted(
+        false, () => isCurrentOwner(session.token), session.toggleAudio);
+    if (isCurrentOwner(session.token)) {
+      await _safeCall(session.onTimeoutDisconnect);
+    }
   }
 
   void _syncObserver() {
@@ -478,6 +635,8 @@ class MobilePowerKeepaliveCoordinator {
       session.cancelTimer();
     }
     _sessions.clear();
+    _ownerBySessionId.clear();
+    _foregroundCheck = null;
     _isBackgrounded = false;
     _androidNotifiedBackgrounded = false;
     this.keepaliveDuration = keepaliveDuration;

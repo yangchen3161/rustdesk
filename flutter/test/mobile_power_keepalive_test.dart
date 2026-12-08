@@ -56,7 +56,7 @@ void main() {
         currentDisplay: kAllDisplayValue,
         displayCount: 0,
       ),
-      [0],
+      isEmpty,
     );
     expect(
       resolveActiveMobileDisplays(
@@ -65,7 +65,7 @@ void main() {
         currentDisplay: -2,
         displayCount: 0,
       ),
-      [0],
+      isEmpty,
     );
     expect(encodeMobileDisplayList(const <int>[]), isEmpty);
     expect(encodeMobileDisplayList([1, 2]), [1, 2]);
@@ -81,6 +81,7 @@ void main() {
     var timeoutCalls = 0;
 
     final coordinator = MobilePowerKeepaliveCoordinator(
+      reconcileExpiredNativeTokens: () async => {},
       setAndroidBackgrounded: (bg, {required timeout}) {
         androidBgCalls.add((bg, timeout));
       },
@@ -96,7 +97,7 @@ void main() {
       getActiveDisplays: () => [2],
       pauseVideo: () => events.add('pauseVideo'),
       resumeVideo: (displays) => events.add('resumeVideo:$displays'),
-      refreshVideo: () => events.add('refreshVideo'),
+      refreshVideo: (_) => events.add('refreshVideo'),
       getAudioDisabled: () async => audioDisabled,
       toggleAudio: () async {
         audioDisabled = !audioDisabled;
@@ -172,7 +173,7 @@ void main() {
       getActiveDisplays: () => [0],
       pauseVideo: () {},
       resumeVideo: resumedDisplays.add,
-      refreshVideo: () => refreshCalls++,
+      refreshVideo: (_) => refreshCalls++,
       getAudioDisabled: () async => true,
       toggleAudio: () => toggleCalls++,
       onTimeoutDisconnect: () {},
@@ -183,7 +184,7 @@ void main() {
       getActiveDisplays: () => [1],
       pauseVideo: () {},
       resumeVideo: (_) {},
-      refreshVideo: () {},
+      refreshVideo: (_) {},
       getAudioDisabled: () async => null,
       toggleAudio: () => toggleCalls++,
       onTimeoutDisconnect: () {},
@@ -215,6 +216,7 @@ void main() {
     final androidBgCalls = <(bool, Duration)>[];
 
     final coordinator = MobilePowerKeepaliveCoordinator(
+      reconcileExpiredNativeTokens: () async => {},
       setAndroidBackgrounded: (bg, {required timeout}) {
         androidBgCalls.add((bg, timeout));
       },
@@ -228,7 +230,7 @@ void main() {
       getActiveDisplays: () => [0],
       pauseVideo: () => pauseCount++,
       resumeVideo: (_) {},
-      refreshVideo: () {},
+      refreshVideo: (_) {},
       getAudioDisabled: () async => false,
       toggleAudio: () => audioToggleCount++,
       onTimeoutDisconnect: () {},
@@ -258,58 +260,46 @@ void main() {
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
   testWidgets(
-      'pre-first-frame backgrounding skips video pause and audio mute while still arming 30s timeout',
+      'peer info and first image arriving in background keep the original deadline',
       (tester) async {
-    var pauseCount = 0;
-    var resumeCount = 0;
-    var refreshCount = 0;
-    var audioCheckCount = 0;
-    var timeoutCount = 0;
-    final androidEnded = <String>[];
-
+    var peerReady = false;
+    var hasImage = false;
+    var audioDisabled = false;
+    var pauses = 0;
+    final audioAtDisconnect = <bool>[];
     final coordinator = MobilePowerKeepaliveCoordinator(
-      setAndroidBackgrounded: (_, {required timeout}) {},
-      endAndroidSession: androidEnded.add,
       now: tester.binding.clock.now,
     );
-
     coordinator.attachSession(
       token: 'tok-pre',
       sessionId: 'sess-pre',
-      getActiveDisplays: () => const <int>[],
-      pauseVideo: () => pauseCount++,
-      resumeVideo: (_) => resumeCount++,
-      refreshVideo: () => refreshCount++,
-      getAudioDisabled: () {
-        audioCheckCount++;
-        return false;
+      getActiveDisplays: () => hasImage ? [0] : [],
+      pauseVideo: () => pauses++,
+      resumeVideo: (_) {},
+      refreshVideo: (_) {},
+      getAudioDisabled: () => peerReady ? audioDisabled : null,
+      toggleAudio: () {
+        audioDisabled = !audioDisabled;
       },
-      toggleAudio: () {},
-      onTimeoutDisconnect: () => timeoutCount++,
+      onTimeoutDisconnect: () => audioAtDisconnect.add(audioDisabled),
     );
-
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    coordinator.handleAppLifecycleState(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 12));
+    expect(pauses, 0);
+    expect(audioDisabled, isFalse);
+    peerReady = true;
+    coordinator.notifySessionReady('tok-pre');
     await tester.pump();
-
-    expect(pauseCount, 0);
-    expect(audioCheckCount, 0);
-    expect(coordinator.isVideoPaused('tok-pre'), isFalse);
-
-    // Resume before 30s does not call resumeVideo or refreshVideo.
-    await tester.pump(const Duration(seconds: 5));
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    expect(audioDisabled, isTrue);
+    expect(pauses, 0);
+    hasImage = true;
+    coordinator.notifySessionReady('tok-pre');
     await tester.pump();
-    expect(resumeCount, 0);
-    expect(refreshCount, 0);
-    expect(timeoutCount, 0);
-
-    // Background again and let 30s elapse -> still times out cleanly.
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-    await tester.pump(const Duration(seconds: 30));
-    expect(timeoutCount, 1);
-    expect(androidEnded, ['tok-pre']);
-
-    coordinator.detachSession('tok-pre');
+    expect(pauses, 1);
+    expect(audioDisabled, isTrue);
+    await tester.pump(const Duration(seconds: 18));
+    expect(audioAtDisconnect, [false]);
+    await coordinator.detachSession('tok-pre');
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
   testWidgets(
@@ -334,7 +324,7 @@ void main() {
       getActiveDisplays: () => [0, 1],
       pauseVideo: () => pauseCount++,
       resumeVideo: (_) => resumeCount++,
-      refreshVideo: () => refreshCount++,
+      refreshVideo: (_) => refreshCount++,
       getAudioDisabled: () async => false,
       toggleAudio: () => audioToggleCount++,
       onTimeoutDisconnect: () => timeoutCount++,
@@ -357,12 +347,12 @@ void main() {
     expect(androidEnded, ['tok-expire']);
     expect(coordinator.didTimeoutInBackground('tok-expire'), isTrue);
 
-    // Returning to foreground after timeout must NOT restore video or unmute audio.
+    // Returning to foreground after timeout leaves media and the restored preference alone.
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pump();
     expect(resumeCount, 0);
     expect(refreshCount, 0);
-    expect(audioToggleCount, 1);
+    expect(audioToggleCount, 2);
     expect(timeoutCount, 1);
 
     coordinator.detachSession('tok-expire');
@@ -387,7 +377,7 @@ void main() {
       getActiveDisplays: () => [0],
       pauseVideo: () {},
       resumeVideo: (_) {},
-      refreshVideo: () {},
+      refreshVideo: (_) {},
       getAudioDisabled: () async => true,
       toggleAudio: () {},
       onTimeoutDisconnect: () => customTimeoutCount++,
@@ -417,7 +407,7 @@ void main() {
       getActiveDisplays: () => [0],
       pauseVideo: () {},
       resumeVideo: (_) {},
-      refreshVideo: () {},
+      refreshVideo: (_) {},
       getAudioDisabled: () async => true,
       toggleAudio: () {},
       onTimeoutDisconnect: () => dynamicTimeoutCount++,
@@ -450,7 +440,7 @@ void main() {
       getActiveDisplays: () => [0],
       pauseVideo: () {},
       resumeVideo: (_) {},
-      refreshVideo: () {},
+      refreshVideo: (_) {},
       getAudioDisabled: () async => true,
       toggleAudio: () {},
       onTimeoutDisconnect: () => shortTimeoutCount++,
@@ -486,7 +476,7 @@ void main() {
       getActiveDisplays: () => [0],
       pauseVideo: () => zeroPauseCount++,
       resumeVideo: (_) {},
-      refreshVideo: () {},
+      refreshVideo: (_) {},
       getAudioDisabled: () async => false,
       toggleAudio: () {},
       onTimeoutDisconnect: () => zeroTimeoutCount++,
@@ -520,7 +510,7 @@ void main() {
       getActiveDisplays: () => [0],
       pauseVideo: () => disabledPauseCount++,
       resumeVideo: (_) {},
-      refreshVideo: () {},
+      refreshVideo: (_) {},
       getAudioDisabled: () async => false,
       toggleAudio: () {},
       onTimeoutDisconnect: () => disabledTimeoutCount++,
@@ -555,7 +545,7 @@ void main() {
       getActiveDisplays: () => [0],
       pauseVideo: () {},
       resumeVideo: (_) => resumeCalls++,
-      refreshVideo: () => refreshCalls++,
+      refreshVideo: (_) => refreshCalls++,
       getAudioDisabled: () => audioCompleter.future,
       toggleAudio: () => toggleCalls++,
       onTimeoutDisconnect: () => timeoutCalls++,
@@ -606,7 +596,7 @@ void main() {
       getActiveDisplays: () => [0],
       pauseVideo: () {},
       resumeVideo: (_) {},
-      refreshVideo: () {},
+      refreshVideo: (_) {},
       getAudioDisabled: () => audioCompleter.future,
       toggleAudio: () => toggleCalls++,
       onTimeoutDisconnect: () {},
@@ -626,6 +616,176 @@ void main() {
 
     coordinator.detachSession('tok-race');
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  for (final nativeExpiry in [false, true]) {
+    testWidgets(
+        nativeExpiry
+            ? 'unlock at 11s waits for native expiry before restoring'
+            : 'resume at 31s expires before an overdue Dart timer runs',
+        (tester) async {
+      var now = DateTime.utc(2026);
+      final nativeReply = Completer<Set<String>>();
+      final ended = <String>[];
+      final audioAtDisconnect = <bool>[];
+      var audioDisabled = false;
+      var restores = 0;
+      final coordinator = MobilePowerKeepaliveCoordinator(
+        now: () => now,
+        setAndroidBackgrounded: (_, {required timeout}) {},
+        reconcileExpiredNativeTokens: () => nativeReply.future,
+        endAndroidSession: ended.add,
+      );
+      coordinator.attachSession(
+        token: 'owner',
+        sessionId: 'session',
+        getActiveDisplays: () => [0],
+        pauseVideo: () {},
+        resumeVideo: (_) => restores++,
+        refreshVideo: (_) => restores++,
+        getAudioDisabled: () => audioDisabled,
+        toggleAudio: () async {
+          await Future<void>.value();
+          audioDisabled = !audioDisabled;
+        },
+        onTimeoutDisconnect: () => audioAtDisconnect.add(audioDisabled),
+      );
+      coordinator.handleAppLifecycleState(AppLifecycleState.paused);
+      await tester.pump();
+      expect(audioDisabled, isTrue);
+      now = now.add(Duration(seconds: nativeExpiry ? 11 : 31));
+      coordinator.handleAppLifecycleState(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(restores, 0);
+      if (nativeExpiry) expect(audioAtDisconnect, isEmpty);
+      nativeReply.complete(nativeExpiry ? {'owner'} : {});
+      await tester.pump();
+      expect(restores, 0);
+      expect(ended, ['owner']);
+      expect(audioAtDisconnect, [false]);
+      await coordinator.detachSession('owner');
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  testWidgets(
+      'overlapping pages share one mute and only the new owner disconnects',
+      (tester) async {
+    final toggles = <String>[];
+    final closed = <String>[];
+    var audioDisabled = false;
+    final coordinator =
+        MobilePowerKeepaliveCoordinator(now: tester.binding.clock.now);
+    void attach(String token) => coordinator.attachSession(
+          token: token,
+          sessionId: 'shared',
+          getActiveDisplays: () => [0],
+          pauseVideo: () {},
+          resumeVideo: (_) {},
+          refreshVideo: (_) {},
+          getAudioDisabled: () => audioDisabled,
+          toggleAudio: () {
+            toggles.add(token);
+            audioDisabled = !audioDisabled;
+          },
+          onTimeoutDisconnect: () => closed.add(token),
+        );
+    attach('old');
+    coordinator.handleAppLifecycleState(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 10));
+    attach('new');
+    await coordinator.detachSession('old');
+    await tester.pump();
+    expect(toggles, ['old']);
+    expect(audioDisabled, isTrue);
+    await tester.pump(const Duration(seconds: 20));
+    expect(toggles, ['old', 'new']);
+    expect(audioDisabled, isFalse);
+    expect(closed, ['new']);
+    await coordinator.detachSession('new');
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('display follow re-pauses capture and resume and refresh agree',
+      (tester) async {
+    final events = <String>[];
+    var display = 0;
+    final coordinator = MobilePowerKeepaliveCoordinator();
+    coordinator.attachSession(
+      token: 'page',
+      sessionId: 'session',
+      getActiveDisplays: () => [display],
+      pauseVideo: () => events.add('pause'),
+      resumeVideo: (d) => events.add('resume $d'),
+      refreshVideo: (d) => events.add('refresh $d'),
+      getAudioDisabled: () => true,
+      toggleAudio: () {},
+      onTimeoutDisconnect: () {},
+    );
+    coordinator.handleAppLifecycleState(AppLifecycleState.paused);
+    display = 1;
+    coordinator.notifyDisplayChanged('page', [display]);
+    display = 2;
+    coordinator.handleAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(events, ['pause', 'pause', 'resume [2]', 'refresh [2]']);
+    await coordinator.detachSession('page');
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('detach restores the peer audio preference after a pending mute',
+      (tester) async {
+    var audioDisabled = false;
+    final write = Completer<void>();
+    final coordinator = MobilePowerKeepaliveCoordinator();
+    coordinator.attachSession(
+      token: 'page',
+      sessionId: 'session',
+      getActiveDisplays: () => [0],
+      pauseVideo: () {},
+      resumeVideo: (_) {},
+      refreshVideo: (_) {},
+      getAudioDisabled: () => audioDisabled,
+      toggleAudio: () async {
+        await write.future;
+        audioDisabled = !audioDisabled;
+      },
+      onTimeoutDisconnect: () => fail('detached page disconnected'),
+    );
+    coordinator.handleAppLifecycleState(AppLifecycleState.paused);
+    await tester.pump();
+    final detached = coordinator.detachSession('page');
+    write.complete();
+    await detached;
+    expect(audioDisabled, isFalse);
+    expect(coordinator.hasAttachedSessions, isFalse);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('disposing a muted page restores its preference before close',
+      (tester) async {
+    var audioDisabled = false;
+    final restored = Completer<void>();
+    final coordinator = MobilePowerKeepaliveCoordinator();
+    coordinator.attachSession(
+      token: 'page',
+      sessionId: 'session',
+      getActiveDisplays: () => [0],
+      pauseVideo: () {},
+      resumeVideo: (_) {},
+      refreshVideo: (_) {},
+      getAudioDisabled: () => audioDisabled,
+      toggleAudio: () async {
+        if (audioDisabled) await restored.future;
+        audioDisabled = !audioDisabled;
+      },
+      onTimeoutDisconnect: () => fail('detached session timed out'),
+    );
+    coordinator.handleAppLifecycleState(AppLifecycleState.paused);
+    await tester.pump();
+    expect(audioDisabled, isTrue);
+    final detaching = coordinator.detachSession('page');
+    expect(detaching, isNotNull);
+    restored.complete();
+    await detaching;
+    expect(audioDisabled, isFalse);
+    expect(coordinator.hasAttachedSessions, isFalse);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   testWidgets('non-mobile desktop platforms skip background pause and timeout',
       (tester) async {
@@ -647,7 +807,7 @@ void main() {
       getActiveDisplays: () => [0],
       pauseVideo: () => pauseCalls++,
       resumeVideo: (_) {},
-      refreshVideo: () {},
+      refreshVideo: (_) {},
       getAudioDisabled: () async => false,
       toggleAudio: () {},
       onTimeoutDisconnect: () => timeoutCalls++,

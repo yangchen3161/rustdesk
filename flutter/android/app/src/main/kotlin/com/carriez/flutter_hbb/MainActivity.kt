@@ -96,11 +96,15 @@ class MainActivity : FlutterActivity() {
                     result.success(if (call.method == "beginSession") false else null)
                     return@setMethodCallHandler
                 }
+                if (call.method == "consumeExpiredSessions") {
+                    result.success(OutgoingSessionService.consumeExpiredSessions(prefix))
+                    return@setMethodCallHandler
+                }
                 if (call.method == "setAppBackgrounded") {
                     val backgrounded = (call.argument<Any>("backgrounded") as? Boolean) ?: false
                     val timeoutMs = (call.argument<Any>("timeoutMs") as? Number)?.toLong()
                         ?: OutgoingSessionService.DEFAULT_BACKGROUND_TIMEOUT_MS
-                    OutgoingSessionService.setAppBackgrounded(applicationContext, backgrounded, timeoutMs)
+                    OutgoingSessionService.setAppBackgrounded(applicationContext, prefix, backgrounded, timeoutMs)
                     result.success(null)
                     return@setMethodCallHandler
                 }

@@ -28,6 +28,7 @@ import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
 import '../../utils/image.dart';
+import '../../models/state_model.dart';
 import '../android_session_keepalive.dart';
 import '../mobile_power_keepalive.dart';
 import '../widgets/dialog.dart';
@@ -102,6 +103,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Orientation? _currentOrientation;
   final _uniqueKey = UniqueKey();
   late final String _keepaliveToken = AndroidSessionKeepalive.nextToken();
+  late final List<Worker> _keepaliveWorkers;
   Timer? _iosKeyboardWorkaroundTimer;
 
   final _blockableOverlayState = BlockableOverlayState();
@@ -161,42 +163,74 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     WakelockManager.enable(_uniqueKey);
     unawaited(AndroidSessionKeepalive.beginSession(_keepaliveToken,
         sessionId: sessionId.toString()));
-    MobilePowerKeepalive.instance.attachSession(
+    final keepalive = MobilePowerKeepalive.instance;
+    final model = gFFI.ffiModel;
+    List<int> currentDisplays() => resolveActiveMobileDisplays(
+          // Legacy peers do not implement CaptureDisplays. Audio and the
+          // disconnect deadline still apply while their video is streaming.
+          isPeerInfoSet:
+              model.pi.isSet.isTrue && model.pi.isSupportMultiUiSession,
+          waitingForFirstImage: model.waitForFirstImage.isTrue,
+          currentDisplay: model.pi.currentDisplay,
+          displayCount: model.pi.displays.length,
+        );
+    keepalive.attachSession(
       token: _keepaliveToken,
       sessionId: sessionId.toString(),
-      getActiveDisplays: () => resolveActiveMobileDisplays(
-        isPeerInfoSet: gFFI.ffiModel.pi.isSet.isTrue,
-        waitingForFirstImage: gFFI.ffiModel.waitForFirstImage.isTrue,
-        currentDisplay: gFFI.ffiModel.pi.currentDisplay,
-        displayCount: gFFI.ffiModel.pi.displays.length,
-      ),
+      getActiveDisplays: currentDisplays,
       pauseVideo: () => bind.sessionSwitchDisplay(
         isDesktop: false,
         sessionId: sessionId,
         value: encodeMobileDisplayList(const <int>[]),
       ),
-      resumeVideo: (displays) => bind.sessionSwitchDisplay(
-        isDesktop: false,
-        sessionId: sessionId,
-        value: encodeMobileDisplayList(displays),
-      ),
-      refreshVideo: () => sessionRefreshVideo(sessionId, gFFI.ffiModel.pi),
-      getAudioDisabled: () => bind.sessionGetToggleOption(
-        sessionId: sessionId,
-        arg: 'disable-audio',
-      ),
-      toggleAudio: () => bind.sessionToggleOption(
-        sessionId: sessionId,
-        value: 'disable-audio',
-      ),
-      onTimeoutDisconnect: () {
-        unawaited(AndroidSessionKeepalive.endSession(_keepaliveToken));
-        unawaited(bind.sessionClose(sessionId: sessionId));
-        if (mounted && globalKey.currentContext != null) {
-          closeConnection();
+      resumeVideo: (displays) {
+        final display =
+            displays.length == 1 ? displays.single : kAllDisplayValue;
+        if (model.pi.currentDisplay != display) {
+          model.switchToNewDisplay(display, sessionId, widget.id);
+        }
+        return bind.sessionSwitchDisplay(
+          isDesktop: false,
+          sessionId: sessionId,
+          value: encodeMobileDisplayList(displays),
+        );
+      },
+      refreshVideo: (displays) => Future.wait([
+        for (final display in displays)
+          bind.sessionRefresh(sessionId: sessionId, display: display),
+      ]),
+      getAudioDisabled: () => model.pi.isSet.isTrue && !gFFI.closed
+          ? bind.sessionGetToggleOption(
+              sessionId: sessionId, arg: 'disable-audio')
+          : null,
+      toggleAudio: () async {
+        if (!gFFI.closed) {
+          await bind.sessionToggleOption(
+              sessionId: sessionId, value: 'disable-audio');
         }
       },
+      onTimeoutDisconnect: () async {
+        if (!keepalive.isCurrentOwner(_keepaliveToken)) return;
+        await bind.sessionClose(sessionId: sessionId);
+        if (!keepalive.isCurrentOwner(_keepaliveToken) || !mounted) return;
+        await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+            overlays: SystemUiOverlay.values);
+        final navigator = globalKey.currentState;
+        if (!keepalive.isCurrentOwner(_keepaliveToken) ||
+            !mounted ||
+            navigator == null) return;
+        gFFI.chatModel.hideChatOverlay();
+        navigator.popUntil(ModalRoute.withName('/'));
+        stateGlobal.isInMainPage = true;
+      },
     );
+    model.pauseFollowedDisplay = () =>
+        keepalive.notifyDisplayChanged(_keepaliveToken, currentDisplays());
+    void ready(bool _) => keepalive.notifySessionReady(_keepaliveToken);
+    _keepaliveWorkers = [
+      ever(model.pi.isSet, ready),
+      ever(model.waitForFirstImage, ready),
+    ];
     _physicalFocusNode.requestFocus();
     HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
     gFFI.inputModel.listenToMouse(true);
@@ -262,7 +296,29 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Future<void> dispose() async {
-    MobilePowerKeepalive.instance.detachSession(_keepaliveToken);
+    for (final worker in _keepaliveWorkers) {
+      worker.dispose();
+    }
+    final keepalive = MobilePowerKeepalive.instance;
+    if (keepalive.isCurrentOwner(_keepaliveToken)) {
+      gFFI.ffiModel.pauseFollowedDisplay = null;
+    }
+    final restore =
+        keepalive.detachSession(_keepaliveToken, closed: gFFI.closed);
+    final native = platformFFI.ffiBind;
+    // State.dispose must reach super.dispose synchronously. Only the native
+    // close waits when a peer audio preference still needs to be written.
+    final id = sessionId.toString();
+    bool mayClose() => !keepalive.hasOtherOwner(id, _keepaliveToken);
+    final bind = (
+      sessionGetToggleOptionSync: native.sessionGetToggleOptionSync,
+      sessionLockScreen: native.sessionLockScreen,
+      sessionClose: ({required SessionID sessionId}) async {
+        if (restore != null) await restore;
+        if (!mayClose()) return;
+        await native.sessionClose(sessionId: sessionId);
+      },
+    );
     unawaited(AndroidSessionKeepalive.endSession(_keepaliveToken));
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);

@@ -253,8 +253,49 @@ void main() {
     expect(calls.last.method, 'endSession');
   });
 
+  test('consumed watchdog expiry clears only the expired page', () async {
+    final expired = AndroidSessionKeepalive.nextToken();
+    final live = AndroidSessionKeepalive.nextToken();
+    await AndroidSessionKeepalive.beginSession(expired);
+    await AndroidSessionKeepalive.beginSession(live);
+    calls.clear();
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return call.method == 'consumeExpiredSessions' ? [expired] : null;
+    });
+    expect(await AndroidSessionKeepalive.consumeExpiredSessions(), {expired});
+    await AndroidSessionKeepalive.endSession(expired);
+    await AndroidSessionKeepalive.endSession(live);
+    expect(
+        calls.map((c) => c.method), ['consumeExpiredSessions', 'endSession']);
+    expect(calls.last.arguments, {'sessionId': live});
+  });
+
+  test('native expiry cancels denied retries and ignores an in-flight denial',
+      () async {
+    final denied = AndroidSessionKeepalive.nextToken();
+    final starting = AndroidSessionKeepalive.nextToken();
+    final reply = Completer<bool>();
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'consumeExpiredSessions') return [denied, starting];
+      return call.arguments['sessionId'] == starting ? reply.future : false;
+    });
+    await AndroidSessionKeepalive.beginSession(denied);
+    final pending = AndroidSessionKeepalive.beginSession(starting);
+    expect(await AndroidSessionKeepalive.consumeExpiredSessions(),
+        {denied, starting});
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    reply.complete(false);
+    await pending;
+    expect(calls.map((c) => c.method),
+        ['beginSession', 'beginSession', 'consumeExpiredSessions']);
+  });
+
   test('iOS skips the Android channel', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    expect(await AndroidSessionKeepalive.consumeExpiredSessions(), isEmpty);
     await AndroidSessionKeepalive.beginSession('first');
     await AndroidSessionKeepalive.endSession('first');
     expect(calls, isEmpty);

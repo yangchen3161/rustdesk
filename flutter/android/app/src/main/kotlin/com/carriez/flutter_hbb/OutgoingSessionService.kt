@@ -1,5 +1,6 @@
 package com.carriez.flutter_hbb
 
+import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -14,6 +15,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -30,10 +32,9 @@ class OutgoingSessionService : Service() {
         private const val ACTION_END_SESSION = "outgoing.end"
         private const val ACTION_SYNC_SESSIONS = "outgoing.sync"
         private const val ACTION_STOP_ALL = "outgoing.stopAll"
-        private const val ACTION_SET_BACKGROUNDED = "outgoing.setBackgrounded"
+        private const val ACTION_CHECK_TIMEOUT = "outgoing.checkTimeout"
+        private const val MAX_EXPIRED_SESSIONS = 256
         private const val EXTRA_SESSION_ID = "sessionId"
-        private const val EXTRA_BACKGROUNDED = "backgrounded"
-        private const val EXTRA_TIMEOUT_MS = "timeoutMs"
         private const val CHANNEL_ID = "kapidesk_outgoing_session"
         private const val NOTIFY_ID = 2
         private const val TAG = "OutgoingSessionService"
@@ -43,8 +44,18 @@ class OutgoingSessionService : Service() {
         private val requestedSessions = mutableSetOf<String>()
         private val pendingStartResults = linkedMapOf<String, MutableList<(Boolean) -> Unit>>()
         private var running: OutgoingSessionService? = null
-        private var appBackgrounded = false
-        private var backgroundTimeoutMs = DEFAULT_BACKGROUND_TIMEOUT_MS
+        // Only background engines have a deadline. This also covers a pending FGS start.
+        private data class EngineKeepaliveState(val deadlineElapsedMs: Long)
+        private val engineStates = mutableMapOf<String, EngineKeepaliveState>()
+        private val expiredSessions = linkedSetOf<String>()
+
+        private fun enginePrefix(id: String) = id.substringBefore(':') + ":"
+
+        fun consumeExpiredSessions(prefix: String): List<String> {
+            val ids = expiredSessions.filter { it.startsWith(prefix) }
+            expiredSessions.removeAll(ids.toSet())
+            return ids.map { it.removePrefix(prefix) }
+        }
 
         private fun clampTimeoutMs(timeoutMs: Long): Long =
             timeoutMs.coerceIn(MIN_BACKGROUND_TIMEOUT_MS, MAX_BACKGROUND_TIMEOUT_MS)
@@ -54,9 +65,11 @@ class OutgoingSessionService : Service() {
                 onResult(false)
                 return
             }
+            expiredSessions.remove(sessionId)
             running?.let { service ->
                 requestedSessions.add(sessionId)
                 service.activeSessions.add(sessionId)
+                service.updateWatchdog()
                 onResult(true)
                 return
             }
@@ -101,19 +114,22 @@ class OutgoingSessionService : Service() {
 
         private fun clearRequests() {
             requestedSessions.clear()
-            appBackgrounded = false
-            backgroundTimeoutMs = DEFAULT_BACKGROUND_TIMEOUT_MS
+            engineStates.clear()
             resolvePendingStarts()
         }
 
         fun endSession(context: Context, sessionId: String) {
             if (requestedSessions.remove(sessionId)) {
+                val prefix = enginePrefix(sessionId)
+                if (requestedSessions.none { it.startsWith(prefix) }) engineStates.remove(prefix)
                 resolvePendingStarts()
                 sendStopCommand(context, ACTION_END_SESSION, sessionId)
             }
         }
 
         fun endByPrefix(context: Context, prefix: String) {
+            engineStates.remove(prefix)
+            expiredSessions.removeAll { it.startsWith(prefix) }
             if (requestedSessions.removeAll { it.startsWith(prefix) }) {
                 resolvePendingStarts()
                 sendStopCommand(context, ACTION_SYNC_SESSIONS, null)
@@ -121,44 +137,59 @@ class OutgoingSessionService : Service() {
         }
 
         fun stopAll(context: Context) {
+            expiredSessions.clear()
             clearRequests()
             sendStopCommand(context, ACTION_STOP_ALL, null)
         }
 
         fun setAppBackgrounded(
             context: Context,
+            prefix: String,
             backgrounded: Boolean,
             timeoutMs: Long = DEFAULT_BACKGROUND_TIMEOUT_MS
         ) {
-            val clampedTimeoutMs = clampTimeoutMs(timeoutMs)
-            val service = running
-            if (service == null) {
-                if (backgrounded && requestedSessions.isNotEmpty()) {
-                    appBackgrounded = true
-                    backgroundTimeoutMs = clampedTimeoutMs
-                } else if (!backgrounded) {
-                    appBackgrounded = false
-                    backgroundTimeoutMs = DEFAULT_BACKGROUND_TIMEOUT_MS
-                }
-                return
+            // The channel and service both run on the main looper. Expire first:
+            // a wake/resume may arrive before the sleeping Handler or alarm.
+            expireOverdueEngines()
+            if (backgrounded && requestedSessions.any { it.startsWith(prefix) }) {
+                val interactive = (context.getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+                val timeout = clampTimeoutMs(timeoutMs)
+                armEngine(prefix, if (interactive) timeout else minOf(timeout, SCREEN_OFF_TIMEOUT_MS))
+            } else {
+                engineStates.remove(prefix)
             }
-            appBackgrounded = backgrounded
-            backgroundTimeoutMs = if (backgrounded) clampedTimeoutMs else DEFAULT_BACKGROUND_TIMEOUT_MS
-            val intent = Intent(context, OutgoingSessionService::class.java)
-                .setAction(ACTION_SET_BACKGROUNDED)
-                .putExtra(EXTRA_BACKGROUNDED, backgrounded)
-                .putExtra(EXTRA_TIMEOUT_MS, clampedTimeoutMs)
-            try {
-                if (context.startService(intent) == null) {
-                    service.applyBackgroundState(backgrounded, clampedTimeoutMs)
-                }
-            } catch (e: IllegalStateException) {
-                Log.w(TAG, "Applying outgoing keepalive background state in process", e)
-                service.applyBackgroundState(backgrounded, clampedTimeoutMs)
-            } catch (e: SecurityException) {
-                Log.w(TAG, "Outgoing keepalive background command denied", e)
-                service.applyBackgroundState(backgrounded, clampedTimeoutMs)
+            running?.finishClosedSessions()
+        }
+
+        private fun armEngine(prefix: String, delayMs: Long) {
+            val deadline = SystemClock.elapsedRealtime() + delayMs
+            val previous = engineStates[prefix]
+            if (previous == null || deadline < previous.deadlineElapsedMs) {
+                engineStates[prefix] = EngineKeepaliveState(deadline)
             }
+        }
+
+        private fun capScreenOffEngines() {
+            requestedSessions.map(::enginePrefix).distinct().forEach {
+                armEngine(it, SCREEN_OFF_TIMEOUT_MS)
+            }
+        }
+
+        private fun expireOverdueEngines() {
+            val now = SystemClock.elapsedRealtime()
+            val overdue = engineStates.filterValues { now >= it.deadlineElapsedMs }.keys
+            for (prefix in overdue) {
+                engineStates.remove(prefix)
+                requestedSessions.removeAll { id ->
+                    if (!id.startsWith(prefix)) return@removeAll false
+                    expiredSessions.add(id)
+                    if (expiredSessions.size > MAX_EXPIRED_SESSIONS) {
+                        expiredSessions.remove(expiredSessions.first())
+                    }
+                    true
+                }
+            }
+            if (overdue.isNotEmpty()) resolvePendingStarts()
         }
 
         private fun sendStopCommand(context: Context, action: String, sessionId: String?) {
@@ -182,8 +213,9 @@ class OutgoingSessionService : Service() {
     private var lastStartId = 0
     private var wifiLock: WifiManager.WifiLock? = null
     private var screenOffReceiverRegistered = false
-    private var screenOffCapped = false
-    private var backgroundDeadlineUptimeMs = 0L
+    internal var wifiLockMode = 0
+        private set
+    private var wakeAlarm: PendingIntent? = null
 
     internal val activeWifiLockForTest: WifiManager.WifiLock?
         get() = wifiLock
@@ -192,23 +224,18 @@ class OutgoingSessionService : Service() {
         get() = wifiLock?.isHeld == true
 
     private val backgroundTimeoutRunnable = Runnable {
-        backgroundDeadlineUptimeMs = 0L
         if (running !== this) return@Runnable
-        Log.i(TAG, "Background keepalive timeout reached; stopping outgoing keepalive service")
-        running = null
-        clearRequests()
-        activeSessions.clear()
-        stopServiceCleanup()
-        stopForegroundCompat()
-        stopSelf(lastStartId)
+        expireOverdueEngines()
+        finishClosedSessions()
     }
 
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != Intent.ACTION_SCREEN_OFF) return
-            if (running !== this@OutgoingSessionService || activeSessions.isEmpty()) return
-            screenOffCapped = true
-            clampActiveTimeout(SCREEN_OFF_TIMEOUT_MS)
+            if (running !== this@OutgoingSessionService) return
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                capScreenOffEngines()
+            }
+            backgroundTimeoutRunnable.run()
         }
     }
 
@@ -240,6 +267,10 @@ class OutgoingSessionService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
+        if (intent?.action == ACTION_CHECK_TIMEOUT && running === this) {
+            backgroundTimeoutRunnable.run()
+            return START_NOT_STICKY
+        }
         // Even an end-only or already cancelled start must satisfy the FGS deadline.
         val promoted = try {
             ensureForegroundNotification()
@@ -261,19 +292,13 @@ class OutgoingSessionService : Service() {
         running = this
         // Commands can arrive after a page closes or a newer engine starts.
         activeSessions.addAll(requestedSessions)
-        resolvePendingStarts()
-        finishClosedSessions()
-        if (running === this && activeSessions.isNotEmpty()) {
-            acquireWifiLock()
-            registerScreenOffReceiver()
-            if (intent?.action == ACTION_SET_BACKGROUNDED) {
-                val backgrounded = intent.getBooleanExtra(EXTRA_BACKGROUNDED, appBackgrounded)
-                val timeoutMs = intent.getLongExtra(EXTRA_TIMEOUT_MS, backgroundTimeoutMs)
-                applyBackgroundState(backgrounded, timeoutMs)
-            } else if (appBackgrounded) {
-                applyBackgroundState(true, backgroundTimeoutMs)
-            }
+        if (!(getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive) {
+            capScreenOffEngines()
         }
+        resolvePendingStarts()
+        expireOverdueEngines()
+        finishClosedSessions()
+        if (running === this) registerScreenOffReceiver()
         return START_NOT_STICKY
     }
 
@@ -288,66 +313,63 @@ class OutgoingSessionService : Service() {
         }
     }
 
-    private fun applyBackgroundState(backgrounded: Boolean, timeoutMs: Long) {
-        if (running !== this || activeSessions.isEmpty()) {
-            cancelBackgroundTimeout()
-            return
-        }
-        if (!backgrounded) {
-            screenOffCapped = false
-            cancelBackgroundTimeout()
-            return
-        }
-        val effectiveDelayMs = if (screenOffCapped) {
-            minOf(clampTimeoutMs(timeoutMs), SCREEN_OFF_TIMEOUT_MS)
+    private fun updateWatchdog() {
+        mainHandler.removeCallbacks(backgroundTimeoutRunnable)
+        val deadline = engineStates.values.minOfOrNull { it.deadlineElapsedMs }
+        if (deadline == null) {
+            cancelWakeAlarm()
         } else {
-            clampTimeoutMs(timeoutMs)
-        }
-        if (backgroundDeadlineUptimeMs > 0L) {
-            val remainingMs = (backgroundDeadlineUptimeMs - SystemClock.uptimeMillis()).coerceAtLeast(0L)
-            if (remainingMs <= effectiveDelayMs) {
-                return
+            mainHandler.postDelayed(backgroundTimeoutRunnable,
+                (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+            try {
+                val intent = Intent(this, OutgoingSessionService::class.java).setAction(ACTION_CHECK_TIMEOUT)
+                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+                val alarm = wakeAlarm ?: PendingIntent.getService(this, 0, intent, flags)
+                wakeAlarm = alarm
+                val alarms = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, deadline, alarm)
+                } else {
+                    alarms.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, deadline, alarm)
+                }
+            } catch (e: RuntimeException) {
+                // Includes SecurityException. The Handler and wake receiver remain armed.
+                Log.w(TAG, "Outgoing keepalive wake alarm unavailable", e)
             }
         }
-        scheduleBackgroundTimeout(effectiveDelayMs)
+        acquireWifiLock()
     }
 
-    private fun clampActiveTimeout(maxDelayMs: Long) {
-        val clampedMax = clampTimeoutMs(maxDelayMs)
-        if (backgroundDeadlineUptimeMs > 0L) {
-            val remainingMs = (backgroundDeadlineUptimeMs - SystemClock.uptimeMillis()).coerceAtLeast(0L)
-            if (remainingMs <= clampedMax) {
-                return
-            }
+    private fun cancelWakeAlarm() {
+        val alarm = wakeAlarm ?: return
+        wakeAlarm = null
+        try {
+            (getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(alarm)
+            alarm.cancel()
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Outgoing keepalive wake alarm cancellation failed", e)
         }
-        scheduleBackgroundTimeout(clampedMax)
-    }
-
-    private fun scheduleBackgroundTimeout(delayMs: Long) {
-        mainHandler.removeCallbacks(backgroundTimeoutRunnable)
-        backgroundDeadlineUptimeMs = SystemClock.uptimeMillis() + delayMs
-        mainHandler.postDelayed(backgroundTimeoutRunnable, delayMs)
-    }
-
-    private fun cancelBackgroundTimeout() {
-        mainHandler.removeCallbacks(backgroundTimeoutRunnable)
-        backgroundDeadlineUptimeMs = 0L
     }
 
     @Suppress("DEPRECATION")
     private fun acquireWifiLock() {
-        if (wifiLock?.isHeld == true) return
+        // Q–T low latency requires foreground + screen on. From U, Android
+        // maps high performance to low latency regardless of the requested mode.
+        val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && engineStates.isEmpty())) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        if (wifiLock?.isHeld == true && wifiLockMode == lockMode) return
+        releaseWifiLock()
         try {
             val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
                 ?: return
-            val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            }
-            val lock = wifiLock ?: wifiManager.createWifiLock(lockMode, "$TAG:Keepalive").apply {
+            val lock = wifiManager.createWifiLock(lockMode, "$TAG:Keepalive").apply {
                 setReferenceCounted(false)
             }
+            wifiLockMode = lockMode
             wifiLock = lock
             if (!lock.isHeld) {
                 lock.acquire()
@@ -374,7 +396,7 @@ class OutgoingSessionService : Service() {
     @Suppress("UnspecifiedRegisterReceiverFlag")
     private fun registerScreenOffReceiver() {
         if (screenOffReceiverRegistered) return
-        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_SCREEN_ON) }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -400,8 +422,8 @@ class OutgoingSessionService : Service() {
     }
 
     private fun stopServiceCleanup() {
-        cancelBackgroundTimeout()
-        screenOffCapped = false
+        mainHandler.removeCallbacks(backgroundTimeoutRunnable)
+        cancelWakeAlarm()
         unregisterScreenOffReceiver()
         releaseWifiLock()
     }
@@ -410,11 +432,11 @@ class OutgoingSessionService : Service() {
         activeSessions.retainAll(requestedSessions)
         if (activeSessions.isEmpty()) {
             running = null
-            appBackgrounded = false
-            backgroundTimeoutMs = DEFAULT_BACKGROUND_TIMEOUT_MS
             stopServiceCleanup()
             stopForegroundCompat()
             stopSelf(lastStartId)
+        } else {
+            updateWatchdog()
         }
     }
 

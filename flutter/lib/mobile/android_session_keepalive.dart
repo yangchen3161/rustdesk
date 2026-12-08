@@ -144,6 +144,23 @@ class AndroidSessionKeepalive {
     await Future.wait(tokens.map(endSession));
   }
 
+  static Future<Set<String>> consumeExpiredSessions() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return {};
+    try {
+      final expired =
+          await _channel.invokeListMethod<String>('consumeExpiredSessions');
+      for (final token in expired ?? const <String>[]) {
+        _activeTokens.remove(token);
+        _pendingDeniedTokens.remove(token);
+        _startingTokens.remove(token);
+      }
+      _syncObserver();
+      return expired?.toSet() ?? {};
+    } on MissingPluginException {
+      return {};
+    }
+  }
+
   static Future<void> setAppBackgrounded(
     bool backgrounded, {
     Duration timeout = const Duration(seconds: 30),
