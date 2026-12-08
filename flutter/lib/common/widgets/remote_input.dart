@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/gestures.dart';
 
@@ -497,7 +498,7 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTwoFingerScaleUpdate(ScaleUpdateDetails d) async {
-    if (isNotTouchBasedDevice()) {
+    if (ffiModel.silentResumeReconnecting.value || isNotTouchBasedDevice()) {
       return;
     }
 
@@ -534,6 +535,10 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTwoFingerScaleEnd(ScaleEndDetails d) async {
+    if (ffiModel.silentResumeReconnecting.value) {
+      _scale = 1;
+      return;
+    }
     if (isNotTouchBasedDevice()) {
       return;
     }
@@ -628,6 +633,62 @@ class _RawTouchGestureDetectorRegionState
   }
 }
 
+/// Guards the mobile canvas while the visible reconnect overlay is rebuilding.
+class _SilentResumeCanvas extends SingleChildRenderObjectWidget {
+  final FFI ffi;
+
+  _SilentResumeCanvas({required this.ffi, required Widget child})
+      : super(key: ObjectKey(ffi), child: child);
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderSilentResumeCanvas(ffi);
+}
+
+class _RenderSilentResumeCanvas extends RenderProxyBoxWithHitTestBehavior {
+  _RenderSilentResumeCanvas(this.ffi);
+
+  final FFI ffi;
+  final _downPointers = <int>{};
+  late Worker _worker;
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _worker = ever(ffi.ffiModel.silentResumeReconnecting, (bool active) {
+      if (!active) return;
+      ffi.inputModel.interruptTrackpadGesture();
+      for (final pointer in _downPointers.toList()) {
+        GestureBinding.instance.cancelPointer(pointer);
+      }
+    });
+  }
+
+  @override
+  void detach() {
+    _worker.dispose();
+    _downPointers.clear();
+    super.detach();
+  }
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    if (ffi.ffiModel.silentResumeReconnecting.value) {
+      return size.contains(position);
+    }
+    return super.hitTest(result, position: position);
+  }
+
+  @override
+  void handleEvent(PointerEvent event, HitTestEntry entry) {
+    // Trackpads must deliver their real PanZoomEnd to the scale recognizer.
+    if (event is PointerDownEvent) _downPointers.add(event.pointer);
+    if (event is PointerUpEvent || event is PointerCancelEvent) {
+      _downPointers.remove(event.pointer);
+    }
+  }
+}
+
 class RawPointerMouseRegion extends StatelessWidget {
   final InputModel inputModel;
   final Widget child;
@@ -649,7 +710,7 @@ class RawPointerMouseRegion extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Listener(
+    final region = Listener(
       onPointerHover: inputModel.onPointHoverImage,
       onPointerDown: (evt) {
         onPointerDown?.call(evt);
@@ -673,6 +734,8 @@ class RawPointerMouseRegion extends StatelessWidget {
         child: child,
       ),
     );
+    final ffi = isMobile ? inputModel.parent.target : null;
+    return ffi == null ? region : _SilentResumeCanvas(ffi: ffi, child: region);
   }
 }
 

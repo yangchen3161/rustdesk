@@ -216,6 +216,15 @@ class TextureModel {
 
   TextureModel(this.parent);
 
+  Future<void> requestFreshMobileGpuFrame(int display) async {
+    final texture = _mobileRenderTexture;
+    final sid = texture?._sessionId;
+    if (texture == null || sid == null || texture._handle == 0) return;
+    // Registering the same live handle clears the native render-type notification.
+    platformFFI.registerGpuTexture(sid, texture.display, texture._handle);
+    await bind.sessionRefresh(sessionId: sid, display: display);
+  }
+
   void setMobileTextureId(int id) {
     mobileTextureId.value = id;
   }

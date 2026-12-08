@@ -429,6 +429,7 @@ class InputModel {
 
   // trackpad
   var _trackpadLastDelta = Offset.zero;
+  bool _trackpadInterrupted = false;
   var _stopFling = true;
   var _fling = false;
   Timer? _flingTimer;
@@ -1667,7 +1668,15 @@ class InputModel {
     }
   }
 
+  void interruptTrackpadGesture() {
+    _trackpadInterrupted = true;
+    _trackpadLastDelta = Offset.zero;
+    _trackpadScrollUnsent = Offset.zero;
+    waitLastFlingDone();
+  }
+
   void onPointerPanZoomStart(PointerPanZoomStartEvent e) {
+    _trackpadInterrupted = false;
     _lastScale = 1.0;
     _stopFling = true;
     if (isViewOnly) return;
@@ -1679,7 +1688,7 @@ class InputModel {
 
   // https://docs.flutter.dev/release/breaking-changes/trackpad-gestures
   void onPointerPanZoomUpdate(PointerPanZoomUpdateEvent e) {
-    if (isViewOnly) return;
+    if (_trackpadInterrupted || isViewOnly) return;
     if (isViewCamera) return;
     if (peerPlatform != kPeerPlatformAndroid) {
       final scale = ((e.scale - _lastScale) * 1000).toInt();

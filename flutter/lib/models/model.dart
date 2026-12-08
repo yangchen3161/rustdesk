@@ -130,7 +130,6 @@ class FfiModel with ChangeNotifier {
   int? _silentResumeSavedDisplay;
   int? _silentResumeExpectedDisplay;
   bool _silentResumeSwitchConfirmed = false;
-  EventToUI_Texture? _silentResumeSharedFrame;
   DateTime? _mobileResumedUntil;
   Timer? _silentResumeEscalationTimer;
   final SilentResumeRetryPolicy _silentResumeRetryPolicy =
@@ -366,10 +365,10 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'connection_ready') {
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
-        if (silentResumeReconnecting.value &&
-            _silentResumeRetryPolicy.hasDispatchedAttempt) {
+        if (_silentResumeRetryPolicy.hasDispatchedAttempt) {
           _silentResumeRetryPolicy.disarmPendingAttempt();
-        } else if (!silentResumeReconnecting.value &&
+        }
+        if (!silentResumeReconnecting.value &&
             !_silentResumeRetryPolicy.hasPendingAttempt) {
           resetRestartReconnectState();
         }
@@ -889,13 +888,11 @@ class FfiModel with ChangeNotifier {
       handleResolutions(peerId, evt['resolutions']);
     }
     if (_silentResumeExpectedDisplay == display &&
-        _pi.currentDisplay == display) {
+        _pi.currentDisplay == display &&
+        !_silentResumeSwitchConfirmed &&
+        defaultTargetPlatform == TargetPlatform.android) {
       _silentResumeSwitchConfirmed = true;
-      final frame = _silentResumeSharedFrame;
-      if (frame != null) {
-        _silentResumeSharedFrame = null;
-        await parent.target?.onEvent2UIRgba(frame);
-      }
+      await parent.target?.textureModel.requestFreshMobileGpuFrame(display);
     }
     notifyListeners();
   }
@@ -1178,19 +1175,21 @@ class FfiModel with ChangeNotifier {
   void _clearSilentResumeDisplay() {
     _silentResumeExpectedDisplay = null;
     _silentResumeSwitchConfirmed = false;
-    _silentResumeSharedFrame = null;
   }
-
-  // Android's asynchronous GPU callback identifies the shared surface's slot.
-  bool _usesSharedTextureSlot(EventToUI_Texture frame) =>
-      defaultTargetPlatform == TargetPlatform.android && frame.field0 == 0;
 
   bool _ignoreResumeFrame(EventToUI frame) {
     if (_silentResumeRetryPolicy.hasPendingAttempt) return true;
     final expected = _silentResumeExpectedDisplay;
     if (expected == null) return false;
     if (frame is EventToUI_Texture) {
-      return !_usesSharedTextureSlot(frame) && frame.field0 != expected;
+      // Android's GPU callback can identify the shared surface as slot 0.
+      // Only a new texture notification after the peer confirms the switch counts.
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        return !_silentResumeSwitchConfirmed ||
+            !frame.field1 ||
+            (frame.field0 != 0 && frame.field0 != expected);
+      }
+      return frame.field0 != expected;
     }
     return frame is EventToUI_Rgba && frame.field0 != expected;
   }
@@ -1203,16 +1202,6 @@ class FfiModel with ChangeNotifier {
         (frame is! EventToUI_Texture && frame is! EventToUI_Rgba) ||
         _ignoreResumeFrame(frame)) {
       return false;
-    }
-    if (_silentResumeExpectedDisplay != null &&
-        frame is EventToUI_Texture &&
-        _usesSharedTextureSlot(frame)) {
-      if (!frame.field1) return false;
-      if (!_silentResumeSwitchConfirmed) {
-        // The native side can emit only one notification per render type.
-        _silentResumeSharedFrame = frame;
-        return false;
-      }
     }
     clearSilentResumeReconnect();
     return true;
@@ -4862,7 +4851,6 @@ class FFI {
         }
         textureModel.setTextureType(display: display, gpuTexture: gpuTexture);
         if (isMobile) {
-          if (isAndroid && !gpuTexture) ffiModel._silentResumeSharedFrame = null;
           if (ffiModel._ignoreResumeFrame(message)) return;
           await imageModel.onTextureFrame(display, gpuTexture: gpuTexture);
         }
