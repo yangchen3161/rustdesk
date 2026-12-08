@@ -335,6 +335,8 @@ class ToReleaseKeys {
 
 class InputModel {
   MacImeInputBridge? mobileIme;
+  MacImeModifiers get imeModifiers =>
+      (alt: alt, ctrl: ctrl, shift: shift, command: command);
 
   bool enqueueRemoteAfterPendingIme(FutureOr<void> Function() action,
           {bool resetBaseline = false, bool alwaysRunWhileLive = false}) =>
@@ -1463,6 +1465,44 @@ class InputModel {
 
   Future<void> tapUp(MouseButtons button) async {
     await sendMouse('up', button);
+  }
+
+  Future<void> tapAt(Offset pos, {required bool sendDown}) async {
+    final ime = mobileIme;
+    if (ime == null ||
+        (sendDown &&
+            !ime.hasPendingStreamingInput &&
+            ime.queue.pendingCount == 0 &&
+            (ime.isInputActive?.call() == false ||
+                ime.queue.isAllowed?.call() == false))) {
+      await moveMouse(pos.dx, pos.dy);
+      if (sendDown) await tapDown(MouseButtons.left);
+      await tapUp(MouseButtons.left);
+      return;
+    }
+    if (sendDown && (!keyboardPerm || isViewCamera)) return;
+    final move = json.encode(modify({
+      'x': '${pos.dx.toInt()}',
+      'y': '${pos.dy.toInt()}',
+    }));
+    final button = modify({'buttons': MouseButtons.left.value});
+    Future<void> sendButton(String type) => bind.sessionSendMouse(
+        sessionId: sessionId, msg: json.encode({...button, 'type': type}));
+    // Reserve the whole click before awaiting the move. Inner sends use this
+    // slot directly so concurrent keyboard input cannot split the gesture.
+    await ime.enqueueRemoteAction(() async {
+      var release = !sendDown; // The pan may have already pressed the button.
+      try {
+        if (!keyboardPerm || isViewCamera) return;
+        await bind.sessionSendMouse(sessionId: sessionId, msg: move);
+        if (sendDown && !ime.queue.isDisposed && keyboardPerm && !isViewCamera) {
+          release = true;
+          await sendButton('down');
+        }
+      } finally {
+        if (release && !ime.queue.isDisposed) await sendButton('up');
+      }
+    }, resetBaseline: true, alwaysRunWhileLive: !sendDown);
   }
 
   /// Send scroll event with scroll distance [y].

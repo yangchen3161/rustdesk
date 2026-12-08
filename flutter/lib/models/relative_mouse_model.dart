@@ -704,22 +704,30 @@ class RelativeMouseModel {
 
     final payload = json.encode(modify(msg));
     var sent = false;
+    Object? sendError;
     Future<void> send() async {
       try {
         await bind.sessionSendMouse(sessionId: sessionId, msg: payload);
         sent = true;
       } catch (e) {
-        debugPrint('[RelMouse] Error sending mouse message: $e');
-        if (disableRelativeOnError && enabled.value) {
-          _disableWithCleanup();
-        }
+        sendError = e;
+        // Later typing assumes this click moved the remote caret.
+        if (msg['type'] == kMouseEventTypeDown) rethrow;
       }
     }
 
-    if (msg.containsKey('relative_mouse_mode')) {
-      await send();
-    } else {
-      await dispatchMouseInput(msg['type'], send);
+    try {
+      if (msg.containsKey('relative_mouse_mode')) {
+        await send();
+      } else {
+        await dispatchMouseInput(msg['type'], send);
+      }
+    } catch (e) {
+      sendError = e;
+    }
+    if (sendError != null) {
+      debugPrint('[RelMouse] Error sending mouse message: $sendError');
+      if (disableRelativeOnError && enabled.value) _disableWithCleanup();
     }
     return sent;
   }

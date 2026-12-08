@@ -139,6 +139,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       isInputActive: () => _showEdit,
       focusNode: _mobileFocusNode,
       sendKey: _sendImeKeyAsync,
+      captureModifiers: () => inputModel.imeModifiers,
       sendString: _sendImeStringAsync,
       onAutoPairReset: isAndroid ? _openKeyboardUnlocked : null,
     );
@@ -456,7 +457,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (!visible) _imeBridge.flushPending();
   }
 
-  Future<void> _sendImeKeyAsync(String keyName) async {
+  Future<void> _sendImeKeyAsync(
+      String keyName, MacImeModifiers modifiers) async {
     if (!inputModel.keyboardInputAllowed ||
         !inputModel.keyboardPerm ||
         inputModel.isViewCamera) {
@@ -467,10 +469,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       name: keyName,
       down: false,
       press: true,
-      alt: inputModel.alt,
-      ctrl: inputModel.ctrl,
-      shift: inputModel.shift,
-      command: inputModel.command,
+      alt: modifiers.alt,
+      ctrl: modifiers.ctrl,
+      shift: modifiers.shift,
+      command: modifiers.command,
     );
   }
 

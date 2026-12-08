@@ -5,6 +5,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' show SessionID, isIOS, isMacOS;
+import 'package:flutter_hbb/common/widgets/remote_input.dart';
+import 'package:flutter_hbb/main.dart' show kWindowId;
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
 import 'package:flutter_hbb/mobile/gestures/mac_ime_input_bridge.dart';
 import 'package:flutter_hbb/models/input_model.dart';
@@ -18,7 +20,7 @@ class _RecordingImeSink {
   final List<String> events = <String>[];
   final List<String> rawPayloads = <String>[];
 
-  Future<void> sendKey(String keyName) async {
+  Future<void> sendKey(String keyName, [MacImeModifiers? modifiers]) async {
     events.add('key:$keyName');
     rawPayloads.add(keyName);
   }
@@ -37,7 +39,8 @@ class _RecordingImeSink {
 }
 
 class _InputBinding extends Fake implements RustdeskImpl {
-  _InputBinding(this.events);
+  _InputBinding(this.events, {this.failMouseDown = false});
+  final bool failMouseDown;
   final List<String> events;
 
   @override
@@ -69,8 +72,14 @@ class _InputBinding extends Fake implements RustdeskImpl {
   Future<void> sessionSendMouse(
       {required SessionID sessionId, required String msg, dynamic hint}) async {
     final event = jsonDecode(msg);
+    if (event['type'] == null && event.containsKey('x')) {
+      events.add('mouse:move');
+    }
     if (event.containsKey('buttons')) {
       events.add(event['type'] == '' ? 'mouse:move' : 'mouse:${event["type"]}');
+      if (failMouseDown && event['type'] == 'down') {
+        throw StateError('click failed');
+      }
     }
   }
 
@@ -116,6 +125,10 @@ class _InputSession extends Fake implements FFI {
   late final _PeerModel ffiModel = _PeerModel(WeakReference(this));
   @override
   late final canvasModel = CanvasModel(WeakReference(this));
+  @override
+  late final cursorModel = CursorModel(WeakReference(this));
+  @override
+  late InputModel inputModel;
   @override
   late final shortcutModel = ShortcutModel(WeakReference(this));
 }
@@ -647,7 +660,7 @@ void main() {
       final strCompleters = <Completer<void>>[];
 
       final queue = MacImeInputQueue(
-        sendKey: (key) {
+        sendKey: (key, _) {
           final c = Completer<void>();
           keyCompleters.add(c);
           trace.add('start:key:$key#${keyCompleters.length}');
@@ -729,7 +742,7 @@ void main() {
       final gate = Completer<void>();
 
       final queue = MacImeInputQueue(
-        sendKey: (key) async {
+        sendKey: (key, _) async {
           if (key == 'BOOM') {
             throw StateError('transient ffi error');
           }
@@ -754,7 +767,7 @@ void main() {
       final clearGate = Completer<void>();
       final clearEvents = <String>[];
       final clearQueue = MacImeInputQueue(
-        sendKey: (key) async {
+        sendKey: (key, _) async {
           if (key == 'WAIT') {
             await clearGate.future;
           }
@@ -817,6 +830,7 @@ void main() {
       FocusNode? focusNode,
       bool Function()? allowed,
       MacImeSendKeyCallback? sendKey,
+      MacImeModifiers Function()? captureModifiers,
       MacImeSendStringCallback? sendString,
       void Function(Object, StackTrace)? onSendError,
       VoidCallback? onAutoPairReset,
@@ -827,7 +841,8 @@ void main() {
         controller: controller,
         focusNode: focusNode,
         isAllowed: allowed,
-        sendKey: sendKey ?? sink.sendKey,
+        sendKey: sendKey ?? (key, modifiers) => sink.sendKey(key, modifiers),
+        captureModifiers: captureModifiers,
         sendString: sendString ?? sink.sendString,
         onSendError: onSendError,
         onAutoPairReset: onAutoPairReset,
@@ -922,7 +937,7 @@ void main() {
           () async {
         final delivery = Completer<void>();
         final errors = <Object>[];
-        Future<void> send(String text) async {
+        Future<void> send(String text, [MacImeModifiers? modifiers]) async {
           if (text == 'a') await delivery.future;
           await sink.sendKey(text);
         }
@@ -989,9 +1004,11 @@ void main() {
       expect(sink.events, ['str:first\nsecond']);
     });
 
-    InputModel connect(_InputSession session) {
-      platformFFI.setBindingForTesting(_InputBinding(sink.events));
+    InputModel connect(_InputSession session, {bool failMouseDown = false}) {
+      platformFFI.setBindingForTesting(
+          _InputBinding(sink.events, failMouseDown: failMouseDown));
       final input = InputModel(WeakReference(session))..mobileIme = bridge;
+      session.inputModel = input;
       addTearDown(() {
         session.closed = true;
         input.resetModifiers();
@@ -1001,6 +1018,190 @@ void main() {
       });
       return input;
     }
+
+    testWidgets('touch tap reserves move, down and up before typing in field B',
+        (tester) async {
+      final delivery = Completer<void>();
+      attach(sendString: (text) async {
+        await delivery.future;
+        await sink.sendString(text);
+      });
+      final session = _InputSession();
+      connect(session);
+      if (!session.ffiModel.touchMode) session.ffiModel.toggleTouchMode();
+      await tester.pumpWidget(MaterialApp(
+          home: RawTouchGestureDetectorRegion(
+        ffi: session,
+        child: const ColoredBox(color: Colors.white),
+      )));
+      edit('今天');
+      bridge.flushPending();
+      await tester.pump();
+      await tester.tapAt(const Offset(100, 100));
+      await tester.pump(kDoubleTapTimeout);
+      expect(controller.text, kMacImeSentinel);
+      edit('x');
+      await tester.pump();
+      expect(sink.events, isEmpty);
+      delivery.complete();
+      await tester.pump();
+      expect(sink.events,
+          ['str:今天', 'mouse:move', 'mouse:down', 'mouse:up', 'key:x']);
+    });
+
+    testWidgets('physical Ctrl-down cannot modify an earlier queued IME key',
+        (tester) async {
+      final delivery = Completer<void>();
+      late InputModel input;
+      attach(
+        captureModifiers: () => input.imeModifiers,
+        sendKey: (key, mods) async => sink.events.add('$key ctrl=${mods.ctrl}'),
+        sendString: (_) => delivery.future,
+      );
+      input = connect(_InputSession());
+      bool dispatch(KeyEvent event) =>
+          input.handleKeyEvent(event) == KeyEventResult.handled;
+      HardwareKeyboard.instance.addHandler(dispatch);
+      addTearDown(() => HardwareKeyboard.instance.removeHandler(dispatch));
+      edit('今天');
+      bridge.flushPending();
+      await tester.pump();
+      edit('今天a');
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      expect(input.ctrl, isTrue);
+      expect(sink.events, isEmpty);
+      delivery.complete();
+      await tester.pump();
+      expect(sink.events, ['a ctrl=false', endsWith(':down')]);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    });
+
+    for (final boundary in ['\n', ' ']) {
+      test(
+          'a correction before retained ${boundary == '\n' ? 'newline' : 'space'} stays text',
+          () async {
+        attach();
+        edit('first${boundary}xx');
+        await bridge.flushPendingAndDrain();
+        sink.events.clear();
+        edit('first$boundary');
+        edit('First$boundary', cursor: 6);
+        await bridge.flushPendingAndDrain();
+        expect(sink.events,
+            [...List.filled(8, 'key:VK_BACK'), 'str:First$boundary']);
+        edit('First$boundary$boundary');
+        await bridge.queue.idle;
+        expect(sink.events.last,
+            boundary == '\n' ? 'key:VK_RETURN' : 'key:VK_SPACE');
+      });
+    }
+
+    testWidgets('a suffix appended to re-marked text survives blur',
+        (tester) async {
+      final focus = FocusNode();
+      addTearDown(focus.dispose);
+      attach(focusNode: focus);
+      await tester.pumpWidget(MaterialApp(
+          home: Material(
+              child: TextFormField(
+        focusNode: focus,
+        controller: controller,
+        autofocus: true,
+      ))));
+      await tester.showKeyboard(find.byType(TextFormField));
+      edit('ni');
+      await tester.pump(kMacImeStreamingSettleDelay);
+      const marked = TextRange(start: 1, end: 3);
+      edit('ni', composing: marked);
+      edit('ni!', composing: marked);
+      await tester.pump();
+      expect(bridge.previewText.value.text, 'ni');
+      focus.unfocus();
+      await tester.pump();
+      expect(sink.events, ['str:ni', 'key:!']);
+      expect(controller.text, kMacImeSentinel);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets(
+        'deleting inside a voice revision with the caret at the end settles after 650ms',
+        (tester) async {
+      attach();
+      edit('今天去公司');
+      await tester.pump(kMacImeStreamingSettleDelay);
+      edit('今天公司');
+      await tester.pump(const Duration(milliseconds: 649));
+      expect(sink.events, ['str:今天去公司']);
+      expect(bridge.previewText.value, (text: '公司', isStreamingVoice: true));
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(sink.events.sublist(1),
+          ['key:VK_BACK', 'key:VK_BACK', 'key:VK_BACK', 'str:公司']);
+    });
+
+    test('failure before an inline replacement starts allows a Backspace retry',
+        () async {
+      var failBackspace = false;
+      attach(
+          sendKey: (key, _) async {
+            if (failBackspace && key == 'VK_BACK') {
+              failBackspace = false;
+              throw StateError('Backspace failed');
+            }
+            await sink.sendKey(key);
+          },
+          onSendError: (_, __) => sink.events.add('failed'));
+      edit('()', cursor: 2);
+      edit('(a)', cursor: 3);
+      await bridge.queue.idle;
+      sink.events.clear();
+      failBackspace = true;
+      edit('()', cursor: 2);
+      await bridge.queue.idle;
+      expect(controller.text, kMacImeSentinel);
+      controller.value = _val('');
+      await bridge.queue.idle;
+      expect(sink.events, ['failed', 'key:VK_BACK']);
+    });
+
+    testWidgets(
+        'failed relative click cancels field B typing and releases the button',
+        (tester) async {
+      final delivery = Completer<void>();
+      attach(
+          sendString: (text) async {
+            await delivery.future;
+            await sink.sendString(text);
+          },
+          onSendError: (_, __) => sink.events.add('failed'));
+      final input = connect(_InputSession(), failMouseDown: true);
+      // Hold the desktop pointer-lock frame lookup while exercising the mobile FIFO.
+      const channel = MethodChannel('mixin.one/flutter_multi_window');
+      final frame = Completer<Map<String, double>>();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final previousWindow = kWindowId;
+      kWindowId = 1;
+      messenger.setMockMethodCallHandler(channel, (_) => frame.future);
+      addTearDown(() {
+        kWindowId = previousWindow;
+        messenger.setMockMethodCallHandler(channel, null);
+      });
+      input.relativeMouseMode.value = true;
+      edit('今天');
+      bridge.flushPending();
+      await tester.pump();
+      input.onPointDownImage(
+          const PointerDownEvent(kind: PointerDeviceKind.mouse));
+      edit('x');
+      input.onPointUpImage(const PointerUpEvent(kind: PointerDeviceKind.mouse));
+      expect(sink.events, isEmpty);
+      delivery.complete();
+      await tester.pump();
+      expect(sink.events, ['str:今天', 'mouse:down', 'failed', 'mouse:up']);
+      expect(input.relativeMouseMode.value, isFalse);
+      expect(controller.text, kMacImeSentinel);
+      frame.complete({'x': 0, 'y': 0, 'width': 0, 'height': 0});
+      await tester.pump();
+    });
 
     for (final fieldA in ['今天', 'teh']) {
       test('Tab separates $fieldA from edits and corrections in the next field',
@@ -1123,7 +1324,7 @@ void main() {
     test('a failed empty-field Backspace can be retried', () async {
       var attempts = 0;
       attach(
-          sendKey: (key) async {
+          sendKey: (key, _) async {
             if (++attempts == 1) throw StateError('Backspace failed');
             await sink.sendKey(key);
           },

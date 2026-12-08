@@ -3503,16 +3503,16 @@ class CursorModel with ChangeNotifier {
 
   // For touch mode
   Future<bool> move(double x, double y) async {
-    if (shouldBlock(x, y)) {
-      _lastIsBlocked = true;
-      return false;
-    }
-    _lastIsBlocked = false;
-    if (!_moveLocalIfInRemoteRect(x, y)) {
-      return false;
-    }
-    await parent.target?.inputModel.moveMouse(_x, _y);
+    final pos = prepareTouchMove(x, y);
+    if (pos == null) return false;
+    await parent.target?.inputModel.moveMouse(pos.dx, pos.dy);
     return true;
+  }
+
+  Offset? prepareTouchMove(double x, double y) {
+    _lastIsBlocked = shouldBlock(x, y);
+    if (_lastIsBlocked || !_moveLocalIfInRemoteRect(x, y)) return null;
+    return Offset(_x, _y);
   }
 
   Future<void> syncCursorPosition() async {
