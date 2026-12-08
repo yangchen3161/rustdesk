@@ -29,6 +29,7 @@ import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
 import '../../utils/image.dart';
 import '../android_session_keepalive.dart';
+import '../mobile_power_keepalive.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
 
@@ -160,6 +161,42 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     WakelockManager.enable(_uniqueKey);
     unawaited(AndroidSessionKeepalive.beginSession(_keepaliveToken,
         sessionId: sessionId.toString()));
+    MobilePowerKeepalive.instance.attachSession(
+      token: _keepaliveToken,
+      sessionId: sessionId.toString(),
+      getActiveDisplays: () => resolveActiveMobileDisplays(
+        isPeerInfoSet: gFFI.ffiModel.pi.isSet.isTrue,
+        waitingForFirstImage: gFFI.ffiModel.waitForFirstImage.isTrue,
+        currentDisplay: gFFI.ffiModel.pi.currentDisplay,
+        displayCount: gFFI.ffiModel.pi.displays.length,
+      ),
+      pauseVideo: () => bind.sessionSwitchDisplay(
+        isDesktop: false,
+        sessionId: sessionId,
+        value: encodeMobileDisplayList(const <int>[]),
+      ),
+      resumeVideo: (displays) => bind.sessionSwitchDisplay(
+        isDesktop: false,
+        sessionId: sessionId,
+        value: encodeMobileDisplayList(displays),
+      ),
+      refreshVideo: () => sessionRefreshVideo(sessionId, gFFI.ffiModel.pi),
+      getAudioDisabled: () => bind.sessionGetToggleOption(
+        sessionId: sessionId,
+        arg: 'disable-audio',
+      ),
+      toggleAudio: () => bind.sessionToggleOption(
+        sessionId: sessionId,
+        value: 'disable-audio',
+      ),
+      onTimeoutDisconnect: () {
+        unawaited(AndroidSessionKeepalive.endSession(_keepaliveToken));
+        unawaited(bind.sessionClose(sessionId: sessionId));
+        if (mounted && globalKey.currentContext != null) {
+          closeConnection();
+        }
+      },
+    );
     _physicalFocusNode.requestFocus();
     HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
     gFFI.inputModel.listenToMouse(true);
@@ -225,6 +262,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Future<void> dispose() async {
+    MobilePowerKeepalive.instance.detachSession(_keepaliveToken);
     unawaited(AndroidSessionKeepalive.endSession(_keepaliveToken));
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);

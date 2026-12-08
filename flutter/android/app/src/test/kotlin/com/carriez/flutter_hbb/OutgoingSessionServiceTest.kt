@@ -9,7 +9,9 @@ import android.content.ContextWrapper
 import android.content.Intent
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -20,7 +22,9 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowLooper
 import org.robolectric.shadows.ShadowService
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -130,5 +134,95 @@ class OutgoingSessionServiceTest {
         )
         val notifications = checkNotNull(app.getSystemService(NotificationManager::class.java))
         assertEquals(0, notifications.activeNotifications.size)
+    }
+
+    @Test fun backgroundTimeoutStopsServiceRemovesNotificationAndReleasesWifiLock() {
+        OutgoingSessionService.beginSession(app, "e1:a") { assertTrue(it) }
+        deliverNextCommand()
+        val wifiLock = checkNotNull(service.activeWifiLockForTest)
+        assertTrue(service.isWifiLockHeldForTest)
+        assertTrue(wifiLock.isHeld)
+
+        OutgoingSessionService.setAppBackgrounded(app, true)
+        deliverNextCommand()
+
+        ShadowLooper.idleMainLooper(29, TimeUnit.SECONDS)
+        assertFalse(shadowOf(service).isStoppedBySelf)
+        assertTrue(service.isWifiLockHeldForTest)
+
+        ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS)
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertTrue(shadowOf(service).isForegroundStopped)
+        assertFalse(service.isWifiLockHeldForTest)
+        assertFalse(wifiLock.isHeld)
+        val notifications = checkNotNull(app.getSystemService(NotificationManager::class.java))
+        assertEquals(0, notifications.activeNotifications.size)
+    }
+
+    @Test fun returningToForegroundBeforeTimeoutCancelsShutdown() {
+        OutgoingSessionService.beginSession(app, "e1:a") { assertTrue(it) }
+        deliverNextCommand()
+        assertTrue(service.isWifiLockHeldForTest)
+
+        OutgoingSessionService.setAppBackgrounded(app, true)
+        deliverNextCommand()
+        ShadowLooper.idleMainLooper(15, TimeUnit.SECONDS)
+        assertFalse(shadowOf(service).isStoppedBySelf)
+
+        OutgoingSessionService.setAppBackgrounded(app, false)
+        deliverNextCommand()
+        ShadowLooper.idleMainLooper(60, TimeUnit.SECONDS)
+        assertFalse(shadowOf(service).isStoppedBySelf)
+        assertTrue(service.isWifiLockHeldForTest)
+    }
+
+    @Test fun screenOffCapsBackgroundKeepaliveToTenSeconds() {
+        OutgoingSessionService.beginSession(app, "e1:a") { assertTrue(it) }
+        deliverNextCommand()
+        val wifiLock = checkNotNull(service.activeWifiLockForTest)
+        assertTrue(wifiLock.isHeld)
+
+        OutgoingSessionService.setAppBackgrounded(
+            app,
+            true,
+            OutgoingSessionService.DEFAULT_BACKGROUND_TIMEOUT_MS
+        )
+        deliverNextCommand()
+
+        app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+        ShadowLooper.idleMainLooper()
+
+        ShadowLooper.idleMainLooper(9, TimeUnit.SECONDS)
+        assertFalse(shadowOf(service).isStoppedBySelf)
+        assertTrue(wifiLock.isHeld)
+
+        ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS)
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertTrue(shadowOf(service).isForegroundStopped)
+        assertFalse(service.isWifiLockHeldForTest)
+        assertFalse(wifiLock.isHeld)
+        val notifications = checkNotNull(app.getSystemService(NotificationManager::class.java))
+        assertEquals(0, notifications.activeNotifications.size)
+    }
+
+    @Test fun screenOffDoesNotExtendShorterRemainingTimeout() {
+        OutgoingSessionService.beginSession(app, "e1:a") { assertTrue(it) }
+        deliverNextCommand()
+
+        OutgoingSessionService.setAppBackgrounded(
+            app,
+            true,
+            OutgoingSessionService.DEFAULT_BACKGROUND_TIMEOUT_MS
+        )
+        deliverNextCommand()
+        ShadowLooper.idleMainLooper(25, TimeUnit.SECONDS)
+        assertFalse(shadowOf(service).isStoppedBySelf)
+
+        app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+        ShadowLooper.idleMainLooper()
+
+        ShadowLooper.idleMainLooper(5, TimeUnit.SECONDS)
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertFalse(service.isWifiLockHeldForTest)
     }
 }

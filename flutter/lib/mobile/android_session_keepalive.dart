@@ -144,6 +144,27 @@ class AndroidSessionKeepalive {
     await Future.wait(tokens.map(endSession));
   }
 
+  static Future<void> setAppBackgrounded(
+    bool backgrounded, {
+    Duration timeout = const Duration(seconds: 30),
+  }) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return;
+    }
+    final timeoutMs = timeout.inMilliseconds < 0 ? 0 : timeout.inMilliseconds;
+    try {
+      await _channel.invokeMethod<void>('setAppBackgrounded', {
+        'backgrounded': backgrounded,
+        'timeoutMs': timeoutMs,
+      });
+    } on MissingPluginException {
+      return;
+    } on PlatformException catch (e) {
+      debugPrint(
+          'Android session keepalive setAppBackgrounded failed: ${e.code}');
+    }
+  }
+
   static Future<T?> _invoke<T>(String method, String token) async {
     try {
       return await _channel.invokeMethod<T>(method, {'sessionId': token});

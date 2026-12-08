@@ -275,4 +275,50 @@ void main() {
     await AndroidSessionKeepalive.endSession(token);
     expect(calls.map((c) => c.method), ['beginSession', 'endSession']);
   });
+
+  test('setAppBackgrounded forwards background state and timeout on Android',
+      () async {
+    await AndroidSessionKeepalive.setAppBackgrounded(true);
+    await AndroidSessionKeepalive.setAppBackgrounded(
+      true,
+      timeout: const Duration(seconds: 10),
+    );
+    await AndroidSessionKeepalive.setAppBackgrounded(false);
+    expect(calls.map((c) => [c.method, c.arguments]), [
+      [
+        'setAppBackgrounded',
+        {'backgrounded': true, 'timeoutMs': 30000}
+      ],
+      [
+        'setAppBackgrounded',
+        {'backgrounded': true, 'timeoutMs': 10000}
+      ],
+      [
+        'setAppBackgrounded',
+        {'backgrounded': false, 'timeoutMs': 30000}
+      ],
+    ]);
+  });
+
+  test('setAppBackgrounded skips non-Android and swallows channel errors',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    await AndroidSessionKeepalive.setAppBackgrounded(true);
+    expect(calls, isEmpty);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    messenger.setMockMethodCallHandler(channel, null);
+    await AndroidSessionKeepalive.setAppBackgrounded(true);
+
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      throw PlatformException(code: 'unavailable');
+    });
+    await AndroidSessionKeepalive.setAppBackgrounded(true);
+    await AndroidSessionKeepalive.setAppBackgrounded(false);
+    expect(calls.map((c) => c.method), [
+      'setAppBackgrounded',
+      'setAppBackgrounded',
+    ]);
+  });
 }

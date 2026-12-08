@@ -92,8 +92,20 @@ class MainActivity : FlutterActivity() {
             flutterEngine.dartExecutor.binaryMessenger, "com.orbilume.lumedesk/android_session_keepalive"
         ).apply {
             setMethodCallHandler { call, result ->
+                if (outgoingKeepaliveEnginePrefix != prefix) {
+                    result.success(if (call.method == "beginSession") false else null)
+                    return@setMethodCallHandler
+                }
+                if (call.method == "setAppBackgrounded") {
+                    val backgrounded = (call.argument<Any>("backgrounded") as? Boolean) ?: false
+                    val timeoutMs = (call.argument<Any>("timeoutMs") as? Number)?.toLong()
+                        ?: OutgoingSessionService.DEFAULT_BACKGROUND_TIMEOUT_MS
+                    OutgoingSessionService.setAppBackgrounded(applicationContext, backgrounded, timeoutMs)
+                    result.success(null)
+                    return@setMethodCallHandler
+                }
                 val token = call.argument<String>("sessionId").orEmpty()
-                if (outgoingKeepaliveEnginePrefix != prefix || token.isEmpty()) {
+                if (token.isEmpty()) {
                     result.success(if (call.method == "beginSession") false else null)
                     return@setMethodCallHandler
                 }
