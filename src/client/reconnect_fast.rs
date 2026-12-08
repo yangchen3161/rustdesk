@@ -1603,11 +1603,19 @@ mod tests {
         assert!(!contains_turn_ice_server(&filtered));
         assert_eq!(filtered, "stun:例子.example:3478,例:bad");
 
-        // Drop guard restores ONLY if OPTION_ICE_SERVERS still matches written_filtered.
-        assert!(should_restore_ice_servers_on_drop(&filtered, &filtered));
+        // Drop guard restores ONLY if no serialized ICE/bulk write bumped the generation
+        // AND OPTION_ICE_SERVERS still matches written_filtered.
+        assert!(should_restore_ice_servers_on_drop(&filtered, &filtered, 7, 7));
+        // Even if the user explicitly removed TURN and saved the EXACT same STUN-only string,
+        // the bumped write generation prevents drop from restoring TURN.
+        assert!(!should_restore_ice_servers_on_drop(
+            &filtered, &filtered, 8, 7
+        ));
         assert!(!should_restore_ice_servers_on_drop(
             "stun:user.edited:3478,turn:new.turn:3478",
-            &filtered
+            &filtered,
+            7,
+            7
         ));
 
         // Managed OVERWRITE_SETTINGS locking TURN skips WebRTC when allow_turn == false,
@@ -1721,5 +1729,8 @@ mod tests {
         assert_ne!(r2, r1);
         assert!(!crs.is_connected());
         assert_eq!(crs.current_round(), r2);
+        assert!(!crs.is_closed());
+        crs.mark_closed();
+        assert!(crs.is_closed());
     }
 }

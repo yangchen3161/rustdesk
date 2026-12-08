@@ -296,6 +296,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           onCancel: closeConnection,
           tag: '$sessionId-waiting-for-image',
         );
+        gFFI.imageModel.advanceDecodeEpoch();
         await bind.sessionReconnect(sessionId: sessionId, forceRelay: true);
         if (isStillActive() && !gFFI.closed && model.pi.isSet.isTrue) {
           unawaited(sessionRefreshVideo(sessionId, model.pi));
@@ -337,6 +338,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       },
       onManualRetry: () {
         if (!isStillActive() || gFFI.closed) return;
+        gFFI.imageModel.advanceDecodeEpoch();
         _adaptiveP2pUpgrade?.onReconnectStarted();
         _connectStopwatch
           ..reset()
@@ -488,7 +490,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         if (!waiting) {
           _firstFrameRecovery?.onFirstFrameArrived();
         } else {
-          gFFI.imageModel.advanceDecodeEpoch();
+          // Do NOT advance ImageModel decode epoch here: handlePeerInfo can set
+          // waitForFirstImage=true while the current round's first Android RGBA
+          // frame is already decoding in flight. Departing-round invalidation
+          // happens strictly at actual reconnect / round boundaries above.
           _adaptiveP2pUpgrade?.onReconnectStarted();
           if (_firstFrameRecovery?.phase == FirstFrameRecoveryPhase.completed) {
             _firstFrameRecovery?.resetForNewRound();

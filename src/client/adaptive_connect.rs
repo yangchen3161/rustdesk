@@ -718,14 +718,18 @@ pub(crate) fn has_configured_turn_server() -> bool {
 }
 
 /// Whether `MobileIceServersRestoreGuard::drop` should restore the pre-scope
-/// `OPTION_ICE_SERVERS` value. Returns `false` if a concurrent user edit or config sync
-/// changed `OPTION_ICE_SERVERS` away from `written_filtered`, preserving the new value.
+/// `OPTION_ICE_SERVERS` value. Returns `false` if a serialized mobile user/bulk
+/// settings write occurred after this guard wrote `written_filtered` (even when the
+/// user explicitly removed TURN and saved the exact same STUN-only string) or if an
+/// external edit changed `OPTION_ICE_SERVERS` away from `written_filtered`.
 #[inline]
 pub(crate) fn should_restore_ice_servers_on_drop(
     current: &str,
     written_filtered: &str,
+    current_write_gen: u64,
+    written_gen: u64,
 ) -> bool {
-    current == written_filtered
+    current_write_gen == written_gen && current == written_filtered
 }
 
 /// Whether mobile WebRTC creation should be skipped because `allow_turn == false` (healthy
@@ -742,40 +746,88 @@ pub(crate) fn should_skip_webrtc_due_to_locked_turn(
 #[cfg(any(target_os = "android", target_os = "ios"))]
 lazy_static::lazy_static! {
     static ref MOBILE_ICE_CONFIG_LOCK: TokioMutex<()> = TokioMutex::new(());
-    static ref MOBILE_ICE_OPTION_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Serializes mobile `OPTION_ICE_SERVERS` / bulk-options writes against
+    /// `MobileIceServersRestoreGuard` and carries a monotonic generation counter bumped on
+    /// every user/bulk ICE write so even saving the exact temporary STUN-only value
+    /// suppresses restoration on guard drop.
+    static ref MOBILE_ICE_OPTION_WRITE_LOCK: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
 }
 
-/// Serializes mobile `Config::set_option` writes against `MobileIceServersRestoreGuard`
-/// so a concurrent UI settings edit to `ice-servers` can never race between the guard's
-/// read and restore and get overwritten.
+/// Serializes mobile single-key `Config::set_option` writes against
+/// `MobileIceServersRestoreGuard` so a concurrent UI edit to `ice-servers` never races
+/// with drop restoration and explicit TURN removal is never undone.
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) fn set_mobile_option_serialized(key: String, value: String) {
     if key == keys::OPTION_ICE_SERVERS {
-        let _write_lock = MOBILE_ICE_OPTION_WRITE_LOCK
+        let mut gen = MOBILE_ICE_OPTION_WRITE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         Config::set_option(key, value);
+        *gen = gen.wrapping_add(1);
         LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), String::new());
     } else {
         Config::set_option(key, value);
     }
 }
 
+/// Serializes mobile bulk `trusted_devices::config::set_options` writes against
+/// `MobileIceServersRestoreGuard` so bulk settings saves never race between the guard's
+/// read and restore and explicit ICE edits (including TURN removal) are preserved.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) fn try_set_mobile_options_serialized(
+    m: HashMap<String, String>,
+) -> ResultType<()> {
+    let mut gen = MOBILE_ICE_OPTION_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::trusted_devices::config::set_options(m)?;
+    *gen = gen.wrapping_add(1);
+    LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), String::new());
+    Ok(())
+}
+
+/// Serializes mobile auth-only option updates (`2fa`, trusted-device policy) against
+/// `MobileIceServersRestoreGuard` without bumping the ICE edit generation so toggling
+/// auth settings while WebRTC init is running neither races with guard drop nor discards
+/// the user's temporarily-stripped TURN servers.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) fn try_set_mobile_auth_option_serialized(
+    key: String,
+    value: String,
+) -> ResultType<()> {
+    let _gen = MOBILE_ICE_OPTION_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut options = Config::get_options();
+    if value.is_empty() {
+        options.remove(&key);
+    } else {
+        options.insert(key, value);
+    }
+    crate::trusted_devices::config::set_options(options)
+}
+
 #[cfg(any(target_os = "android", target_os = "ios"))]
 struct MobileIceServersRestoreGuard {
     original: Option<String>,
     written_filtered: String,
+    written_gen: u64,
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 impl Drop for MobileIceServersRestoreGuard {
     fn drop(&mut self) {
         if let Some(original) = self.original.take() {
-            let _write_lock = MOBILE_ICE_OPTION_WRITE_LOCK
+            let gen = MOBILE_ICE_OPTION_WRITE_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let current = Config::get_option(keys::OPTION_ICE_SERVERS);
-            if should_restore_ice_servers_on_drop(&current, &self.written_filtered) {
+            if should_restore_ice_servers_on_drop(
+                &current,
+                &self.written_filtered,
+                *gen,
+                self.written_gen,
+            ) {
                 Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), original);
             }
             LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), String::new());
@@ -799,7 +851,7 @@ pub(crate) async fn create_mobile_webrtc_stream(
 ) -> ResultType<Option<WebRTCStream>> {
     let _lock = MOBILE_ICE_CONFIG_LOCK.lock().await;
     let (_restore_guard, effective) = {
-        let _write_lock = MOBILE_ICE_OPTION_WRITE_LOCK
+        let gen = MOBILE_ICE_OPTION_WRITE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let backup_raw = LocalConfig::get_option(MOBILE_ICE_SERVERS_BACKUP_KEY);
@@ -826,6 +878,7 @@ pub(crate) async fn create_mobile_webrtc_stream(
             Some(MobileIceServersRestoreGuard {
                 original: Some(original),
                 written_filtered: stun_only,
+                written_gen: *gen,
             })
         } else {
             None
@@ -859,6 +912,7 @@ pub struct ConnectStageTelemetry {
     pub should_schedule_bg_p2p_probe: bool,
     pub network_fp: Option<String>,
     pub connect_relay_rtt_ms: Option<u32>,
+    pub relay_server: Option<String>,
 }
 
 impl ConnectStageTelemetry {

@@ -438,7 +438,7 @@ pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()>
         *OPTIONS.lock().unwrap() = m;
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    crate::trusted_devices::config::set_options(m)?;
+    crate::client::adaptive_connect::try_set_mobile_options_serialized(m)?;
     Ok(())
 }
 
@@ -449,15 +449,17 @@ pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()>
         hbb_common::bail!("Invalid trusted-device expiration period");
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let mut options = ipc::get_options();
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let mut options = Config::get_options();
-    if value.is_empty() {
-        options.remove(&key);
-    } else {
-        options.insert(key, value);
+    {
+        let mut options = ipc::get_options();
+        if value.is_empty() {
+            options.remove(&key);
+        } else {
+            options.insert(key, value);
+        }
+        try_set_options(options)
     }
-    try_set_options(options)
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    crate::client::adaptive_connect::try_set_mobile_auth_option_serialized(key, value)
 }
 
 #[inline]

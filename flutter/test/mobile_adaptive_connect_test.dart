@@ -1605,16 +1605,20 @@ void main() {
       expect(input.ctrl, isFalse);
       expect(fake.sentKeyEvents, 0);
 
-      // Same cleanup for RawKeyUpEvent path.
+      // Same cleanup for RawKeyUpEvent path (handleRawKeyEvent).
       input.alt = true;
-      input.handleKeyEvent(
-        const KeyUpEvent(
-          physicalKey: PhysicalKeyboardKey.altLeft,
-          logicalKey: LogicalKeyboardKey.altLeft,
-          timeStamp: Duration(milliseconds: 60),
+      final rawRes = input.handleRawKeyEvent(
+        // ignore: deprecated_member_use
+        const RawKeyUpEvent(
+          data: _FakeRawKeyEventData(
+            logicalKey: LogicalKeyboardKey.altLeft,
+            physicalKey: PhysicalKeyboardKey.altLeft,
+          ),
         ),
       );
+      expect(rawRes, KeyEventResult.handled);
       expect(input.alt, isFalse);
+      expect(fake.sentKeyEvents, 0);
     });
 
     testWidgets(
@@ -1723,5 +1727,60 @@ void main() {
       expect(ffi.imageModel.renderedFrameSeq, greaterThan(seqBefore));
       expect(ffi.imageModel.hasFrame, isTrue);
     });
+
+    testWidgets(
+        'waitForFirstImage returning true during in-flight first RGBA decode preserves current-round frame',
+        (tester) async {
+      final fake = _AdaptiveFakeBinding();
+      platformFFI.setBindingForTesting(fake);
+      final ffi = FFI(null);
+      ffi.id = 'mac-123';
+      ffi.ffiModel.pi.displays.add(
+        Display()
+          ..width = 2
+          ..height = 2,
+      );
+      final seqBefore = ffi.imageModel.renderedFrameSeq;
+      final pixels = Uint8List(2 * 2 * 4);
+
+      // Simulate onEvent2UIRgba clearing waitForFirstImage, starting onRgba,
+      // and handlePeerInfo resuming to set waitForFirstImage=true while the
+      // current round's first RGBA frame is still decoding in flight.
+      ffi.ffiModel.waitForFirstImage.value = false;
+      await tester.runAsync(() async {
+        final decodeFut = ffi.imageModel.onRgba(0, pixels);
+        ffi.ffiModel.waitForFirstImage.value = true;
+        await decodeFut;
+      });
+
+      expect(ffi.imageModel.renderedFrameSeq, greaterThan(seqBefore));
+      expect(ffi.imageModel.hasFrame, isTrue);
+    });
   });
+}
+
+// ignore: deprecated_member_use
+class _FakeRawKeyEventData extends RawKeyEventData {
+  const _FakeRawKeyEventData({
+    required this.logicalKey,
+    required this.physicalKey,
+  });
+
+  @override
+  final LogicalKeyboardKey logicalKey;
+
+  @override
+  final PhysicalKeyboardKey physicalKey;
+
+  @override
+  String get keyLabel => '';
+
+  @override
+  // ignore: deprecated_member_use
+  bool isModifierPressed(ModifierKey key, {KeyboardSide side = KeyboardSide.any}) =>
+      false;
+
+  @override
+  // ignore: deprecated_member_use
+  KeyboardSide? getModifierSide(ModifierKey key) => null;
 }

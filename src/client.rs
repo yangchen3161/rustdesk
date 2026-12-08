@@ -236,11 +236,12 @@ impl Drop for StopOnDrop {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct BranchTiming {
     signaling_ms: u64,
     transport_ms: u64,
     connect_relay_rtt_ms: Option<u32>,
+    relay_server: Option<String>,
 }
 
 /// Race WebRTC against the other transports, preferring P2P: `select_ok` would always pick the
@@ -295,6 +296,12 @@ async fn race_transports_prefer_webrtc<'a, 'w, T: 'a>(
                         }
                     }
                     Err(e) => {
+                        // A rendezvous signature/key verification failure must fail closed
+                        // immediately instead of letting a sibling signaling leg fall back to
+                        // WSS or commit a held relay.
+                        if adaptive_connect::is_rendezvous_auth_error_msg(&format!("{:#}", e)) {
+                            return Err(e);
+                        }
                         // Commit a held relay only when nothing direct is still racing; otherwise
                         // keep it and let the survivor (or the window) decide.
                         if others_fut.is_none() {
@@ -345,22 +352,27 @@ async fn race_transports_prefer_webrtc<'a, 'w, T: 'a>(
                             others_fut = Some(select_ok(unfinished));
                         }
                     }
-                    Err(e) => match webrtc_err.take() {
-                        // Nothing more can win, but a parked relay is still a valid outcome — take
-                        // it before failing the connection.
-                        Some(we) => match held.take() {
-                            Some(conn) => return Ok(conn),
-                            None => {
-                                log::warn!("WebRTC leg also failed: {}", we);
-                                return Err(e);
-                            }
-                        },
-                        None if webrtc_fut.is_none() => match held.take() {
-                            Some(conn) => return Ok(conn),
-                            None => return Err(e),
-                        },
-                        None => others_err = Some(e),
-                    },
+                    Err(e) => {
+                        if adaptive_connect::is_rendezvous_auth_error_msg(&format!("{:#}", e)) {
+                            return Err(e);
+                        }
+                        match webrtc_err.take() {
+                            // Nothing more can win, but a parked relay is still a valid outcome — take
+                            // it before failing the connection.
+                            Some(we) => match held.take() {
+                                Some(conn) => return Ok(conn),
+                                None => {
+                                    log::warn!("WebRTC leg also failed: {}", we);
+                                    return Err(e);
+                                }
+                            },
+                            None if webrtc_fut.is_none() => match held.take() {
+                                Some(conn) => return Ok(conn),
+                                None => return Err(e),
+                            },
+                            None => others_err = Some(e),
+                        }
+                    }
                 }
             }
             _ = &mut window, if window_started => {
@@ -787,6 +799,7 @@ impl Client {
                 should_schedule_bg_p2p_probe: schedule_bg_probe && !direct,
                 network_fp: network_fp_key,
                 connect_relay_rtt_ms: timing.connect_relay_rtt_ms,
+                relay_server: timing.relay_server,
             });
         #[cfg(any(target_os = "android", target_os = "ios"))]
         if let Some(attempt) = attempt {
@@ -1805,7 +1818,7 @@ impl Client {
                                         );
                                         let (mut ws_conn, ws_used) = Self::request_relay(
                                             &peer,
-                                            relay_server_rr,
+                                            relay_server_rr.clone(),
                                             &rendezvous_server,
                                             !signed_id_pk.is_empty(),
                                             &key,
@@ -1860,7 +1873,7 @@ impl Client {
                                 );
                                 let (mut ws_relay_conn, used_wss) = Self::request_relay(
                                     &peer,
-                                    relay_server_rr,
+                                    relay_server_rr.clone(),
                                     &rendezvous_server,
                                     !signed_id_pk.is_empty(),
                                     &key,
@@ -1917,6 +1930,8 @@ impl Client {
                                 signaling_ms,
                                 transport_ms,
                                 connect_relay_rtt_ms: (!direct).then_some(secure_rtt_ms),
+                                relay_server: (!direct && !relay_server_rr.trim().is_empty())
+                                    .then_some(relay_server_rr),
                             },
                         ));
                     }
@@ -2095,6 +2110,7 @@ impl Client {
                 signaling_ms,
                 transport_ms,
                 connect_relay_rtt_ms,
+                relay_server: (!direct && !relay_server.trim().is_empty()).then_some(relay_server),
             },
         ))
     }
@@ -7907,6 +7923,29 @@ mod webrtc_race_tests {
         .unwrap();
         assert_eq!(got, "relay");
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn rendezvous_auth_error_fails_closed_without_sibling_or_held_relay() {
+        let err = race_transports_prefer_webrtc(
+            err_after(10, "Signature mismatch in key exchange"),
+            vec![ok_after(80, "sibling-wss-relay")],
+            60_000,
+            NOT_P2P,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Signature mismatch"));
+
+        let err2 = race_transports_prefer_webrtc(
+            ok_after(5, "held-relay"),
+            vec![err_after(20, "Handshake failed: invalid public key from rendezvous server")],
+            60_000,
+            NOT_P2P,
+        )
+        .await
+        .unwrap_err();
+        assert!(err2.to_string().contains("invalid public key"));
     }
 
     #[tokio::test]

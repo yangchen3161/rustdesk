@@ -254,6 +254,29 @@ impl<T: InvokeUiSession> Remote<T> {
                     &rendezvous_server,
                     round,
                 );
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                let actual_relay_host: String = self
+                    .handler
+                    .lc
+                    .read()
+                    .unwrap()
+                    .last_connect_telemetry
+                    .as_ref()
+                    .and_then(|t| t.relay_server.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        let configured =
+                            hbb_common::config::Config::get_option(keys::OPTION_RELAY_SERVER);
+                        if configured.trim().is_empty() {
+                            rendezvous_server.clone()
+                        } else {
+                            configured
+                        }
+                    });
+                if self.handler.is_closed() {
+                    self.handle_disconnected(round);
+                    return;
+                }
                 if !is_secured
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
                     && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
@@ -265,6 +288,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.handle_disconnected(round);
                     return;
                 }
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                let keyless_relay_wait_start = Instant::now();
                 self.handler.update_direct(Some(direct));
                 if conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA {
                     self.handler
@@ -324,6 +349,18 @@ impl<T: InvokeUiSession> Remote<T> {
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
+                                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                                        if self.maybe_failover_silent_keyless_relay(
+                                            round,
+                                            conn_type,
+                                            stream_type,
+                                            is_secured,
+                                            received,
+                                            &actual_relay_host,
+                                            None,
+                                        ) {
+                                            break;
+                                        }
                                         self.handler.on_establish_connection_error(err.to_string());
                                         break;
                                     }
@@ -344,6 +381,18 @@ impl<T: InvokeUiSession> Remote<T> {
                                     log::info!("Restart remote device");
                                     self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
                                 } else {
+                                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                                    if self.maybe_failover_silent_keyless_relay(
+                                        round,
+                                        conn_type,
+                                        stream_type,
+                                        is_secured,
+                                        received,
+                                        &actual_relay_host,
+                                        None,
+                                    ) {
+                                        break;
+                                    }
                                     log::info!("Reset by the peer");
                                     self.handler.msgbox("error", "Connection Error", "Reset by the peer", "");
                                 }
@@ -500,11 +549,13 @@ impl<T: InvokeUiSession> Remote<T> {
                             });
                             #[cfg(any(target_os = "android", target_os = "ios"))]
                             if self.maybe_failover_silent_keyless_relay(
+                                round,
                                 conn_type,
                                 stream_type,
+                                is_secured,
                                 received,
-                                &rendezvous_server,
-                                last_recv_time.elapsed(),
+                                &actual_relay_host,
+                                Some(keyless_relay_wait_start.elapsed()),
                             ) {
                                 break;
                             }
@@ -874,28 +925,31 @@ impl<T: InvokeUiSession> Remote<T> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn maybe_failover_silent_keyless_relay(
         &self,
+        round: u32,
         conn_type: ConnType,
         stream_type: &str,
+        is_secured: bool,
         received: bool,
-        rendezvous_server: &str,
-        silent_for: Duration,
+        actual_relay_host: &str,
+        silent_for: Option<Duration>,
     ) -> bool {
         if conn_type != ConnType::DEFAULT_CONN
+            || is_secured
             || received
             || stream_type != "Relay"
-            || silent_for
-                < Duration::from_millis(client::adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS)
+            || self.handler.is_closed()
         {
             return false;
         }
-        let configured_relay = hbb_common::config::Config::get_option(keys::OPTION_RELAY_SERVER);
-        let target_host = if configured_relay.trim().is_empty() {
-            rendezvous_server
-        } else {
-            configured_relay.as_str()
-        };
+        if let Some(elapsed) = silent_for {
+            if elapsed
+                < Duration::from_millis(client::adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS)
+            {
+                return false;
+            }
+        }
         if client::adaptive_connect::wss_443_fallback_url(
-            target_host,
+            actual_relay_host,
             true,
             &hbb_common::config::Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
             hbb_common::config::use_ws(),
@@ -905,19 +959,14 @@ impl<T: InvokeUiSession> Remote<T> {
         {
             return false;
         }
-        {
-            let mut lc = self.handler.lc.write().unwrap();
-            if lc.wss_relay_failover_tried {
-                return false;
-            }
-            lc.wss_relay_failover_tried = true;
-            lc.transient_wss_relay_failover = true;
+        if !self.handler.try_failover_wss_relay_from_round(round) {
+            return false;
         }
         log::info!(
-            "Keyless native TCP relay received zero bytes for {:?}; triggering 1-shot WSS-443 /ws/relay reconnect failover",
+            "Keyless native TCP relay ({}) failed/stalled before first byte ({:?}); triggered 1-shot WSS-443 /ws/relay reconnect failover",
+            actual_relay_host,
             silent_for
         );
-        self.handler.reconnect(false);
         true
     }
 
