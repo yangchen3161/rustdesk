@@ -1,6 +1,7 @@
 import 'dart:async';
 
-import 'package:flutter/gestures.dart' show GestureBinding;
+import 'package:flutter/gestures.dart'
+    show GestureBinding, PointerPanZoomStartEvent, PointerPanZoomEndEvent;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
@@ -1219,6 +1220,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Widget _silentResumeStatus() {
     return SilentResumeStatusBanner(
+      pillKey: _silentResumePointers.pillKey,
       label: translate('Connecting...'),
       cancelTooltip: translate('Cancel'),
       onCancel: closeConnection,
@@ -2377,12 +2379,14 @@ class FABLocation extends FloatingActionButtonLocation {
 
 /// A barrier cannot change the hit-test path of a finger already down.
 class SilentResumePointerTracker {
+  final RxBool _reconnecting;
+  final pillKey = GlobalKey();
   final _downPointers = <int>{};
   late final Worker _worker;
 
-  SilentResumePointerTracker(RxBool reconnecting) {
+  SilentResumePointerTracker(this._reconnecting) {
     GestureBinding.instance.pointerRouter.addGlobalRoute(_trackPointer);
-    _worker = ever(reconnecting, (bool active) {
+    _worker = ever(_reconnecting, (bool active) {
       if (active) {
         for (final pointer in _downPointers.toList()) {
           GestureBinding.instance.cancelPointer(pointer);
@@ -2392,8 +2396,17 @@ class SilentResumePointerTracker {
   }
 
   void _trackPointer(PointerEvent event) {
-    if (event is PointerDownEvent) _downPointers.add(event.pointer);
-    if (event is PointerUpEvent || event is PointerCancelEvent) {
+    if (event is PointerDownEvent || event is PointerPanZoomStartEvent) {
+      _downPointers.add(event.pointer);
+      if (_reconnecting.value) {
+        final box = pillKey.currentContext?.findRenderObject();
+        if (box is! RenderBox || !box.hasSize ||
+            !box.paintBounds.contains(box.globalToLocal(event.position))) {
+          GestureBinding.instance.cancelPointer(event.pointer);
+        }
+      }
+    } else if (event is PointerUpEvent || event is PointerCancelEvent ||
+        event is PointerPanZoomEndEvent) {
       _downPointers.remove(event.pointer);
     }
   }
@@ -2431,11 +2444,13 @@ class SilentResumeTouchBarrier extends StatelessWidget {
 class SilentResumeStatusBanner extends StatelessWidget {
   const SilentResumeStatusBanner({
     super.key,
+    this.pillKey,
     required this.label,
     required this.cancelTooltip,
     required this.onCancel,
   });
 
+  final Key? pillKey;
   final String label;
   final String cancelTooltip;
   final VoidCallback onCancel;
@@ -2451,6 +2466,7 @@ class SilentResumeStatusBanner extends StatelessWidget {
         bottom: false,
         child: Center(
           child: Material(
+            key: pillKey,
             color: colors.surface,
             elevation: 2,
             borderRadius: BorderRadius.circular(24),

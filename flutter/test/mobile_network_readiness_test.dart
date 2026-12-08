@@ -1,9 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' as common;
+import 'package:flutter_hbb/common/widgets/remote_input.dart';
 import 'package:flutter_hbb/consts.dart'
     show kOptionAllowAskForNoteAtEndOfConnection, kOptionTouchMode;
 import 'package:flutter_hbb/generated_bridge.dart';
@@ -19,7 +21,7 @@ import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:get/get.dart' show Obx, Rx;
+import 'package:get/get.dart' show Obx, Rx, RxBool;
 import 'package:uuid/uuid.dart';
 
 class _Binding extends Fake implements RustdeskImpl {
@@ -123,6 +125,18 @@ class _Binding extends Fake implements RustdeskImpl {
 }
 
 class _Input extends Fake implements InputModel {
+  final mouseEvents = <(String, MouseButtons)>[];
+  @override
+  final relativeMouseMode = RxBool(false);
+  @override
+  bool get keyboardPerm => true;
+  @override
+  bool get isViewCamera => false;
+  @override
+  Future<void> sendMouse(String type, MouseButtons button) async {
+    mouseEvents.add((type, button));
+  }
+
   @override
   bool setRelativeMouseMode(bool enabled) => true;
 
@@ -220,6 +234,10 @@ class _LanPeers extends Fake implements Peers {
 class _Session extends Fake implements FFI {
   @override
   String id = 'peer';
+  @override
+  Future<void> onEvent2UIRgba([EventToUI? frame]) async {
+    ffiModel.onVideoFrame(frame);
+  }
   @override
   final sessionId = const Uuid().v4obj();
   @override
@@ -511,6 +529,7 @@ void main() {
 
         // Trailing disconnect from the dying socket is coalesced without firing.
         await event(transientErr);
+        await event({'name': 'connection_ready'});
         expect(model.silentResumeRetryPolicy.attemptCount, 0);
         expect(binding.reconnects, isEmpty);
 
@@ -536,7 +555,11 @@ void main() {
       ));
       session.lanPeersModel.peers.add(Peer.fromJson({'id': '987654321'}));
       model.setConnectionType('987654321', true, true, 'TCP');
+      const domain = 'desktop.office.example:21118';
+      expect(isDirectIpOrLanPeer(domain), isTrue);
+      expect(isDirectIpOrLanPeer('desktop.office.example'), isFalse);
       for (final peer in [
+        domain,
         '987654321',
         '192.168.1.5:21118',
         'fe80::1',
@@ -884,22 +907,75 @@ void main() {
       },
     );
 
+    const twoDisplayPeerInfo = {
+      'name': 'peer_info',
+      'username': 'peer',
+      'hostname': 'host',
+      'platform': 'Linux',
+      'version': '1.5.3',
+      'current_display': '0',
+      'features': '{}',
+      'displays':
+          '[{"width":1920,"height":1080},{"width":2560,"height":1440}]',
+      'resolutions': '[]',
+    };
+
+    testWidgets('connection_ready disarms a retry while peer_info is delayed',
+        (tester) async {
+      model.markMobileForegroundResumed();
+      await event(disconnect);
+      await event(transientErr);
+      await tester.pump(const Duration(milliseconds: 100));
+      await event({'name': 'connection_ready'});
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(binding.reconnects, [(session.sessionId, false)]);
+      expect(model.onVideoFrame(const EventToUI.rgba(0)), isFalse);
+      await event(twoDisplayPeerInfo);
+      expect(model.onVideoFrame(const EventToUI.rgba(0)), isTrue);
+    });
+
+    for (final frameFirst in [true, false]) {
+      testWidgets('Android shared GPU slot restores display 1 (frame first: $frameFirst)',
+          (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        try {
+          model.pi.isSet.value = true;
+          model.pi.currentDisplay = 1;
+          model.markMobileForegroundResumed();
+          await event(disconnect);
+          await event(twoDisplayPeerInfo);
+          expect(binding.switchedDisplays, [[1]]);
+          const slot = EventToUI.texture(0, true);
+          if (frameFirst) {
+            expect(model.onVideoFrame(slot), isFalse);
+          }
+          await event({
+            'name': 'switch_display',
+            'display': '1',
+            'x': '0',
+            'y': '0',
+            'width': '2560',
+            'height': '1440',
+            'cursor_embedded': '0',
+            'resolutions': '[]',
+          });
+          if (!frameFirst) {
+            expect(model.onVideoFrame(const EventToUI.rgba(0)), isFalse);
+            expect(model.onVideoFrame(slot), isTrue);
+          }
+          expect(model.silentResumeReconnecting.value, isFalse);
+          await tester.pump(const Duration(seconds: 4));
+          expect(session.dialogManager.tags, isEmpty);
+          expect(session.dialogManager.loading, isEmpty);
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+        }
+      });
+    }
+
     testWidgets(
       'restores previously active display 1 after multi-display silent reconnect',
       (tester) async {
-        const twoDisplayPeerInfo = {
-          'name': 'peer_info',
-          'username': 'peer',
-          'hostname': 'host',
-          'platform': 'Linux',
-          'version': '1.5.3',
-          'current_display': '0',
-          'features': '{}',
-          'displays':
-              '[{"width":1920,"height":1080},{"width":2560,"height":1440}]',
-          'resolutions': '[]',
-        };
-
         // Pre-disconnect state: connected on display 1 of 2.
         model.pi.isSet.value = true;
         model.pi.displays.value = [
@@ -981,6 +1057,59 @@ void main() {
   });
 
   group('canvas touch guard widget', () {
+    testWidgets('silent resume cancels an in-progress trackpad pan/zoom',
+        (tester) async {
+      final reconnecting = RxBool(false);
+      final pointers = SilentResumePointerTracker(reconnecting);
+      addTearDown(pointers.dispose);
+      var updates = 0;
+      var cancels = 0;
+      var ends = 0;
+      await tester.pumpWidget(Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerPanZoomUpdate: (_) => updates++,
+        onPointerCancel: (_) => cancels++,
+        onPointerPanZoomEnd: (_) => ends++,
+        child: const SizedBox.expand(),
+      ));
+      final pad = await tester.createGesture(kind: PointerDeviceKind.trackpad);
+      const position = Offset(80, 80);
+      await pad.panZoomStart(position);
+      await pad.panZoomUpdate(position, pan: const Offset(4, 0));
+      reconnecting.value = true;
+      await tester.pump();
+      await pad.panZoomUpdate(position, pan: const Offset(8, 0));
+      await pad.panZoomEnd();
+      expect((updates, cancels, ends), (1, 1, 0));
+    });
+
+    testWidgets('silent resume releases an established mouse hold-drag once',
+        (tester) async {
+      final wasMobile = common.isMobile;
+      common.isMobile = true;
+      addTearDown(() => common.isMobile = wasMobile);
+      final session = _Session();
+      final reconnecting = session.ffiModel.silentResumeReconnecting;
+      final pointers = SilentResumePointerTracker(reconnecting);
+      addTearDown(pointers.dispose);
+      await tester.pumpWidget(MaterialApp(home: RawTouchGestureDetectorRegion(
+        ffi: session, child: const ColoredBox(color: Colors.black),
+      )));
+      const point = Offset(100, 100);
+      await tester.tapAt(point);
+      await tester.pump(const Duration(milliseconds: 75));
+      final finger = await tester.startGesture(point);
+      await tester.pump(const Duration(milliseconds: 310));
+      final events = session.inputModel.mouseEvents;
+      expect(events, [('down', MouseButtons.left)]);
+      reconnecting.value = true;
+      await tester.pump();
+      expect(events, [('down', MouseButtons.left), ('up', MouseButtons.left)]);
+      await finger.up();
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(events, [('down', MouseButtons.left), ('up', MouseButtons.left)]);
+    });
+
     testWidgets(
       'blocks canvas taps while silentResumeReconnecting is true and keeps Cancel button tappable',
       (tester) async {
@@ -1015,6 +1144,7 @@ void main() {
                       const SilentResumeTouchBarrier(),
                     if (model.silentResumeReconnecting.value)
                       SilentResumeStatusBanner(
+                        pillKey: pointers.pillKey,
                         label: 'Connecting...',
                         cancelTooltip: 'Cancel',
                         onCancel: () => cancelTaps++,
@@ -1036,6 +1166,9 @@ void main() {
         final finger = await tester.startGesture(center);
         // A down before activation still belongs to the old hit-test path.
         model.silentResumeReconnecting.value = true;
+        // This hit test still sees the canvas before Obx rebuilds the stack.
+        final lateFinger = await tester.startGesture(center);
+        await lateFinger.up();
         await tester.pump();
 
         expect(find.byType(SilentResumeTouchBarrier), findsOneWidget);

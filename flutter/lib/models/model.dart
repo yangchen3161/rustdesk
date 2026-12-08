@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 
 import 'package:bot_toast/bot_toast.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -128,6 +129,8 @@ class FfiModel with ChangeNotifier {
   bool _silentResumePeerInfoReceived = false;
   int? _silentResumeSavedDisplay;
   int? _silentResumeExpectedDisplay;
+  bool _silentResumeSwitchConfirmed = false;
+  EventToUI_Texture? _silentResumeSharedFrame;
   DateTime? _mobileResumedUntil;
   Timer? _silentResumeEscalationTimer;
   final SilentResumeRetryPolicy _silentResumeRetryPolicy =
@@ -363,13 +366,16 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'connection_ready') {
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
-        if (!silentResumeReconnecting.value &&
+        if (silentResumeReconnecting.value &&
+            _silentResumeRetryPolicy.hasDispatchedAttempt) {
+          _silentResumeRetryPolicy.disarmPendingAttempt();
+        } else if (!silentResumeReconnecting.value &&
             !_silentResumeRetryPolicy.hasPendingAttempt) {
           resetRestartReconnectState();
         }
       } else if (name == 'switch_display') {
         // switch display is kept for backward compatibility
-        handleSwitchDisplay(evt, sessionId, peerId);
+        await handleSwitchDisplay(evt, sessionId, peerId);
       } else if (name == 'cursor_id') {
         updateLastCursorId(evt);
         handleCursorId(evt);
@@ -833,8 +839,8 @@ class FfiModel with ChangeNotifier {
     }
   }
 
-  handleSwitchDisplay(
-      Map<String, dynamic> evt, SessionID sessionId, String peerId) {
+  Future<void> handleSwitchDisplay(
+      Map<String, dynamic> evt, SessionID sessionId, String peerId) async {
     final display = int.parse(evt['display']);
 
     if (_pi.currentDisplay != kAllDisplayValue) {
@@ -881,6 +887,15 @@ class FfiModel with ChangeNotifier {
 
     if (!_pi.isSupportMultiUiSession || _pi.currentDisplay == display) {
       handleResolutions(peerId, evt['resolutions']);
+    }
+    if (_silentResumeExpectedDisplay == display &&
+        _pi.currentDisplay == display) {
+      _silentResumeSwitchConfirmed = true;
+      final frame = _silentResumeSharedFrame;
+      if (frame != null) {
+        _silentResumeSharedFrame = null;
+        await parent.target?.onEvent2UIRgba(frame);
+      }
     }
     notifyListeners();
   }
@@ -1154,28 +1169,50 @@ class FfiModel with ChangeNotifier {
     _mobileResumedUntil = null;
     _silentResumeEscalationTimer?.cancel();
     _silentResumeEscalationTimer = null;
-    _silentResumeExpectedDisplay = null;
+    _clearSilentResumeDisplay();
     _silentResumePeerInfoReceived = false;
     _silentResumeSavedDisplay = null;
     silentResumeReconnecting.value = false;
   }
 
-  bool _ignoreResumeFrameFrom(int display) =>
-      _silentResumeRetryPolicy.hasPendingAttempt ||
-      (_silentResumeExpectedDisplay != null && display != _silentResumeExpectedDisplay);
+  void _clearSilentResumeDisplay() {
+    _silentResumeExpectedDisplay = null;
+    _silentResumeSwitchConfirmed = false;
+    _silentResumeSharedFrame = null;
+  }
+
+  // Android's asynchronous GPU callback identifies the shared surface's slot.
+  bool _usesSharedTextureSlot(EventToUI_Texture frame) =>
+      defaultTargetPlatform == TargetPlatform.android && frame.field0 == 0;
+
+  bool _ignoreResumeFrame(EventToUI frame) {
+    if (_silentResumeRetryPolicy.hasPendingAttempt) return true;
+    final expected = _silentResumeExpectedDisplay;
+    if (expected == null) return false;
+    if (frame is EventToUI_Texture) {
+      return !_usesSharedTextureSlot(frame) && frame.field0 != expected;
+    }
+    return frame is EventToUI_Rgba && frame.field0 != expected;
+  }
 
   bool onVideoFrame(EventToUI? frame) {
     // A waiting-for-image timer can report the cached image without a native frame event.
-    final display = switch (frame) {
-      EventToUI_Rgba() => frame.field0,
-      EventToUI_Texture() => frame.field0,
-      _ => null,
-    };
     if (!silentResumeReconnecting.value ||
         !_silentResumePeerInfoReceived ||
-        display == null ||
-        _ignoreResumeFrameFrom(display)) {
+        frame == null ||
+        (frame is! EventToUI_Texture && frame is! EventToUI_Rgba) ||
+        _ignoreResumeFrame(frame)) {
       return false;
+    }
+    if (_silentResumeExpectedDisplay != null &&
+        frame is EventToUI_Texture &&
+        _usesSharedTextureSlot(frame)) {
+      if (!frame.field1) return false;
+      if (!_silentResumeSwitchConfirmed) {
+        // The native side can emit only one notification per render type.
+        _silentResumeSharedFrame = frame;
+        return false;
+      }
     }
     clearSilentResumeReconnect();
     return true;
@@ -1726,7 +1763,7 @@ class FfiModel with ChangeNotifier {
     if (!isCache && silentResumeReconnecting.value) {
       _silentResumePeerInfoReceived = true;
       final savedDisplay = _silentResumeSavedDisplay;
-      _silentResumeExpectedDisplay = null;
+      _clearSilentResumeDisplay();
       if (savedDisplay != null &&
           (connType == ConnType.defaultConn ||
               connType == ConnType.viewCamera) &&
@@ -4793,7 +4830,7 @@ class FFI {
         }
       } else if (message is EventToUI_Rgba) {
         final display = message.field0;
-        if (isMobile && ffiModel._ignoreResumeFrameFrom(display)) {
+        if (isMobile && ffiModel._ignoreResumeFrame(message)) {
           // Release the stale buffer without replacing the preserved image.
           platformFFI.nextRgba(sessionId, display);
           return;
@@ -4825,7 +4862,8 @@ class FFI {
         }
         textureModel.setTextureType(display: display, gpuTexture: gpuTexture);
         if (isMobile) {
-          if (ffiModel._ignoreResumeFrameFrom(display)) return;
+          if (isAndroid && !gpuTexture) ffiModel._silentResumeSharedFrame = null;
+          if (ffiModel._ignoreResumeFrame(message)) return;
           await imageModel.onTextureFrame(display, gpuTexture: gpuTexture);
         }
         // On Android, gpuTexture=false signals a fallback back to software RGBA;

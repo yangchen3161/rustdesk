@@ -105,6 +105,7 @@ class _RawTouchGestureDetectorRegionState
   // `onDoubleTap()` does not provide the position of the tap event.
   Offset _lastPosOfDoubleTapDown = Offset.zero;
   bool _touchModePanStarted = false;
+  bool _longPressDragButtonDown = false;
   Offset _doubleFinerTapPosition = Offset.zero;
 
   // For mouse mode, we need to block the events when the cursor is in a blocked area.
@@ -116,7 +117,8 @@ class _RawTouchGestureDetectorRegionState
   FFI get ffi => widget.ffi;
   FfiModel get ffiModel => widget.ffiModel;
   InputModel get inputModel => widget.inputModel;
-  bool get handleTouch => (isDesktop || isWebDesktop) || ffiModel.touchMode;
+  bool get handleTouch =>
+      (!isMobile && (isDesktop || isWebDesktop)) || ffiModel.touchMode;
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
@@ -357,7 +359,11 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     if (!handleTouch) {
-      if (isSpecialHoldDragActive) return;
+      if (isSpecialHoldDragActive ||
+          _longPressDragButtonDown ||
+          !inputModel.keyboardPerm ||
+          inputModel.isViewCamera) return;
+      _longPressDragButtonDown = true;
       await inputModel.sendMouse('down', MouseButtons.left);
     }
   }
@@ -372,13 +378,16 @@ class _RawTouchGestureDetectorRegionState
     }
   }
 
-  onHoldDragEnd(DragEndDetails d) async {
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if (!handleTouch) {
-      await inputModel.sendMouse('up', MouseButtons.left);
-    }
+  void _releaseHoldDrag() {
+    if (!_longPressDragButtonDown) return;
+    _longPressDragButtonDown = false;
+    inputModel.sendMouse('up', MouseButtons.left);
+  }
+
+  @override
+  void dispose() {
+    _releaseHoldDrag();
+    super.dispose();
   }
 
   onOneFingerPanStart(BuildContext context, DragStartDetails d) async {
@@ -545,7 +554,6 @@ class _RawTouchGestureDetectorRegionState
     }
   }
 
-  get onHoldDragCancel => null;
   get onThreeFingerVerticalDragUpdate => ffi.ffiModel.isPeerAndroid
       ? null
       : (d) {
@@ -593,8 +601,8 @@ class _RawTouchGestureDetectorRegionState
               (instance) => instance
                 ..onHoldDragStart = onHoldDragStart
                 ..onHoldDragUpdate = onHoldDragUpdate
-                ..onHoldDragCancel = onHoldDragCancel
-                ..onHoldDragEnd = onHoldDragEnd),
+                ..onHoldDragCancel = _releaseHoldDrag
+                ..onHoldDragEnd = (_) => _releaseHoldDrag()),
       DoubleFinerTapGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<DoubleFinerTapGestureRecognizer>(
               () => DoubleFinerTapGestureRecognizer(), (instance) {

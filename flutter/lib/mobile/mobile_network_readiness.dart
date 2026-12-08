@@ -190,11 +190,17 @@ bool isNonRetryableResumeError({
   return _nonRetryableResumeErrorPattern.hasMatch(combined);
 }
 
+// Keep the domain:port syntax in sync with hbb_common::is_domain_port_str.
+final _directDomainPort = RegExp(
+  r'^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z-]{0,61}[a-z]:[0-9]{1,5}$',
+);
+
 /// RustDesk IDs (including IDs qualified with a rendezvous server) use the
-/// internet path. An explicit IP or local DNS name can use isolated Wi-Fi.
+/// internet path. Direct TCP endpoints and local names can use isolated Wi-Fi.
 bool isDirectIpOrLanPeer(String peerId) {
   final target = peerId.trim().toLowerCase();
   if (target.contains('@') || target.isEmpty) return false;
+  if (_directDomainPort.hasMatch(target)) return true;
   // Bare IPv6 literals have no URI brackets.
   if (target.contains(':') && InternetAddress.tryParse(target) != null) {
     return true;
@@ -233,12 +239,15 @@ class SilentResumeRetryPolicy {
   final MobileNetworkReadiness _readiness;
 
   int _attemptCount = 0;
+  bool _hasDispatchedAttempt = false;
   bool _initialDispatchPending = false;
   bool _requireInternetValidation = true;
   bool _deferredUntilForeground = false;
   Timer? _retryTimer;
   VoidCallback? _pendingAction;
   NetworkPathSnapshot? _armedPath;
+
+  bool get hasDispatchedAttempt => _hasDispatchedAttempt;
 
   int get attemptCount => _attemptCount;
 
@@ -325,6 +334,7 @@ class SilentResumeRetryPolicy {
   void reset() {
     disarmPendingAttempt();
     _attemptCount = 0;
+    _hasDispatchedAttempt = false;
   }
 
   void _onReadinessChanged() {
@@ -346,6 +356,7 @@ class SilentResumeRetryPolicy {
     if (action == null) return;
     if (!_initialDispatchPending) _attemptCount++;
     disarmPendingAttempt();
+    _hasDispatchedAttempt = true;
     action();
   }
 }
