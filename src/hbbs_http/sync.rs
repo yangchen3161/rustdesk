@@ -348,8 +348,6 @@ async fn handle_config_options(
     // strategy sync never snapshots a temporarily stripped list and overwrites TURN.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let _mobile_ice_guard = crate::client::adaptive_connect::lock_mobile_ice_config().await;
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let touches_ice_servers = config_options.contains_key(keys::OPTION_ICE_SERVERS);
     let mut options = Config::get_options();
     let default_settings = config::DEFAULT_SETTINGS.read().unwrap().clone();
     config_options
@@ -384,17 +382,9 @@ async fn handle_config_options(
         }
         // Authentication update failures must not block unrelated strategy options.
         Config::set_options(non_auth_options);
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        if touches_ice_servers {
-            crate::client::adaptive_connect::note_mobile_ice_options_synced();
-        }
         return crate::trusted_devices::config::update_options(options).await;
     }
     Config::set_options(options);
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    if touches_ice_servers {
-        crate::client::adaptive_connect::note_mobile_ice_options_synced();
-    }
     Ok(())
 }
 

@@ -649,12 +649,16 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
       onActiveRoundChanged(round);
     }
     if (_state != AdaptiveP2pUpgradeState.upgrading) return;
-    if (!_postReconnectConnected) {
-      _postReconnectBaselineFrameSeq = getRenderedFrameSeq?.call() ??
-          _postReconnectBaselineFrameSeq;
-    }
     _postReconnectConnected = true;
     _upgradedToDirect = direct;
+    // If the replacement round's first RGBA frame already finished rendering
+    // while connect_timing_stages was queued in controlEventChain, complete
+    // immediately instead of overwriting the baseline and timing out at 4s on
+    // a static desktop.
+    final currentSeq = getRenderedFrameSeq?.call();
+    if (currentSeq != null && currentSeq > _postReconnectBaselineFrameSeq) {
+      onVideoFrameRendered(renderedFrameSeq: currentSeq);
+    }
   }
 
   /// Notified when a decoded video frame/texture actually renders on Flutter.

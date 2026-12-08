@@ -1135,7 +1135,6 @@ class FfiModel with ChangeNotifier {
     waitForFirstImage.value = true;
     waitForImageDialogShow.value = true;
     isRefreshing = false;
-    parent.target?.imageModel.advanceDecodeEpoch();
     parent.target?.imageModel.clearImage();
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
@@ -2053,6 +2052,7 @@ class ImageModel with ChangeNotifier {
   clearImage() {
     _image = null;
     _hasTextureFrame = false;
+    _decodeEpoch++;
   }
 
   Future<void> onTextureFrame(int display, {required bool gpuTexture}) async {

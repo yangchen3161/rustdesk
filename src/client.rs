@@ -2350,6 +2350,12 @@ impl Client {
                     Err(e) => {
                         // this direct is mainly used by on_establish_connection_error, so we update it here before bail
                         interface.update_direct(Some(false));
+                        if adaptive_connect::is_typed_rendezvous_auth_error(&e) {
+                            return Err(adaptive_connect::wrap_rendezvous_auth_error(anyhow!(
+                                "Failed to connect via relay server: {}",
+                                e
+                            )));
+                        }
                         bail!("Failed to connect via relay server: {}", e);
                     }
                 }
@@ -2921,6 +2927,9 @@ impl Client {
                             max_attempts += 1;
                         }
                         continue;
+                    }
+                    if adaptive_connect::is_rendezvous_auth_error_msg(&format!("{:#}", err)) {
+                        return Err(adaptive_connect::wrap_rendezvous_auth_error(err));
                     }
                     return Err(err);
                 }

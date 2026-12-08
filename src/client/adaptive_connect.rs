@@ -800,20 +800,9 @@ pub(crate) async fn lock_mobile_ice_config() -> hbb_common::tokio::sync::MutexGu
     MOBILE_ICE_CONFIG_LOCK.lock().await
 }
 
-/// Records that an external config sync explicitly touched `OPTION_ICE_SERVERS` so any
-/// stale crash backup is cleared and write generation advances.
-#[cfg(any(target_os = "android", target_os = "ios"))]
-pub(crate) fn note_mobile_ice_options_synced() {
-    let mut state = MOBILE_ICE_OPTION_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    state.active_full_ice = None;
-    state.write_gen = state.write_gen.wrapping_add(1);
-    LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), String::new());
-}
-
 /// Serialized mobile single-key `Config::get_option` read that returns the pre-filter
-/// full ICE list transparently if a temporary STUN-only guard is currently active.
+/// full ICE list transparently if a temporary STUN-only guard is currently active, and
+/// recovers any un-restored crash backup before reading.
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) fn get_mobile_option_serialized(key: &str) -> String {
     if key == keys::OPTION_ICE_SERVERS {
@@ -823,18 +812,42 @@ pub(crate) fn get_mobile_option_serialized(key: &str) -> String {
         if let Some(ref full) = state.active_full_ice {
             return full.clone();
         }
-        return Config::get_option(key);
+        let current = Config::get_option(key);
+        let backup_raw = LocalConfig::get_option(MOBILE_ICE_SERVERS_BACKUP_KEY);
+        let (recovered, clear_backup) =
+            recover_ice_servers_from_backup_if_needed(&current, &backup_raw);
+        if clear_backup {
+            if recovered != current {
+                Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), recovered.clone());
+            }
+            LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), String::new());
+            return recovered;
+        }
+        return current;
     }
     Config::get_option(key)
 }
 
 /// Serialized mobile `Config::get_options` read that substitutes `active_full_ice`
-/// transparently so unrelated bulk UI saves never snapshot the temporary STUN-only list.
+/// transparently (and recovers any crash backup when no guard is active) so unrelated
+/// bulk UI saves never snapshot the temporary STUN-only list.
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) fn get_mobile_options_serialized() -> HashMap<String, String> {
     let state = MOBILE_ICE_OPTION_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if state.active_full_ice.is_none() {
+        let current = Config::get_option(keys::OPTION_ICE_SERVERS);
+        let backup_raw = LocalConfig::get_option(MOBILE_ICE_SERVERS_BACKUP_KEY);
+        let (recovered, clear_backup) =
+            recover_ice_servers_from_backup_if_needed(&current, &backup_raw);
+        if clear_backup {
+            if recovered != current {
+                Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), recovered);
+            }
+            LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), String::new());
+        }
+    }
     let mut options = Config::get_options();
     if let Some(ref full) = state.active_full_ice {
         if full.is_empty() {
@@ -865,15 +878,38 @@ pub(crate) fn set_mobile_option_serialized(key: String, value: String) {
 }
 
 /// Serializes mobile bulk `trusted_devices::config::set_options` writes against
-/// `MobileIceServersRestoreGuard` so bulk settings saves never race between the guard's
-/// read and restore and explicit ICE edits (including TURN removal) are preserved.
+/// `MobileIceServersRestoreGuard`:
+/// - If a temporary STUN-only guard is active and the caller's map still carries the
+///   unchanged pre-filter `active_full_ice` value (unrelated settings edit), keep the
+///   temporary STUN-only value in `Config` while `WebRTCStream::new` runs and preserve
+///   `active_full_ice`/`write_gen` so `guard.drop` restores TURN without leaking TURN
+///   into a healthy-network probe.
+/// - Otherwise (explicit ICE edit, including TURN removal), write the caller's ICE
+///   servers directly, bump `write_gen`, and clear `active_full_ice` and backup.
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) fn try_set_mobile_options_serialized(
-    m: HashMap<String, String>,
+    mut m: HashMap<String, String>,
 ) -> ResultType<()> {
     let mut state = MOBILE_ICE_OPTION_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let unchanged_during_active_guard = state.active_full_ice.as_ref().is_some_and(|full| {
+        let incoming = m
+            .get(keys::OPTION_ICE_SERVERS)
+            .map(String::as_str)
+            .unwrap_or("");
+        incoming == full.as_str()
+    });
+    if unchanged_during_active_guard {
+        let current_temp = Config::get_option(keys::OPTION_ICE_SERVERS);
+        if current_temp.is_empty() {
+            m.remove(keys::OPTION_ICE_SERVERS);
+        } else {
+            m.insert(keys::OPTION_ICE_SERVERS.to_owned(), current_temp);
+        }
+        crate::trusted_devices::config::set_options(m)?;
+        return Ok(());
+    }
     crate::trusted_devices::config::set_options(m)?;
     state.active_full_ice = None;
     state.write_gen = state.write_gen.wrapping_add(1);
