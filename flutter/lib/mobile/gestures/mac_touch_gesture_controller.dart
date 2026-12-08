@@ -781,7 +781,7 @@ class MacTouchGestureController {
   void _moveCursorPrecision(Offset delta) {
     if (delta == Offset.zero) return;
     final scaled = delta * _config.precisionCursorFactor;
-    _leftHold.moveHeldCursor(sink, scaled);
+    _leftHold.moveHeldCursor(sink, scaled, bindHold: false);
   }
 
   void _resetScrollAxisState() {

@@ -660,6 +660,36 @@ void main() {
           [('down', MouseButtons.left), ('up', MouseButtons.left)]);
     });
 
+    testWidgets(
+        'a canceled virtual Left preserves the precision auto-click position',
+        (tester) async {
+      final bus = MacTouchFeedbackBus();
+      final sink = _RecordingSink();
+      final controller = MacTouchGestureController(
+        sink: sink,
+        feedback: bus,
+        configProvider: () => const MacGestureConfig(
+            preset: MacGesturePreset.directTouchScroll,
+            precisionAutoClickOnRelease: true),
+        clickPulseDuration: Duration.zero,
+      );
+      addTearDown(controller.dispose);
+      controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
+      await tester.pump(const Duration(milliseconds: 450));
+      controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
+      await tester.pump();
+      expect(sink.cursor, const Offset(107, 64));
+
+      bus.acquireLeftHold(MacLeftHolder.virtualLeft, sink);
+      controller.handlePointerMove(_move(1, const Offset(180, 100), 470));
+      bus.cancelLeftHold(MacLeftHolder.virtualLeft, sink);
+      controller.handlePointerUp(_up(1, const Offset(180, 100), 470));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(sink.downPositions, [const Offset(128, 64)]);
+      expect(sink.mouseEvents,
+          [('down', MouseButtons.left), ('up', MouseButtons.left)]);
+    });
+
     for (final liftEarly in [false, true]) {
       testWidgets(
           'corrected direct tap finishes before a drag (early lift: $liftEarly)',
@@ -1416,6 +1446,40 @@ void main() {
         expect(sink.eventLog, events);
         await tester.pump(const Duration(milliseconds: 1));
         expect(sink.eventLog, [...events, 'up:left']);
+      }
+    });
+
+    testWidgets('only the owner can interrupt a shared native click pulse',
+        (tester) async {
+      for (final teardownHolder in MacLeftHolder.values) {
+        for (final canvasLifted in [true, false]) {
+          final bus = MacTouchFeedbackBus();
+          final sink = _RecordingSink();
+          bus.acquireLeftHold(MacLeftHolder.virtualLeft, sink);
+          bus.acquireLeftHold(MacLeftHolder.canvasDrag, sink);
+          bus.releaseLeftHold(MacLeftHolder.virtualLeft, sink,
+              minHoldDuration: const Duration(milliseconds: 25));
+          await tester.pump(const Duration(milliseconds: 5));
+          if (canvasLifted) {
+            bus.releaseLeftHold(MacLeftHolder.canvasDrag, sink);
+            await tester.pump();
+          }
+          expect(sink.eventLog, ['down:left']);
+          bus.forceReleaseLeftHold(teardownHolder, sink);
+          final overlayDisabled = teardownHolder == MacLeftHolder.virtualLeft;
+          final expected = ['down:left', if (overlayDisabled) 'up:left'];
+          if (canvasLifted) expect(sink.eventLog, expected);
+          if (!canvasLifted && overlayDisabled) {
+            expect(sink.eventLog, ['down:left']);
+            bus.releaseLeftHold(MacLeftHolder.canvasDrag, sink);
+          }
+          await tester.pump();
+          expect(sink.eventLog, expected);
+          await tester.pump(const Duration(milliseconds: 19));
+          expect(sink.eventLog, expected);
+          await tester.pump(const Duration(milliseconds: 1));
+          expect(sink.eventLog, ['down:left', 'up:left']);
+        }
       }
     });
 
