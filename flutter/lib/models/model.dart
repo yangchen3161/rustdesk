@@ -4441,10 +4441,6 @@ class FFI {
       canvasModel.id = id;
       imageModel.id = id;
       cursorModel.peerId = id;
-      if (isMobile) {
-        unawaited(MobileConnectWarmup.instance
-            .prepareConnectForPeer(id, forceRelay: forceRelay));
-      }
     }
 
     final isNewPeer = tabWindowId == null;
@@ -4501,14 +4497,30 @@ class FFI {
     // CAUTION: `sessionStart()` and `sessionStartWithDisplays()` are an async functions.
     // Though the stream is returned immediately, the stream may not be ready.
     // Any operations that depend on the stream should be carefully handled.
-    late final Stream<EventToUI> stream;
-    if (isNewPeer || display == null || displays == null) {
-      stream = bind.sessionStart(sessionId: sessionId, id: id);
-    } else {
-      // We have to put displays in `sessionStart()` to make sure the stream is ready
-      // and then the displays' capturing requests can be sent.
-      stream = bind.sessionStartWithDisplays(
+    Stream<EventToUI> startNativeSession() {
+      if (isNewPeer || display == null || displays == null) {
+        return bind.sessionStart(sessionId: sessionId, id: id);
+      }
+      // Supply displays when opening the stream so capture requests follow it.
+      return bind.sessionStartWithDisplays(
           sessionId: sessionId, id: id, displays: Int32List.fromList(displays));
+    }
+
+    late final Stream<EventToUI> stream;
+    if (isMobile) {
+      final warmup = MobileConnectWarmup.instance;
+      final prepFuture = connType == ConnType.defaultConn && !isRdp
+          ? warmup.prepareConnectForPeer(id, forceRelay: forceRelay)
+          : warmup.ensureRestoredBeforeNonDefaultSession();
+      stream = warmup.startAfterPreparation(prepFuture,
+          isClosed: () => closed,
+          sessionStart: startNativeSession,
+          onPreparationFailed: () => ffiModel.showMsgBox(
+              sessionId, 'error', 'Connection Error',
+              'Could not verify local connection settings. Please try again.',
+              '', false, dialogManager));
+    } else {
+      stream = startNativeSession();
     }
 
     if (isWeb) {
@@ -4545,6 +4557,9 @@ class FFI {
       if (closed) return;
       if (message is EventToUI_Event) {
         if (message.field0 == "close") {
+          if (isMobile) {
+            unawaited(MobileConnectWarmup.instance.onSessionClosed(id));
+          }
           closed = true;
           debugPrint('Exit session event loop');
           return;
@@ -4557,6 +4572,11 @@ class FFI {
           debugPrint('json.decode fail1(): $e, ${message.field0}');
         }
         if (event != null) {
+          if (isMobile &&
+              event['name'] == 'msgbox' &&
+              event['title'] == 'Connection Error') {
+            unawaited(MobileConnectWarmup.instance.onSessionClosed(id));
+          }
           await cb(event);
         }
       } else if (message is EventToUI_Rgba) {
@@ -4698,6 +4718,7 @@ class FFI {
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }
+    if (isMobile) unawaited(MobileConnectWarmup.instance.onSessionClosed(id));
     chatModel.close();
     // Close all terminal models
     for (final model in _terminalModels.values) {

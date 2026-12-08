@@ -56,9 +56,9 @@ typedef WarmupTcpProbe = Future<void> Function(
 typedef WarmupClock = DateTime Function();
 typedef WarmupGetOption = Future<String> Function(String key);
 typedef WarmupGetApiServer = Future<String> Function();
-typedef WarmupGetLocalOption = String Function(String key);
+typedef WarmupGetLocalOption = String? Function(String key);
 typedef WarmupSetLocalOption = Future<void> Function(String key, String value);
-typedef WarmupIsOptionFixed = bool Function(String key);
+typedef WarmupIsOptionFixed = bool? Function(String key);
 typedef WarmupObserverRegistrar = void Function(WidgetsBindingObserver observer);
 
 /// Parsed host/port endpoint targeted by [MobileConnectWarmup].
@@ -271,6 +271,8 @@ class MobileConnectWarmup with WidgetsBindingObserver {
   final WarmupGetLocalOption _getLocalOption;
   final WarmupSetLocalOption _setLocalOption;
   final WarmupIsOptionFixed _isOptionFixed;
+  final Future<String?> Function() _networkFingerprintProvider;
+  final Future<bool?> Function() _hasProxyConfigured;
   final bool Function() _isEnabled;
   final WarmupObserverRegistrar _addObserver;
   final WarmupObserverRegistrar _removeObserver;
@@ -285,18 +287,18 @@ class MobileConnectWarmup with WidgetsBindingObserver {
   final Set<Object> _owners = <Object>{};
 
   bool _started = false;
-  bool _orphanChecked = false;
+  String? _lastNetworkFingerprint;
+  bool _networkVerified = false;
+  Future<bool> _networkSync = Future.value(false);
   int _networkEpoch = 0;
   DateTime? _lastWarmupAt;
   int? _lastWarmupEpoch;
   Future<WarmupResult>? _inFlightWarmup;
   int _inFlightWarmupEpoch = 0;
   WarmupResult? _lastWarmupResult;
-  String? _managedRelayDelayValue;
-
-  bool _optionWriteInFlight = false;
-  int _managedWriteSeq = 0;
-  final Queue<_WriteTask> _pendingWriteTasks = Queue<_WriteTask>();
+  Future<void> _optionQueue = Future<void>.value();
+  ({String? peer, Future<bool> ready})? _currentPreparation;
+  bool _explicitRelayDelaySave = false;
 
   MobileConnectWarmup({
     WarmupDnsLookup? dnsLookup,
@@ -307,6 +309,8 @@ class MobileConnectWarmup with WidgetsBindingObserver {
     WarmupGetLocalOption? getLocalOption,
     WarmupSetLocalOption? setLocalOption,
     WarmupIsOptionFixed? isOptionFixed,
+    Future<String?> Function()? networkFingerprintProvider,
+    Future<bool?> Function()? hasProxyConfigured,
     bool Function()? isEnabled,
     WarmupObserverRegistrar? addObserver,
     WarmupObserverRegistrar? removeObserver,
@@ -323,6 +327,9 @@ class MobileConnectWarmup with WidgetsBindingObserver {
         _getLocalOption = getLocalOption ?? _defaultGetLocalOption,
         _setLocalOption = setLocalOption ?? _defaultSetLocalOption,
         _isOptionFixed = isOptionFixed ?? _defaultIsOptionFixed,
+        _networkFingerprintProvider =
+            networkFingerprintProvider ?? _defaultNetworkFingerprint,
+        _hasProxyConfigured = hasProxyConfigured ?? _defaultHasProxyConfigured,
         _isEnabled = isEnabled ?? _defaultIsEnabled,
         _addObserver = addObserver ?? _defaultAddObserver,
         _removeObserver = removeObserver ?? _defaultRemoveObserver,
@@ -360,11 +367,31 @@ class MobileConnectWarmup with WidgetsBindingObserver {
   static Future<void> _defaultSetLocalOption(String key, String value) =>
       bind.mainSetLocalOption(key: key, value: value);
 
-  static bool _defaultIsOptionFixed(String key) {
+  static bool _defaultIsOptionFixed(String key) =>
+      bind.mainIsOptionFixed(key: key);
+
+  static Future<String?> _defaultNetworkFingerprint() async {
     try {
-      return bind.mainIsOptionFixed(key: key);
+      final interfaces = await NetworkInterface.list(
+          includeLoopback: false, includeLinkLocal: false);
+      final entries = interfaces.map((interface) {
+        final addresses = interface.addresses.map((a) => a.address).toList()
+          ..sort();
+        return '${interface.name}=${addresses.join(',')}';
+      }).toList()
+        ..sort();
+      return entries.join(';');
     } catch (_) {
-      return false;
+      return null;
+    }
+  }
+
+  static Future<bool?> _defaultHasProxyConfigured() async {
+    try {
+      return (await bind.mainGetSocks())
+          .any((entry) => entry.trim().isNotEmpty);
+    } catch (_) {
+      return null;
     }
   }
 
@@ -389,7 +416,14 @@ class MobileConnectWarmup with WidgetsBindingObserver {
   bool get isStarted => _started;
   int get networkEpoch => _networkEpoch;
   int get rememberedPeerCount => _routeHints.length;
-  String? get managedRelayDelayValue => _managedRelayDelayValue;
+  String? get managedRelayDelayValue {
+    final options = _readRelayOptions();
+    return options?.marker == kFastRelayFallbackDelaySec &&
+            options?.delay == kFastRelayFallbackDelaySec
+        ? kFastRelayFallbackDelaySec
+        : null;
+  }
+
   WarmupResult? get lastWarmupResult => _lastWarmupResult;
 
   /// Registers the lifecycle observer once and kicks off an initial
@@ -402,8 +436,8 @@ class MobileConnectWarmup with WidgetsBindingObserver {
     if (_started) return;
     _started = true;
     _addObserver(this);
-    unawaited(_recoverOrphanedManagedOptionOnStartup());
-    unawaited(warmup());
+    unawaited(_enqueueRestore());
+    unawaited(_warmupOnCurrentNetwork());
   }
 
   /// Detaches an owner registered via [ensureStarted]. When the last owner
@@ -423,10 +457,43 @@ class MobileConnectWarmup with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (!_isEnabled()) return;
     if (state == AppLifecycleState.resumed) {
-      unawaited(warmup());
+      unawaited(_warmupOnCurrentNetwork());
     } else if (state == AppLifecycleState.detached) {
       unawaited(restoreManagedOptions());
     }
+  }
+
+  Future<void> _warmupOnCurrentNetwork() async {
+    await syncNetworkState();
+    await warmup();
+  }
+
+  Future<bool> syncNetworkState() {
+    if (!_isEnabled()) return Future.value(false);
+    // A resume or connect must sample after any earlier observation.
+    return _networkSync = _networkSync.then((_) => _observeNetwork());
+  }
+
+  Future<bool> _observeNetwork() async {
+    String? fingerprint;
+    try {
+      fingerprint = await _networkFingerprintProvider()
+          .timeout(const Duration(milliseconds: 250), onTimeout: () => null);
+    } catch (_) {
+      fingerprint = null;
+    }
+    _networkVerified = fingerprint != null;
+    if (fingerprint == null) {
+      _routeHints.clear();
+      unawaited(_enqueueRestore());
+      return false;
+    }
+    final previous = _lastNetworkFingerprint;
+    _lastNetworkFingerprint = fingerprint;
+    if (previous != null && fingerprint != previous) {
+      unawaited(onNetworkEpochChanged(_networkEpoch + 1));
+    }
+    return true;
   }
 
   /// Resolves the target endpoint from `custom-rendezvous-server`, falling back
@@ -517,6 +584,14 @@ class MobileConnectWarmup with WidgetsBindingObserver {
         );
       }
 
+      if (await _hasProxyConfigured() != false) {
+        return WarmupResult(
+          status: WarmupStatus.skipped,
+          networkEpoch: runEpoch,
+          reason: 'proxy_or_unknown',
+        );
+      }
+
       final startedAt = _now();
       _lastWarmupAt = startedAt;
       _lastWarmupEpoch = runEpoch;
@@ -552,6 +627,16 @@ class MobileConnectWarmup with WidgetsBindingObserver {
           _lastWarmupResult = result;
         }
         return result;
+      }
+
+      if (await _hasProxyConfigured() != false) {
+        return WarmupResult(
+          status: WarmupStatus.skipped,
+          endpoint: endpoint,
+          dnsOk: true,
+          networkEpoch: runEpoch,
+          reason: 'proxy_or_unknown',
+        );
       }
 
       var tcpOk = false;
@@ -611,8 +696,7 @@ class MobileConnectWarmup with WidgetsBindingObserver {
 
   /// Records a successful connection route for [peerId] on mobile.
   ///
-  /// If a managed fast relay delay was active and the peer actually succeeded
-  /// with a direct connection, immediately restores `relay-fallback-delay`.
+  /// Transport selection is complete, so the process-wide delay can be restored.
   void recordConnectionRoute({
     required String peerId,
     required bool direct,
@@ -622,56 +706,77 @@ class MobileConnectWarmup with WidgetsBindingObserver {
     final normalized = peerId.trim();
     if (normalized.isEmpty) return;
 
-    _routeHints.remove(normalized);
-    _routeHints[normalized] = PeerRouteHint(
-      direct: direct,
-      streamType: streamType,
-      networkEpoch: _networkEpoch,
-      recordedAt: _now(),
-    );
-    while (_routeHints.length > _maxRememberedPeers) {
-      _routeHints.remove(_routeHints.keys.first);
+    if (_networkVerified) {
+      _routeHints.remove(normalized);
+      _routeHints[normalized] = PeerRouteHint(
+        direct: direct,
+        streamType: streamType,
+        networkEpoch: _networkEpoch,
+        recordedAt: _now(),
+      );
+      while (_routeHints.length > _maxRememberedPeers) {
+        _routeHints.remove(_routeHints.keys.first);
+      }
     }
-
-    if (direct && _managedRelayDelayValue != null) {
-      unawaited(_restoreManagedRelayDelayIfOwned());
+    final preparingPeer = _currentPreparation?.peer;
+    if (preparingPeer == null || preparingPeer == normalized) {
+      unawaited(_enqueueRestore());
     }
   }
 
-  /// Prepares `relay-fallback-delay` immediately before starting a default
-  /// mobile session to [peerId].
-  ///
-  /// Strictly respects explicit user or policy settings: never overwrites or
-  /// clears a non-empty value that was not written by this coordinator.
-  Future<void> prepareConnectForPeer(
-    String peerId, {
-    bool? forceRelay,
-  }) async {
-    if (!_isEnabled()) return;
-    if (forceRelay == true) {
-      // Explicit force-relay bypasses the P2P race; never needlessly mutate.
-      return;
-    }
+  Future<bool> prepareConnectForPeer(String peerId, {bool? forceRelay}) {
+    if (!_isEnabled()) return Future.value(true);
+    late final Future<bool> preparation;
+    preparation = syncNetworkState().then((verified) {
+      return _enqueueOptionOp(() async {
+        if (_currentPreparation?.ready != preparation) return false;
+        final hint =
+            verified && forceRelay != true ? lookupRouteHint(peerId) : null;
+        final fast = hint?.direct == false;
+        final ready = await _updateRelayDelay(fast: fast);
+        // Resume may have invalidated the hint while the bridge was writing.
+        if (fast && !identical(hint, _routeHints[peerId.trim()])) {
+          return _updateRelayDelay(fast: false);
+        }
+        return ready;
+      });
+    });
+    _currentPreparation = (peer: peerId.trim(), ready: preparation);
+    return preparation;
+  }
 
-    _syncOrphanOwnershipCheck();
+  Future<bool> ensureRestoredBeforeNonDefaultSession() {
+    final preparation = _enqueueRestore();
+    _currentPreparation = (peer: null, ready: preparation);
+    return preparation;
+  }
 
-    final hint = lookupRouteHint(peerId);
-    final shouldUseFastRelay = hint != null && !hint.direct;
-
-    if (shouldUseFastRelay) {
-      if (!_canManageRelayDelay()) {
-        return;
+  /// A timeout must not start Rust against a pending or unverified write.
+  Stream<T> startAfterPreparation<T>(
+    Future<bool> preparation, {
+    required bool Function() isClosed,
+    required Stream<T> Function() sessionStart,
+    required void Function() onPreparationFailed,
+  }) async* {
+    final ready = preparation.timeout(const Duration(milliseconds: 500),
+        onTimeout: () => false);
+    try {
+      yield* Stream<bool>.fromFuture(ready).asyncExpand<T>((prepared) {
+        if (isClosed() || _currentPreparation?.ready != preparation) return null;
+        if (prepared) return sessionStart();
+        onPreparationFailed();
+        return null;
+      });
+    } finally {
+      if (_currentPreparation?.ready == preparation) {
+        unawaited(restoreManagedOptions());
       }
-      final stored = _safeGetLocalOption(kOptionRelayFallbackDelay).trim();
-      if (_managedRelayDelayValue == kFastRelayFallbackDelaySec &&
-          stored == kFastRelayFallbackDelaySec) {
-        return;
-      }
-      _managedRelayDelayValue = kFastRelayFallbackDelaySec;
-      await _writeManagedRelayDelay(kFastRelayFallbackDelaySec);
-    } else if (_managedRelayDelayValue != null) {
-      await _restoreManagedRelayDelayIfOwned();
     }
+  }
+
+  Future<void> onSessionClosed(String peerId) async {
+    final peer = _currentPreparation?.peer;
+    if (peer == null || peer == peerId.trim()) await restoreManagedOptions();
   }
 
   /// Reports a network epoch change (e.g. Wi-Fi <-> cellular switch).
@@ -699,161 +804,95 @@ class MobileConnectWarmup with WidgetsBindingObserver {
       );
     }
 
-    _syncOrphanOwnershipCheck();
-    await _restoreManagedRelayDelayIfOwned();
-    return warmup();
+    final restored = _enqueueRestore();
+    final probe = warmup();
+    await restored;
+    return probe;
   }
 
-  /// Safely restores `relay-fallback-delay` to `''` if (and only if) the
-  /// currently stored value is managed by this coordinator.
   Future<void> restoreManagedOptions() async {
-    if (!_isEnabled()) return;
-    _syncOrphanOwnershipCheck();
-    await _restoreManagedRelayDelayIfOwned();
+    _currentPreparation = null;
+    await _enqueueRestore();
   }
 
-  Future<void> _recoverOrphanedManagedOptionOnStartup() async {
-    _syncOrphanOwnershipCheck();
-    if (_managedRelayDelayValue != null) {
-      await _restoreManagedRelayDelayIfOwned();
-    }
+  Future<bool> _enqueueRestore() {
+    if (!_isEnabled()) return Future.value(true);
+    return _enqueueOptionOp(() => _updateRelayDelay(fast: false));
   }
 
-  /// Detects a managed value left behind on disk if the previous app process
-  /// was force-killed before [restoreManagedOptions] ran.
-  void _syncOrphanOwnershipCheck() {
-    if (_orphanChecked) return;
-    _orphanChecked = true;
-    if (_managedRelayDelayValue != null) return;
+  Future<bool> _enqueueOptionOp(Future<bool> Function() run) {
+    final next = _optionQueue.then((_) => run());
+    _optionQueue = next.then<void>((_) {}, onError: (Object _) {});
+    return next;
+  }
 
-    final marker =
-        _safeGetLocalOption(kOptionMobileManagedRelayDelayMarker).trim();
-    if (marker.isEmpty) return;
-
-    final stored = _safeGetLocalOption(kOptionRelayFallbackDelay).trim();
-    if (stored.isNotEmpty && stored == marker) {
-      _managedRelayDelayValue = marker;
-    } else {
-      // User changed or cleared the option externally; clear only our stale marker.
-      unawaited(_enqueueSingleOptionWrite(
-          kOptionMobileManagedRelayDelayMarker, ''));
+  // The persisted marker is the ownership record, including after a restart.
+  // Every step following an async write needs a fresh snapshot.
+  ({String delay, String marker, bool fixed})? _readRelayOptions() {
+    try {
+      final delay = _getLocalOption(kOptionRelayFallbackDelay);
+      final marker = _getLocalOption(kOptionMobileManagedRelayDelayMarker);
+      final fixed = _isOptionFixed(kOptionRelayFallbackDelay);
+      if (delay == null || marker == null || fixed == null) return null;
+      return (delay: delay, marker: marker, fixed: fixed);
+    } catch (_) {
+      return null;
     }
   }
 
-  bool _canManageRelayDelay() {
-    if (_safeIsOptionFixed(kOptionRelayFallbackDelay)) {
-      _managedRelayDelayValue = null;
-      return false;
-    }
-    final stored = _safeGetLocalOption(kOptionRelayFallbackDelay).trim();
-    if (stored.isEmpty) {
-      return true;
-    }
-    if (_managedRelayDelayValue != null && stored == _managedRelayDelayValue) {
-      return true;
-    }
-    // Non-empty stored value does not match our managed value -> explicit user config.
-    if (_managedRelayDelayValue != null) {
-      _managedRelayDelayValue = null;
-      unawaited(_enqueueSingleOptionWrite(
-          kOptionMobileManagedRelayDelayMarker, ''));
-    }
-    return false;
-  }
+  Future<bool> _updateRelayDelay({required bool fast}) async {
+    const value = kFastRelayFallbackDelaySec;
+    const markerKey = kOptionMobileManagedRelayDelayMarker;
+    var options = _readRelayOptions();
+    if (options == null) return false;
 
-  Future<void> _restoreManagedRelayDelayIfOwned() async {
-    if (_managedRelayDelayValue == null) return;
-    if (!_canManageRelayDelay()) {
-      return;
-    }
-    _managedRelayDelayValue = null;
-    await _writeManagedRelayDelay('');
-  }
-
-  Future<void> _writeManagedRelayDelay(String value) {
-    final seq = ++_managedWriteSeq;
-    return _enqueueWriteTask(() async {
-      // Dispatch kOptionRelayFallbackDelay first so FFI session startup observes
-      // the updated delay before the secondary recovery marker write.
-      try {
-        await _setLocalOption(kOptionRelayFallbackDelay, value);
-      } catch (_) {
-        if (value.isNotEmpty &&
-            seq == _managedWriteSeq &&
-            _managedRelayDelayValue == value) {
-          _managedRelayDelayValue = null;
+    try {
+      if (_explicitRelayDelaySave) {
+        if (options.marker == value) {
+          await _setLocalOption(markerKey, '');
+          if (_getLocalOption(markerKey) != '') return false;
         }
-        return;
+        _explicitRelayDelaySave = false;
+        return true;
       }
-      try {
-        await _setLocalOption(kOptionMobileManagedRelayDelayMarker, value);
-      } catch (_) {
-        // Ignore marker write failures.
+      if (options.fixed) return true;
+      if (fast && options.delay.isEmpty && options.marker.isEmpty) {
+        await _setLocalOption(markerKey, value);
+        options = _readRelayOptions();
+        if (options == null || options.marker != value) return false;
+        if (_explicitRelayDelaySave) return false;
+        if (options.fixed) return true;
       }
-    });
-  }
+      if (options.marker != value) return true;
 
-  Future<void> _enqueueSingleOptionWrite(String key, String value) {
-    return _enqueueWriteTask(() async {
-      try {
-        await _setLocalOption(key, value);
-      } catch (_) {
-        // Ignore bridge write failures.
+      if (fast && options.delay.isEmpty) {
+        await _setLocalOption(kOptionRelayFallbackDelay, value);
+        options = _readRelayOptions();
+        if (options == null) return false;
+        if (options.fixed || options.marker != value) return true;
+        if (options.delay.isEmpty) return false;
       }
-    });
-  }
-
-  /// Serializes local-option write sequences atomically in FIFO order while
-  /// dispatching the first step synchronously when the queue is idle.
-  Future<void> _enqueueWriteTask(Future<void> Function() run) {
-    final task = _WriteTask(run);
-    _pendingWriteTasks.add(task);
-    if (!_optionWriteInFlight) {
-      _drainWriteTasks();
-    }
-    return task.completer.future;
-  }
-
-  void _drainWriteTasks() {
-    if (_optionWriteInFlight || _pendingWriteTasks.isEmpty) {
-      return;
-    }
-    _optionWriteInFlight = true;
-    final task = _pendingWriteTasks.removeFirst();
-    Future<void> future;
-    try {
-      future = task.run();
-    } catch (_) {
-      _optionWriteInFlight = false;
-      task.completer.complete();
-      _drainWriteTasks();
-      return;
-    }
-    void finish() {
-      _optionWriteInFlight = false;
-      if (!task.completer.isCompleted) {
-        task.completer.complete();
+      if (options.delay == value) {
+        if (fast) return true;
+        await _setLocalOption(kOptionRelayFallbackDelay, '');
+        options = _readRelayOptions();
+        if (options == null || options.delay == value) return false;
+        if (options.fixed || options.marker != value) return true;
       }
-      _drainWriteTasks();
-    }
 
-    future.then((_) => finish(), onError: (_) => finish());
-  }
-
-  String _safeGetLocalOption(String key) {
-    try {
-      return _getLocalOption(key);
-    } catch (_) {
-      return '';
-    }
-  }
-
-  bool _safeIsOptionFixed(String key) {
-    try {
-      return _isOptionFixed(key);
+      // The delay was cleared, or a user saved a different value.
+      await _setLocalOption(markerKey, '');
+      return _getLocalOption(markerKey) == '';
     } catch (_) {
       return false;
     }
+  }
+
+  /// Relinquish a marked value even when an explicit save selected '0.3'.
+  Future<void> onUserExplicitlySavedRelayFallbackDelay() async {
+    if (!_isEnabled()) return;
+    _explicitRelayDelaySave = true;
+    await _enqueueRestore();
   }
 
   /// Releases observer registration and resets transient in-memory state.
@@ -865,11 +904,4 @@ class MobileConnectWarmup with WidgetsBindingObserver {
     _owners.clear();
     _routeHints.clear();
   }
-}
-
-class _WriteTask {
-  final Future<void> Function() run;
-  final Completer<void> completer = Completer<void>();
-
-  _WriteTask(this.run);
 }
