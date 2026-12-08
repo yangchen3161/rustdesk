@@ -881,6 +881,67 @@ void main() {
             minHoldDuration: const Duration(milliseconds: 25));
       }
 
+      testWidgets('canvas drag survives a same-packet virtual Left cancel',
+          (tester) async {
+        await secondTapDown(tester);
+        bus.acquireLeftHold(MacLeftHolder.virtualLeft, virtual);
+        controller.handlePointerMove(_move(2, end, 30));
+        bus.cancelLeftHold(MacLeftHolder.virtualLeft, virtual);
+        await tester.pump();
+        controller.handlePointerUp(_up(2, end, 40));
+        await tester.pump();
+        expect(canvas.cursorMovesTo, [origin, end]);
+        expect(canvas.downPositions.last, origin);
+        expect(canvas.eventLog, ['moveTo', 'down:left', 'moveTo', 'up:left']);
+        expect(virtual.eventLog, isEmpty);
+      });
+
+      testWidgets('a shared drag honors the pulse of the first holder to lift',
+          (tester) async {
+        await secondTapDown(tester);
+        bus.acquireLeftHold(MacLeftHolder.virtualLeft, virtual);
+        controller.handlePointerMove(_move(2, end, 30));
+        await tester.pump();
+        expect(canvas.cursorMovesTo, [origin, end]);
+        bus.releaseLeftHold(MacLeftHolder.virtualLeft, virtual,
+            minHoldDuration: const Duration(milliseconds: 25));
+        await tester.pump(const Duration(milliseconds: 5));
+        controller.handlePointerUp(_up(2, end, 35));
+        await tester.pump(const Duration(milliseconds: 19));
+        expect(virtual.eventLog, ['down:left']);
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(virtual.eventLog, ['down:left', 'up:left']);
+      });
+
+      testWidgets('queued relative motion follows its virtual Left pointer',
+          (tester) async {
+        for (final cancel in [true, false]) {
+          canvas.clear();
+          final down = canvas.downGate = Completer<void>();
+          bus.acquireLeftHold(MacLeftHolder.virtualLeft, canvas);
+          await tester.pump();
+          controller.handlePointerDown(_down(1, origin, 0));
+          controller.handlePointerMove(_move(1, end, 10));
+          if (cancel) {
+            controller.handlePointerCancel(_cancel(1, end, 11));
+            bus.cancelLeftHold(MacLeftHolder.virtualLeft, canvas);
+          } else {
+            controller.handlePointerUp(_up(1, end, 11));
+            bus.releaseLeftHold(MacLeftHolder.virtualLeft, canvas);
+          }
+          expect(canvas.eventLog, ['down:left']);
+          down.complete();
+          await tester.pump();
+          expect(canvas.eventLog, [
+            'down:left',
+            'downComplete',
+            if (!cancel) 'moveDelta',
+            'up:left',
+          ]);
+        }
+        bus.resetAll();
+      });
+
       testWidgets(
           'queued virtual taps keep their position before the next canvas tap',
           (tester) async {
@@ -1170,13 +1231,13 @@ void main() {
         bus.acquireLeftHold(MacLeftHolder.canvasDrag, canvas, dragOrigin: end);
         bus.forceReleaseLeftHold(MacLeftHolder.virtualLeft, virtual);
         await tester.pump();
-        expect(canvas.cursorMovesTo, [origin]);
+        expect(canvas.cursorMovesTo, [origin, end]);
 
         bus.setVirtualLeftButtonHeld(true);
         canvas.canPosition = true;
         bus.moveHeldCursorToLocal(canvas, end);
         await tester.pump();
-        expect(canvas.cursorMovesTo, [origin]);
+        expect(canvas.cursorMovesTo, [origin, end]);
         bus.releaseLeftHold(MacLeftHolder.canvasDrag, canvas, cancelUnstarted: true);
 
         bus.acquireLeftHold(MacLeftHolder.canvasDrag, canvas);
@@ -1322,6 +1383,39 @@ void main() {
         await tester.pumpWidget(const SizedBox.shrink());
         bus.resetAll();
         await store.update(saved);
+      }
+    });
+
+    testWidgets('canvas teardown releases before a later virtual Left press',
+        (tester) async {
+      for (final liftEarly in [true, false]) {
+        final bus = MacTouchFeedbackBus();
+        final sink = _RecordingSink();
+        final move = sink.moveGate = Completer<void>();
+        bus.acquireLeftHold(MacLeftHolder.canvasDrag, sink);
+        bus.moveHeldCursor(sink, const Offset(10, 0));
+        await tester.pump();
+        bus.releaseLeftHold(MacLeftHolder.canvasDrag, sink);
+        bus.acquireLeftHold(MacLeftHolder.virtualLeft, sink);
+        void liftVirtual() =>
+            bus.releaseLeftHold(MacLeftHolder.virtualLeft, sink,
+                minHoldDuration: const Duration(milliseconds: 25));
+        if (liftEarly) liftVirtual();
+        expect(sink.eventLog, ['down:left', 'moveDelta']);
+        bus.forceReleaseLeftHold(MacLeftHolder.canvasDrag, sink);
+        expect(sink.eventLog, ['down:left', 'moveDelta', 'up:left']);
+        await tester.pump(const Duration(milliseconds: 100));
+        move.complete();
+        await tester.pump();
+        final events = [
+          'down:left', 'moveDelta', 'up:left', 'moveComplete', 'down:left'
+        ];
+        expect(sink.eventLog, events);
+        if (!liftEarly) liftVirtual();
+        await tester.pump(const Duration(milliseconds: 24));
+        expect(sink.eventLog, events);
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(sink.eventLog, [...events, 'up:left']);
       }
     });
 

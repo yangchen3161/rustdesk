@@ -19,6 +19,8 @@ enum MacLeftHolder { canvasDrag, virtualLeft }
 class _NativeButtonPress {
   final MouseButtons button;
   final MacGestureActionSink? sink;
+  final int pressEpoch;
+  Duration minHoldDuration = Duration.zero;
   final _downReady = Completer<void>();
   final _heldFor = WidgetsBinding.instance.samplingClock.stopwatch();
   Completer<void>? _pulse;
@@ -26,7 +28,7 @@ class _NativeButtonPress {
   Future<void>? _up;
   bool _ending = false;
 
-  _NativeButtonPress(this.button, this.sink);
+  _NativeButtonPress(this.button, this.sink, {this.pressEpoch = 0});
 
   Future<void> down() async {
     try {
@@ -81,13 +83,14 @@ class _LeftHoldToken {
   final MacLeftHolder holder;
   final MacGestureActionSink? sink;
   final Offset? dragOrigin;
+  final int pressEpoch;
   bool canceled = false;
   bool teardown = false;
   bool enteredNative = false;
   bool released = false;
   Duration minHoldDuration = Duration.zero;
 
-  _LeftHoldToken(this.holder, this.sink, this.dragOrigin);
+  _LeftHoldToken(this.holder, this.sink, this.dragOrigin, this.pressEpoch);
 }
 
 class _RightHoldToken {
@@ -142,6 +145,7 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   final _activeHoldTokens = <MacLeftHolder, _LeftHoldToken>{};
   final _queuedTokens = <_LeftHoldToken>{};
   final _nativeLeftTokens = <_LeftHoldToken>{};
+  int _pressEpoch = 0;
   _NativeButtonPress? _nativeLeft;
   _HeldCursorMove? _pendingMove;
   FfiMacGestureActionSink? _activeMovingSink;
@@ -172,7 +176,8 @@ class MacTouchFeedbackBus extends ChangeNotifier {
       {Offset? dragOrigin}) {
     if (_activeHoldTokens.containsKey(holder)) return false;
     final first = _activeHoldTokens.isEmpty;
-    final token = _LeftHoldToken(holder, sink, dragOrigin);
+    if (first) _pressEpoch++;
+    final token = _LeftHoldToken(holder, sink, dragOrigin, _pressEpoch);
     _activeHoldTokens[holder] = token;
     _queuedTokens.add(token);
     // An external hold is already down. Joining it on an idle queue needs
@@ -185,20 +190,16 @@ class MacTouchFeedbackBus extends ChangeNotifier {
             !_input.isBusy)) {
       unawaited(_joinNativeLeft(token));
     } else {
-      unawaited(queueLeftInput(() => _enterLeftToken(token, joining: !first)));
+      unawaited(queueLeftInput(() => _enterLeftToken(token)));
     }
     notifyListeners();
     return first;
   }
 
-  Future<void> _enterLeftToken(_LeftHoldToken token,
-      {required bool joining}) async {
+  Future<void> _enterLeftToken(_LeftHoldToken token) async {
     if (token.holder == MacLeftHolder.virtualLeft) await Future<void>.value();
     if (!token.canceled && token.dragOrigin != null) {
-      // A drag joining a virtual press can only position under that press
-      // if it actually entered native input before the drag's turn.
-      final positioned = (!joining || _nativeLeftTokens.isNotEmpty) &&
-          await token.sink!.moveCursorToLocal(token.dragOrigin!);
+      final positioned = await token.sink!.moveCursorToLocal(token.dragOrigin!);
       if (!positioned) token.canceled = true;
     }
     if (token.canceled) {
@@ -217,8 +218,8 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     token.enteredNative = true;
     _nativeLeftTokens.add(token);
     if (_nativeLeft != null) return Future<void>.value();
-    final press =
-        _nativeLeft = _NativeButtonPress(MouseButtons.left, token.sink);
+    final press = _nativeLeft = _NativeButtonPress(MouseButtons.left, token.sink,
+        pressEpoch: token.pressEpoch);
     return press.down();
   }
 
@@ -249,12 +250,15 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   void forceReleaseLeftHold(MacLeftHolder holder,
       [MacGestureActionSink? sink]) {
     final active = _activeHoldTokens.remove(holder);
+    final virtualEpoch =
+        _activeHoldTokens[MacLeftHolder.virtualLeft]?.pressEpoch;
     for (final token in _queuedTokens.where((t) => t.holder == holder)) {
       // A normal canvas lift has already committed its last move. Keep it
       // when the overlay is still holding the same native button down.
       _markLeftTeardown(token,
-          keepMotion:
-              token != active && token.enteredNative && virtualLeftButtonHeld);
+          keepMotion: token != active &&
+              token.enteredNative &&
+              token.pressEpoch == virtualEpoch);
     }
     _maybeFastReleaseNativeLeft(sink);
     if (active != null) {
@@ -272,9 +276,13 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   void _maybeFastReleaseNativeLeft(MacGestureActionSink? fallback) {
     final press = _nativeLeft;
     if (press == null ||
-        _activeHoldTokens.isNotEmpty ||
+        _activeHoldTokens.values.any((t) => t.pressEpoch == press.pressEpoch) ||
         _nativeLeftTokens.any((t) => !t.teardown) ||
-        _queuedTokens.any((t) => !t.canceled && !t.teardown && !t.released)) {
+        _queuedTokens.any((t) =>
+            t.pressEpoch == press.pressEpoch &&
+            !t.canceled &&
+            !t.teardown &&
+            !t.released)) {
       return;
     }
     _activeMovingSink?.discardPendingCursorMove();
@@ -291,13 +299,17 @@ class MacTouchFeedbackBus extends ChangeNotifier {
       if (!token.enteredNative) return;
       _nativeLeftTokens.remove(token);
       final press = _nativeLeft;
-      if (_nativeLeftTokens.isNotEmpty || press == null) return;
+      if (press == null) return;
+      if (!token.teardown && token.minHoldDuration > press.minHoldDuration) {
+        press.minHoldDuration = token.minHoldDuration;
+      }
+      if (_nativeLeftTokens.isNotEmpty) return;
       try {
         if (token.teardown) {
           await press.endNow(fallback);
         } else {
           await press.release(
-              token.minHoldDuration, token.sink == null ? null : fallback);
+              press.minHoldDuration, token.sink == null ? null : fallback);
         }
       } finally {
         _nativeLeft = null;
@@ -365,7 +377,8 @@ class MacTouchFeedbackBus extends ChangeNotifier {
 
   void _queueCursorMove(MacGestureActionSink sink, Offset offset,
       {required bool absolute}) {
-    final token = _activeHoldTokens[MacLeftHolder.canvasDrag];
+    final token = _activeHoldTokens[MacLeftHolder.canvasDrag] ??
+        _activeHoldTokens[MacLeftHolder.virtualLeft];
     final pending = _pendingMove;
     if (pending != null &&
         identical(pending.sink, sink) &&
@@ -388,8 +401,8 @@ class MacTouchFeedbackBus extends ChangeNotifier {
       _activeMovingSink = frameSink;
       try {
         final moved = sink.moveCursorByDelta(move.offset, isTouchMode: false);
-        if (!identical(token, _activeHoldTokens[MacLeftHolder.canvasDrag]) ||
-            !leftButtonHeld) {
+        if (token == null ||
+            !identical(token, _activeHoldTokens[token.holder])) {
           unawaited(frameSink?.flushCursorMoves());
         }
         await moved;
