@@ -40,6 +40,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:vector_math/vector_math.dart' show Vector2;
 
 import '../common.dart';
+import '../mobile/mobile_adaptive_connect.dart';
 import '../mobile/mobile_power_keepalive.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
@@ -478,6 +479,11 @@ class FfiModel with ChangeNotifier {
         if (action is String) {
           parent.target?.shortcutModel.onTriggered(action);
         }
+      } else if (name == kAdaptiveConnectTimingEventName) {
+        parent.target?.qualityMonitorModel.updateConnectTimingStages(evt);
+        onAdaptiveConnectTimingStages?.call(evt);
+      } else if (name == kAdaptiveP2pUpgradeEventName) {
+        onAdaptiveP2pUpgradeReady?.call(evt);
       } else {
         debugPrint('Event is not handled in the fixed branch: $name');
       }
@@ -1245,6 +1251,7 @@ class FfiModel with ChangeNotifier {
       }
     });
     bind.sessionOnWaitingForImageDialogShow(sessionId: sessionId);
+    onWaitingForImageShown?.call(dialogManager, sessionId);
   }
 
   void showPrivacyFailedDialog(
@@ -1822,6 +1829,10 @@ class FfiModel with ChangeNotifier {
   }
 
   bool Function(int display)? pauseFollowedDisplay;
+  void Function(Map<String, dynamic> evt)? onAdaptiveConnectTimingStages;
+  void Function(Map<String, dynamic> evt)? onAdaptiveP2pUpgradeReady;
+  void Function(OverlayDialogManager dialogManager, SessionID sessionId)?
+      onWaitingForImageShown;
 
   handleFollowCurrentDisplay(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) async {
@@ -4123,6 +4134,7 @@ class QualityMonitorData {
   String? decodeMode;
   String? decodeMs;
   int? firstFrameConnectMs;
+  MobileConnectStageMetrics? connectStages;
   double? avgRenderMs;
   String? inputCoalesceLabel;
 }
@@ -4143,10 +4155,20 @@ class QualityMonitorModel with ChangeNotifier {
     _data.decodeMode = null;
     _data.decodeMs = null;
     _data.firstFrameConnectMs = null;
+    _data.connectStages = null;
     _data.avgRenderMs = null;
     _data.inputCoalesceLabel = null;
     _inputRawWindow = 0;
     _inputSentWindow = 0;
+  }
+
+  void updateConnectTimingStages(Map<String, dynamic> evt) {
+    final parsed = MobileConnectStageMetrics.tryParse(evt);
+    if (parsed == null) return;
+    _data.connectStages = parsed;
+    if (_show) {
+      notifyListeners();
+    }
   }
 
   void recordFirstFrameConnectMs(int elapsedMs) {
@@ -4184,7 +4206,7 @@ class QualityMonitorModel with ChangeNotifier {
     if (isWeb) return null;
     final ffiModel = parent.target?.ffiModel;
     if (ffiModel == null) return null;
-    return formatConnectionRoute(
+    return formatAdaptiveConnectionRoute(
       direct: ffiModel.direct,
       streamType: ffiModel.cachedPeerData.streamType,
     );

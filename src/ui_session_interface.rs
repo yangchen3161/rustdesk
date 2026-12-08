@@ -1333,8 +1333,17 @@ impl<T: InvokeUiSession> Session<T> {
             // An explicit retry-via-relay is a decision about this peer, not transport
             // necessity: Relay-only ICE for this round like any force-always-relay session,
             // and it is the one kind of relay that belongs in the peer's saved config.
+            // Automatic mobile first-frame recovery marks `transient_recovery_relay` so
+            // it uses reliable relay for this recovery round without permanently mutating
+            // the user's persisted `force-always-relay` preference.
             lc.policy_relay = true;
-            lc.peer_relay = true;
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let transient_recovery = std::mem::take(&mut lc.transient_recovery_relay);
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let transient_recovery = false;
+            if !transient_recovery {
+                lc.peer_relay = true;
+            }
         }
         self.lc.write().unwrap().peer_info = None;
         self.reconnect_count.fetch_add(1, Ordering::SeqCst);
@@ -1773,6 +1782,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn printer_request(&self, id: i32, path: String);
     fn handle_screenshot_resp(&self, sid: String, msg: String);
     fn handle_terminal_response(&self, response: TerminalResponse);
+    fn push_custom_event(&self, _name: &str, _fields: &[(&str, &str)]) {}
 }
 
 impl<T: InvokeUiSession> Deref for Session<T> {

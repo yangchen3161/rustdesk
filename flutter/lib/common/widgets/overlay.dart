@@ -635,6 +635,13 @@ class QualityMonitor extends StatelessWidget {
                       if (qualityMonitorModel.data.firstFrameConnectMs != null)
                         _row("Connect",
                             "${qualityMonitorModel.data.firstFrameConnectMs}ms"),
+                      if (qualityMonitorModel.data.connectStages != null)
+                        _row(
+                            "Stages",
+                            qualityMonitorModel.data.connectStages!
+                                .formatCompact(
+                                    totalConnectMs: qualityMonitorModel
+                                        .data.firstFrameConnectMs)),
                       if (qualityMonitorModel.data.decodeMode != null &&
                           (qualityMonitorModel.data.decodeMode!
                                   .startsWith('HW') ||

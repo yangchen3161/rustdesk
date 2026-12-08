@@ -21,6 +21,21 @@ impl LocalNetworkFingerprint {
     fn is_empty(self) -> bool {
         self.interface_index == 0 || (self.ipv4.is_none() && self.ipv6.is_none())
     }
+
+    pub(crate) fn to_key_string(self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let v4 = self
+            .ipv4
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        let v6 = self
+            .ipv6
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        Some(format!("if{}:{v4}:{v6}", self.interface_index))
+    }
 }
 
 fn is_verified_physical_interface(name: &str, flags: u32) -> bool {
@@ -251,8 +266,12 @@ impl MobileReconnectState {
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) mod mobile {
     use super::{
-        delay_at_release, is_verified_physical_interface, monotonic_timestamp, Duration, Ipv4Addr,
-        Ipv6Addr, LocalNetworkFingerprint, MobileReconnectState,
+        delay_at_release, is_verified_physical_interface, monotonic_timestamp, Duration, HashMap,
+        Ipv4Addr, Ipv6Addr, LocalNetworkFingerprint, MobileReconnectState,
+    };
+    use crate::client::adaptive_connect::{
+        current_epoch_secs, plan_mobile_connect, AdaptiveConnectMode, AdaptiveConnectPlan,
+        AdaptiveRouteCache, COLD_RELAY_FIRST_MS, TURN_PREFERENCE_TTL_SECS,
     };
     use hbb_common::{
         libc, log,
@@ -266,18 +285,57 @@ pub(crate) mod mobile {
         thread,
     };
 
-    type Work = Box<dyn FnOnce(&Mutex<MobileReconnectState>) + Send>;
+    #[derive(Default)]
+    struct MobileWorkerState {
+        reconnect: MobileReconnectState,
+        adaptive_cache: Option<AdaptiveRouteCache>,
+        turn_preferences: HashMap<(String, String), u64>,
+    }
+
+    impl MobileWorkerState {
+        fn adaptive_cache_mut(&mut self) -> &mut AdaptiveRouteCache {
+            self.adaptive_cache
+                .get_or_insert_with(AdaptiveRouteCache::load_from_local_config)
+        }
+
+        fn is_turn_preferred(&mut self, peer_id: &str, network_fp: &str, now_epoch: u64) -> bool {
+            self.turn_preferences
+                .retain(|_, expires_at| *expires_at > now_epoch);
+            self.turn_preferences
+                .get(&(peer_id.to_owned(), network_fp.to_owned()))
+                .is_some_and(|&expires_at| expires_at > now_epoch)
+        }
+
+        fn mark_turn_preferred(&mut self, peer_id: String, network_fp: String, now_epoch: u64) {
+            if peer_id.is_empty() || network_fp.is_empty() {
+                return;
+            }
+            self.turn_preferences
+                .retain(|_, expires_at| *expires_at > now_epoch);
+            self.turn_preferences.insert(
+                (peer_id, network_fp),
+                now_epoch.saturating_add(TURN_PREFERENCE_TTL_SECS),
+            );
+        }
+
+        fn clear_turn_preferred(&mut self, peer_id: &str, network_fp: &str) {
+            self.turn_preferences
+                .remove(&(peer_id.to_owned(), network_fp.to_owned()));
+        }
+    }
+
+    type Work = Box<dyn FnOnce(&Mutex<MobileWorkerState>) + Send>;
 
     // The watchdog hook is synchronous. Queue its probe before the next attempt's
     // probe, even when the watchdog's Tokio runtime exits immediately afterwards.
-    fn enqueue(work: impl FnOnce(&Mutex<MobileReconnectState>) + Send + 'static) -> bool {
+    fn enqueue(work: impl FnOnce(&Mutex<MobileWorkerState>) + Send + 'static) -> bool {
         static QUEUE: OnceLock<Option<mpsc::Sender<Work>>> = OnceLock::new();
         let queue = QUEUE.get_or_init(|| {
             let (tx, rx) = mpsc::channel::<Work>();
             let worker = thread::Builder::new()
                 .name("mobile-reconnect".into())
                 .spawn(move || {
-                    let tracker = Mutex::new(MobileReconnectState::default());
+                    let tracker = Mutex::new(MobileWorkerState::default());
                     for work in rx {
                         work(&tracker);
                     }
@@ -436,6 +494,7 @@ pub(crate) mod mobile {
 
     #[derive(Clone)]
     struct SessionRound {
+        peer_id: String,
         peer: String,
         round: u32,
     }
@@ -451,16 +510,18 @@ pub(crate) mod mobile {
         io: impl Future<Output = ()>,
     ) {
         let session = SessionRound {
+            peer_id: peer.to_owned(),
             peer: format!("{peer}/{session_id}"),
             round,
         };
         SESSION.scope(session.clone(), io).await;
         let now = sleep_aware_now();
-        enqueue(move |tracker| {
+        enqueue(move |state| {
             let (fp, now) = observation(fingerprint(), now);
-            if tracker
+            if state
                 .lock()
                 .unwrap()
+                .reconnect
                 .disconnect(&session.peer, session.round, fp, now)
             {
                 crate::common::clear_network_caches_for_connect(true);
@@ -471,15 +532,69 @@ pub(crate) mod mobile {
     pub(crate) fn on_cache_reset_requested() {
         let session = SESSION.try_with(Clone::clone).ok();
         let now = sleep_aware_now();
-        if !enqueue(move |tracker| {
+        if !enqueue(move |state| {
             let (fp, now) = observation(fingerprint(), now);
             let owner = session.as_ref().map(|s| (s.peer.as_str(), s.round));
-            if tracker.lock().unwrap().request_cache_reset(owner, fp, now) {
+            if state
+                .lock()
+                .unwrap()
+                .reconnect
+                .request_cache_reset(owner, fp, now)
+            {
                 crate::common::clear_network_caches_for_connect(true);
             }
         }) {
             crate::common::clear_network_caches_for_connect(true);
         }
+    }
+
+    pub(crate) async fn current_network_fp_key() -> Option<String> {
+        let (tx, rx) = oneshot::channel();
+        if !enqueue(move |_state| {
+            let _ = tx.send(fingerprint().to_key_string());
+        }) {
+            return None;
+        }
+        rx.await.ok().flatten()
+    }
+
+    pub(crate) fn record_probe_outcome(
+        peer_id: String,
+        network_fp: String,
+        direct_qualified: bool,
+        direct_rtt_ms: Option<u32>,
+        relay_rtt_ms: Option<u32>,
+    ) {
+        enqueue(move |state| {
+            let now_epoch = current_epoch_secs();
+            let mut guard = state.lock().unwrap();
+            let cache = guard.adaptive_cache_mut();
+            if direct_qualified {
+                cache.record_direct(&peer_id, &network_fp, direct_rtt_ms, relay_rtt_ms, now_epoch);
+            } else {
+                cache.record_relay_only(
+                    &peer_id,
+                    &network_fp,
+                    relay_rtt_ms,
+                    direct_rtt_ms,
+                    now_epoch,
+                );
+            }
+            cache.save_to_local_config();
+            if direct_qualified {
+                guard.clear_turn_preferred(&peer_id, &network_fp);
+            }
+        });
+    }
+
+    pub(crate) fn mark_turn_preferred(peer_id: String, network_fp: String) {
+        enqueue(move |state| {
+            let now_epoch = current_epoch_secs();
+            state
+                .lock()
+                .unwrap()
+                .mark_turn_preferred(peer_id, network_fp, now_epoch);
+        });
     }
 
     #[derive(Clone, Copy)]
@@ -513,29 +628,51 @@ pub(crate) mod mobile {
     pub(crate) struct Attempt {
         session: SessionRound,
         fp: LocalNetworkFingerprint,
+        network_fp_key: Option<String>,
         prepared_ms: u64,
         armed_at: Option<Duration>,
+        plan: AdaptiveConnectPlan,
+        weak_network_turn_armed: bool,
     }
 
     impl Attempt {
-        pub(crate) async fn prepare(base: u64) -> Option<Self> {
+        pub(crate) async fn prepare_adaptive(base: u64, force_relay: bool) -> Option<Self> {
             let session = SESSION.try_with(Clone::clone).ok()?;
             let (tx, rx) = oneshot::channel();
-            if !enqueue(move |tracker| {
+            if !enqueue(move |state| {
                 let (fp, now) = observation(fingerprint(), sleep_aware_now());
+                let now_epoch = current_epoch_secs();
+                let network_fp_key = fp.to_key_string();
+                let mut guard = state.lock().unwrap();
                 let (prepared_ms, armed_at, clear) =
-                    tracker
-                        .lock()
-                        .unwrap()
-                        .prepare(&session.peer, base, fp, now);
+                    guard.reconnect.prepare(&session.peer, base, fp, now);
                 if clear {
                     crate::common::clear_network_caches_for_connect(true);
                 }
+                let plan = {
+                    let cache = guard.adaptive_cache_mut();
+                    let record = network_fp_key
+                        .as_deref()
+                        .and_then(|key| cache.get(&session.peer_id, key, now_epoch));
+                    plan_mobile_connect(
+                        force_relay,
+                        record,
+                        base,
+                        now_epoch,
+                        network_fp_key.is_some(),
+                    )
+                };
+                let weak_network_turn_armed = network_fp_key
+                    .as_deref()
+                    .is_some_and(|key| guard.is_turn_preferred(&session.peer_id, key, now_epoch));
                 let _ = tx.send(Self {
                     session,
                     fp,
+                    network_fp_key,
                     prepared_ms,
                     armed_at,
+                    plan,
+                    weak_network_turn_armed,
                 });
             }) {
                 return None;
@@ -543,49 +680,84 @@ pub(crate) mod mobile {
             rx.await.ok()
         }
 
+        pub(crate) fn plan(&self) -> AdaptiveConnectPlan {
+            self.plan
+        }
+
+        pub(crate) fn network_fp_key(&self) -> Option<&str> {
+            self.network_fp_key.as_deref()
+        }
+
+        pub(crate) fn weak_network_turn_armed(&self) -> bool {
+            self.weak_network_turn_armed
+        }
+
         pub(crate) async fn relay_delay_for_race(
             &self,
             prepared_delay_ms: u64,
             base_delay_ms: u64,
         ) -> u64 {
-            if prepared_delay_ms >= base_delay_ms {
-                return base_delay_ms;
+            if matches!(
+                self.plan.mode,
+                AdaptiveConnectMode::ForcedRelay | AdaptiveConnectMode::KnownRelayFastPath
+            ) {
+                return 0;
             }
-            let Some(armed_at) = self.armed_at else {
-                return base_delay_ms;
-            };
+            let adaptive_cap = self.plan.relay_delay_ms.min(base_delay_ms);
             let original = self.fp;
+            let armed_at = self.armed_at;
             let (tx, rx) = oneshot::channel();
-            if !enqueue(move |tracker| {
+            if !enqueue(move |state| {
                 let (fp, now) = observation(fingerprint(), sleep_aware_now());
-                let (delay, clear) = tracker.lock().unwrap().verify_race(
-                    original,
-                    fp,
-                    armed_at,
-                    now,
-                    prepared_delay_ms,
-                    base_delay_ms,
-                );
+                let mut guard = state.lock().unwrap();
+                let (delay, clear) = if !original.is_empty() && (fp != original || fp.is_empty()) {
+                    let _ = guard.reconnect.invalidate(None);
+                    (base_delay_ms.min(COLD_RELAY_FIRST_MS), true)
+                } else if let Some(at) = armed_at {
+                    let (verified, clear) = guard.reconnect.verify_race(
+                        original,
+                        fp,
+                        at,
+                        now,
+                        prepared_delay_ms,
+                        base_delay_ms,
+                    );
+                    (verified.min(adaptive_cap), clear)
+                } else {
+                    (adaptive_cap, false)
+                };
                 if clear {
                     crate::common::clear_network_caches_for_connect(true);
                 }
                 let _ = tx.send(delay);
             }) {
-                return base_delay_ms;
+                return adaptive_cap;
             }
             match rx.await {
-                Ok(delay) if delay < base_delay_ms => {
-                    delay_at_release(delay, base_delay_ms, armed_at, sleep_aware_now())
+                Ok(delay) => {
+                    if let Some(at) = armed_at {
+                        delay_at_release(delay, adaptive_cap, at, sleep_aware_now())
+                            .min(adaptive_cap)
+                    } else {
+                        delay.min(base_delay_ms)
+                    }
                 }
-                _ => base_delay_ms,
+                Err(_) => adaptive_cap,
             }
         }
 
-        pub(crate) fn record_connected(self, direct: bool) {
+        pub(crate) fn record_connected(
+            self,
+            direct: bool,
+            rtt_ms: Option<u32>,
+            force_relay: bool,
+        ) {
             let now = sleep_aware_now();
-            enqueue(move |tracker| {
+            enqueue(move |state| {
                 let (fp, now) = observation(fingerprint(), now);
-                let clear = tracker.lock().unwrap().record_connected(
+                let now_epoch = current_epoch_secs();
+                let mut guard = state.lock().unwrap();
+                let clear = guard.reconnect.record_connected(
                     self.session.peer,
                     self.session.round,
                     direct,
@@ -595,6 +767,22 @@ pub(crate) mod mobile {
                 );
                 if clear {
                     crate::common::clear_network_caches_for_connect(true);
+                }
+                if !force_relay && fp == self.fp {
+                    if let Some(fp_key) = fp.to_key_string() {
+                        if direct {
+                            let cache = guard.adaptive_cache_mut();
+                            cache.record_direct(
+                                &self.session.peer_id,
+                                &fp_key,
+                                rtt_ms,
+                                None,
+                                now_epoch,
+                            );
+                            cache.save_to_local_config();
+                            guard.clear_turn_preferred(&self.session.peer_id, &fp_key);
+                        }
+                    }
                 }
             });
         }
@@ -929,5 +1117,241 @@ mod tests {
         assert!(s.record_connected(A.into(), 1, false, offline, wifi, CONNECT));
         // Subsequent Wi-Fi attempt now starts with fresh caches and full base window.
         assert_eq!(s.prepare(A, BASE, wifi, DROP), (BASE, None, false));
+    }
+
+    #[test]
+    fn adaptive_route_cache_lru_and_ttl_eviction() {
+        use crate::client::adaptive_connect::{
+            AdaptiveRoute, AdaptiveRouteCache, ADAPTIVE_ROUTE_TTL_SECS, MAX_ADAPTIVE_ROUTE_RECORDS,
+        };
+        let fp = route().to_key_string().unwrap();
+        let mut cache = AdaptiveRouteCache::default();
+        let t0 = 1_700_000_000u64;
+        for i in 0..=(MAX_ADAPTIVE_ROUTE_RECORDS + 3) {
+            cache.record_relay_only(
+                &format!("peer-{i}"),
+                &fp,
+                Some(35),
+                None,
+                t0 + i as u64,
+            );
+        }
+        assert_eq!(cache.records.len(), MAX_ADAPTIVE_ROUTE_RECORDS);
+        // Oldest entries (0..=3) evicted; newest retained.
+        assert!(cache.get("peer-0", &fp, t0 + 40).is_none());
+        assert!(cache.get("peer-3", &fp, t0 + 40).is_none());
+        let newest = cache
+            .get(&format!("peer-{}", MAX_ADAPTIVE_ROUTE_RECORDS + 3), &fp, t0 + 40)
+            .expect("newest record must exist");
+        assert_eq!(newest.route, AdaptiveRoute::RelayOnly);
+        // Round-trip JSON persistence
+        let decoded = AdaptiveRouteCache::from_json(&cache.to_json());
+        assert_eq!(decoded, cache);
+        // Expired after 24h TTL
+        let expired_time = t0 + MAX_ADAPTIVE_ROUTE_RECORDS as u64 + ADAPTIVE_ROUTE_TTL_SECS + 10;
+        assert!(
+            decoded
+                .get(
+                    &format!("peer-{}", MAX_ADAPTIVE_ROUTE_RECORDS + 3),
+                    &fp,
+                    expired_time,
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn adaptive_plan_three_modes_and_force_relay_guardrail() {
+        use crate::client::adaptive_connect::{
+            plan_mobile_connect, AdaptiveConnectMode, AdaptiveRouteCache, COLD_RELAY_FIRST_MS,
+            FAST_DIRECT_WINDOW_MS, RELAY_ONLY_PROBE_COOLDOWN_SECS,
+        };
+        let wifi_fp = route().to_key_string().unwrap();
+        let cell_fp = LocalNetworkFingerprint {
+            interface_index: 2,
+            ..route()
+        }
+        .to_key_string()
+        .unwrap();
+        let t0 = 1_700_000_000u64;
+        let mut cache = AdaptiveRouteCache::default();
+
+        // 1. Cold start -> 150ms relay-first + schedule Phase 1 probe.
+        let cold = plan_mobile_connect(false, cache.get("mac1", &wifi_fp, t0), BASE, t0, true);
+        assert_eq!(cold.mode, AdaptiveConnectMode::ColdRelayFirst);
+        assert!(!cold.skip_direct_prep);
+        assert_eq!(cold.relay_delay_ms, COLD_RELAY_FIRST_MS);
+        assert!(cold.should_schedule_bg_p2p_probe);
+
+        // 2. Known RelayOnly within cooldown -> 0ms direct relay fast path, NO bg probe.
+        cache.record_relay_only("mac1", &wifi_fp, Some(38), None, t0);
+        let fast = plan_mobile_connect(
+            false,
+            cache.get("mac1", &wifi_fp, t0 + 60),
+            BASE,
+            t0 + 60,
+            true,
+        );
+        assert_eq!(fast.mode, AdaptiveConnectMode::KnownRelayFastPath);
+        assert!(fast.skip_direct_prep);
+        assert_eq!(fast.relay_delay_ms, 0);
+        assert!(!fast.should_schedule_bg_p2p_probe);
+
+        // 2b. Cooldown expired on same network -> still 0ms fast path, allows gentle re-probe.
+        let after_cd = t0 + RELAY_ONLY_PROBE_COOLDOWN_SECS + 1;
+        let fast_reprobe = plan_mobile_connect(
+            false,
+            cache.get("mac1", &wifi_fp, after_cd),
+            BASE,
+            after_cd,
+            true,
+        );
+        assert_eq!(fast_reprobe.mode, AdaptiveConnectMode::KnownRelayFastPath);
+        assert!(fast_reprobe.skip_direct_prep);
+        assert!(fast_reprobe.should_schedule_bg_p2p_probe);
+
+        // 2c. Network switch (Wi-Fi -> 5G) invalidates RelayOnly cooldown immediately!
+        let switched = plan_mobile_connect(
+            false,
+            cache.get("mac1", &cell_fp, t0 + 60),
+            BASE,
+            t0 + 60,
+            true,
+        );
+        assert_eq!(switched.mode, AdaptiveConnectMode::ColdRelayFirst);
+        assert!(!switched.skip_direct_prep);
+        assert_eq!(switched.relay_delay_ms, COLD_RELAY_FIRST_MS);
+        assert!(switched.should_schedule_bg_p2p_probe);
+
+        // 3. Known Direct -> 600ms P2P race window.
+        cache.record_direct("mac1", &wifi_fp, Some(12), Some(38), t0 + 100);
+        let direct = plan_mobile_connect(
+            false,
+            cache.get("mac1", &wifi_fp, t0 + 120),
+            BASE,
+            t0 + 120,
+            true,
+        );
+        assert_eq!(direct.mode, AdaptiveConnectMode::KnownDirect);
+        assert!(!direct.skip_direct_prep);
+        assert_eq!(direct.relay_delay_ms, FAST_DIRECT_WINDOW_MS);
+
+        // 4. Explicit force_relay guardrail -> 0ms forced relay, NEVER schedules probe.
+        let forced = plan_mobile_connect(
+            true,
+            cache.get("mac1", &wifi_fp, t0 + 120),
+            BASE,
+            t0 + 120,
+            true,
+        );
+        assert_eq!(forced.mode, AdaptiveConnectMode::ForcedRelay);
+        assert!(forced.skip_direct_prep);
+        assert_eq!(forced.relay_delay_ms, 0);
+        assert!(!forced.should_schedule_bg_p2p_probe);
+
+        // 5. Unverified/empty network fingerprint -> never claims fast path or schedules probe.
+        let unverified = plan_mobile_connect(false, None, BASE, t0, false);
+        assert_eq!(unverified.mode, AdaptiveConnectMode::ColdRelayFirst);
+        assert_eq!(unverified.relay_delay_ms, COLD_RELAY_FIRST_MS);
+        assert!(!unverified.should_schedule_bg_p2p_probe);
+    }
+
+    #[test]
+    fn agile_mobile_retry_backoff_tables() {
+        use crate::client::adaptive_connect::{
+            mobile_punch_hole_attempt_timeout_ms, mobile_request_relay_attempt_timeout_ms,
+        };
+        assert_eq!(mobile_punch_hole_attempt_timeout_ms(1), 800);
+        assert_eq!(mobile_punch_hole_attempt_timeout_ms(2), 1_500);
+        assert_eq!(mobile_punch_hole_attempt_timeout_ms(3), 3_000);
+        assert_eq!(mobile_request_relay_attempt_timeout_ms(1, 18_000), 2_000);
+        assert_eq!(mobile_request_relay_attempt_timeout_ms(2, 18_000), 4_000);
+        assert_eq!(mobile_request_relay_attempt_timeout_ms(3, 18_000), 18_000);
+        assert_eq!(mobile_request_relay_attempt_timeout_ms(1, 1_000), 1_000);
+    }
+
+    #[test]
+    fn p2p_rtt_quality_gate_rejects_slower_p2p_and_probe_guardrails() {
+        use crate::client::adaptive_connect::{
+            passes_p2p_rtt_quality_gate, BackgroundProbeGuard,
+        };
+        // Good relay (45ms) rejects slow cross-ISP P2P (120ms, or 61ms > 45+15).
+        assert!(!passes_p2p_rtt_quality_gate(120, Some(45)));
+        assert!(!passes_p2p_rtt_quality_gate(61, Some(45)));
+        // Accepts P2P within margin (<= 45 + 15 = 60ms) or faster (12ms).
+        assert!(passes_p2p_rtt_quality_gate(60, Some(45)));
+        assert!(passes_p2p_rtt_quality_gate(12, Some(45)));
+        assert!(!passes_p2p_rtt_quality_gate(0, Some(45)));
+        // Missing/zero relay RTT falls back to bounded sanity cap.
+        assert!(passes_p2p_rtt_quality_gate(40, None));
+        assert!(passes_p2p_rtt_quality_gate(40, Some(0)));
+        assert!(!passes_p2p_rtt_quality_gate(300, None));
+
+        let base_guard = BackgroundProbeGuard {
+            is_default_conn: true,
+            force_relay: false,
+            auto_login_eligible: true,
+            has_active_file_jobs: false,
+            has_active_voice_call: false,
+            plan_allows_probe: true,
+            connected_direct: false,
+            has_verified_network: true,
+        };
+        assert!(base_guard.can_probe());
+        assert!(base_guard.can_upgrade(true));
+        assert!(!base_guard.can_upgrade(false));
+        assert!(!BackgroundProbeGuard { force_relay: true, ..base_guard }.can_probe());
+        assert!(!BackgroundProbeGuard { auto_login_eligible: false, ..base_guard }.can_probe());
+        assert!(!BackgroundProbeGuard { has_active_file_jobs: true, ..base_guard }.can_probe());
+        assert!(!BackgroundProbeGuard { has_active_voice_call: true, ..base_guard }.can_probe());
+        assert!(!BackgroundProbeGuard { is_default_conn: false, ..base_guard }.can_probe());
+        assert!(!BackgroundProbeGuard { connected_direct: true, ..base_guard }.can_probe());
+    }
+
+    #[test]
+    fn wss_443_fallback_eligibility_and_weak_network_turn_gate() {
+        use crate::client::adaptive_connect::{
+            should_activate_turn_udp, wss_443_fallback_url, RelayHealthMonitor,
+        };
+        // Custom domain eligible for WSS-443 fallback
+        assert_eq!(
+            wss_443_fallback_url("desk.example.com:21116", false, "", false, false).as_deref(),
+            Some("wss://desk.example.com/ws/id")
+        );
+        assert_eq!(
+            wss_443_fallback_url("desk.example.com:21117", true, "", false, false).as_deref(),
+            Some("wss://desk.example.com/ws/relay")
+        );
+        // Raw IP, IPv6, localhost, explicit opt-out, proxy, already-ws are NOT eligible
+        assert_eq!(wss_443_fallback_url("1.2.3.4:21116", false, "", false, false), None);
+        assert_eq!(wss_443_fallback_url("[::1]:21116", false, "", false, false), None);
+        assert_eq!(wss_443_fallback_url("localhost:21116", false, "", false, false), None);
+        assert_eq!(wss_443_fallback_url("desk.example.com:21116", false, "N", false, false), None);
+        assert_eq!(wss_443_fallback_url("desk.example.com:21116", false, "", true, false), None);
+        assert_eq!(wss_443_fallback_url("desk.example.com:21116", false, "", false, true), None);
+        assert_eq!(
+            wss_443_fallback_url("wss://desk.example.com/ws/id", false, "", false, false),
+            None
+        );
+
+        // Weak-network TURN gate: off by default on good networks; arms after 3 consecutive high RTTs or stall
+        assert!(!should_activate_turn_udp(true, false, false));
+        assert!(!should_activate_turn_udp(false, true, true));
+        let mut health = RelayHealthMonitor::default();
+        assert!(!health.observe_rtt(45));
+        assert!(!health.observe_rtt(260));
+        assert!(!health.observe_rtt(280));
+        assert!(!health.observe_rtt(90)); // resets streak
+        assert!(!health.turn_armed);
+        assert!(!health.observe_rtt(300));
+        assert!(!health.observe_rtt(310));
+        assert!(health.observe_rtt(290)); // 3rd consecutive >= 250ms arms TURN
+        assert!(health.turn_armed);
+        assert!(should_activate_turn_udp(true, health.turn_armed, false));
+        assert!(!should_activate_turn_udp(false, health.turn_armed, false));
+
+        let mut stall_health = RelayHealthMonitor::default();
+        assert!(stall_health.observe_relay_stall());
+        assert!(should_activate_turn_udp(true, stall_health.turn_armed, false));
     }
 }

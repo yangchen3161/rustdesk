@@ -29,7 +29,9 @@ import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
 import '../../utils/image.dart';
 import '../../models/state_model.dart';
+import '../../models/file_model.dart';
 import '../android_session_keepalive.dart';
+import '../mobile_adaptive_connect.dart';
 import '../mobile_power_keepalive.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
@@ -140,6 +142,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _audioMigrationComplete = false;
   late final int _startEpoch;
   bool get _ownsStart => _startEpoch == gFFI.mobileStartEpoch;
+  FirstFrameTimeoutRecoveryController? _firstFrameRecovery;
+  AdaptiveP2pUpgradeCoordinator? _adaptiveP2pUpgrade;
+  VoidCallback? _adaptiveImageListener;
 
   @override
   void initState() {
@@ -254,11 +259,148 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         keepalive.notifyDisplayChanged(
             _keepaliveToken, currentDisplays(display));
     void ready(bool _) => keepalive.notifySessionReady(_keepaliveToken);
+    _firstFrameRecovery = FirstFrameTimeoutRecoveryController(
+      isSessionActive: () => isStillActive() && !gFFI.closed,
+      hasFrame: () =>
+          gFFI.imageModel.hasFrame || model.waitForFirstImage.isFalse,
+      isBlockedByAuthOrPermission: () =>
+          !model.pi.isSet.value ||
+          !model.waitForImageDialogShow.value ||
+          gFFI.dialogManager.existing('$sessionId-on-uac') ||
+          gFFI.dialogManager.existing('$sessionId-on-foreground-elevated') ||
+          gFFI.dialogManager.existing('$sessionId-wait-uac'),
+      onTriggerRelayRecovery: () async {
+        if (!isStillActive() || gFFI.closed) return;
+        final userLockedRelay = widget.forceRelay == true ||
+            bind.mainGetPeerOptionSync(
+                    id: widget.id, key: kOptionForceAlwaysRelay) ==
+                'Y';
+        if (!userLockedRelay) {
+          await bind.sessionSetFlutterOption(
+              sessionId: sessionId,
+              k: kOptionMobileAdaptiveRecoveryRelay,
+              v: '1');
+        }
+        model.waitForImageTimer?.cancel();
+        model.waitForImageTimer = null;
+        model.waitForFirstImage.value = true;
+        model.waitForImageDialogShow.value = true;
+        gFFI.dialogManager.showLoading(
+          kFirstFrameRecoveryStatusText,
+          onCancel: closeConnection,
+          tag: '$sessionId-waiting-for-image',
+        );
+        await bind.sessionReconnect(sessionId: sessionId, forceRelay: true);
+        if (isStillActive() && !gFFI.closed && model.pi.isSet.isTrue) {
+          unawaited(sessionRefreshVideo(sessionId, model.pi));
+        }
+      },
+      onShowDiagnostic: (onRetry, onCancel) {
+        if (!isStillActive() || gFFI.closed) return;
+        model.waitForImageTimer?.cancel();
+        model.waitForImageTimer = null;
+        gFFI.dialogManager.dismissByTag('$sessionId-waiting-for-image');
+        gFFI.dialogManager.show(
+          (setState, close, context) => CustomAlertDialog(
+            title: Text(kFirstFrameDiagnosticTitle),
+            content: Text(kFirstFrameDiagnosticMessage),
+            actions: [
+              dialogButton(
+                '取消',
+                onPressed: () {
+                  close();
+                  onCancel();
+                },
+                isOutline: true,
+              ),
+              dialogButton(
+                '重试',
+                onPressed: () {
+                  close();
+                  onRetry();
+                },
+              ),
+            ],
+            onCancel: () {
+              close();
+              onCancel();
+            },
+          ),
+          tag: '$sessionId-waiting-for-image',
+        );
+      },
+      onManualRetry: () {
+        if (!isStillActive() || gFFI.closed) return;
+        model.reconnect(gFFI.dialogManager, sessionId, false);
+      },
+      onCancelSession: closeConnection,
+    );
+    _adaptiveP2pUpgrade = AdaptiveP2pUpgradeCoordinator(
+      peerId: widget.id,
+      observeAppLifecycle: true,
+      isSessionActive: () => isStillActive() && !gFFI.closed,
+      isForceRelay: () =>
+          widget.forceRelay == true ||
+          bind.mainGetPeerOptionSync(
+                  id: widget.id, key: kOptionForceAlwaysRelay) ==
+              'Y',
+      isForegrounded: () =>
+          (WidgetsBinding.instance.lifecycleState ??
+              AppLifecycleState.resumed) ==
+          AppLifecycleState.resumed,
+      hasFrame: () =>
+          gFFI.imageModel.hasFrame && model.waitForFirstImage.isFalse,
+      hasActiveTransferOrVoice: () =>
+          gFFI.chatModel.voiceCallStatus.value != VoiceCallStatus.notStarted ||
+          gFFI.fileModel.jobController.jobTable.any((job) =>
+              job.state == JobState.inProgress || job.state == JobState.none),
+      hasOpenDialog: () =>
+          _macLocalDialogInputActive ||
+          model.waitForImageDialogShow.value ||
+          gFFI.dialogManager.existing('$sessionId-waiting-for-image') ||
+          gFFI.dialogManager.existing('$sessionId-on-uac') ||
+          gFFI.dialogManager.existing('$sessionId-on-foreground-elevated'),
+      performSilentReconnect: () async {
+        if (!isStillActive() || gFFI.closed) return;
+        gFFI.inputModel.setRelativeMouseMode(false);
+        await bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
+      },
+      onInputGuardChanged: (guarded) {
+        if (!mounted || !_ownsStart) return;
+        inputModel.keyboardInputAllowed = !guarded;
+      },
+    );
+    model.onWaitingForImageShown = (dialogManager, sid) {
+      if (!isStillActive() || sid != sessionId) return;
+      _firstFrameRecovery?.onWaitingForImageShown();
+    };
+    model.onAdaptiveConnectTimingStages = (evt) {
+      if (!isStillActive()) return;
+      final direct = evt['direct'] == true || evt['direct']?.toString() == 'true';
+      _adaptiveP2pUpgrade?.onConnectionReady(direct: direct);
+    };
+    model.onAdaptiveP2pUpgradeReady = (evt) {
+      if (!isStillActive()) return;
+      _adaptiveP2pUpgrade?.handleUpgradeReadyEvent(evt);
+    };
+    _adaptiveImageListener = () {
+      if (!isStillActive()) return;
+      if (gFFI.imageModel.hasFrame) {
+        _firstFrameRecovery?.onFirstFrameArrived();
+        _adaptiveP2pUpgrade?.onVideoFrameRendered();
+      }
+    };
+    gFFI.imageModel.addListener(_adaptiveImageListener!);
     _keepaliveWorkers = [
       ever(model.pi.isSet, ready),
       ever(model.pi.displays,
           (_) => keepalive.notifySessionReady(_keepaliveToken)),
-      ever(model.waitForFirstImage, ready),
+      ever(model.waitForFirstImage, (bool waiting) {
+        ready(waiting);
+        if (!waiting) {
+          _firstFrameRecovery?.onFirstFrameArrived();
+        }
+      }),
     ];
     _physicalFocusNode.requestFocus();
     HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
@@ -340,6 +482,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Future<void> dispose() async {
+    if (_adaptiveImageListener != null) {
+      gFFI.imageModel.removeListener(_adaptiveImageListener!);
+      _adaptiveImageListener = null;
+    }
+    _firstFrameRecovery?.dispose();
+    _firstFrameRecovery = null;
+    _adaptiveP2pUpgrade?.dispose();
+    _adaptiveP2pUpgrade = null;
     for (final worker in _keepaliveWorkers) {
       worker.dispose();
     }
@@ -347,6 +497,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final owner = keepalive.isCurrentOwner(_keepaliveToken);
     if (owner && _ownsStart) {
       gFFI.ffiModel.pauseFollowedDisplay = null;
+      gFFI.ffiModel.onWaitingForImageShown = null;
+      gFFI.ffiModel.onAdaptiveConnectTimingStages = null;
+      gFFI.ffiModel.onAdaptiveP2pUpgradeReady = null;
     }
     final restore = keepalive.detachSession(_keepaliveToken,
         closed: gFFI.closed || !_ownsStart);

@@ -923,6 +923,10 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
+    fn push_custom_event(&self, name: &str, fields: &[(&str, &str)]) {
+        self.push_event(name, fields, &[]);
+    }
+
     fn set_fingerprint(&self, fingerprint: String) {
         self.push_event("fingerprint", &[("fingerprint", &fingerprint)], &[]);
     }
