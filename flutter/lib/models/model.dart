@@ -284,6 +284,7 @@ class FfiModel with ChangeNotifier {
     parent.target?.qualityMonitorModel.notifyConnectionRouteChanged();
     if (isMobile) {
       MobileConnectWarmup.instance.recordConnectionRoute(
+        sessionId: sessionId.toString(),
         peerId: peerId,
         direct: direct,
         streamType: streamType,
@@ -4507,19 +4508,20 @@ class FFI {
     }
 
     late final Stream<EventToUI> stream;
+    final Future<bool>? prepFuture;
     if (isMobile) {
       final warmup = MobileConnectWarmup.instance;
-      final prepFuture = connType == ConnType.defaultConn && !isRdp
-          ? warmup.prepareConnectForPeer(id, forceRelay: forceRelay)
-          : warmup.ensureRestoredBeforeNonDefaultSession();
+      prepFuture = connType == ConnType.defaultConn && !isRdp
+          ? warmup.prepareConnectForPeer(id,
+              sessionId: sessionId.toString(), forceRelay: forceRelay)
+          : warmup.ensureRestoredBeforeNonDefaultSession(
+              sessionId: sessionId.toString());
       stream = warmup.startAfterPreparation(prepFuture,
+          sessionId: sessionId.toString(),
           isClosed: () => closed,
-          sessionStart: startNativeSession,
-          onPreparationFailed: () => ffiModel.showMsgBox(
-              sessionId, 'error', 'Connection Error',
-              'Could not verify local connection settings. Please try again.',
-              '', false, dialogManager));
+          sessionStart: startNativeSession);
     } else {
+      prepFuture = null;
       stream = startNativeSession();
     }
 
@@ -4556,9 +4558,15 @@ class FFI {
     Future<void> dispatchMessage(EventToUI message) async {
       if (closed) return;
       if (message is EventToUI_Event) {
+        if (prepFuture != null &&
+            MobileConnectWarmup.instance
+                .hasNewerAttempt(sessionId.toString(), prepFuture)) {
+          return;
+        }
         if (message.field0 == "close") {
           if (isMobile) {
-            unawaited(MobileConnectWarmup.instance.onSessionClosed(id));
+            unawaited(MobileConnectWarmup.instance
+                .onSessionClosed(sessionId: sessionId.toString()));
           }
           closed = true;
           debugPrint('Exit session event loop');
@@ -4575,7 +4583,8 @@ class FFI {
           if (isMobile &&
               event['name'] == 'msgbox' &&
               event['title'] == 'Connection Error') {
-            unawaited(MobileConnectWarmup.instance.onSessionClosed(id));
+            unawaited(MobileConnectWarmup.instance
+                .onSessionClosed(sessionId: sessionId.toString()));
           }
           await cb(event);
         }
@@ -4718,7 +4727,10 @@ class FFI {
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }
-    if (isMobile) unawaited(MobileConnectWarmup.instance.onSessionClosed(id));
+    if (isMobile) {
+      unawaited(MobileConnectWarmup.instance
+          .onSessionClosed(sessionId: sessionId.toString()));
+    }
     chatModel.close();
     // Close all terminal models
     for (final model in _terminalModels.values) {

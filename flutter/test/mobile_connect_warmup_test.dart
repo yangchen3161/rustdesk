@@ -23,6 +23,7 @@ class _TestHarness {
   bool enabled = true;
   bool optionFixed = false;
   String? fingerprint = 'rmnet0=203.0.113.1';
+  Future<String?> Function()? fingerprintProvider;
   bool? proxy = false;
   WarmupGetLocalOption? customGetLocalOption;
   WarmupIsOptionFixed? customIsOptionFixed;
@@ -44,7 +45,9 @@ class _TestHarness {
       isEnabled: () => enabled,
       isOptionFixed: (key) =>
           customIsOptionFixed == null ? optionFixed : customIsOptionFixed!(key),
-      networkFingerprintProvider: () async => fingerprint,
+      networkFingerprintProvider: () async => fingerprintProvider == null
+          ? fingerprint
+          : await fingerprintProvider!(),
       hasProxyConfigured: () async => proxy,
       getOption: (key) async {
         if (customGetOption != null) {
@@ -291,8 +294,9 @@ void main() {
       final w = h.create()..ensureStarted();
       await Future<void>.delayed(Duration.zero);
       w.recordConnectionRoute(peerId: 'peer', direct: false, streamType: 'TCP');
-      await w.prepareConnectForPeer('peer');
-      expect(h.localOptions[kOptionRelayFallbackDelay], '0.3');
+      await w.prepareConnectForPeer('peer', sessionId: 'A');
+      expect(h.localOptions[kOptionRelayFallbackDelay],
+          kFastRelayFallbackDelaySec);
 
       h.fingerprint = 'wlan0=192.168.1.2';
       w.didChangeAppLifecycleState(AppLifecycleState.resumed);
@@ -301,12 +305,12 @@ void main() {
       expect(w.lookupRouteHint('peer'), isNull);
       expect(h.dnsCalls.length, 2);
       expect(h.tcpCalls.length, 2);
-      await w.prepareConnectForPeer('peer');
+      await w.prepareConnectForPeer('peer', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], '');
 
       w.recordConnectionRoute(peerId: 'peer', direct: false, streamType: 'TCP');
       h.fingerprint = 'rmnet0=203.0.113.2';
-      await w.prepareConnectForPeer('peer');
+      await w.prepareConnectForPeer('peer', sessionId: 'A');
       expect(w.networkEpoch, 2);
       expect(h.localOptions[kOptionRelayFallbackDelay], '');
     });
@@ -316,10 +320,10 @@ void main() {
       final h = _TestHarness();
       final w = await h.onNetwork();
       w.recordConnectionRoute(peerId: 'peer', direct: false, streamType: 'TCP');
-      await w.prepareConnectForPeer('peer');
+      await w.prepareConnectForPeer('peer', sessionId: 'A');
       h.fingerprint = null;
       w.didChangeAppLifecycleState(AppLifecycleState.resumed);
-      await w.prepareConnectForPeer('peer');
+      await w.prepareConnectForPeer('peer', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], '');
       expect(w.lookupRouteHint('peer'), isNull);
     });
@@ -447,7 +451,7 @@ void main() {
       );
       expect(w.rememberedPeerCount, 0);
 
-      await w.prepareConnectForPeer('relay-peer');
+      await w.prepareConnectForPeer('relay-peer', sessionId: 'A');
       expect(h.localOptionWrites, isEmpty);
 
       final epochRes = await w.onNetworkEpochChanged(1);
@@ -517,7 +521,7 @@ void main() {
       final h = _TestHarness();
       final w = await h.onNetwork();
 
-      await w.prepareConnectForPeer('unknown-peer');
+      await w.prepareConnectForPeer('unknown-peer', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], isNull);
       expect(h.localOptionWrites, isEmpty);
       expect(w.managedRelayDelayValue, isNull);
@@ -539,27 +543,27 @@ void main() {
         streamType: 'WebRTC',
       );
 
-      await w.prepareConnectForPeer('relay-peer');
+      await w.prepareConnectForPeer('relay-peer', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], kFastRelayFallbackDelaySec);
       expect(w.managedRelayDelayValue, kFastRelayFallbackDelaySec);
 
       // Connecting to a known direct peer restores default ('').
-      await w.prepareConnectForPeer('direct-peer');
+      await w.prepareConnectForPeer('direct-peer', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], '');
       expect(w.managedRelayDelayValue, isNull);
 
       // Apply again for relay peer, then connect to an unknown peer -> restores ''.
-      await w.prepareConnectForPeer('relay-peer');
+      await w.prepareConnectForPeer('relay-peer', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], kFastRelayFallbackDelaySec);
-      await w.prepareConnectForPeer('brand-new-peer');
+      await w.prepareConnectForPeer('brand-new-peer', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], '');
       expect(w.managedRelayDelayValue, isNull);
 
       // Apply again for relay peer, expire TTL (> 30m), reconnect -> restores ''.
-      await w.prepareConnectForPeer('relay-peer');
+      await w.prepareConnectForPeer('relay-peer', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], kFastRelayFallbackDelaySec);
       h.advance(kRouteMemoryTtl + const Duration(seconds: 1));
-      await w.prepareConnectForPeer('relay-peer');
+      await w.prepareConnectForPeer('relay-peer', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], '');
       expect(w.managedRelayDelayValue, isNull);
     });
@@ -574,12 +578,13 @@ void main() {
         direct: false,
         streamType: 'TCP',
       );
-      await w.prepareConnectForPeer('peer-a');
+      await w.prepareConnectForPeer('peer-a', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], kFastRelayFallbackDelaySec);
 
       // Peer actually succeeded over direct P2P -> immediately restore baseline.
       w.recordConnectionRoute(
         peerId: 'peer-a',
+        sessionId: 'A',
         direct: true,
         streamType: 'UDP',
       );
@@ -598,7 +603,7 @@ void main() {
         direct: false,
         streamType: 'TCP',
       );
-      await w.prepareConnectForPeer('relay-peer');
+      await w.prepareConnectForPeer('relay-peer', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], kFastRelayFallbackDelaySec);
 
       await w.onNetworkEpochChanged(2);
@@ -607,7 +612,7 @@ void main() {
       expect(w.lookupRouteHint('relay-peer'), isNull);
 
       // Reconnecting on the new epoch treats peer as unknown (leaves '').
-      await w.prepareConnectForPeer('relay-peer');
+      await w.prepareConnectForPeer('relay-peer', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], '');
     });
 
@@ -622,7 +627,7 @@ void main() {
         direct: false,
         streamType: 'TCP',
       );
-      await w.prepareConnectForPeer('relay-peer');
+      await w.prepareConnectForPeer('relay-peer', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], '1.5');
       expect(h.localOptionWrites, isEmpty);
 
@@ -631,7 +636,7 @@ void main() {
         direct: true,
         streamType: 'WebRTC',
       );
-      await w.prepareConnectForPeer('direct-peer');
+      await w.prepareConnectForPeer('direct-peer', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], '1.5');
 
       await w.onNetworkEpochChanged(3);
@@ -652,7 +657,7 @@ void main() {
         direct: false,
         streamType: 'TCP',
       );
-      await w.prepareConnectForPeer('relay-peer');
+      await w.prepareConnectForPeer('relay-peer', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], kFastRelayFallbackDelaySec);
 
       // User manually sets custom delay in settings while managed value was active.
@@ -674,7 +679,8 @@ void main() {
         direct: false,
         streamType: 'TCP',
       );
-      await w.prepareConnectForPeer('relay-peer', forceRelay: true);
+      await w.prepareConnectForPeer('relay-peer',
+          sessionId: 'A', forceRelay: true);
       expect(h.localOptions[kOptionRelayFallbackDelay], isNull);
       expect(h.localOptionWrites, isEmpty);
     });
@@ -688,14 +694,14 @@ void main() {
         direct: false,
         streamType: 'TCP',
       );
-      await w.prepareConnectForPeer('relay-peer');
+      await w.prepareConnectForPeer('relay-peer', sessionId: 'A');
       expect(h.localOptionWrites, isEmpty);
       expect(w.managedRelayDelayValue, isNull);
     });
 
     test('recovers orphaned managed value after force-kill without clobbering user value',
         () async {
-      // Case 1: Previous process was killed while holding managed '0.3'.
+      // Case 1: Previous process was killed while holding the managed delay.
       final h1 = _TestHarness();
       h1.localOptions[kOptionRelayFallbackDelay] = kFastRelayFallbackDelaySec;
       h1.localOptions[kOptionMobileManagedRelayDelayMarker] =
@@ -709,7 +715,7 @@ void main() {
       expect(h1.localOptions[kOptionMobileManagedRelayDelayMarker], '');
       w1.detachOwner(owner1);
 
-      // Case 2: User explicitly set '0.3' (no marker) -> NEVER cleared!
+      // Case 2: An explicit, unmarked value remains user-owned.
       final h2 = _TestHarness();
       h2.localOptions[kOptionRelayFallbackDelay] = kFastRelayFallbackDelaySec;
       final w2 = h2.create();
@@ -722,7 +728,7 @@ void main() {
       expect(h2.localOptions[kOptionRelayFallbackDelay], kFastRelayFallbackDelaySec);
       w2.detachOwner(owner2);
 
-      // Case 3: Stale marker '0.3', but user changed actual option to '1.2'.
+      // Case 3: A stale marker remains after the user saved '1.2'.
       final h3 = _TestHarness();
       h3.localOptions[kOptionRelayFallbackDelay] = '1.2';
       h3.localOptions[kOptionMobileManagedRelayDelayMarker] =
@@ -759,7 +765,7 @@ void main() {
         direct: false,
         streamType: 'TCP',
       );
-      final setFuture = w.prepareConnectForPeer('relay-peer');
+      final setFuture = w.prepareConnectForPeer('relay-peer', sessionId: 'A');
       await writing.future;
       final restoreFuture = w.restoreManagedOptions();
 
@@ -799,24 +805,26 @@ void main() {
       };
       var started = false;
       final events = w
-          .startAfterPreparation(w.prepareConnectForPeer('peer'),
+          .startAfterPreparation(
+              w.prepareConnectForPeer('peer', sessionId: 'A'),
+              sessionId: 'A',
               isClosed: () => false,
               sessionStart: () {
                 started = true;
                 return Stream.value(h.localOptions[kOptionRelayFallbackDelay]);
-              },
-              onPreparationFailed: () => fail('preparation failed'))
+              })
           .toList();
       await writing.future;
       expect(started, isFalse);
       release.complete();
-      expect(await events, ['0.3']);
+      expect(await events, [kFastRelayFallbackDelaySec]);
       expect(dns.isCompleted, isFalse);
       dns.complete([InternetAddress.loopbackIPv4]);
       await w.warmup();
     });
 
-    test('a closed or timed-out attempt cannot start Rust after a late write',
+    test(
+        'a slow local write settles before start, and closing cancels the start',
         () async {
       for (final close in [true, false]) {
         final h = _TestHarness();
@@ -832,26 +840,70 @@ void main() {
           }
           h.localOptions[key] = value;
         };
-        var closed = false;
-        var failed = false;
+        var started = false;
         final events = w
-            .startAfterPreparation(w.prepareConnectForPeer('peer'),
-                isClosed: () => closed,
-                sessionStart: () => Stream.value('started'),
-                onPreparationFailed: () => failed = true)
+            .startAfterPreparation(
+                w.prepareConnectForPeer('peer', sessionId: 'A'),
+                sessionId: 'A',
+                isClosed: () => false,
+                sessionStart: () {
+                  started = true;
+                  return Stream.value(
+                      h.localOptions[kOptionRelayFallbackDelay]);
+                })
             .toList();
         await writing.future;
         if (close) {
-          closed = true;
-          unawaited(w.onSessionClosed('peer'));
-          release.complete();
+          unawaited(w.onSessionClosed(sessionId: 'A'));
+        } else {
+          await Future<void>.delayed(const Duration(milliseconds: 550));
         }
-        expect(await events, isEmpty);
-        expect(failed, !close);
-        if (!close) release.complete();
-        await w.ensureRestoredBeforeNonDefaultSession();
+        expect(started, isFalse);
+        release.complete();
+        expect(await events, close ? isEmpty : [kFastRelayFallbackDelaySec]);
+        await w.ensureRestoredBeforeNonDefaultSession(sessionId: 'B');
         expect(h.localOptions[kOptionRelayFallbackDelay], '');
       }
+    });
+
+    test(
+        'slow network checks skip the optimization and still start the session',
+        () async {
+      final h = _TestHarness();
+      final w = await h.onNetwork();
+      w.recordConnectionRoute(peerId: 'peer', direct: false, streamType: 'TCP');
+      final fingerprint = Completer<String?>();
+      h.fingerprintProvider = () => fingerprint.future;
+      w.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      w.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      final events = w.startAfterPreparation(
+          w.prepareConnectForPeer('peer', sessionId: 'A'),
+          sessionId: 'A',
+          isClosed: () => false,
+          sessionStart: () =>
+              Stream.value(h.localOptions[kOptionRelayFallbackDelay] ?? ''));
+      expect(await events.toList(), ['']);
+      expect(fingerprint.isCompleted, isFalse);
+      fingerprint.complete(h.fingerprint);
+      await w.syncNetworkState();
+      expect(h.localOptionWrites, isEmpty);
+    });
+
+    test('late cellular route cannot seed a Wi-Fi relay hint', () async {
+      final h = _TestHarness();
+      final w = await h.onNetwork();
+      await w.prepareConnectForPeer('peer', sessionId: 'A');
+      expect(w.networkEpoch, 0);
+      h.fingerprint = 'wlan0=192.168.1.2';
+      w.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      await Future<void>.delayed(Duration.zero);
+      expect(w.networkEpoch, 1);
+      w.recordConnectionRoute(
+          peerId: 'peer', sessionId: 'A', direct: false, streamType: 'TCP');
+      expect(w.lookupRouteHint('peer'), isNull);
+      await w.prepareConnectForPeer('peer', sessionId: 'B');
+      expect(h.localOptions[kOptionRelayFallbackDelay] ?? '', '');
+      expect(h.localOptionWrites, isEmpty);
     });
 
     test('restart recovers snapshots before and after the delay write',
@@ -866,10 +918,10 @@ void main() {
         h.localOptions[key] = value;
         snapshots.add(Map.of(h.localOptions));
       };
-      await w.prepareConnectForPeer('peer');
+      await w.prepareConnectForPeer('peer', sessionId: 'A');
       expect(snapshots, [
-        {marker: '0.3'},
-        {marker: '0.3', delay: '0.3'}
+        {marker: kFastRelayFallbackDelaySec},
+        {marker: kFastRelayFallbackDelaySec, delay: kFastRelayFallbackDelaySec}
       ]);
       for (final snapshot in snapshots) {
         final restarted = _TestHarness()..localOptions.addAll(snapshot);
@@ -880,7 +932,8 @@ void main() {
       }
     });
 
-    test('unconfirmed marker write prevents any delay write', () async {
+    test('rejected or unconfirmed marker still starts with the default delay',
+        () async {
       for (final throws in [true, false]) {
         final h = _TestHarness();
         final w = await h.onNetwork();
@@ -890,7 +943,13 @@ void main() {
           h.localOptionWrites.add(MapEntry(key, value));
           if (throws) throw StateError('write unavailable');
         };
-        expect(await w.prepareConnectForPeer('peer'), isFalse);
+        final events = w.startAfterPreparation(
+            w.prepareConnectForPeer('peer', sessionId: 'A'),
+            sessionId: 'A',
+            isClosed: () => false,
+            sessionStart: () =>
+                Stream.value(h.localOptions[kOptionRelayFallbackDelay] ?? ''));
+        expect(await events.toList(), ['']);
         expect(h.localOptionWrites.map((e) => e.key),
             [kOptionMobileManagedRelayDelayMarker]);
       }
@@ -900,12 +959,15 @@ void main() {
       final h = _TestHarness();
       final w = await h.onNetwork();
       w.recordConnectionRoute(peerId: 'peer', direct: false, streamType: 'TCP');
-      await w.prepareConnectForPeer('peer');
+      await w.prepareConnectForPeer('peer', sessionId: 'A');
       h.customSetLocalOption = (_, __) async {};
-      expect(await w.ensureRestoredBeforeNonDefaultSession(), isFalse);
-      expect(h.localOptions[kOptionMobileManagedRelayDelayMarker], '0.3');
+      expect(await w.ensureRestoredBeforeNonDefaultSession(sessionId: 'B'),
+          isFalse);
+      expect(h.localOptions[kOptionMobileManagedRelayDelayMarker],
+          kFastRelayFallbackDelaySec);
       h.customSetLocalOption = null;
-      expect(await w.ensureRestoredBeforeNonDefaultSession(), isTrue);
+      expect(await w.ensureRestoredBeforeNonDefaultSession(sessionId: 'B'),
+          isTrue);
       expect(h.localOptions[kOptionRelayFallbackDelay], '');
       expect(h.localOptions[kOptionMobileManagedRelayDelayMarker], '');
     });
@@ -919,12 +981,13 @@ void main() {
       final release = Completer<void>();
       h.customSetLocalOption = (key, value) async {
         h.localOptions[key] = value;
-        if (key == kOptionRelayFallbackDelay && value == '0.3') {
+        if (key == kOptionRelayFallbackDelay &&
+            value == kFastRelayFallbackDelaySec) {
           writing.complete();
           await release.future;
         }
       };
-      final preparing = w.prepareConnectForPeer('peer');
+      final preparing = w.prepareConnectForPeer('peer', sessionId: 'A');
       await writing.future;
       final restoring = w.restoreManagedOptions();
       h.localOptions[kOptionRelayFallbackDelay] = '1.5';
@@ -935,15 +998,51 @@ void main() {
       expect(h.localOptions[kOptionMobileManagedRelayDelayMarker], '');
     });
 
-    test('explicitly saving 0.3 relinquishes ownership before queued restore',
-        () async {
+    test('the settings save relinquishes a matching managed value', () async {
       final h = _TestHarness();
       final w = await h.onNetwork();
       w.recordConnectionRoute(peerId: 'peer', direct: false, streamType: 'TCP');
-      await w.prepareConnectForPeer('peer');
+      await w.prepareConnectForPeer('peer', sessionId: 'A');
       final restoring = w.restoreManagedOptions();
+      // The desktop settings writer can save a value while warmup is disabled.
+      h.enabled = false;
+      h.localOptions[kOptionRelayFallbackDelay] = kFastRelayFallbackDelaySec;
       await w.onUserExplicitlySavedRelayFallbackDelay();
       await restoring;
+      expect(h.localOptions[kOptionRelayFallbackDelay],
+          kFastRelayFallbackDelaySec);
+      expect(h.localOptions[kOptionMobileManagedRelayDelayMarker], '');
+    });
+
+    test('external 0.3 survives transport completion and startup recovery',
+        () async {
+      for (final restart in [false, true]) {
+        final h = _TestHarness();
+        final w = await h.onNetwork();
+        w.recordConnectionRoute(
+            peerId: 'peer', direct: false, streamType: 'TCP');
+        await w.prepareConnectForPeer('peer', sessionId: 'A');
+        expect(h.localOptions[kOptionMobileManagedRelayDelayMarker], '0.3001');
+        h.localOptions[kOptionRelayFallbackDelay] = '0.3';
+        if (restart) {
+          h.create().ensureStarted();
+        } else {
+          w.recordConnectionRoute(
+              peerId: 'peer', sessionId: 'A', direct: false, streamType: 'TCP');
+        }
+        await Future<void>.delayed(Duration.zero);
+        expect(h.localOptions[kOptionRelayFallbackDelay], '0.3');
+        expect(h.localOptions[kOptionMobileManagedRelayDelayMarker], '');
+      }
+    });
+
+    test('legacy ownership markers leave an ambiguous 0.3 user value intact',
+        () async {
+      final h = _TestHarness();
+      h.localOptions[kOptionMobileManagedRelayDelayMarker] = '0.3';
+      h.localOptions[kOptionRelayFallbackDelay] = '0.3';
+      h.create().ensureStarted();
+      await Future<void>.delayed(Duration.zero);
       expect(h.localOptions[kOptionRelayFallbackDelay], '0.3');
       expect(h.localOptions[kOptionMobileManagedRelayDelayMarker], '');
     });
@@ -952,8 +1051,9 @@ void main() {
       test('throwing $failedRead read prevents mutation and allows recovery',
           () async {
         final h = _TestHarness();
-        h.localOptions[kOptionMobileManagedRelayDelayMarker] = '0.3';
-        h.localOptions[kOptionRelayFallbackDelay] = '0.3';
+        h.localOptions[kOptionMobileManagedRelayDelayMarker] =
+            kFastRelayFallbackDelaySec;
+        h.localOptions[kOptionRelayFallbackDelay] = kFastRelayFallbackDelaySec;
         if (failedRead == 'policy') {
           h.customIsOptionFixed = (_) => throw StateError('policy unavailable');
         } else {
@@ -965,26 +1065,27 @@ void main() {
               : h.localOptions[key];
         }
         final w = h.create()..ensureStarted();
-        await w.ensureRestoredBeforeNonDefaultSession();
+        await w.ensureRestoredBeforeNonDefaultSession(sessionId: 'B');
         expect(h.localOptionWrites, isEmpty);
-        expect(h.localOptions[kOptionMobileManagedRelayDelayMarker], '0.3');
+        expect(h.localOptions[kOptionMobileManagedRelayDelayMarker],
+            kFastRelayFallbackDelaySec);
         h.customGetLocalOption = null;
         h.customIsOptionFixed = null;
-        await w.ensureRestoredBeforeNonDefaultSession();
+        await w.ensureRestoredBeforeNonDefaultSession(sessionId: 'B');
         expect(h.localOptions[kOptionRelayFallbackDelay], '');
         expect(h.localOptions[kOptionMobileManagedRelayDelayMarker], '');
       });
     }
 
-    test('relay selection restores defaults before the next non-default start',
+    test(
+        'file transfer B waits for restore and starts despite a late close of A',
         () async {
       final h = _TestHarness();
       final w = await h.onNetwork();
-      void relaySelected() => w.recordConnectionRoute(
-          peerId: 'peer', direct: false, streamType: 'TCP');
-      relaySelected();
-      await w.prepareConnectForPeer('peer');
-      expect(h.localOptions[kOptionRelayFallbackDelay], '0.3');
+      w.recordConnectionRoute(peerId: 'peer', direct: false, streamType: 'TCP');
+      await w.prepareConnectForPeer('peer', sessionId: 'A');
+      expect(h.localOptions[kOptionRelayFallbackDelay],
+          kFastRelayFallbackDelaySec);
       final restoring = Completer<void>();
       final release = Completer<void>();
       h.customSetLocalOption = (key, value) async {
@@ -994,22 +1095,26 @@ void main() {
         }
         h.localOptions[key] = value;
       };
-      relaySelected();
+      w.recordConnectionRoute(
+          peerId: 'peer', sessionId: 'A', direct: false, streamType: 'TCP');
       await restoring.future;
       var started = false;
       final events = w
-          .startAfterPreparation(w.ensureRestoredBeforeNonDefaultSession(),
+          .startAfterPreparation(
+              w.ensureRestoredBeforeNonDefaultSession(sessionId: 'B'),
+              sessionId: 'B',
               isClosed: () => false,
               sessionStart: () {
                 started = true;
                 return Stream.value(h.localOptions[kOptionRelayFallbackDelay]);
-              },
-              onPreparationFailed: () => fail('restore failed'))
+              })
           .toList();
       await Future<void>.delayed(Duration.zero);
+      final closedA = w.onSessionClosed(sessionId: 'A');
       expect(started, isFalse);
       release.complete();
       expect(await events, ['']);
+      await closedA;
       expect(w.lookupRouteHint('peer')?.direct, isFalse);
     });
 
@@ -1022,7 +1127,7 @@ void main() {
         direct: false,
         streamType: 'TCP',
       );
-      await w.prepareConnectForPeer('relay-peer');
+      await w.prepareConnectForPeer('relay-peer', sessionId: 'A');
       expect(h.localOptions[kOptionRelayFallbackDelay], kFastRelayFallbackDelaySec);
 
       w.didChangeAppLifecycleState(AppLifecycleState.detached);

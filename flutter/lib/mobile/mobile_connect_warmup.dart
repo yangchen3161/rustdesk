@@ -37,9 +37,9 @@ const int kDefaultHttpPort = 80;
 /// NOTE: Rust's `Client::relay_fallback_delay_ms()` (`src/client.rs`) parses
 /// `LocalConfig::get_option("relay-fallback-delay")` in **seconds** (`f64`)
 /// and multiplies by `1000.0`, defaulting to `2.5`s (`2500ms`) when empty.
-/// Writing `'0.3'` configures `300ms` — preserving a fast LAN/direct window
-/// while cutting `2200ms` off cold relay connects.
-const String kFastRelayFallbackDelaySec = '0.3';
+/// Rust rounds '0.3001' to 300ms. Its spelling distinguishes the managed
+/// value from a user's explicit '0.3' in local config.
+const String kFastRelayFallbackDelaySec = '0.3001';
 
 /// Local-config marker recording the value written by [MobileConnectWarmup], so
 /// an OS kill while a managed override is active can be cleanly recovered on
@@ -297,7 +297,9 @@ class MobileConnectWarmup with WidgetsBindingObserver {
   int _inFlightWarmupEpoch = 0;
   WarmupResult? _lastWarmupResult;
   Future<void> _optionQueue = Future<void>.value();
-  ({String? peer, Future<bool> ready})? _currentPreparation;
+  final Map<String, Future<bool>> _preparations = {};
+  final Map<String, int> _attemptEpochBySessionId = {};
+  Future<bool>? _relayDelayOwner;
   bool _explicitRelayDelaySave = false;
 
   MobileConnectWarmup({
@@ -380,7 +382,7 @@ class MobileConnectWarmup with WidgetsBindingObserver {
         return '${interface.name}=${addresses.join(',')}';
       }).toList()
         ..sort();
-      return entries.join(';');
+      return entries.isEmpty ? null : entries.join(';');
     } catch (_) {
       return null;
     }
@@ -701,82 +703,103 @@ class MobileConnectWarmup with WidgetsBindingObserver {
     required String peerId,
     required bool direct,
     required String streamType,
+    String? sessionId,
   }) {
     if (!_isEnabled()) return;
-    final normalized = peerId.trim();
-    if (normalized.isEmpty) return;
+    final attemptEpoch = _attemptEpochBySessionId.remove(sessionId);
+    final preparation = _preparations[sessionId];
+    if (preparation != null) unawaited(_enqueueRestore(owner: preparation));
 
-    if (_networkVerified) {
-      _routeHints.remove(normalized);
-      _routeHints[normalized] = PeerRouteHint(
-        direct: direct,
-        streamType: streamType,
-        networkEpoch: _networkEpoch,
-        recordedAt: _now(),
-      );
-      while (_routeHints.length > _maxRememberedPeers) {
-        _routeHints.remove(_routeHints.keys.first);
-      }
+    final normalized = peerId.trim();
+    if (normalized.isEmpty ||
+        !_networkVerified ||
+        (sessionId != null && attemptEpoch != _networkEpoch)) {
+      return;
     }
-    final preparingPeer = _currentPreparation?.peer;
-    if (preparingPeer == null || preparingPeer == normalized) {
-      unawaited(_enqueueRestore());
+    _routeHints.remove(normalized);
+    _routeHints[normalized] = PeerRouteHint(
+      direct: direct,
+      streamType: streamType,
+      networkEpoch: _networkEpoch,
+      recordedAt: _now(),
+    );
+    while (_routeHints.length > _maxRememberedPeers) {
+      _routeHints.remove(_routeHints.keys.first);
     }
   }
 
-  Future<bool> prepareConnectForPeer(String peerId, {bool? forceRelay}) {
-    if (!_isEnabled()) return Future.value(true);
+  Future<bool> prepareConnectForPeer(String peerId,
+      {required String sessionId, bool? forceRelay}) {
+    _attemptEpochBySessionId[sessionId] = _networkEpoch;
     late final Future<bool> preparation;
-    preparation = syncNetworkState().then((verified) {
+    // Bound only the network observation. A dispatched option write must
+    // settle before Rust reads the process-wide delay.
+    preparation = syncNetworkState()
+        .timeout(const Duration(milliseconds: 500), onTimeout: () => false)
+        .then((verified) {
       return _enqueueOptionOp(() async {
-        if (_currentPreparation?.ready != preparation) return false;
-        final hint =
-            verified && forceRelay != true ? lookupRouteHint(peerId) : null;
+        if (_preparations[sessionId] != preparation || !_isEnabled()) {
+          return false;
+        }
+        final canRememberRoute = verified &&
+            _networkVerified &&
+            _attemptEpochBySessionId.containsKey(sessionId);
+        if (canRememberRoute) {
+          _attemptEpochBySessionId[sessionId] = _networkEpoch;
+        } else {
+          _attemptEpochBySessionId.remove(sessionId);
+        }
+        // Concurrent transport selections share one Rust LocalConfig value.
+        final hint = canRememberRoute &&
+                forceRelay != true &&
+                _attemptEpochBySessionId.length == 1
+            ? lookupRouteHint(peerId)
+            : null;
         final fast = hint?.direct == false;
+        _relayDelayOwner = fast ? preparation : null;
         final ready = await _updateRelayDelay(fast: fast);
-        // Resume may have invalidated the hint while the bridge was writing.
-        if (fast && !identical(hint, _routeHints[peerId.trim()])) {
-          return _updateRelayDelay(fast: false);
+        if (fast && (!ready || !identical(hint, _routeHints[peerId.trim()]))) {
+          await _updateRelayDelay(fast: false);
         }
         return ready;
       });
     });
-    _currentPreparation = (peer: peerId.trim(), ready: preparation);
-    return preparation;
+    return _preparations[sessionId] = preparation;
   }
 
-  Future<bool> ensureRestoredBeforeNonDefaultSession() {
-    final preparation = _enqueueRestore();
-    _currentPreparation = (peer: null, ready: preparation);
-    return preparation;
+  Future<bool> ensureRestoredBeforeNonDefaultSession(
+      {required String sessionId}) {
+    _attemptEpochBySessionId[sessionId] = _networkEpoch;
+    return _preparations[sessionId] = _enqueueRestore();
   }
 
-  /// A timeout must not start Rust against a pending or unverified write.
+  // Mobile can reuse the same native session ID for a later FFI.start().
+  bool hasNewerAttempt(String sessionId, Future<bool> preparation) {
+    final current = _preparations[sessionId];
+    return current != null && current != preparation;
+  }
+
   Stream<T> startAfterPreparation<T>(
     Future<bool> preparation, {
+    required String sessionId,
     required bool Function() isClosed,
     required Stream<T> Function() sessionStart,
-    required void Function() onPreparationFailed,
   }) async* {
-    final ready = preparation.timeout(const Duration(milliseconds: 500),
-        onTimeout: () => false);
     try {
-      yield* Stream<bool>.fromFuture(ready).asyncExpand<T>((prepared) {
-        if (isClosed() || _currentPreparation?.ready != preparation) return null;
-        if (prepared) return sessionStart();
-        onPreparationFailed();
-        return null;
-      });
+      await preparation;
+      if (isClosed() || _preparations[sessionId] != preparation) return;
+      yield* sessionStart();
     } finally {
-      if (_currentPreparation?.ready == preparation) {
-        unawaited(restoreManagedOptions());
+      if (_preparations[sessionId] == preparation) {
+        unawaited(onSessionClosed(sessionId: sessionId));
       }
     }
   }
 
-  Future<void> onSessionClosed(String peerId) async {
-    final peer = _currentPreparation?.peer;
-    if (peer == null || peer == peerId.trim()) await restoreManagedOptions();
+  Future<void> onSessionClosed({required String sessionId}) async {
+    _attemptEpochBySessionId.remove(sessionId);
+    final preparation = _preparations.remove(sessionId);
+    if (preparation != null) await _enqueueRestore(owner: preparation);
   }
 
   /// Reports a network epoch change (e.g. Wi-Fi <-> cellular switch).
@@ -811,13 +834,18 @@ class MobileConnectWarmup with WidgetsBindingObserver {
   }
 
   Future<void> restoreManagedOptions() async {
-    _currentPreparation = null;
+    _attemptEpochBySessionId.clear();
     await _enqueueRestore();
   }
 
-  Future<bool> _enqueueRestore() {
+  Future<bool> _enqueueRestore({Future<bool>? owner}) {
     if (!_isEnabled()) return Future.value(true);
-    return _enqueueOptionOp(() => _updateRelayDelay(fast: false));
+    return _enqueueOptionOp(() async {
+      if (owner != null && owner != _relayDelayOwner) return true;
+      final restored = await _updateRelayDelay(fast: false);
+      if (restored) _relayDelayOwner = null;
+      return restored;
+    });
   }
 
   Future<bool> _enqueueOptionOp(Future<bool> Function() run) {
@@ -847,8 +875,9 @@ class MobileConnectWarmup with WidgetsBindingObserver {
     if (options == null) return false;
 
     try {
-      if (_explicitRelayDelaySave) {
-        if (options.marker == value) {
+      // An old '0.3' marker cannot distinguish an override from a user save.
+      if (_explicitRelayDelaySave || options.marker == '0.3') {
+        if (options.marker == value || options.marker == '0.3') {
           await _setLocalOption(markerKey, '');
           if (_getLocalOption(markerKey) != '') return false;
         }
@@ -888,11 +917,10 @@ class MobileConnectWarmup with WidgetsBindingObserver {
     }
   }
 
-  /// Relinquish a marked value even when an explicit save selected '0.3'.
+  /// Relinquish the recovery marker once the explicit settings write succeeds.
   Future<void> onUserExplicitlySavedRelayFallbackDelay() async {
-    if (!_isEnabled()) return;
     _explicitRelayDelaySave = true;
-    await _enqueueRestore();
+    await _enqueueOptionOp(() => _updateRelayDelay(fast: false));
   }
 
   /// Releases observer registration and resets transient in-memory state.
@@ -903,5 +931,7 @@ class MobileConnectWarmup with WidgetsBindingObserver {
     }
     _owners.clear();
     _routeHints.clear();
+    _preparations.clear();
+    _attemptEpochBySessionId.clear();
   }
 }
