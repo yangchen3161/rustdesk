@@ -1282,9 +1282,9 @@ mod tests {
         assert!(passes_p2p_rtt_quality_gate(60, Some(45)));
         assert!(passes_p2p_rtt_quality_gate(12, Some(45)));
         assert!(!passes_p2p_rtt_quality_gate(0, Some(45)));
-        // Missing/zero relay RTT falls back to bounded sanity cap.
-        assert!(passes_p2p_rtt_quality_gate(40, None));
-        assert!(passes_p2p_rtt_quality_gate(40, Some(0)));
+        // Missing/zero live relay TestDelay RTT fails closed (no apples-to-oranges guess).
+        assert!(!passes_p2p_rtt_quality_gate(40, None));
+        assert!(!passes_p2p_rtt_quality_gate(40, Some(0)));
         assert!(!passes_p2p_rtt_quality_gate(300, None));
 
         let base_guard = BackgroundProbeGuard {
@@ -1311,7 +1311,8 @@ mod tests {
     #[test]
     fn wss_443_fallback_eligibility_and_weak_network_turn_gate() {
         use crate::client::adaptive_connect::{
-            should_activate_turn_udp, wss_443_fallback_url, RelayHealthMonitor,
+            should_activate_turn_udp, should_fallback_to_wss_after_signaling_failure,
+            should_run_native_rendezvous_key_exchange, wss_443_fallback_url, RelayHealthMonitor,
         };
         // Custom domain eligible for WSS-443 fallback
         assert_eq!(
@@ -1334,6 +1335,19 @@ mod tests {
             None
         );
 
+        // Automatic WSS-443 socket MUST skip native key_exchange even while global use_ws() is false.
+        assert!(should_run_native_rendezvous_key_exchange(false, false));
+        assert!(!should_run_native_rendezvous_key_exchange(false, true));
+        assert!(!should_run_native_rendezvous_key_exchange(true, false));
+        assert!(!should_run_native_rendezvous_key_exchange(true, true));
+
+        // Middlebox TCP SYN accept + drop/EOF fails over to WSS-443 once without mutating global config.
+        assert!(!should_fallback_to_wss_after_signaling_failure(true, false, false, 1));
+        assert!(should_fallback_to_wss_after_signaling_failure(true, false, true, 1));
+        assert!(should_fallback_to_wss_after_signaling_failure(true, false, false, 2));
+        assert!(!should_fallback_to_wss_after_signaling_failure(true, true, true, 3));
+        assert!(!should_fallback_to_wss_after_signaling_failure(false, false, true, 3));
+
         // Weak-network TURN gate: off by default on good networks; arms after 3 consecutive high RTTs or stall
         assert!(!should_activate_turn_udp(true, false, false));
         assert!(!should_activate_turn_udp(false, true, true));
@@ -1353,5 +1367,221 @@ mod tests {
         let mut stall_health = RelayHealthMonitor::default();
         assert!(stall_health.observe_relay_stall());
         assert!(should_activate_turn_udp(true, stall_health.turn_armed, false));
+    }
+
+    #[test]
+    fn foreign_server_probe_credentials_strip_suffix_and_clear_home_token() {
+        use crate::client::adaptive_connect::resolve_probe_peer_credentials;
+        // Resolved other_server tuple mirrors Client::_start: clean peer_id, foreign key, empty token.
+        let other = (
+            "987654321".to_owned(),
+            "foreign.example.com".to_owned(),
+            "foreign_pub_key".to_owned(),
+        );
+        let (peer, key, token) = resolve_probe_peer_credentials(
+            "987654321@foreign.example.com",
+            "home_key",
+            "secret_home_token",
+            Some(&other),
+        );
+        assert_eq!(peer, "987654321");
+        assert_eq!(key, "foreign_pub_key");
+        assert_eq!(token, "");
+
+        // Defense-in-depth when other_server is None but peer contains `@server?key=...`:
+        let (peer2, key2, token2) = resolve_probe_peer_credentials(
+            "123456/r@other.example.com?key=k_other&foo=bar",
+            "home_key",
+            "secret_home_token",
+            None,
+        );
+        assert_eq!(peer2, "123456");
+        assert_eq!(key2, "k_other");
+        assert_eq!(token2, "");
+
+        // Public server uses built-in RS_PUB_KEY and clears home token.
+        let (peer3, key3, token3) = resolve_probe_peer_credentials(
+            "111222@public",
+            "home_key",
+            "secret_home_token",
+            None,
+        );
+        assert_eq!(peer3, "111222");
+        assert_eq!(key3, hbb_common::config::RS_PUB_KEY);
+        assert_eq!(token3, "");
+
+        // Home server peer preserves home key and token.
+        let (peer4, key4, token4) =
+            resolve_probe_peer_credentials("555666", "home_key", "home_token", None);
+        assert_eq!(peer4, "555666");
+        assert_eq!(key4, "home_key");
+        assert_eq!(token4, "home_token");
+    }
+
+    #[test]
+    fn mobile_direct_punch_timeout_bounds_tcp_when_relay_available() {
+        use crate::client::adaptive_connect::{
+            mobile_direct_attempt_timeout_ms, COLD_RELAY_FIRST_MS, FAST_DIRECT_WINDOW_MS,
+        };
+        assert_eq!(
+            mobile_direct_attempt_timeout_ms(4_500, COLD_RELAY_FIRST_MS, true),
+            150
+        );
+        assert_eq!(
+            mobile_direct_attempt_timeout_ms(1_000, FAST_DIRECT_WINDOW_MS, true),
+            600
+        );
+        assert_eq!(
+            mobile_direct_attempt_timeout_ms(18_000, COLD_RELAY_FIRST_MS, false),
+            18_000
+        );
+        assert_eq!(mobile_direct_attempt_timeout_ms(100, FAST_DIRECT_WINDOW_MS, true), 100);
+    }
+
+    #[test]
+    fn transient_recovery_relay_restores_policy_on_subsequent_non_relay_reconnect() {
+        use crate::client::LoginConfigHandler;
+        let mut lc = LoginConfigHandler::default();
+        lc.peer_relay = false;
+        lc.policy_relay = false;
+        lc.force_relay = false;
+        lc.transient_recovery_relay = true;
+
+        // First-frame 9s recovery round uses relay without setting persisted peer_relay.
+        lc.apply_reconnect_relay_policy(true);
+        assert!(lc.force_relay);
+        assert!(lc.policy_relay);
+        assert!(!lc.peer_relay);
+        assert!(!lc.transient_recovery_relay);
+
+        // User Retry / subsequent ordinary reconnect restores policy from peer_relay (false).
+        lc.apply_reconnect_relay_policy(false);
+        assert!(!lc.peer_relay);
+        if !hbb_common::config::Config::is_proxy() {
+            assert!(!lc.policy_relay);
+            if !crate::use_ws() {
+                assert!(!lc.force_relay);
+            }
+        }
+
+        // Explicit user "Connect via relay" sets persisted peer_relay and stays relay on retry.
+        lc.apply_reconnect_relay_policy(true);
+        assert!(lc.peer_relay);
+        assert!(lc.policy_relay);
+        assert!(lc.force_relay);
+        lc.apply_reconnect_relay_policy(false);
+        assert!(lc.peer_relay);
+        assert!(lc.policy_relay);
+        assert!(lc.force_relay);
+    }
+
+    #[test]
+    fn round_auth_proof_fails_closed_for_click_only_legacy_and_interactive_hosts() {
+        use crate::client::adaptive_connect::{
+            BackgroundProbeContext, ConnectStageTelemetry, MobileAdaptiveSessionState,
+            RoundAuthProof,
+        };
+        // Direct saved-password login on host >= 1.2.0 with zero login errors -> eligible.
+        let mut ok = RoundAuthProof::default();
+        ok.mark_auto_password_sent(true);
+        ok.mark_peer_info("1.4.2");
+        assert!(ok.is_silent_upgrade_eligible());
+
+        // Click-only host sends LOGIN_MSG_NO_PASSWORD_ACCESS before click Accept -> blocked!
+        let mut click_only = RoundAuthProof::default();
+        click_only.mark_auto_password_sent(true);
+        click_only.mark_login_error();
+        click_only.mark_peer_info("1.4.2");
+        assert!(!click_only.is_silent_upgrade_eligible());
+
+        // Legacy host < 1.2.0 does not emit LOGIN_MSG_NO_PASSWORD_ACCESS -> fail closed!
+        let mut legacy = RoundAuthProof::default();
+        legacy.mark_auto_password_sent(true);
+        legacy.mark_peer_info("1.1.9");
+        assert!(!legacy.is_silent_upgrade_eligible());
+
+        // Manual UI password or 2FA login -> blocked!
+        let mut interactive = RoundAuthProof::default();
+        interactive.mark_auto_password_sent(true);
+        interactive.mark_interactive_auth();
+        interactive.mark_peer_info("1.4.2");
+        assert!(!interactive.is_silent_upgrade_eligible());
+
+        // Probe must defer until a live TestDelay RTT sample arrives (ignores connect_relay_rtt_ms).
+        let mut session = MobileAdaptiveSessionState::default();
+        session.telemetry = Some(ConnectStageTelemetry {
+            round: 2,
+            prep_ms: 10,
+            signaling_ms: 80,
+            transport_ms: 60,
+            auth_ms: Some(40),
+            first_frame_ms: None,
+            mode: "cold_relay_first",
+            transport: "Relay",
+            direct: false,
+            should_schedule_bg_p2p_probe: true,
+            network_fp: Some("fp1".to_owned()),
+            connect_relay_rtt_ms: Some(1), // keyless local send must NOT be used!
+        });
+        session.auth_proof = ok;
+        session.probe_context = Some(BackgroundProbeContext {
+            cache_peer: "p1".to_owned(),
+            peer: "p1".to_owned(),
+            key: String::new(),
+            token: String::new(),
+            other_server: None,
+            rendezvous_server: "rs:21116".to_owned(),
+            network_fp: "fp1".to_owned(),
+            round: 2,
+        });
+        let t0 = hbb_common::tokio::time::Instant::now();
+        session.first_frame_at = Some(t0);
+        let t_stabilized = t0 + Duration::from_secs(2);
+        assert_eq!(session.effective_relay_rtt_ms(), None);
+        assert!(!session.ready_to_start_probe_at(t_stabilized));
+        session.latest_relay_rtt_ms = Some(42);
+        assert_eq!(session.effective_relay_rtt_ms(), Some(42));
+        assert!(!session.ready_to_start_probe_at(t0));
+        assert!(session.ready_to_start_probe_at(t_stabilized));
+    }
+
+    #[test]
+    fn mobile_ice_turn_stripping_and_crash_backup_recovery() {
+        use crate::client::adaptive_connect::{
+            contains_turn_ice_server, recover_ice_servers_from_backup_if_needed,
+            strip_turn_ice_servers, IceServersBackup,
+        };
+        let mixed =
+            "stun:uu.kapi.work:21116,turn:u:p@turn.kapi.work:3478?transport=udp,TURNS:u:p@turn.kapi.work:5349;stun:stun.hitv.com:3478";
+        assert!(contains_turn_ice_server(mixed));
+        let stripped = strip_turn_ice_servers(mixed);
+        assert!(!contains_turn_ice_server(&stripped));
+        assert_eq!(stripped, "stun:uu.kapi.work:21116,stun:stun.hitv.com:3478");
+
+        // TURN-only config falls back to domestic STUN so direct ICE stays functional without TURN.
+        let turn_only = "turn:u:p@turn.kapi.work:3478";
+        let stripped_fallback = strip_turn_ice_servers(turn_only);
+        assert!(!contains_turn_ice_server(&stripped_fallback));
+        assert_eq!(stripped_fallback, crate::common::DOMESTIC_ICE_SERVERS);
+
+        // Crash recovery restores full TURN list when current still equals temporary STUN-only.
+        let backup = serde_json::to_string(&IceServersBackup {
+            full: mixed.to_owned(),
+            temp_stun_only: stripped.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            recover_ice_servers_from_backup_if_needed(&stripped, &backup),
+            (mixed.to_owned(), true)
+        );
+        // Manual offline user edit is preserved instead of overwritten by stale backup.
+        assert_eq!(
+            recover_ice_servers_from_backup_if_needed("stun:user.custom:3478", &backup),
+            ("stun:user.custom:3478".to_owned(), true)
+        );
+        assert_eq!(
+            recover_ice_servers_from_backup_if_needed(mixed, ""),
+            (mixed.to_owned(), false)
+        );
     }
 }

@@ -1,6 +1,10 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart' as common;
 import 'package:flutter_hbb/common/widgets/overlay.dart';
+import 'package:flutter_hbb/consts.dart' show kMsgboxTextWaitingForImage;
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl, UuidValue;
 import 'package:flutter_hbb/mobile/mobile_adaptive_connect.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -56,6 +60,160 @@ class _AdaptiveFakeBinding extends Fake implements RustdeskImpl {
 
   @override
   bool isDisableAccount({dynamic hint}) => true;
+
+  @override
+  Future<void> mainLoadRecentPeers({dynamic hint}) async {}
+
+  @override
+  bool isSupportMultiUiSession({required String version, dynamic hint}) =>
+      false;
+
+  @override
+  int peerGetSessionsCount({
+    required String id,
+    required int connType,
+    dynamic hint,
+  }) =>
+      1;
+
+  @override
+  String sessionGetUseAllMyDisplaysForTheRemoteSession({
+    required UuidValue sessionId,
+    dynamic hint,
+  }) =>
+      '';
+
+  @override
+  Future<void> sessionOnWaitingForImageDialogShow({
+    required UuidValue sessionId,
+    dynamic hint,
+  }) async {}
+
+  @override
+  Future<void> sessionSetSize({
+    required UuidValue sessionId,
+    required int display,
+    required int width,
+    required int height,
+    dynamic hint,
+  }) async {}
+
+  @override
+  Future<void> sessionInputOsPassword({
+    required UuidValue sessionId,
+    required String value,
+    dynamic hint,
+  }) async {}
+
+  @override
+  Future<void> sessionRefresh({
+    required UuidValue sessionId,
+    required int display,
+    dynamic hint,
+  }) async {}
+
+  @override
+  Future<void> sessionSwitchDisplay({
+    required bool isDesktop,
+    required UuidValue sessionId,
+    required Int32List value,
+    dynamic hint,
+  }) async {}
+
+  @override
+  Future<String?> sessionGetOption({
+    required UuidValue sessionId,
+    required String arg,
+    dynamic hint,
+  }) async =>
+      '';
+
+  @override
+  Future<void> sessionPeerOption({
+    required UuidValue sessionId,
+    required String name,
+    required String value,
+    dynamic hint,
+  }) async {}
+
+  @override
+  String sessionGetAuditServerSync({
+    required UuidValue sessionId,
+    required String typ,
+    dynamic hint,
+  }) =>
+      '';
+
+  @override
+  String mainGetPeerOptionSync({
+    required String id,
+    required String key,
+    dynamic hint,
+  }) =>
+      '';
+
+  @override
+  Future<void> sessionReconnect({
+    required UuidValue sessionId,
+    required bool forceRelay,
+    dynamic hint,
+  }) async {}
+
+  @override
+  Future<String?> sessionGetViewStyle({
+    required UuidValue sessionId,
+    dynamic hint,
+  }) async =>
+      null;
+
+  @override
+  Future<String?> sessionGetScrollStyle({
+    required UuidValue sessionId,
+    dynamic hint,
+  }) async =>
+      null;
+
+  @override
+  Future<int?> sessionGetEdgeScrollEdgeThickness({
+    required UuidValue sessionId,
+    dynamic hint,
+  }) async =>
+      100;
+
+  @override
+  Future<String?> sessionGetKeyboardMode({
+    required UuidValue sessionId,
+    dynamic hint,
+  }) async =>
+      'legacy';
+
+  @override
+  Future<void> sessionSetKeyboardMode({
+    required UuidValue sessionId,
+    required String value,
+    dynamic hint,
+  }) async {}
+
+  @override
+  bool sessionIsKeyboardModeSupported({
+    required UuidValue sessionId,
+    required String mode,
+    dynamic hint,
+  }) =>
+      true;
+
+  @override
+  String mainGetInputSource({dynamic hint}) => '';
+
+  @override
+  int versionToNumber({required String v, dynamic hint}) {
+    final parts = v.split('.');
+    var n = 0;
+    for (final p in parts.take(3)) {
+      n = n * 1000 + (int.tryParse(p) ?? 0);
+    }
+    return n;
+  }
 }
 
 void main() {
@@ -719,6 +877,398 @@ void main() {
       expect(receivedUpgrade, isNotNull);
       expect(receivedUpgrade!['direct_rtt_ms'], '19');
       expect(receivedUpgrade!['transport'], 'WebRTC');
+    });
+
+    test(
+        'rejects delayed older-round upgrade event when activeRound advanced via connect_timing_stages',
+        () {
+      var reconnects = 0;
+      final coordinator = AdaptiveP2pUpgradeCoordinator(
+        peerId: 'mac-123',
+        isSessionActive: () => true,
+        isForceRelay: () => false,
+        isForegrounded: () => true,
+        hasFrame: () => true,
+        hasActiveTransferOrVoice: () => false,
+        hasOpenDialog: () => false,
+        performSilentReconnect: () async => reconnects++,
+        onInputGuardChanged: (_) {},
+      );
+      addTearDown(coordinator.dispose);
+
+      // Round 1 connected, then an ordinary reconnect moved the session to Round 2
+      // WITHOUT round 1 ever triggering an upgrade.
+      coordinator.onConnectionReady(direct: false, round: 1);
+      coordinator.onConnectionReady(direct: false, round: 2);
+      expect(coordinator.activeRound, 2);
+
+      // Delayed upgrade-ready event from stale round 1 MUST be rejected.
+      expect(
+        coordinator.handleUpgradeReadyEvent({
+          'peer': 'mac-123',
+          'direct_rtt_ms': '14',
+          'relay_rtt_ms': '45',
+          'transport': 'WebRTC',
+          'round': '1',
+        }),
+        isFalse,
+      );
+      expect(reconnects, 0);
+
+      // Matching current round 2 IS accepted.
+      expect(
+        coordinator.handleUpgradeReadyEvent({
+          'peer': 'mac-123',
+          'direct_rtt_ms': '14',
+          'relay_rtt_ms': '45',
+          'transport': 'WebRTC',
+          'round': '2',
+        }),
+        isTrue,
+      );
+      expect(reconnects, 1);
+    });
+
+    testWidgets(
+        '4s guard timeout with PeerInfo/connection_ready but ZERO frames cancels handoff instead of unlocking over frozen frame',
+        (tester) async {
+      final guardHistory = <bool>[];
+      var timedOutWithoutFrameCount = 0;
+
+      final coordinator = AdaptiveP2pUpgradeCoordinator(
+        peerId: 'mac-123',
+        isSessionActive: () => true,
+        isForceRelay: () => false,
+        isForegrounded: () => true,
+        hasFrame: () => true,
+        hasActiveTransferOrVoice: () => false,
+        hasOpenDialog: () => false,
+        performSilentReconnect: () async {},
+        onInputGuardChanged: guardHistory.add,
+        onHandoffTimedOutWithoutFrame: () => timedOutWithoutFrameCount++,
+        guardTimeout: const Duration(seconds: 4),
+      );
+      addTearDown(coordinator.dispose);
+
+      expect(
+        coordinator.handleUpgradeReadyEvent({
+          'peer': 'mac-123',
+          'direct_rtt_ms': '15',
+          'relay_rtt_ms': '45',
+          'transport': 'WebRTC',
+          'round': '1',
+        }),
+        isTrue,
+      );
+      // Replacement round connects (PeerInfo/connect_timing_stages), but zero
+      // video frames arrive before the 4s guard expires.
+      coordinator.onConnectionReady(direct: true, round: 2);
+      expect(coordinator.isUpgrading, isTrue);
+      expect(coordinator.isInputGuarded, isTrue);
+
+      await tester.pump(const Duration(seconds: 4));
+
+      // Must NOT mark completed; must cancel handoff & trigger fallback recovery!
+      expect(coordinator.state, AdaptiveP2pUpgradeState.idle);
+      expect(coordinator.upgradedToDirect, isFalse);
+      expect(coordinator.isInputGuarded, isFalse);
+      expect(timedOutWithoutFrameCount, 1);
+      expect(guardHistory, [true, false]);
+    });
+
+    testWidgets(
+        'IgnorePointer bound to coordinator.isInputGuarded blocks touch taps during silent handoff and re-enables after real frame',
+        (tester) async {
+      var canvasTaps = 0;
+      final guarded = ValueNotifier<bool>(false);
+      addTearDown(guarded.dispose);
+
+      final coordinator = AdaptiveP2pUpgradeCoordinator(
+        peerId: 'mac-123',
+        isSessionActive: () => true,
+        isForceRelay: () => false,
+        isForegrounded: () => true,
+        hasFrame: () => true,
+        hasActiveTransferOrVoice: () => false,
+        hasOpenDialog: () => false,
+        performSilentReconnect: () async {},
+        onInputGuardChanged: (g) => guarded.value = g,
+      );
+      addTearDown(coordinator.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ValueListenableBuilder<bool>(
+              valueListenable: guarded,
+              builder: (_, isGuarded, __) => IgnorePointer(
+                ignoring: isGuarded,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => canvasTaps++,
+                  child: const SizedBox.expand(child: Text('RemoteCanvas')),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Before upgrade: canvas receives taps normally.
+      await tester.tap(find.text('RemoteCanvas'));
+      expect(canvasTaps, 1);
+
+      // Start silent P2P upgrade: touch taps on canvas MUST be blocked.
+      expect(
+        coordinator.handleUpgradeReadyEvent({
+          'peer': 'mac-123',
+          'direct_rtt_ms': '12',
+          'relay_rtt_ms': '45',
+          'transport': 'WebRTC',
+          'round': '1',
+        }),
+        isTrue,
+      );
+      await tester.pump();
+      await tester.tap(find.text('RemoteCanvas'), warnIfMissed: false);
+      expect(canvasTaps, 1);
+
+      // Once replacement round connects AND delivers a real frame, taps resume.
+      coordinator.onConnectionReady(direct: true, round: 2);
+      coordinator.onVideoFrameRendered();
+      await tester.pump();
+      await tester.tap(find.text('RemoteCanvas'));
+      expect(canvasTaps, 2);
+    });
+  });
+
+  group('Regression: first-frame waiting/recovery, diagnostic preservation, and round-bound telemetry',
+      () {
+    testWidgets(
+        'arms 9s recovery even when waiting dialog fires before pi.isSet and re-arms on later ordinary reconnects',
+        (tester) async {
+      var piIsSet = false;
+      var hasFrame = false;
+      var waitingDialogVisible = true;
+      var relayRecoveries = 0;
+      var diagnostics = 0;
+
+      final ctrl = FirstFrameTimeoutRecoveryController(
+        timeout: const Duration(seconds: 9),
+        isSessionActive: () => true,
+        hasFrame: () => hasFrame,
+        // Mirrors remote_page.dart: does NOT gate on piIsSet!
+        isBlockedByAuthOrPermission: () => !waitingDialogVisible,
+        onTriggerRelayRecovery: () async => relayRecoveries++,
+        onShowDiagnostic: (_, __) => diagnostics++,
+        onManualRetry: () {},
+        onCancelSession: () {},
+      );
+      addTearDown(ctrl.dispose);
+
+      // Waiting dialog fires while pi.isSet is still false -> MUST arm 9s timer.
+      expect(piIsSet, isFalse);
+      ctrl.onWaitingForImageShown();
+      expect(ctrl.phase, FirstFrameRecoveryPhase.waitingInitial);
+      expect(ctrl.hasActiveTimer, isTrue);
+
+      await tester.pump(const Duration(seconds: 9));
+      expect(relayRecoveries, 1);
+      expect(ctrl.phase, FirstFrameRecoveryPhase.recoveringRelay);
+
+      // Frame arrives during recovery -> completes round 1.
+      piIsSet = true;
+      hasFrame = true;
+      waitingDialogVisible = false;
+      ctrl.onFirstFrameArrived();
+      expect(ctrl.phase, FirstFrameRecoveryPhase.completed);
+
+      // Later ordinary reconnect clears the frame & shows waiting dialog again.
+      hasFrame = false;
+      waitingDialogVisible = true;
+      ctrl.onWaitingForImageShown();
+      expect(ctrl.phase, FirstFrameRecoveryPhase.waitingInitial);
+      expect(ctrl.hasActiveTimer, isTrue);
+
+      // Must get full 9s recovery + 18s diagnostic again!
+      await tester.pump(const Duration(seconds: 9));
+      expect(relayRecoveries, 2);
+      expect(ctrl.phase, FirstFrameRecoveryPhase.recoveringRelay);
+
+      await tester.pump(const Duration(seconds: 9));
+      expect(diagnostics, 1);
+      expect(ctrl.phase, FirstFrameRecoveryPhase.diagnosticShown);
+    });
+
+    testWidgets(
+        'late PeerInfo and waiting-for-image at 19s do NOT erase 18s diagnostic dialog until Retry or real frame',
+        (tester) async {
+      platformFFI.setBindingForTesting(_AdaptiveFakeBinding());
+      final ffi = FFI(null);
+      final overlayKeyState = common.OverlayKeyState();
+      ffi.dialogManager.setOverlayState(overlayKeyState);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Overlay(
+            key: overlayKeyState.key,
+            initialEntries: [
+              OverlayEntry(
+                builder: (_) => const Scaffold(body: SizedBox.expand()),
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pump();
+
+      var diagnosticActive = false;
+      final diagTag = firstFrameDiagnosticDialogTag(ffi.sessionId);
+      ffi.ffiModel.isFirstFrameDiagnosticActive = () => diagnosticActive;
+
+      // Simulate 18s diagnostic Retry/Cancel dialog shown under its dedicated tag.
+      diagnosticActive = true;
+      ffi.dialogManager.show(
+        (setState, close, context) => common.CustomAlertDialog(
+          title: const Text(kFirstFrameDiagnosticTitle),
+          content: const Text(kFirstFrameDiagnosticMessage),
+          actions: [
+            TextButton(onPressed: close, child: const Text('取消')),
+            ElevatedButton(onPressed: close, child: const Text('重试')),
+          ],
+        ),
+        tag: diagTag,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(kFirstFrameDiagnosticTitle), findsOneWidget);
+      expect(ffi.dialogManager.existing(diagTag), isTrue);
+
+      // At 19s, slow recovery delivers PeerInfo + waiting-for-image with NO frame yet.
+      await ffi.ffiModel.handlePeerInfo(
+        {
+          'version': '1.5.3',
+          'username': 'alice',
+          'hostname': 'mac-office',
+          'platform': 'Mac OS',
+          'sas_enabled': 'false',
+          'current_display': '0',
+          'displays': jsonEncode([
+            {
+              'x': 0,
+              'y': 0,
+              'width': 1920,
+              'height': 1080,
+              'cursor_embedded': false,
+              'scale': 1.0,
+            }
+          ]),
+          'features': jsonEncode({'privacy_mode': false}),
+          'resolutions': jsonEncode({'resolutions': []}),
+        },
+        'peer-diag',
+        false,
+      );
+      ffi.ffiModel.showConnectedWaitingForImage(
+        ffi.dialogManager,
+        ffi.sessionId,
+        'success',
+        'Successful',
+        kMsgboxTextWaitingForImage,
+      );
+      await tester.pump();
+
+      // Diagnostic dialog MUST still be visible and NOT replaced by waiting spinner!
+      expect(ffi.dialogManager.existing(diagTag), isTrue);
+      expect(
+        ffi.dialogManager.existing('${ffi.sessionId}-waiting-for-image'),
+        isFalse,
+      );
+      expect(find.text(kFirstFrameDiagnosticTitle), findsOneWidget);
+      expect(find.text('重试'), findsOneWidget);
+
+      // When a real frame finally arrives, onEvent2UIRgba dismisses the diagnostic dialog.
+      diagnosticActive = false;
+      ffi.ffiModel.waitForFirstImage.value = true;
+      await ffi.onEvent2UIRgba();
+      await tester.pumpAndSettle();
+      expect(ffi.dialogManager.existing(diagTag), isFalse);
+      expect(find.text(kFirstFrameDiagnosticTitle), findsNothing);
+    });
+
+    test(
+        'MobileConnectStageMetrics and QualityMonitorModel never mix round-1 totalConnectMs with round-2 stages',
+        () {
+      platformFFI.setBindingForTesting(_AdaptiveFakeBinding());
+      final ffi = FFI(null);
+      final qm = ffi.qualityMonitorModel;
+
+      // Round 1 stages + first-frame stopwatch total = 1500ms.
+      qm.updateConnectTimingStages({
+        'round': '1',
+        'prep_ms': '10',
+        'signaling_ms': '100',
+        'transport_ms': '90',
+        'auth_ms': '50',
+        'direct': 'false',
+      });
+      qm.recordFirstFrameConnectMs(1500, round: 1);
+      expect(
+        qm.data.connectStages!.computeFirstFrameMs(
+          totalConnectMs: qm.data.firstFrameConnectMs,
+          totalConnectRound: qm.data.firstFrameConnectRound,
+        ),
+        1250,
+      );
+
+      // Direct cross-round check: round 2 stages MUST NOT subtract round 1 totalConnectMs.
+      final round2Stages = MobileConnectStageMetrics.tryParse({
+        'round': '2',
+        'prep_ms': '0',
+        'signaling_ms': '200',
+        'transport_ms': '300',
+        'auth_ms': '100',
+        'direct': 'true',
+      })!;
+      expect(
+        round2Stages.computeFirstFrameMs(
+          totalConnectMs: 400,
+          totalConnectRound: 1,
+        ),
+        isNull,
+      );
+      expect(
+        round2Stages.formatCompact(totalConnectMs: 400, totalConnectRound: 1),
+        'sig 200 / tr 300 / auth 100',
+      );
+
+      // Updating QualityMonitorModel with round 2 stages automatically clears stale round 1 total.
+      qm.updateConnectTimingStages({
+        'round': '2',
+        'prep_ms': '0',
+        'signaling_ms': '200',
+        'transport_ms': '300',
+        'auth_ms': '100',
+        'direct': 'true',
+      });
+      expect(qm.currentStageRound, 2);
+      expect(qm.data.firstFrameConnectMs, isNull);
+      expect(qm.data.firstFrameConnectRound, isNull);
+
+      // Rust-reported exact per-round `first_frame_ms` is used directly when present.
+      qm.updateConnectTimingStages({
+        'round': '2',
+        'prep_ms': '0',
+        'signaling_ms': '200',
+        'transport_ms': '300',
+        'auth_ms': '100',
+        'first_frame_ms': '340',
+        'direct': 'true',
+      });
+      expect(qm.data.connectStages!.firstFrameMs, 340);
+      expect(
+        qm.data.connectStages!.formatCompact(),
+        'sig 200 / tr 300 / img 340',
+      );
     });
   });
 }

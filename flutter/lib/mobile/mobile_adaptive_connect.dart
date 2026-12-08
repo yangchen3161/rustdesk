@@ -24,6 +24,12 @@ const String kFirstFrameDiagnosticTitle = '暂未收到远端画面';
 const String kFirstFrameDiagnosticMessage =
     '已连接但长时间未收到画面。被控端可能已息屏/盒盖，或缺少录屏权限，请检查被控端状态后重试。';
 
+/// Dedicated OverlayDialogManager tag for the 18s actionable first-frame
+/// diagnostic dialog so late waiting-for-image / PeerInfo events never
+/// overwrite or dismiss it while no frame has arrived.
+String firstFrameDiagnosticDialogTag(Object sessionId) =>
+    '$sessionId-first-frame-diagnostic';
+
 int? _parseNonNegativeInt(dynamic raw) {
   if (raw == null) return null;
   if (raw is int) return raw >= 0 ? raw : null;
@@ -46,6 +52,8 @@ class MobileConnectStageMetrics {
     required this.signalingMs,
     required this.transportMs,
     this.authMs,
+    this.firstFrameMs,
+    this.round,
     this.mode = '',
     this.transport = '',
     this.direct = false,
@@ -55,6 +63,8 @@ class MobileConnectStageMetrics {
   final int signalingMs;
   final int transportMs;
   final int? authMs;
+  final int? firstFrameMs;
+  final int? round;
   final String mode;
   final String transport;
   final bool direct;
@@ -67,6 +77,9 @@ class MobileConnectStageMetrics {
       return null;
     }
     final authMs = _parseNonNegativeInt(evt['auth_ms']);
+    final firstFrameMs = _parseNonNegativeInt(evt['first_frame_ms']);
+    final roundRaw = _parseNonNegativeInt(evt['round']);
+    final round = (roundRaw != null && roundRaw > 0) ? roundRaw : null;
     final mode = evt['mode']?.toString().trim() ?? '';
     final transport = evt['transport']?.toString().trim() ?? '';
     final directRaw = evt['direct'];
@@ -76,6 +89,8 @@ class MobileConnectStageMetrics {
       signalingMs: signalingMs,
       transportMs: transportMs,
       authMs: authMs,
+      firstFrameMs: firstFrameMs,
+      round: round,
       mode: mode,
       transport: transport,
       direct: direct,
@@ -83,8 +98,20 @@ class MobileConnectStageMetrics {
   }
 
   /// Computes time spent from auth/peer_info completion to first rendered frame.
-  int? computeFirstFrameMs({int? totalConnectMs}) {
+  ///
+  /// Prefers Rust's exact per-round [firstFrameMs] when reported. Otherwise uses
+  /// [totalConnectMs] ONLY when [totalConnectRound] matches [round] (never
+  /// mixing a prior round's stopwatch total with a later round's stage timings).
+  int? computeFirstFrameMs({int? totalConnectMs, int? totalConnectRound}) {
+    if (firstFrameMs != null) {
+      return firstFrameMs;
+    }
     if (totalConnectMs == null || totalConnectMs <= 0) {
+      return null;
+    }
+    if (round != null &&
+        totalConnectRound != null &&
+        round != totalConnectRound) {
       return null;
     }
     final preFrameMs = prepMs + signalingMs + transportMs + (authMs ?? 0);
@@ -94,8 +121,11 @@ class MobileConnectStageMetrics {
 
   /// Compact single-line HUD readout for QualityMonitor, e.g.
   /// `sig 180 / tr 140 / img 600` (or with `p <prep>` when prep >= 50ms).
-  String formatCompact({int? totalConnectMs}) {
-    final imgMs = computeFirstFrameMs(totalConnectMs: totalConnectMs);
+  String formatCompact({int? totalConnectMs, int? totalConnectRound}) {
+    final imgMs = computeFirstFrameMs(
+      totalConnectMs: totalConnectMs,
+      totalConnectRound: totalConnectRound,
+    );
     final parts = <String>[
       if (prepMs >= 50) 'p $prepMs',
       'sig $signalingMs',
@@ -108,8 +138,11 @@ class MobileConnectStageMetrics {
     return parts.join(' / ');
   }
 
-  String formatDetailed({int? totalConnectMs}) {
-    final imgMs = computeFirstFrameMs(totalConnectMs: totalConnectMs);
+  String formatDetailed({int? totalConnectMs, int? totalConnectRound}) {
+    final imgMs = computeFirstFrameMs(
+      totalConnectMs: totalConnectMs,
+      totalConnectRound: totalConnectRound,
+    );
     return 'prep=${prepMs}ms sig=${signalingMs}ms tr=${transportMs}ms '
         'auth=${authMs ?? '-'}ms img=${imgMs ?? '-'}ms '
         'mode=${mode.isEmpty ? '-' : mode} transport=${transport.isEmpty ? '-' : transport}';
@@ -123,14 +156,16 @@ class MobileConnectStageMetrics {
         other.signalingMs == signalingMs &&
         other.transportMs == transportMs &&
         other.authMs == authMs &&
+        other.firstFrameMs == firstFrameMs &&
+        other.round == round &&
         other.mode == mode &&
         other.transport == transport &&
         other.direct == direct;
   }
 
   @override
-  int get hashCode => Object.hash(
-      prepMs, signalingMs, transportMs, authMs, mode, transport, direct);
+  int get hashCode => Object.hash(prepMs, signalingMs, transportMs, authMs,
+      firstFrameMs, round, mode, transport, direct);
 }
 
 /// Formats the 4-route connection label for the QualityMonitor HUD:
@@ -230,8 +265,16 @@ class FirstFrameTimeoutRecoveryController {
         isBlockedByAuthOrPermission()) {
       return;
     }
-    if (_phase == FirstFrameRecoveryPhase.completed ||
-        _phase == FirstFrameRecoveryPhase.diagnosticShown) {
+    if (_phase == FirstFrameRecoveryPhase.diagnosticShown) {
+      return;
+    }
+    if (_phase == FirstFrameRecoveryPhase.completed) {
+      // `hasFrame()` is already false here, meaning a later ordinary reconnect
+      // cleared the frame and re-entered waiting-for-image; re-arm cleanly.
+      _recoveryAttempted = false;
+      _phase = FirstFrameRecoveryPhase.waitingInitial;
+      _timer?.cancel();
+      _timer = Timer(timeout, _handleFirstTimeout);
       return;
     }
     if (_phase == FirstFrameRecoveryPhase.waitingInitial) {
@@ -275,14 +318,17 @@ class FirstFrameTimeoutRecoveryController {
     }
   }
 
-  /// Resets state for an explicit user-triggered Retry.
-  void resetForManualRetry() {
+  /// Resets state for a fresh connection round (ordinary reconnect or Retry).
+  void resetForNewRound() {
     if (_disposed) return;
     _timer?.cancel();
     _timer = null;
     _recoveryAttempted = false;
     _phase = FirstFrameRecoveryPhase.idle;
   }
+
+  /// Resets state for an explicit user-triggered Retry.
+  void resetForManualRetry() => resetForNewRound();
 
   void _handleFirstTimeout() {
     _timer = null;
@@ -447,6 +493,7 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
     required this.hasOpenDialog,
     required this.performSilentReconnect,
     required this.onInputGuardChanged,
+    this.onHandoffTimedOutWithoutFrame,
     this.guardTimeout = kDefaultP2pUpgradeGuardTimeout,
     bool observeAppLifecycle = false,
   }) : _observeAppLifecycle = observeAppLifecycle {
@@ -466,12 +513,14 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
   final bool Function() hasOpenDialog;
   final Future<void> Function() performSilentReconnect;
   final void Function(bool guarded) onInputGuardChanged;
+  final VoidCallback? onHandoffTimedOutWithoutFrame;
   final Duration guardTimeout;
   final bool _observeAppLifecycle;
 
   AppLifecycleState _lifecycleState = AppLifecycleState.resumed;
   AdaptiveP2pUpgradeState _state = AdaptiveP2pUpgradeState.idle;
   final Set<int> _handledRounds = <int>{};
+  int _activeRound = 0;
   int _highestRoundSeen = 0;
   bool _inputGuarded = false;
   bool _postReconnectConnected = false;
@@ -481,10 +530,24 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
   bool _disposed = false;
 
   AdaptiveP2pUpgradeState get state => _state;
+  int get activeRound => _activeRound;
   bool get isUpgrading => _state == AdaptiveP2pUpgradeState.upgrading;
   bool get isInputGuarded => _inputGuarded;
   bool get upgradedToDirect => _upgradedToDirect;
   int get upgradeAttemptCount => _upgradeAttemptCount;
+
+  /// Tracks the latest session connection round from Rust (e.g. via
+  /// `connect_timing_stages`), ensuring delayed upgrade events from earlier
+  /// rounds are rejected even if those earlier rounds never triggered an upgrade.
+  void onActiveRoundChanged(int round) {
+    if (_disposed || round <= 0) return;
+    if (round > _activeRound) {
+      _activeRound = round;
+      if (_state == AdaptiveP2pUpgradeState.completed) {
+        _state = AdaptiveP2pUpgradeState.idle;
+      }
+    }
+  }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -512,6 +575,9 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
     if (parsed.peer.isNotEmpty && parsed.peer != peerId) {
       return false;
     }
+    if (_activeRound > 0 && parsed.round != _activeRound) {
+      return false;
+    }
     if (parsed.round > 0) {
       if (_handledRounds.contains(parsed.round) ||
           parsed.round < _highestRoundSeen) {
@@ -530,6 +596,9 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
     if (parsed.round > 0) {
       _handledRounds.add(parsed.round);
       _highestRoundSeen = parsed.round;
+      if (parsed.round > _activeRound) {
+        _activeRound = parsed.round;
+      }
     }
     _state = AdaptiveP2pUpgradeState.upgrading;
     _postReconnectConnected = false;
@@ -542,9 +611,13 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
     return true;
   }
 
-  /// Notified when `connection_ready` arrives during an active silent upgrade.
-  void onConnectionReady({required bool direct}) {
-    if (_disposed || _state != AdaptiveP2pUpgradeState.upgrading) return;
+  /// Notified when `connect_timing_stages` / `connection_ready` arrives.
+  void onConnectionReady({required bool direct, int? round}) {
+    if (_disposed) return;
+    if (round != null && round > 0) {
+      onActiveRoundChanged(round);
+    }
+    if (_state != AdaptiveP2pUpgradeState.upgrading) return;
     _postReconnectConnected = true;
     _upgradedToDirect = direct;
   }
@@ -565,16 +638,22 @@ class AdaptiveP2pUpgradeCoordinator with WidgetsBindingObserver {
     _guardTimer?.cancel();
     _guardTimer = null;
     _state = AdaptiveP2pUpgradeState.idle;
+    _postReconnectConnected = false;
+    _upgradedToDirect = false;
     _setInputGuarded(false);
   }
 
   void _onGuardTimeout() {
     _guardTimer = null;
     if (_disposed || _state != AdaptiveP2pUpgradeState.upgrading) return;
-    _state = _postReconnectConnected
-        ? AdaptiveP2pUpgradeState.completed
-        : AdaptiveP2pUpgradeState.idle;
+    // Zero frames arrived from the replacement round within the guard window:
+    // never mark completed and silently unlock over a frozen stale frame.
+    // Cancel the silent handoff and let the caller restore waiting/recovery UI.
+    _state = AdaptiveP2pUpgradeState.idle;
+    _postReconnectConnected = false;
+    _upgradedToDirect = false;
     _setInputGuarded(false);
+    onHandoffTimedOutWithoutFrame?.call();
   }
 
   void _setInputGuarded(bool guarded) {

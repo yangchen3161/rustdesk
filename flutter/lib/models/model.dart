@@ -1209,6 +1209,12 @@ class FfiModel with ChangeNotifier {
       clearWaitingForImage(dialogManager, sessionId);
       return;
     }
+    if (isFirstFrameDiagnosticActive?.call() == true) {
+      // Keep the 18s actionable diagnostic Retry/Cancel dialog intact until a
+      // real frame arrives or the user acts, while still poking the peer.
+      bind.sessionOnWaitingForImageDialogShow(sessionId: sessionId);
+      return;
+    }
     dialogManager.show(
       (setState, close, context) => CustomAlertDialog(
           title: null,
@@ -1400,7 +1406,12 @@ class FfiModel with ChangeNotifier {
     // Recent peer is updated by handle_peer_info(ui_session_interface.rs) --> handle_peer_info(client.rs) --> save_config(client.rs)
     bind.mainLoadRecentPeers();
 
-    parent.target?.dialogManager.dismissAll();
+    if (isFirstFrameDiagnosticActive?.call() == true &&
+        !(parent.target?.imageModel.hasFrame ?? false)) {
+      clearWaitingForImage(parent.target?.dialogManager, sessionId);
+    } else {
+      parent.target?.dialogManager.dismissAll();
+    }
     _pi.version = evt['version'];
     // Note: Relative mouse mode is NOT auto-enabled on connect.
     // Users must manually enable it via toolbar or keyboard shortcut (Ctrl+Alt+Shift+M).
@@ -1833,6 +1844,7 @@ class FfiModel with ChangeNotifier {
   void Function(Map<String, dynamic> evt)? onAdaptiveP2pUpgradeReady;
   void Function(OverlayDialogManager dialogManager, SessionID sessionId)?
       onWaitingForImageShown;
+  bool Function()? isFirstFrameDiagnosticActive;
 
   handleFollowCurrentDisplay(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) async {
@@ -4134,6 +4146,7 @@ class QualityMonitorData {
   String? decodeMode;
   String? decodeMs;
   int? firstFrameConnectMs;
+  int? firstFrameConnectRound;
   MobileConnectStageMetrics? connectStages;
   double? avgRenderMs;
   String? inputCoalesceLabel;
@@ -4145,35 +4158,58 @@ class QualityMonitorModel with ChangeNotifier {
   QualityMonitorModel(this.parent);
   var _show = false;
   final _data = QualityMonitorData();
+  int? _currentStageRound;
   int _inputRawWindow = 0;
   int _inputSentWindow = 0;
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+  int? get currentStageRound => _currentStageRound;
 
   void resetSessionMetrics() {
     _data.decodeMode = null;
     _data.decodeMs = null;
     _data.firstFrameConnectMs = null;
+    _data.firstFrameConnectRound = null;
     _data.connectStages = null;
     _data.avgRenderMs = null;
     _data.inputCoalesceLabel = null;
+    _currentStageRound = null;
     _inputRawWindow = 0;
     _inputSentWindow = 0;
+  }
+
+  void beginConnectRound({int? round}) {
+    _data.firstFrameConnectMs = null;
+    _data.firstFrameConnectRound = null;
+    if (round != null && round > 0) {
+      _currentStageRound = round;
+    }
+    if (_show) {
+      notifyListeners();
+    }
   }
 
   void updateConnectTimingStages(Map<String, dynamic> evt) {
     final parsed = MobileConnectStageMetrics.tryParse(evt);
     if (parsed == null) return;
+    if (parsed.round != null && parsed.round! > 0) {
+      if (_currentStageRound != null && _currentStageRound != parsed.round) {
+        _data.firstFrameConnectMs = null;
+        _data.firstFrameConnectRound = null;
+      }
+      _currentStageRound = parsed.round;
+    }
     _data.connectStages = parsed;
     if (_show) {
       notifyListeners();
     }
   }
 
-  void recordFirstFrameConnectMs(int elapsedMs) {
+  void recordFirstFrameConnectMs(int elapsedMs, {int? round}) {
     if (elapsedMs <= 0) return;
     _data.firstFrameConnectMs = elapsedMs;
+    _data.firstFrameConnectRound = round ?? _currentStageRound;
     if (_show) {
       notifyListeners();
     }

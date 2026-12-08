@@ -499,7 +499,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 ..Default::default()
                             });
                             #[cfg(any(target_os = "android", target_os = "ios"))]
-                            self.poll_mobile_adaptive_probe();
+                            self.poll_mobile_adaptive_probe().await;
                         }
                     }
                 }
@@ -768,24 +768,25 @@ impl<T: InvokeUiSession> Remote<T> {
     ) {
         self.adaptive_session.cancel_probe();
         self.adaptive_session.auth_start = Some(Instant::now());
+        self.adaptive_session.peer_info_at = None;
         self.adaptive_session.first_frame_at = None;
         self.adaptive_session.latest_relay_rtt_ms = None;
         self.adaptive_session.relay_health = Default::default();
+        self.adaptive_session.auth_proof = Default::default();
         self.adaptive_session.probe_started = false;
         self.adaptive_session.probe_context = None;
 
-        let mut telemetry = self
-            .handler
-            .lc
-            .read()
-            .unwrap()
-            .last_connect_telemetry
-            .clone();
+        let (mut telemetry, other_server) = {
+            let lc = self.handler.lc.read().unwrap();
+            (lc.last_connect_telemetry.clone(), lc.other_server.clone())
+        };
         if let Some(ref mut t) = telemetry {
+            t.round = round;
             t.transport = stream_type;
             t.direct = direct;
             log::info!(
-                "connect timing stages: prep={}ms sig={}ms tr={}ms mode={} transport={} direct={}",
+                "connect timing stages (round={}): prep={}ms sig={}ms tr={}ms mode={} transport={} direct={}",
+                t.round,
                 t.prep_ms,
                 t.signaling_ms,
                 t.transport_ms,
@@ -796,11 +797,21 @@ impl<T: InvokeUiSession> Remote<T> {
             #[cfg(any(target_os = "android", target_os = "ios"))]
             if !direct && t.should_schedule_bg_p2p_probe {
                 if let Some(ref network_fp) = t.network_fp {
+                    let cache_peer = self.handler.get_id();
+                    let (probe_peer, probe_key, probe_token) =
+                        crate::client::adaptive_connect::resolve_probe_peer_credentials(
+                            &cache_peer,
+                            key,
+                            token,
+                            other_server.as_ref(),
+                        );
                     self.adaptive_session.probe_context =
                         Some(crate::client::adaptive_connect::BackgroundProbeContext {
-                            peer: self.handler.get_id(),
-                            key: key.to_owned(),
-                            token: token.to_owned(),
+                            cache_peer,
+                            peer: probe_peer,
+                            key: probe_key,
+                            token: probe_token,
+                            other_server,
                             rendezvous_server: rendezvous_server.to_owned(),
                             network_fp: network_fp.clone(),
                             round,
@@ -808,9 +819,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            let _ = (key, token, rendezvous_server, round);
+            let _ = (key, token, rendezvous_server, other_server);
         } else {
-            let _ = (key, token, rendezvous_server, round);
+            let _ = (key, token, rendezvous_server, round, other_server);
         }
         self.adaptive_session.telemetry = telemetry;
         self.emit_connect_timing_stages();
@@ -840,7 +851,8 @@ impl<T: InvokeUiSession> Remote<T> {
         crate::client::adaptive_connect::BackgroundProbeGuard {
             is_default_conn: lc.conn_type == ConnType::DEFAULT_CONN,
             force_relay: lc.force_relay || lc.policy_relay || lc.peer_relay,
-            auto_login_eligible: lc.can_silent_adaptive_reconnect(),
+            auto_login_eligible: lc.can_silent_adaptive_reconnect()
+                && self.adaptive_session.auth_proof.is_silent_upgrade_eligible(),
             has_active_file_jobs: !self.read_jobs.is_empty() || !self.write_jobs.is_empty(),
             has_active_voice_call: self.stop_voice_call_sender.is_some(),
             plan_allows_probe,
@@ -850,7 +862,7 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    fn poll_mobile_adaptive_probe(&mut self) {
+    async fn poll_mobile_adaptive_probe(&mut self) {
         if self.adaptive_session.ready_to_start_probe() {
             let guard = self.current_background_probe_guard(true);
             if guard.can_probe() {
@@ -863,6 +875,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             ctx.peer.clone(),
                             ctx.key,
                             ctx.token,
+                            ctx.other_server,
                             ctx.rendezvous_server,
                         )
                         .await;
@@ -882,19 +895,20 @@ impl<T: InvokeUiSession> Remote<T> {
                             None => (None, "", false),
                         };
                         crate::client::reconnect_fast::mobile::record_probe_outcome(
-                            ctx.peer.clone(),
+                            ctx.cache_peer.clone(),
                             ctx.network_fp.clone(),
                             qualified,
                             direct_rtt_ms,
                             relay_rtt_ms,
                         );
                         let _ = tx.send(crate::client::adaptive_connect::BackgroundProbeOutcome {
-                            peer: ctx.peer,
+                            peer: ctx.cache_peer,
                             network_fp: ctx.network_fp,
                             direct_rtt_ms,
                             relay_rtt_ms,
                             transport,
                             qualified_for_upgrade: qualified,
+                            round: ctx.round,
                         });
                     });
                     self.adaptive_session.probe_handle = Some(handle);
@@ -918,36 +932,46 @@ impl<T: InvokeUiSession> Remote<T> {
         if let Some(outcome) = outcome {
             self.adaptive_session.probe_rx = None;
             self.adaptive_session.probe_handle = None;
-            if outcome.qualified_for_upgrade
-                && self.is_connected
-                && self.first_frame
-                && self.current_background_probe_guard(true).can_upgrade(true)
+            let round_matches = self
+                .adaptive_session
+                .probe_context
+                .as_ref()
+                .is_some_and(|c| c.round == outcome.round);
+            if outcome.qualified_for_upgrade && round_matches && self.is_connected && self.first_frame
             {
-                let direct_rtt = outcome.direct_rtt_ms.unwrap_or(0).to_string();
-                let relay_rtt = outcome.relay_rtt_ms.unwrap_or(0).to_string();
-                let round_str = self
-                    .adaptive_session
-                    .probe_context
-                    .as_ref()
-                    .map_or(0, |c| c.round)
-                    .to_string();
-                log::info!(
-                    "Adaptive P2P upgrade ready for {} via {} (p2p={}ms vs relay={}ms)",
-                    outcome.peer,
-                    outcome.transport,
-                    direct_rtt,
-                    relay_rtt
-                );
-                self.handler.push_custom_event(
-                    "adaptive_p2p_upgrade_ready",
-                    &[
-                        ("peer", &outcome.peer),
-                        ("direct_rtt_ms", &direct_rtt),
-                        ("relay_rtt_ms", &relay_rtt),
-                        ("transport", outcome.transport),
-                        ("round", &round_str),
-                    ],
-                );
+                // Re-verify the live physical network fingerprint right before emitting the
+                // Phase 2 handoff trigger so a Wi-Fi -> cellular switch between probe end and
+                // status_timer tick never tears down the active cellular relay.
+                let current_fp =
+                    crate::client::reconnect_fast::mobile::current_network_fp_key().await;
+                let network_unchanged =
+                    current_fp.as_deref() == Some(outcome.network_fp.as_str());
+                if self
+                    .current_background_probe_guard(current_fp.is_some())
+                    .can_upgrade(network_unchanged)
+                {
+                    let direct_rtt = outcome.direct_rtt_ms.unwrap_or(0).to_string();
+                    let relay_rtt = outcome.relay_rtt_ms.unwrap_or(0).to_string();
+                    let round_str = outcome.round.to_string();
+                    log::info!(
+                        "Adaptive P2P upgrade ready for {} via {} (p2p={}ms vs relay={}ms, round={})",
+                        outcome.peer,
+                        outcome.transport,
+                        direct_rtt,
+                        relay_rtt,
+                        round_str
+                    );
+                    self.handler.push_custom_event(
+                        "adaptive_p2p_upgrade_ready",
+                        &[
+                            ("peer", &outcome.peer),
+                            ("direct_rtt_ms", &direct_rtt),
+                            ("relay_rtt_ms", &relay_rtt),
+                            ("transport", outcome.transport),
+                            ("round", &round_str),
+                        ],
+                    );
+                }
             }
         }
     }
@@ -966,7 +990,7 @@ impl<T: InvokeUiSession> Remote<T> {
             self.adaptive_session.latest_relay_rtt_ms = Some(rtt_ms);
         }
         if self.adaptive_session.relay_health.observe_rtt(rtt_ms)
-            && hbb_common::webrtc::WebRTCStream::has_turn_server()
+            && crate::client::adaptive_connect::has_configured_turn_server()
         {
             if let Some(fp) = self
                 .adaptive_session
@@ -989,7 +1013,7 @@ impl<T: InvokeUiSession> Remote<T> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn mark_mobile_relay_stall_for_turn(&mut self) {
         if self.adaptive_session.relay_health.observe_relay_stall()
-            && hbb_common::webrtc::WebRTCStream::has_turn_server()
+            && crate::client::adaptive_connect::has_configured_turn_server()
         {
             if let Some(fp) = self
                 .adaptive_session
@@ -1101,6 +1125,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 return false;
             }
             Data::Login((os_username, os_password, password, remember)) => {
+                self.adaptive_session.auth_proof.mark_interactive_auth();
                 self.handler
                     .handle_login_from_ui(
                         os_username,
@@ -1138,6 +1163,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::Message(msg) => {
+                if matches!(msg.union.as_ref(), Some(message::Union::Auth2fa(_))) {
+                    self.adaptive_session.auth_proof.mark_interactive_auth();
+                }
                 let msg = self.trusted_device.outgoing(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
                 // round's queue before the round has logged in; it is dropped here, on the round
@@ -2046,7 +2074,26 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(message::Union::VideoFrame(vf)) => {
                     if !self.first_frame {
                         self.first_frame = true;
-                        self.adaptive_session.on_first_frame();
+                        if let Some((first_frame_ms, total_ms)) =
+                            self.adaptive_session.on_first_frame()
+                        {
+                            if let Some(ref telemetry) = self.adaptive_session.telemetry {
+                                log::info!(
+                                    "connect timing first_frame (round={}): prep={}ms sig={}ms tr={}ms auth={}ms first_frame={}ms total={}ms mode={} transport={} direct={}",
+                                    telemetry.round,
+                                    telemetry.prep_ms,
+                                    telemetry.signaling_ms,
+                                    telemetry.transport_ms,
+                                    telemetry.auth_ms.unwrap_or(0),
+                                    first_frame_ms,
+                                    total_ms,
+                                    telemetry.mode,
+                                    telemetry.transport,
+                                    telemetry.direct,
+                                );
+                            }
+                            self.emit_connect_timing_stages();
+                        }
                         self.handler.close_success();
                         self.handler.adapt_size();
                         self.send_toggle_virtual_display_msg(peer).await;
@@ -2089,6 +2136,16 @@ impl<T: InvokeUiSession> Remote<T> {
                     {
                         return false;
                     }
+                    let auto_pw_sent = {
+                        let lc = self.handler.lc.read().unwrap();
+                        lc.conn_type == ConnType::DEFAULT_CONN
+                            && !lc.is_terminal_admin
+                            && !lc.password.is_empty()
+                            && !lc.skips_saved_password()
+                    };
+                    self.adaptive_session
+                        .auth_proof
+                        .mark_auto_password_sent(auto_pw_sent);
                 }
                 Some(message::Union::LoginResponse(lr)) => match self
                     .trusted_device
@@ -2097,6 +2154,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     .union
                 {
                     Some(login_response::Union::Error(err)) => {
+                        self.adaptive_session.auth_proof.mark_login_error();
                         if !self.handler.handle_login_error(&err) {
                             return false;
                         }
@@ -2169,12 +2227,11 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
 
                         self.is_connected = true;
-                        if let Some(auth_start) = self.adaptive_session.auth_start.take() {
-                            let auth_ms = auth_start.elapsed().as_millis() as u64;
-                            if let Some(ref mut telemetry) = self.adaptive_session.telemetry {
-                                telemetry.auth_ms = Some(auth_ms);
+                        if let Some(auth_ms) = self.adaptive_session.on_peer_info(&peer_version) {
+                            if let Some(ref telemetry) = self.adaptive_session.telemetry {
                                 log::info!(
-                                    "connect timing complete: prep={}ms sig={}ms tr={}ms auth={}ms mode={} transport={}",
+                                    "connect timing complete (round={}): prep={}ms sig={}ms tr={}ms auth={}ms mode={} transport={}",
+                                    telemetry.round,
                                     telemetry.prep_ms,
                                     telemetry.signaling_ms,
                                     telemetry.transport_ms,

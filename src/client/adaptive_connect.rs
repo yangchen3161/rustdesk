@@ -3,23 +3,35 @@
     allow(dead_code)
 )]
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use base::config::keys;
 use hbb_common::{
-    config::LocalConfig,
+    config::{self, LocalConfig},
+    get_version_number,
     tokio::{
         sync::oneshot,
         task::JoinHandle,
         time::{Duration, Instant},
     },
+    webrtc::WebRTCStream,
     websocket::is_ws_endpoint,
+};
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use hbb_common::{
+    config::Config,
+    tokio::sync::Mutex as TokioMutex,
+    ResultType,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     net::IpAddr,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) const ADAPTIVE_ROUTE_CACHE_KEY: &str = "mobile-adaptive-route-cache";
 pub(crate) const ADAPTIVE_RECOVERY_RELAY_FLUTTER_KEY: &str = "mobile-adaptive-recovery-relay";
+pub(crate) const MOBILE_ICE_SERVERS_BACKUP_KEY: &str = "mobile-full-ice-servers-backup";
 pub(crate) const MAX_ADAPTIVE_ROUTE_RECORDS: usize = 32;
 pub(crate) const ADAPTIVE_ROUTE_TTL_SECS: u64 = 24 * 60 * 60;
 pub(crate) const RELAY_ONLY_PROBE_COOLDOWN_SECS: u64 = 6 * 60 * 60;
@@ -63,6 +75,87 @@ pub(crate) fn mobile_request_relay_attempt_timeout_ms(
         2 => 4_000u64.min(connect_timeout_ms),
         _ => connect_timeout_ms,
     }
+}
+
+/// Bounds a mobile direct TCP/UDP/IPv6/WebRTC punch attempt to the adaptive window
+/// (`150ms` in `ColdRelayFirst`, `600ms` in `KnownDirect`) whenever a relay server is
+/// available, so a silently-dropped peer IP never stalls 4.5s before falling back.
+#[inline]
+pub(crate) fn mobile_direct_attempt_timeout_ms(
+    computed_timeout_ms: u64,
+    adaptive_window_ms: u64,
+    has_relay_server: bool,
+) -> u64 {
+    if !has_relay_server || adaptive_window_ms == 0 {
+        return computed_timeout_ms;
+    }
+    computed_timeout_ms.min(adaptive_window_ms)
+}
+
+/// Resolves `(peer_id, key, token)` for a mobile background direct-P2P probe using the
+/// exact same foreign-server semantics as `Client::_start` / `LoginConfigHandler::initialize`:
+/// - Strips `@other-server` suffix (and any `/r` or `\r` relay tag)
+/// - Uses the foreign server's key (or `RS_PUB_KEY` for `@public`)
+/// - ALWAYS clears the home-server `token` when targeting a foreign server so home tokens
+///   never leak to foreign rendezvous servers.
+pub(crate) fn resolve_probe_peer_credentials(
+    peer: &str,
+    key: &str,
+    token: &str,
+    other_server: Option<&(String, String, String)>,
+) -> (String, String, String) {
+    if let Some((real_id, _server, other_key)) = other_server {
+        return (real_id.clone(), other_key.clone(), String::new());
+    }
+    if let Some((raw_id, rest)) = peer.split_once('@') {
+        let mut server_key = rest.split('?');
+        let server = server_key.next().unwrap_or_default();
+        let args = server_key.next().unwrap_or_default();
+        let resolved_key = if server == "public" {
+            config::RS_PUB_KEY.to_owned()
+        } else {
+            let mut args_map: HashMap<String, &str> = HashMap::new();
+            for arg in args.split('&') {
+                if let Some(kv) = arg.find('=') {
+                    let k = arg[0..kv].to_lowercase();
+                    let v = &arg[kv + 1..];
+                    args_map.insert(k, v);
+                }
+            }
+            args_map.remove("key").unwrap_or_default().to_owned()
+        };
+        let clean_id = if raw_id.ends_with(r"\r") || raw_id.ends_with(r"/r") {
+            &raw_id[0..raw_id.len() - 2]
+        } else {
+            raw_id
+        };
+        return (clean_id.to_owned(), resolved_key, String::new());
+    }
+    (peer.to_owned(), key.to_owned(), token.to_owned())
+}
+
+/// Whether native rendezvous `KeyExchange` (`secure_tcp` / `secure_tcp_required`) should run
+/// on this socket. When automatic mobile WSS-443 fallback was used, global `use_ws()` stays
+/// false, yet the socket is already TLS-encrypted `wss://` and `hbbs` does NOT send a native
+/// `KeyExchange` frame — attempting one would deadlock.
+#[inline]
+pub(crate) fn should_run_native_rendezvous_key_exchange(
+    already_use_ws: bool,
+    socket_used_wss_fallback: bool,
+) -> bool {
+    !already_use_ws && !socket_used_wss_fallback
+}
+
+/// Whether a mobile rendezvous attempt that connected over native TCP should fail over once
+/// to WSS-443 because a middlebox accepted TCP SYN and then dropped/reset signaling frames.
+#[inline]
+pub(crate) fn should_fallback_to_wss_after_signaling_failure(
+    has_wss_url: bool,
+    already_used_wss: bool,
+    send_or_early_eof: bool,
+    attempts_without_reply: usize,
+) -> bool {
+    has_wss_url && !already_used_wss && (send_or_early_eof || attempts_without_reply >= 2)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,10 +383,9 @@ pub(crate) fn plan_mobile_connect(
     }
 }
 
-/// Phase 1 RTT quality gate:
-/// Only qualify P2P if direct succeeded AND `p2p_rtt_ms <= relay_rtt_ms + 15ms`
-/// (when a valid non-zero relay RTT sample is known). Never downgrade a good relay
-/// to a materially slower cross-ISP P2P path.
+/// Phase 1 RTT quality gate (strictly apples-to-apples):
+/// Only qualify P2P if direct succeeded AND a live `TestDelay` relay RTT sample exists AND
+/// `p2p_rtt_ms <= relay_rtt_ms + 15ms`. Fails closed when no live relay RTT sample exists.
 pub(crate) fn passes_p2p_rtt_quality_gate(
     p2p_rtt_ms: u32,
     relay_rtt_ms: Option<u32>,
@@ -303,7 +395,54 @@ pub(crate) fn passes_p2p_rtt_quality_gate(
     }
     match relay_rtt_ms.filter(|&rtt| rtt > 0) {
         Some(relay_rtt) => p2p_rtt_ms <= relay_rtt.saturating_add(P2P_RTT_QUALITY_MARGIN_MS),
-        None => p2p_rtt_ms <= 250,
+        None => false,
+    }
+}
+
+/// Tracks per-round authentication evidence so mobile silent P2P upgrade only runs when the
+/// current round is *proven* to have authenticated silently via saved password on a host
+/// that will not re-prompt click approval or 2FA.
+///
+/// Hosts >= 1.2.0 in `ApproveMode::Click` (or `ApproveMode::Both` without a valid password)
+/// always send `LoginResponse::Error(LOGIN_MSG_NO_PASSWORD_ACCESS)` prior to click approval;
+/// any `LoginResponse::Error`, interactive UI login/2FA, or legacy host version (< 1.2.0)
+/// fails closed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RoundAuthProof {
+    pub auto_password_sent: bool,
+    pub had_login_error_or_prompt: bool,
+    pub had_interactive_auth: bool,
+    pub peer_info_received: bool,
+    pub peer_version_checked_ok: bool,
+}
+
+impl RoundAuthProof {
+    pub(crate) fn mark_auto_password_sent(&mut self, sent: bool) {
+        if sent {
+            self.auto_password_sent = true;
+        }
+    }
+
+    pub(crate) fn mark_login_error(&mut self) {
+        self.had_login_error_or_prompt = true;
+    }
+
+    pub(crate) fn mark_interactive_auth(&mut self) {
+        self.had_interactive_auth = true;
+    }
+
+    pub(crate) fn mark_peer_info(&mut self, peer_version: &str) {
+        self.peer_info_received = true;
+        self.peer_version_checked_ok =
+            get_version_number(peer_version) >= get_version_number("1.2.0");
+    }
+
+    pub(crate) fn is_silent_upgrade_eligible(&self) -> bool {
+        self.auto_password_sent
+            && !self.had_login_error_or_prompt
+            && !self.had_interactive_auth
+            && self.peer_info_received
+            && self.peer_version_checked_ok
     }
 }
 
@@ -425,13 +564,145 @@ pub(crate) fn should_activate_turn_udp(
     has_turn_server && (weak_network_turn_armed || policy_explicitly_requests_turn)
 }
 
+#[inline]
+pub(crate) fn is_turn_ice_entry(entry: &str) -> bool {
+    let trimmed = entry.trim();
+    trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("turn:")
+        || trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("turns:")
+}
+
+pub(crate) fn contains_turn_ice_server(raw: &str) -> bool {
+    raw.split(|c| c == ',' || c == ';' || c == '\n' || c == '\r')
+        .any(is_turn_ice_entry)
+}
+
+/// Strips `turn:` / `turns:` entries from a configured `OPTION_ICE_SERVERS` value so healthy
+/// mobile connects and Phase 1 direct probes do not allocate TURN relay ports. Falls back to
+/// `DOMESTIC_ICE_SERVERS` if the original list contained only TURN entries.
+pub(crate) fn strip_turn_ice_servers(raw: &str) -> String {
+    let kept: Vec<&str> = raw
+        .split(|c| c == ',' || c == ';' || c == '\n' || c == '\r')
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && !is_turn_ice_entry(e))
+        .collect();
+    if kept.is_empty() {
+        crate::common::DOMESTIC_ICE_SERVERS.to_owned()
+    } else {
+        kept.join(",")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct IceServersBackup {
+    pub full: String,
+    pub temp_stun_only: String,
+}
+
+/// Crash-recovery helper for scoped mobile ICE filtering:
+/// - If a prior process crashed during temporary STUN-only scoping (`current == temp_stun_only`),
+///   returns `(full, true)` so the user's configured TURN entries are restored losslessly.
+/// - If the user manually edited `OPTION_ICE_SERVERS` offline (`current != temp_stun_only`),
+///   returns `(current, true)` to respect the user's edit and clear the stale backup.
+/// - If no valid backup exists, returns `(current, false)`.
+pub(crate) fn recover_ice_servers_from_backup_if_needed(
+    current: &str,
+    backup_json: &str,
+) -> (String, bool) {
+    let trimmed = backup_json.trim();
+    if trimmed.is_empty() {
+        return (current.to_owned(), false);
+    }
+    let Ok(backup) = serde_json::from_str::<IceServersBackup>(trimmed) else {
+        return (current.to_owned(), true);
+    };
+    if current.trim() == backup.temp_stun_only.trim() && !backup.full.trim().is_empty() {
+        (backup.full, true)
+    } else {
+        (current.to_owned(), true)
+    }
+}
+
+pub(crate) fn has_configured_turn_server() -> bool {
+    if WebRTCStream::has_turn_server() {
+        return true;
+    }
+    let backup_raw = LocalConfig::get_option(MOBILE_ICE_SERVERS_BACKUP_KEY);
+    serde_json::from_str::<IceServersBackup>(backup_raw.trim())
+        .map(|b| contains_turn_ice_server(&b.full))
+        .unwrap_or(false)
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+lazy_static::lazy_static! {
+    static ref MOBILE_ICE_CONFIG_LOCK: TokioMutex<()> = TokioMutex::new(());
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+struct MobileIceServersRestoreGuard {
+    original: Option<String>,
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+impl Drop for MobileIceServersRestoreGuard {
+    fn drop(&mut self) {
+        if let Some(original) = self.original.take() {
+            Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), original);
+            LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), String::new());
+        }
+    }
+}
+
+/// Creates a `WebRTCStream` on mobile while strictly preventing TURN relay port allocation
+/// on healthy networks and Phase 1 direct P2P probes (`allow_turn == false`).
+///
+/// Serialized under `MOBILE_ICE_CONFIG_LOCK` with a crash-safe backup and RAII restore guard
+/// so concurrent connects/probes never race and cancellation/drop restores `OPTION_ICE_SERVERS`
+/// unconditionally.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) async fn create_mobile_webrtc_stream(
+    allow_turn: bool,
+    relay_only: bool,
+    timeout_ms: u64,
+) -> ResultType<WebRTCStream> {
+    let _lock = MOBILE_ICE_CONFIG_LOCK.lock().await;
+    let backup_raw = LocalConfig::get_option(MOBILE_ICE_SERVERS_BACKUP_KEY);
+    let current = Config::get_option(keys::OPTION_ICE_SERVERS);
+    let (recovered, clear_backup) = recover_ice_servers_from_backup_if_needed(&current, &backup_raw);
+    if clear_backup {
+        if recovered != current {
+            Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), recovered);
+        }
+        LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), String::new());
+    }
+    crate::ensure_domestic_ice_servers();
+    let original = Config::get_option(keys::OPTION_ICE_SERVERS);
+    let _restore_guard = if !allow_turn && contains_turn_ice_server(&original) {
+        let stun_only = strip_turn_ice_servers(&original);
+        if let Ok(json) = serde_json::to_string(&IceServersBackup {
+            full: original.clone(),
+            temp_stun_only: stun_only.clone(),
+        }) {
+            LocalConfig::set_option(MOBILE_ICE_SERVERS_BACKUP_KEY.to_owned(), json);
+        }
+        Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), stun_only);
+        Some(MobileIceServersRestoreGuard {
+            original: Some(original),
+        })
+    } else {
+        None
+    };
+    WebRTCStream::new("", relay_only, timeout_ms).await
+}
+
 /// 4-stage connection timing telemetry captured in `Client::_start` and `Remote::io_loop`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectStageTelemetry {
+    pub round: u32,
     pub prep_ms: u64,
     pub signaling_ms: u64,
     pub transport_ms: u64,
     pub auth_ms: Option<u64>,
+    pub first_frame_ms: Option<u64>,
     pub mode: &'static str,
     pub transport: &'static str,
     pub direct: bool,
@@ -443,6 +714,7 @@ pub struct ConnectStageTelemetry {
 impl ConnectStageTelemetry {
     pub(crate) fn event_fields(&self) -> Vec<(&'static str, String)> {
         let mut fields = vec![
+            ("round", self.round.to_string()),
             ("prep_ms", self.prep_ms.to_string()),
             ("signaling_ms", self.signaling_ms.to_string()),
             ("transport_ms", self.transport_ms.to_string()),
@@ -452,6 +724,9 @@ impl ConnectStageTelemetry {
         ];
         if let Some(auth_ms) = self.auth_ms {
             fields.push(("auth_ms", auth_ms.to_string()));
+        }
+        if let Some(first_frame_ms) = self.first_frame_ms {
+            fields.push(("first_frame_ms", first_frame_ms.to_string()));
         }
         fields
     }
@@ -466,6 +741,7 @@ pub(crate) struct BackgroundProbeOutcome {
     pub relay_rtt_ms: Option<u32>,
     pub transport: &'static str,
     pub qualified_for_upgrade: bool,
+    pub round: u32,
 }
 
 /// Per-session mobile adaptive state owned by `Remote<T>` in `src/client/io_loop.rs`.
@@ -474,9 +750,11 @@ pub(crate) struct BackgroundProbeOutcome {
 pub(crate) struct MobileAdaptiveSessionState {
     pub(crate) telemetry: Option<ConnectStageTelemetry>,
     pub(crate) auth_start: Option<Instant>,
+    pub(crate) peer_info_at: Option<Instant>,
     pub(crate) first_frame_at: Option<Instant>,
     pub(crate) latest_relay_rtt_ms: Option<u32>,
     pub(crate) relay_health: RelayHealthMonitor,
+    pub(crate) auth_proof: RoundAuthProof,
     pub(crate) probe_context: Option<BackgroundProbeContext>,
     pub(crate) probe_started: bool,
     pub(crate) probe_handle: Option<JoinHandle<()>>,
@@ -485,38 +763,73 @@ pub(crate) struct MobileAdaptiveSessionState {
 
 #[derive(Clone, Debug)]
 pub(crate) struct BackgroundProbeContext {
+    pub(crate) cache_peer: String,
     pub(crate) peer: String,
     pub(crate) key: String,
     pub(crate) token: String,
+    pub(crate) other_server: Option<(String, String, String)>,
     pub(crate) rendezvous_server: String,
     pub(crate) network_fp: String,
     pub(crate) round: u32,
 }
 
 impl MobileAdaptiveSessionState {
+    /// Returns ONLY a real live `TestDelay` RTT sample from the active relay session
+    /// (never falls back to connect/handshake timers) so the RTT quality gate is strictly
+    /// apples-to-apples against the probe's `TestDelay` wire RTT.
     pub(crate) fn effective_relay_rtt_ms(&self) -> Option<u32> {
-        self.latest_relay_rtt_ms
-            .filter(|&rtt| rtt > 0)
-            .or_else(|| {
-                self.telemetry
-                    .as_ref()
-                    .and_then(|t| t.connect_relay_rtt_ms)
-                    .filter(|&rtt| rtt > 0)
-            })
+        self.latest_relay_rtt_ms.filter(|&rtt| rtt > 0)
     }
 
-    pub(crate) fn on_first_frame(&mut self) {
-        if self.first_frame_at.is_none() {
-            self.first_frame_at = Some(Instant::now());
+    pub(crate) fn on_peer_info(&mut self, peer_version: &str) -> Option<u64> {
+        self.auth_proof.mark_peer_info(peer_version);
+        let auth_start = self.auth_start.take()?;
+        let auth_ms = auth_start.elapsed().as_millis() as u64;
+        self.peer_info_at = Some(Instant::now());
+        if let Some(ref mut telemetry) = self.telemetry {
+            telemetry.auth_ms = Some(auth_ms);
         }
+        Some(auth_ms)
+    }
+
+    /// Records arrival of the first decoded video frame for this round and returns
+    /// `(first_frame_ms, total_ms)` when telemetry is attached.
+    pub(crate) fn on_first_frame(&mut self) -> Option<(u64, u64)> {
+        if self.first_frame_at.is_some() {
+            return None;
+        }
+        let now = Instant::now();
+        self.first_frame_at = Some(now);
+        let first_frame_ms = self
+            .peer_info_at
+            .or(self.auth_start)
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64)
+            .unwrap_or(0);
+        if let Some(ref mut telemetry) = self.telemetry {
+            telemetry.first_frame_ms = Some(first_frame_ms);
+            let total_ms = telemetry
+                .prep_ms
+                .saturating_add(telemetry.signaling_ms)
+                .saturating_add(telemetry.transport_ms)
+                .saturating_add(telemetry.auth_ms.unwrap_or(0))
+                .saturating_add(first_frame_ms);
+            return Some((first_frame_ms, total_ms));
+        }
+        None
     }
 
     pub(crate) fn ready_to_start_probe(&self) -> bool {
+        self.ready_to_start_probe_at(Instant::now())
+    }
+
+    pub(crate) fn ready_to_start_probe_at(&self, now: Instant) -> bool {
         !self.probe_started
             && self.probe_context.is_some()
+            && self.auth_proof.is_silent_upgrade_eligible()
+            && self.effective_relay_rtt_ms().is_some()
             && self
                 .first_frame_at
-                .is_some_and(|t| t.elapsed() >= BG_P2P_PROBE_STABILIZE_DELAY)
+                .is_some_and(|t| now.saturating_duration_since(t) >= BG_P2P_PROBE_STABILIZE_DELAY)
     }
 
     pub(crate) fn cancel_probe(&mut self) {

@@ -1326,25 +1326,13 @@ impl<T: InvokeUiSession> Session<T> {
 
         let cloned = self.clone();
 
-        // override only if true
-        if true == force_relay {
-            let mut lc = self.lc.write().unwrap();
-            lc.force_relay = true;
-            // An explicit retry-via-relay is a decision about this peer, not transport
-            // necessity: Relay-only ICE for this round like any force-always-relay session,
-            // and it is the one kind of relay that belongs in the peer's saved config.
-            // Automatic mobile first-frame recovery marks `transient_recovery_relay` so
-            // it uses reliable relay for this recovery round without permanently mutating
-            // the user's persisted `force-always-relay` preference.
-            lc.policy_relay = true;
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            let transient_recovery = std::mem::take(&mut lc.transient_recovery_relay);
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            let transient_recovery = false;
-            if !transient_recovery {
-                lc.peer_relay = true;
-            }
-        }
+        // Update relay policy for this reconnect round; transient mobile first-frame
+        // recovery forces relay for that single round without persisting `peer_relay`,
+        // and a subsequent `force_relay == false` reconnect restores the persisted policy.
+        self.lc
+            .write()
+            .unwrap()
+            .apply_reconnect_relay_policy(force_relay);
         self.lc.write().unwrap().peer_info = None;
         self.reconnect_count.fetch_add(1, Ordering::SeqCst);
         let mut lock = self.thread.lock().unwrap();

@@ -145,6 +145,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   FirstFrameTimeoutRecoveryController? _firstFrameRecovery;
   AdaptiveP2pUpgradeCoordinator? _adaptiveP2pUpgrade;
   VoidCallback? _adaptiveImageListener;
+  final RxBool _adaptiveP2pInputGuarded = false.obs;
 
   @override
   void initState() {
@@ -264,13 +265,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       hasFrame: () =>
           gFFI.imageModel.hasFrame || model.waitForFirstImage.isFalse,
       isBlockedByAuthOrPermission: () =>
-          !model.pi.isSet.value ||
           !model.waitForImageDialogShow.value ||
+          !gFFI.dialogManager.existing('$sessionId-waiting-for-image') ||
           gFFI.dialogManager.existing('$sessionId-on-uac') ||
           gFFI.dialogManager.existing('$sessionId-on-foreground-elevated') ||
           gFFI.dialogManager.existing('$sessionId-wait-uac'),
       onTriggerRelayRecovery: () async {
         if (!isStillActive() || gFFI.closed) return;
+        _adaptiveP2pUpgrade?.onDialogOrErrorShown();
+        _connectStopwatch
+          ..reset()
+          ..start();
+        gFFI.qualityMonitorModel.beginConnectRound();
         final userLockedRelay = widget.forceRelay == true ||
             bind.mainGetPeerOptionSync(
                     id: widget.id, key: kOptionForceAlwaysRelay) ==
@@ -326,14 +332,23 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               onCancel();
             },
           ),
-          tag: '$sessionId-waiting-for-image',
+          tag: firstFrameDiagnosticDialogTag(sessionId),
         );
       },
       onManualRetry: () {
         if (!isStillActive() || gFFI.closed) return;
+        _adaptiveP2pUpgrade?.onDialogOrErrorShown();
+        _connectStopwatch
+          ..reset()
+          ..start();
+        gFFI.qualityMonitorModel.beginConnectRound();
         model.reconnect(gFFI.dialogManager, sessionId, false);
       },
       onCancelSession: closeConnection,
+      onRecoveryCancelled: () {
+        gFFI.dialogManager
+            .dismissByTag(firstFrameDiagnosticDialogTag(sessionId));
+      },
     );
     _adaptiveP2pUpgrade = AdaptiveP2pUpgradeCoordinator(
       peerId: widget.id,
@@ -358,6 +373,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           _macLocalDialogInputActive ||
           model.waitForImageDialogShow.value ||
           gFFI.dialogManager.existing('$sessionId-waiting-for-image') ||
+          gFFI.dialogManager.existing(firstFrameDiagnosticDialogTag(sessionId)) ||
           gFFI.dialogManager.existing('$sessionId-on-uac') ||
           gFFI.dialogManager.existing('$sessionId-on-foreground-elevated'),
       performSilentReconnect: () async {
@@ -368,8 +384,32 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       onInputGuardChanged: (guarded) {
         if (!mounted || !_ownsStart) return;
         inputModel.keyboardInputAllowed = !guarded;
+        _adaptiveP2pInputGuarded.value = guarded;
+      },
+      onHandoffTimedOutWithoutFrame: () {
+        if (!isStillActive() || gFFI.closed) return;
+        gFFI.imageModel.clearImage();
+        _connectStopwatch
+          ..reset()
+          ..start();
+        gFFI.qualityMonitorModel.beginConnectRound();
+        model.waitForFirstImage.value = true;
+        model.waitForImageDialogShow.value = true;
+        _firstFrameRecovery?.resetForNewRound();
+        model.showConnectedWaitingForImage(
+          gFFI.dialogManager,
+          sessionId,
+          'custom-nook-nocancel-hasclose',
+          translate('Connected'),
+          kMsgboxTextWaitingForImage,
+        );
+        if (model.pi.isSet.isTrue) {
+          unawaited(sessionRefreshVideo(sessionId, model.pi));
+        }
       },
     );
+    model.isFirstFrameDiagnosticActive =
+        () => isStillActive() && (_firstFrameRecovery?.isDiagnosticShown ?? false);
     model.onWaitingForImageShown = (dialogManager, sid) {
       if (!isStillActive() || sid != sessionId) return;
       _firstFrameRecovery?.onWaitingForImageShown();
@@ -377,7 +417,23 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     model.onAdaptiveConnectTimingStages = (evt) {
       if (!isStillActive()) return;
       final direct = evt['direct'] == true || evt['direct']?.toString() == 'true';
-      _adaptiveP2pUpgrade?.onConnectionReady(direct: direct);
+      final round = int.tryParse(evt['round']?.toString().trim() ?? '');
+      if (round != null &&
+          round > 0 &&
+          round != _adaptiveP2pUpgrade?.activeRound &&
+          _adaptiveP2pUpgrade?.isUpgrading != true &&
+          model.waitForFirstImage.isTrue) {
+        if (_firstFrameRecovery?.phase == FirstFrameRecoveryPhase.completed) {
+          _firstFrameRecovery?.resetForNewRound();
+        }
+      }
+      _adaptiveP2pUpgrade?.onConnectionReady(direct: direct, round: round);
+      // Only a real first VideoFrame from the replacement round carries
+      // `first_frame_ms`; layout-only `ImageModel.notifyFrameLayoutChanged()`
+      // during PeerInfo must never unlock input over a frozen pre-handoff frame.
+      if (evt['first_frame_ms'] != null) {
+        _adaptiveP2pUpgrade?.onVideoFrameRendered();
+      }
     };
     model.onAdaptiveP2pUpgradeReady = (evt) {
       if (!isStillActive()) return;
@@ -387,18 +443,38 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (!isStillActive()) return;
       if (gFFI.imageModel.hasFrame) {
         _firstFrameRecovery?.onFirstFrameArrived();
-        _adaptiveP2pUpgrade?.onVideoFrameRendered();
       }
     };
     gFFI.imageModel.addListener(_adaptiveImageListener!);
     _keepaliveWorkers = [
-      ever(model.pi.isSet, ready),
+      ever(model.pi.isSet, (bool isSet) {
+        ready(isSet);
+        if (isSet &&
+            model.waitForImageDialogShow.isTrue &&
+            model.waitForFirstImage.isTrue &&
+            !gFFI.imageModel.hasFrame) {
+          _firstFrameRecovery?.onWaitingForImageShown();
+        }
+      }),
       ever(model.pi.displays,
           (_) => keepalive.notifySessionReady(_keepaliveToken)),
       ever(model.waitForFirstImage, (bool waiting) {
         ready(waiting);
         if (!waiting) {
           _firstFrameRecovery?.onFirstFrameArrived();
+        } else {
+          if (_firstFrameRecovery?.phase == FirstFrameRecoveryPhase.completed) {
+            _firstFrameRecovery?.resetForNewRound();
+          }
+          if (!_connectStopwatch.isRunning) {
+            _connectStopwatch
+              ..reset()
+              ..start();
+          }
+          gFFI.qualityMonitorModel.beginConnectRound();
+          if (model.waitForImageDialogShow.isTrue && !gFFI.imageModel.hasFrame) {
+            _firstFrameRecovery?.onWaitingForImageShown();
+          }
         }
       }),
     ];
@@ -415,8 +491,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (!isStillActive()) return;
       if (_connectStopwatch.isRunning) {
         _connectStopwatch.stop();
-        gFFI.qualityMonitorModel
-            .recordFirstFrameConnectMs(_connectStopwatch.elapsedMilliseconds);
+        gFFI.qualityMonitorModel.recordFirstFrameConnectMs(
+          _connectStopwatch.elapsedMilliseconds,
+          round: gFFI.qualityMonitorModel.currentStageRound,
+        );
       }
       gFFI.recordingModel
           .updateStatus(bind.sessionGetIsRecording(sessionId: gFFI.sessionId));
@@ -500,6 +578,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       gFFI.ffiModel.onWaitingForImageShown = null;
       gFFI.ffiModel.onAdaptiveConnectTimingStages = null;
       gFFI.ffiModel.onAdaptiveP2pUpgradeReady = null;
+      gFFI.ffiModel.isFirstFrameDiagnosticActive = null;
     }
     final restore = keepalive.detachSession(_keepaliveToken,
         closed: gFFI.closed || !_ownsStart);
@@ -1397,7 +1476,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               ],
             );
           }),
-          body: Obx(() {
+          body: Obx(() => IgnorePointer(
+                ignoring: _adaptiveP2pInputGuarded.value,
+                child: Obx(() {
             final unifiedNow = _useMacUnifiedChrome();
             final showLandscapeHandle = unifiedNow &&
                 !shouldUsePortraitDock(orientation) &&
@@ -1494,7 +1575,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   ),
               ],
             );
-          })),
+          })))),
     );
   }
 

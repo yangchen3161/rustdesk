@@ -641,7 +641,9 @@ class QualityMonitor extends StatelessWidget {
                             qualityMonitorModel.data.connectStages!
                                 .formatCompact(
                                     totalConnectMs: qualityMonitorModel
-                                        .data.firstFrameConnectMs)),
+                                        .data.firstFrameConnectMs,
+                                    totalConnectRound: qualityMonitorModel
+                                        .data.firstFrameConnectRound)),
                       if (qualityMonitorModel.data.decodeMode != null &&
                           (qualityMonitorModel.data.decodeMode!
                                   .startsWith('HW') ||
