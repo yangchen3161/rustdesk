@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
@@ -10,6 +11,7 @@ import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -30,6 +32,7 @@ class KapiPeerEntry {
   final Peer peer;
   final PeerTabIndex sourceTab;
   final String tag;
+  final bool? _onlineOverride;
   final bool isSelf;
   final bool isFavorite;
   final bool canAddToMyDevices;
@@ -43,6 +46,7 @@ class KapiPeerEntry {
     required this.peer,
     required this.sourceTab,
     required this.tag,
+    bool? online,
     this.isSelf = false,
     this.isFavorite = false,
     this.canAddToMyDevices = false,
@@ -51,7 +55,9 @@ class KapiPeerEntry {
     this.hasSavedPassword = false,
     this.sharedAbName,
     this.sharedDefaultPassword,
-  });
+  }) : _onlineOverride = online;
+
+  bool get online => _onlineOverride ?? peer.online;
 
   String get displayTitle {
     if (peer.alias.trim().isNotEmpty) return peer.alias.trim();
@@ -59,6 +65,64 @@ class KapiPeerEntry {
     if (peer.username.trim().isNotEmpty) return peer.username.trim();
     return formatID(peer.id);
   }
+}
+
+/// Parses a `callback_query_onlines` FFI payload into [onlineOverrides] keyed
+/// by trimmed peer ID. Returns `true` if any peer's online state changed.
+bool applyKapiOnlineEvent(
+  Map<String, dynamic> evt,
+  Map<String, bool> onlineOverrides,
+) {
+  var changed = false;
+  final rawOnlines = (evt['onlines'] ?? '').toString();
+  if (rawOnlines.isNotEmpty) {
+    for (final rawId in rawOnlines.split(',')) {
+      final id = trimID(rawId.trim());
+      if (id.isNotEmpty && onlineOverrides[id] != true) {
+        onlineOverrides[id] = true;
+        changed = true;
+      }
+    }
+  }
+  final rawOfflines = (evt['offlines'] ?? '').toString();
+  if (rawOfflines.isNotEmpty) {
+    for (final rawId in rawOfflines.split(',')) {
+      final id = trimID(rawId.trim());
+      if (id.isNotEmpty && onlineOverrides[id] != false) {
+        onlineOverrides[id] = false;
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+/// Resolves the displayed online state for a macOS KapiDesk peer entry.
+///
+/// - When [isSelf] is true and [serviceStatus] is [SvcStatus.ready], the local
+///   device is immediately considered online.
+/// - Otherwise, authoritative `callback_query_onlines` results in
+///   [onlineOverrides] take precedence so all tabs (including non-current
+///   shared address books) reflect live status regardless of whether the remote
+///   peer runs RustDesk or KapiDesk.
+/// - Falls back to [peer.online] before an explicit callback arrives.
+bool resolveKapiPeerOnline({
+  required Peer peer,
+  required bool isSelf,
+  required SvcStatus serviceStatus,
+  Map<String, bool> onlineOverrides = const <String, bool>{},
+}) {
+  if (isSelf && serviceStatus == SvcStatus.ready) {
+    return true;
+  }
+  final cleanId = trimID(peer.id);
+  if (cleanId.isNotEmpty && onlineOverrides.containsKey(cleanId)) {
+    return onlineOverrides[cleanId]!;
+  }
+  if (onlineOverrides.containsKey(peer.id)) {
+    return onlineOverrides[peer.id]!;
+  }
+  return peer.online;
 }
 
 /// Computes the ordered list of visible segmented tabs for the KapiDesk macOS
@@ -154,6 +218,10 @@ class KapiDesktopPeersPanel extends StatefulWidget {
 
 class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     with WindowListener {
+  static const String _onlineHandlerName = 'kapi_desktop_peers_onlines';
+  static const String _abListenerKey = 'kapi_desktop_peers_ab';
+  static const String _groupListenerKey = 'kapi_desktop_peers_group';
+
   KapiPeerTabKind _activeTab = KapiPeerTabKind.recent;
   bool _isGridView = true;
   bool _searchExpanded = false;
@@ -165,14 +233,28 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   Timer? _onlineTimer;
   bool _windowActive = true;
   Set<String> _favoriteIds = const <String>{};
+  final Map<String, bool> _onlineOverrides = <String, bool>{};
+  Set<String> _lastQueriedIds = const <String>{};
 
   @override
   void initState() {
     super.initState();
     windowManager.addListener(this);
-    gFFI.recentPeersModel.addListener(_onLocalPeersChanged);
-    gFFI.favoritePeersModel.addListener(_onLocalPeersChanged);
-    gFFI.lanPeersModel.addListener(_onLocalPeersChanged);
+    gFFI.recentPeersModel.addListener(_onPeersModelChanged);
+    gFFI.favoritePeersModel.addListener(_onPeersModelChanged);
+    gFFI.lanPeersModel.addListener(_onPeersModelChanged);
+    gFFI.abModel.peersModel.addListener(_onPeersModelChanged);
+    gFFI.groupModel.peersModel.addListener(_onPeersModelChanged);
+    gFFI.abModel.addPeerUpdateListener(_abListenerKey, _onCloudPeersUpdated);
+    gFFI.groupModel
+        .addPeerUpdateListener(_groupListenerKey, _onCloudPeersUpdated);
+    platformFFI.registerEventHandler(
+      'callback_query_onlines',
+      _onlineHandlerName,
+      (evt) async {
+        _handleOnlineEvent(evt);
+      },
+    );
 
     final uiOpt = bind.getLocalFlutterOption(k: kOptionPeerCardUiType);
     if (uiOpt == '2') {
@@ -189,6 +271,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
       final nowLoggedIn = name.isNotEmpty;
       if (nowLoggedIn == _wasLoggedIn) return;
       _wasLoggedIn = nowLoggedIn;
+      _lastQueriedIds = const <String>{};
       if (!mounted) return;
       final tabs = _visibleTabs(nowLoggedIn);
       setState(() {
@@ -202,15 +285,17 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     });
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       _loadFavoritesCache();
       _loadTabData(_activeTab, forceCloud: false);
       bind.mainLoadRecentPeers();
       bind.mainLoadFavPeers();
+      _queryVisibleOnlines(force: true);
     });
 
     _onlineTimer = Timer.periodic(const Duration(seconds: 6), (_) {
       if (!_windowActive || !mounted) return;
-      _queryVisibleOnlines();
+      _queryVisibleOnlines(force: true);
     });
   }
 
@@ -219,9 +304,17 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     _onlineTimer?.cancel();
     _loginWorker?.dispose();
     windowManager.removeListener(this);
-    gFFI.recentPeersModel.removeListener(_onLocalPeersChanged);
-    gFFI.favoritePeersModel.removeListener(_onLocalPeersChanged);
-    gFFI.lanPeersModel.removeListener(_onLocalPeersChanged);
+    gFFI.recentPeersModel.removeListener(_onPeersModelChanged);
+    gFFI.favoritePeersModel.removeListener(_onPeersModelChanged);
+    gFFI.lanPeersModel.removeListener(_onPeersModelChanged);
+    gFFI.abModel.peersModel.removeListener(_onPeersModelChanged);
+    gFFI.groupModel.peersModel.removeListener(_onPeersModelChanged);
+    gFFI.abModel.removePeerUpdateListener(_abListenerKey);
+    gFFI.groupModel.removePeerUpdateListener(_groupListenerKey);
+    platformFFI.unregisterEventHandler(
+      'callback_query_onlines',
+      _onlineHandlerName,
+    );
     _searchController.dispose();
     _searchFocusNode.dispose();
     super.dispose();
@@ -230,7 +323,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   @override
   void onWindowFocus() {
     _windowActive = true;
-    _queryVisibleOnlines();
+    _queryVisibleOnlines(force: true);
   }
 
   @override
@@ -238,9 +331,21 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     _windowActive = false;
   }
 
-  void _onLocalPeersChanged() {
+  void _handleOnlineEvent(Map<String, dynamic> evt) {
+    if (applyKapiOnlineEvent(evt, _onlineOverrides) && mounted) {
+      setState(() {});
+    }
+  }
+
+  void _onPeersModelChanged() {
     if (!mounted) return;
     _favoriteIds = gFFI.favoritePeersModel.peers.map((e) => e.id).toSet();
+    setState(() {});
+    _queryVisibleOnlines();
+  }
+
+  void _onCloudPeersUpdated() {
+    if (!mounted) return;
     setState(() {});
     _queryVisibleOnlines();
   }
@@ -281,10 +386,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         break;
       case KapiPeerTabKind.myDevices:
         if (gFFI.userModel.isLogin) {
-          unawaited(gFFI.abModel.pullAb(
-            force: forceCloud ? ForcePullAb.listAndCurrent : null,
-            quiet: !forceCloud,
-          ));
+          unawaited(_pullMyDevices(force: forceCloud));
         }
         break;
       case KapiPeerTabKind.shared:
@@ -293,35 +395,47 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         }
         break;
     }
+    _queryVisibleOnlines(force: true);
     Future.delayed(const Duration(milliseconds: 250), () {
-      if (mounted) _queryVisibleOnlines();
+      if (mounted) _queryVisibleOnlines(force: true);
     });
   }
 
-  Future<void> _pullSharedSources({required bool force}) async {
-    if (!gFFI.abModel.listInitialized || force) {
-      await gFFI.abModel.pullAb(
-        force: force ? ForcePullAb.listAndCurrent : null,
-        quiet: !force,
-      );
+  Future<void> _pullMyDevices({required bool force}) async {
+    await gFFI.abModel.pullAb(
+      force: force ? ForcePullAb.listAndCurrent : null,
+      quiet: !force,
+    );
+    if (mounted) {
+      _queryVisibleOnlines(force: true);
     }
-    final sharedBooks = gFFI.abModel.addressbooks.values
-        .where((ab) => !ab.isPersonal())
-        .toList();
-    for (final ab in sharedBooks) {
-      if (force || (!ab.initialized && !ab.abPulling)) {
-        unawaited(ab.pullAb(quiet: true));
-      }
-    }
-    unawaited(gFFI.groupModel.pull(force: force, quiet: !force));
   }
 
-  void _queryVisibleOnlines() {
-    final entries = _collectEntries(_activeTab, _isZhUi);
-    if (entries.isEmpty) return;
-    final ids = entries.map((e) => e.peer.id).toSet().toList(growable: false);
-    if (ids.isNotEmpty) {
-      bind.queryOnlines(ids: ids);
+  Future<void> _pullSharedSources({required bool force}) async {
+    await gFFI.abModel.pullAllBooksForCurrentSession(
+      force: force,
+      quiet: !force,
+    );
+    await gFFI.groupModel.pull(force: force, quiet: !force);
+    if (mounted) {
+      _queryVisibleOnlines(force: true);
+    }
+  }
+
+  void _queryVisibleOnlines({bool force = false}) {
+    final entries =
+        _collectEntries(_activeTab, _isZhUi, stateGlobal.svcStatus.value);
+    final ids = <String>{
+      for (final e in entries)
+        if (e.peer.id.trim().isNotEmpty) e.peer.id.trim(),
+    };
+    if (ids.isEmpty) {
+      _lastQueriedIds = const <String>{};
+      return;
+    }
+    if (force || !setEquals(ids, _lastQueriedIds)) {
+      _lastQueriedIds = ids;
+      bind.queryOnlines(ids: ids.toList(growable: false));
     }
   }
 
@@ -339,18 +453,32 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   }
 
   BaseAb? _findPersonalAb() {
+    BaseAb? fallback;
     for (final ab in gFFI.abModel.addressbooks.values) {
-      if (ab.isPersonal()) return ab;
+      if (!ab.isPersonal()) continue;
+      if (ab.isLegacy() == gFFI.abModel.legacyMode.value) return ab;
+      fallback ??= ab;
     }
-    return null;
+    return fallback;
   }
 
-  List<KapiPeerEntry> _collectEntries(KapiPeerTabKind tab, bool isZh) {
+  List<KapiPeerEntry> _collectEntries(
+    KapiPeerTabKind tab,
+    bool isZh,
+    SvcStatus svcStatus,
+  ) {
     final myCleanId = trimID(widget.myId);
     final isLoggedIn = gFFI.userModel.isLogin;
     final personalAb = _findPersonalAb();
     final personalIds =
         personalAb?.peers.map((p) => p.id).toSet() ?? const <String>{};
+
+    bool isOnlineFor(Peer peer, bool isSelf) => resolveKapiPeerOnline(
+          peer: peer,
+          isSelf: isSelf,
+          serviceStatus: svcStatus,
+          onlineOverrides: _onlineOverrides,
+        );
 
     switch (tab) {
       case KapiPeerTabKind.myDevices:
@@ -366,6 +494,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             peer: peer,
             sourceTab: PeerTabIndex.ab,
             tag: tag,
+            online: isOnlineFor(peer, isSelf),
             isSelf: isSelf,
             isFavorite: _favoriteIds.contains(peer.id),
             canAddToMyDevices: false,
@@ -387,11 +516,13 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
           final defaultPw = _extractSharedPassword(ab);
           for (final peer in ab.peers) {
             if (!seen.add(peer.id)) continue;
+            final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
             result.add(KapiPeerEntry(
               peer: peer,
               sourceTab: PeerTabIndex.ab,
               tag: tag,
-              isSelf: myCleanId.isNotEmpty && trimID(peer.id) == myCleanId,
+              online: isOnlineFor(peer, isSelf),
+              isSelf: isSelf,
               isFavorite: _favoriteIds.contains(peer.id),
               canAddToMyDevices: isLoggedIn &&
                   personalAb != null &&
@@ -406,6 +537,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         }
         for (final peer in gFFI.groupModel.peers) {
           if (!seen.add(peer.id)) continue;
+          final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
           final tag = peer.device_group_name.trim().isNotEmpty
               ? peer.device_group_name.trim()
               : (peer.loginName.trim().isNotEmpty
@@ -415,7 +547,8 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             peer: peer,
             sourceTab: PeerTabIndex.group,
             tag: tag,
-            isSelf: myCleanId.isNotEmpty && trimID(peer.id) == myCleanId,
+            online: isOnlineFor(peer, isSelf),
+            isSelf: isSelf,
             isFavorite: _favoriteIds.contains(peer.id),
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
@@ -427,13 +560,15 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
 
       case KapiPeerTabKind.recent:
         return gFFI.recentPeersModel.peers.map((peer) {
+          final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
           return KapiPeerEntry(
             peer: peer,
             sourceTab: PeerTabIndex.recent,
             tag: _favoriteIds.contains(peer.id)
                 ? (isZh ? '已收藏' : 'Favorite')
                 : '',
-            isSelf: myCleanId.isNotEmpty && trimID(peer.id) == myCleanId,
+            online: isOnlineFor(peer, isSelf),
+            isSelf: isSelf,
             isFavorite: _favoriteIds.contains(peer.id),
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
@@ -446,11 +581,13 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
 
       case KapiPeerTabKind.favorites:
         return gFFI.favoritePeersModel.peers.map((peer) {
+          final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
           return KapiPeerEntry(
             peer: peer,
             sourceTab: PeerTabIndex.fav,
             tag: isZh ? '收藏' : 'Favorite',
-            isSelf: myCleanId.isNotEmpty && trimID(peer.id) == myCleanId,
+            online: isOnlineFor(peer, isSelf),
+            isSelf: isSelf,
             isFavorite: true,
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
@@ -463,11 +600,13 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
 
       case KapiPeerTabKind.lan:
         return gFFI.lanPeersModel.peers.map((peer) {
+          final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
           return KapiPeerEntry(
             peer: peer,
             sourceTab: PeerTabIndex.lan,
             tag: isZh ? '局域网' : 'LAN',
-            isSelf: myCleanId.isNotEmpty && trimID(peer.id) == myCleanId,
+            online: isOnlineFor(peer, isSelf),
+            isSelf: isSelf,
             isFavorite: _favoriteIds.contains(peer.id),
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
@@ -660,6 +799,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
       final tabs = _visibleTabs(isLoggedIn);
       final activeTab = tabs.contains(_activeTab) ? _activeTab : tabs.first;
       final isZh = _isZhUi;
+      final svcStatus = stateGlobal.svcStatus.value;
 
       // Observe reactive cloud peer lists so Obx rebuilds cleanly on updates.
       for (final ab in gFFI.abModel.addressbooks.values) {
@@ -669,7 +809,16 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
       gFFI.groupModel.peers.length;
       gFFI.groupModel.groupLoading.value;
 
-      final entries = _collectEntries(activeTab, isZh);
+      final entries = _collectEntries(activeTab, isZh, svcStatus);
+      final visibleIds = <String>{
+        for (final e in entries)
+          if (e.peer.id.trim().isNotEmpty) e.peer.id.trim(),
+      };
+      if (visibleIds.isNotEmpty && !setEquals(visibleIds, _lastQueriedIds)) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _queryVisibleOnlines();
+        });
+      }
       final isCloudTab = activeTab == KapiPeerTabKind.myDevices ||
           activeTab == KapiPeerTabKind.shared;
       final isLoading = isCloudTab &&
@@ -880,7 +1029,12 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
         ),
         const SizedBox(height: 10),
         Expanded(
-          child: _buildBody(p, filtered, isZh),
+          child: _buildBody(
+            p,
+            filtered,
+            isZh,
+            Theme.of(context).brightness == Brightness.dark,
+          ),
         ),
       ],
     );
@@ -926,6 +1080,7 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     KapiDesktopPalette p,
     List<KapiPeerEntry> filtered,
     bool isZh,
+    bool isDark,
   ) {
     if (isLoading) {
       return Center(
@@ -1013,7 +1168,8 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
         key: const Key('kapi_peers_list_view'),
         itemCount: filtered.length,
         separatorBuilder: (_, __) => const SizedBox(height: 8),
-        itemBuilder: (_, idx) => _buildDeviceCard(p, filtered[idx], isZh),
+        itemBuilder: (_, idx) =>
+            _buildDeviceCard(p, filtered[idx], isZh, isDark),
       );
     }
 
@@ -1029,7 +1185,8 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
             mainAxisExtent: 64,
           ),
           itemCount: filtered.length,
-          itemBuilder: (_, idx) => _buildDeviceCard(p, filtered[idx], isZh),
+          itemBuilder: (_, idx) =>
+              _buildDeviceCard(p, filtered[idx], isZh, isDark),
         );
       },
     );
@@ -1039,8 +1196,11 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     KapiDesktopPalette p,
     KapiPeerEntry entry,
     bool isZh,
+    bool isDark,
   ) {
     final peer = entry.peer;
+    final onlineColor =
+        isDark ? const Color(0xFF22C55E) : const Color(0xFF16A34A);
     return Container(
       key: Key('kapi_peer_card_${peer.id}'),
       decoration: BoxDecoration(
@@ -1102,16 +1262,28 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                   Row(
                     children: [
                       Container(
-                        width: 6,
-                        height: 6,
+                        key: Key('kapi_peer_status_dot_${peer.id}'),
+                        width: 7,
+                        height: 7,
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
-                          color: peer.online
-                              ? const Color(0xFF10B981)
-                              : p.textMuted,
+                          color: entry.online ? onlineColor : p.textMuted,
                         ),
                       ),
                       const SizedBox(width: 5),
+                      Text(
+                        entry.online
+                            ? (isZh ? '在线' : 'Online')
+                            : (isZh ? '离线' : 'Offline'),
+                        key: Key('kapi_peer_status_label_${peer.id}'),
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight:
+                              entry.online ? FontWeight.w600 : FontWeight.w500,
+                          color: entry.online ? onlineColor : p.textMuted,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
                       Flexible(
                         child: Text(
                           formatID(peer.id),

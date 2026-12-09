@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
@@ -10,8 +9,6 @@ import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:settings_ui/settings_ui.dart';
-import 'package:url_launcher/url_launcher.dart';
-import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../common.dart';
 import '../../common/widgets/dialog.dart';
@@ -19,7 +16,6 @@ import '../../common/widgets/login.dart';
 import '../../consts.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
-import '../widgets/deploy_dialog.dart';
 import '../../models/shortcut_model.dart';
 import '../widgets/dialog.dart';
 import 'home_page.dart';
@@ -40,23 +36,10 @@ class SettingsPage extends StatefulWidget implements PageShape {
   State<SettingsPage> createState() => _SettingsState();
 }
 
-const url = 'https://rustdesk.com/';
-
 enum KeepScreenOn {
   never,
   duringControlled,
   serviceOn,
-}
-
-String _keepScreenOnToOption(KeepScreenOn value) {
-  switch (value) {
-    case KeepScreenOn.never:
-      return 'never';
-    case KeepScreenOn.duringControlled:
-      return 'during-controlled';
-    case KeepScreenOn.serviceOn:
-      return 'service-on';
-  }
 }
 
 KeepScreenOn optionToKeepScreenOn(String value) {
@@ -70,229 +53,112 @@ KeepScreenOn optionToKeepScreenOn(String value) {
   }
 }
 
-class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
-  final _hasIgnoreBattery =
-      false; //androidVersion >= 26; // remove because not work on every device
-  var _ignoreBatteryOpt = false;
-  var _enableStartOnBoot = false;
-  var _checkUpdateOnStartup = false;
-  var _showTerminalExtraKeys = false;
-  var _floatingWindowDisabled = false;
-  var _keepScreenOn = KeepScreenOn.duringControlled; // relay on floating window
-  var _enableAbr = false;
-  var _denyLANDiscovery = false;
-  var _onlyWhiteList = false;
-  var _onlyIdWhiteList = false;
-  var _enableDirectIPAccess = false;
-  var _enableRecordSession = false;
-  var _enableHardwareCodec = false;
-  var _allowWebSocket = false;
-  var _autoRecordIncomingSession = false;
-  var _autoRecordOutgoingSession = false;
-  var _allowAutoDisconnect = false;
-  var _localIP = "";
-  var _directAccessPort = "";
-  var _fingerprint = "";
-  var _buildDate = "";
-  var _myId = "";
-  var _autoDisconnectTimeout = "";
-  var _hideServer = false;
-  var _hideProxy = false;
-  var _hideNetwork = false;
-  var _hideWebSocket = false;
-  var _enableTrustedDevices = false;
-  var _enableTcpPunch = false;
-  var _enableUdpPunch = false;
-  var _allowInsecureTlsFallback = false;
-  var _disableUdp = false;
-  var _enableIpv6Punch = false;
-  var _enableWebrtc = false;
-  var _isUsingPublicServer = false;
-  var _allowAskForNoteAtEndOfConnection = false;
+bool _mobileSettingsUseZh(BuildContext context) {
+  final locale = Localizations.maybeLocaleOf(context);
+  if (locale != null && locale.languageCode.toLowerCase().startsWith('zh')) {
+    return true;
+  }
+  try {
+    return translate('Login') == '登录' || translate('Settings') == '设置';
+  } catch (_) {
+    return false;
+  }
+}
+
+/// Builds the consumer-grade top-level mobile Settings sections below Account:
+/// 1. General (`常用`: Touch & Trackpad, Keep screen awake, Language, Theme)
+/// 2. Advanced (`高级`: single entry opening [MobileAdvancedSettingsPage])
+/// 3. About (`关于`: KapiDesk version info only)
+List<AbstractSettingsSection> buildMobileEssentialSettingsSections({
+  required BuildContext context,
+  required bool isZh,
+  required String gestureSummary,
+  required bool showKeepAwake,
+  required bool preventSleepWhileConnected,
+  required VoidCallback onTapTouchGesture,
+  required ValueChanged<bool> onToggleKeepAwake,
+  required VoidCallback onTapLanguage,
+  required VoidCallback onTapTheme,
+  required VoidCallback onTapAdvanced,
+  required String appVersion,
+}) {
+  final isLight = Theme.of(context).brightness == Brightness.light;
+  final trimmedVersion = appVersion.trim();
+  return [
+    SettingsSection(
+      title: Text(isZh ? '常用' : 'General'),
+      tiles: [
+        SettingsTile(
+          key: const Key('mobile_settings_touch_gesture_tile'),
+          title: Text(isZh ? '触控手势' : 'Touch & Trackpad'),
+          description: Text(gestureSummary),
+          leading: const Icon(Icons.touch_app_outlined),
+          onPressed: (_) => onTapTouchGesture(),
+        ),
+        if (showKeepAwake)
+          SettingsTile.switchTile(
+            key: const Key('mobile_settings_keep_awake_tile'),
+            title: Text(isZh ? '保持屏幕常亮' : 'Keep screen on'),
+            leading: const Icon(Icons.brightness_high_outlined),
+            initialValue: preventSleepWhileConnected,
+            onToggle: onToggleKeepAwake,
+          ),
+        SettingsTile(
+          key: const Key('mobile_settings_language_tile'),
+          title: Text(isZh ? '语言' : 'Language'),
+          leading: const Icon(Icons.translate),
+          onPressed: (_) => onTapLanguage(),
+        ),
+        SettingsTile(
+          key: const Key('mobile_settings_theme_tile'),
+          title: Text(isZh ? '主题外观' : 'Appearance'),
+          value: Text(isLight
+              ? (isZh ? '浅色' : 'Light')
+              : (isZh ? '深色' : 'Dark')),
+          leading: Icon(isLight ? Icons.dark_mode : Icons.light_mode),
+          onPressed: (_) => onTapTheme(),
+        ),
+      ],
+    ),
+    SettingsSection(
+      title: Text(isZh ? '高级' : 'Advanced'),
+      tiles: [
+        SettingsTile.navigation(
+          key: const Key('mobile_settings_advanced_tile'),
+          title: Text(isZh ? '高级设置' : 'Advanced Settings'),
+          leading: const Icon(Icons.tune_rounded),
+          trailing: const Icon(Icons.arrow_forward_ios, size: 16),
+          onPressed: (_) => onTapAdvanced(),
+        ),
+      ],
+    ),
+    SettingsSection(
+      title: Text(isZh ? '关于' : 'About'),
+      tiles: [
+        SettingsTile(
+          key: const Key('mobile_settings_about_version_tile'),
+          title: Text(isZh ? 'KapiDesk 版本' : 'KapiDesk Version'),
+          value: Text(trimmedVersion.isEmpty ? '—' : 'v$trimmedVersion'),
+          leading: const Icon(Icons.info_outline),
+        ),
+      ],
+    ),
+  ];
+}
+
+class _SettingsState extends State<SettingsPage> {
   var _preventSleepWhileConnected = true;
 
   _SettingsState() {
-    _enableAbr = option2bool(
-        kOptionEnableAbr, bind.mainGetOptionSync(key: kOptionEnableAbr));
-    _denyLANDiscovery = !option2bool(kOptionEnableLanDiscovery,
-        bind.mainGetOptionSync(key: kOptionEnableLanDiscovery));
-    _onlyWhiteList = whitelistNotEmpty();
-    _onlyIdWhiteList = idWhitelistNotEmpty();
-    _enableDirectIPAccess = option2bool(
-        kOptionDirectServer, bind.mainGetOptionSync(key: kOptionDirectServer));
-    _enableRecordSession = option2bool(kOptionEnableRecordSession,
-        bind.mainGetOptionSync(key: kOptionEnableRecordSession));
-    _enableHardwareCodec = option2bool(kOptionEnableHwcodec,
-        bind.mainGetOptionSync(key: kOptionEnableHwcodec));
-    _allowWebSocket = mainGetBoolOptionSync(kOptionAllowWebSocket);
-    _allowInsecureTlsFallback =
-        mainGetBoolOptionSync(kOptionAllowInsecureTLSFallback);
-    _disableUdp = bind.mainGetOptionSync(key: kOptionDisableUdp) == 'Y';
-    _autoRecordIncomingSession = option2bool(kOptionAllowAutoRecordIncoming,
-        bind.mainGetOptionSync(key: kOptionAllowAutoRecordIncoming));
-    _autoRecordOutgoingSession = option2bool(kOptionAllowAutoRecordOutgoing,
-        bind.mainGetLocalOption(key: kOptionAllowAutoRecordOutgoing));
-    _localIP = bind.mainGetOptionSync(key: 'local-ip-addr');
-    _directAccessPort = bind.mainGetOptionSync(key: kOptionDirectAccessPort);
-    _allowAutoDisconnect = option2bool(kOptionAllowAutoDisconnect,
-        bind.mainGetOptionSync(key: kOptionAllowAutoDisconnect));
-    _autoDisconnectTimeout =
-        bind.mainGetOptionSync(key: kOptionAutoDisconnectTimeout);
-    _hideServer =
-        bind.mainGetBuildinOption(key: kOptionHideServerSetting) == 'Y';
-    _hideProxy = bind.mainGetBuildinOption(key: kOptionHideProxySetting) == 'Y';
-    _hideNetwork =
-        bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) == 'Y';
-    _hideWebSocket =
-        bind.mainGetBuildinOption(key: kOptionHideWebSocketSetting) == 'Y' ||
-            isWeb;
-    _enableTrustedDevices = mainGetBoolOptionSync(kOptionEnableTrustedDevices);
-    _enableTcpPunch = mainGetLocalBoolOptionSync(kOptionEnableTcpPunch);
-    _enableUdpPunch = mainGetLocalBoolOptionSync(kOptionEnableUdpPunch);
-    _enableIpv6Punch = mainGetLocalBoolOptionSync(kOptionEnableIpv6Punch);
-    _enableWebrtc = mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
-    _allowAskForNoteAtEndOfConnection =
-        mainGetLocalBoolOptionSync(kOptionAllowAskForNoteAtEndOfConnection);
     _preventSleepWhileConnected =
         mainGetLocalBoolOptionSync(kOptionKeepAwakeDuringOutgoingSessions);
-    _showTerminalExtraKeys =
-        mainGetLocalBoolOptionSync(kOptionEnableShowTerminalExtraKeys);
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      var update = false;
-
-      if (_hasIgnoreBattery) {
-        if (await checkAndUpdateIgnoreBatteryStatus()) {
-          update = true;
-        }
-      }
-
-      if (await checkAndUpdateStartOnBoot()) {
-        update = true;
-      }
-
-      // start on boot depends on ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS and SYSTEM_ALERT_WINDOW
-      var enableStartOnBoot =
-          await gFFI.invokeMethod(AndroidChannel.kGetStartOnBootOpt);
-      if (enableStartOnBoot) {
-        if (!await canStartOnBoot()) {
-          enableStartOnBoot = false;
-          gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, false);
-        }
-      }
-
-      if (enableStartOnBoot != _enableStartOnBoot) {
-        update = true;
-        _enableStartOnBoot = enableStartOnBoot;
-      }
-
-      var checkUpdateOnStartup =
-          mainGetLocalBoolOptionSync(kOptionEnableCheckUpdate);
-      if (checkUpdateOnStartup != _checkUpdateOnStartup) {
-        update = true;
-        _checkUpdateOnStartup = checkUpdateOnStartup;
-      }
-
-      var floatingWindowDisabled =
-          bind.mainGetLocalOption(key: kOptionDisableFloatingWindow) == "Y" ||
-              !await AndroidPermissionManager.check(kSystemAlertWindow);
-      if (floatingWindowDisabled != _floatingWindowDisabled) {
-        update = true;
-        _floatingWindowDisabled = floatingWindowDisabled;
-      }
-
-      final keepScreenOn = _floatingWindowDisabled
-          ? KeepScreenOn.never
-          : optionToKeepScreenOn(
-              bind.mainGetLocalOption(key: kOptionKeepScreenOn));
-      if (keepScreenOn != _keepScreenOn) {
-        update = true;
-        _keepScreenOn = keepScreenOn;
-      }
-
-      final fingerprint = await bind.mainGetFingerprint();
-      if (_fingerprint != fingerprint) {
-        update = true;
-        _fingerprint = fingerprint;
-      }
-
-      final buildDate = await bind.mainGetBuildDate();
-      if (_buildDate != buildDate) {
-        update = true;
-        _buildDate = buildDate;
-      }
-
-      final myId = await bind.mainGetMyId();
-      if (_myId != myId) {
-        update = true;
-        _myId = myId;
-      }
-
-      final isUsingPublicServer = await bind.mainIsUsingPublicServer();
-      if (_isUsingPublicServer != isUsingPublicServer) {
-        update = true;
-        _isUsingPublicServer = isUsingPublicServer;
-      }
-
-      if (update) {
-        setState(() {});
-      }
-    });
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      () async {
-        final ibs = await checkAndUpdateIgnoreBatteryStatus();
-        final sob = await checkAndUpdateStartOnBoot();
-        if (ibs || sob) {
-          setState(() {});
-        }
-      }();
-    }
-  }
-
-  Future<bool> checkAndUpdateIgnoreBatteryStatus() async {
-    final res = await AndroidPermissionManager.check(
-        kRequestIgnoreBatteryOptimizations);
-    if (_ignoreBatteryOpt != res) {
-      _ignoreBatteryOpt = res;
-      return true;
-    } else {
-      return false;
-    }
-  }
-
-  Future<bool> checkAndUpdateStartOnBoot() async {
-    if (!await canStartOnBoot() && _enableStartOnBoot) {
-      _enableStartOnBoot = false;
-      debugPrint(
-          "checkAndUpdateStartOnBoot and set _enableStartOnBoot -> false");
-      gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, false);
-      return true;
-    } else {
-      return false;
-    }
   }
 
   @override
   Widget build(BuildContext context) {
     Provider.of<FfiModel>(context);
-    final outgoingOnly = bind.isOutgoingOnly();
     final incomingOnly = bind.isIncomingOnly();
+    final isZh = _mobileSettingsUseZh(context);
     final customClientSection = CustomSettingsSection(
         child: Column(
       children: [
@@ -307,434 +173,6 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
         )
       ],
     ));
-    final List<AbstractSettingsTile> enhancementsTiles = [];
-    final enable2fa = bind.mainHasValid2FaSync();
-    final List<AbstractSettingsTile> tfaTiles = [
-      SettingsTile.switchTile(
-        title: Text(translate('enable-2fa-title')),
-        initialValue: enable2fa,
-        onToggle: (v) async {
-          update() async {
-            setState(() {});
-          }
-
-          if (v == false) {
-            CommonConfirmDialog(
-                gFFI.dialogManager, translate('cancel-2fa-confirm-tip'), () {
-              change2fa(callback: update);
-            });
-          } else {
-            change2fa(callback: update);
-          }
-        },
-      ),
-      if (enable2fa)
-        SettingsTile.switchTile(
-          title: Text(translate('Telegram bot')),
-          initialValue: bind.mainHasValidBotSync(),
-          onToggle: (v) async {
-            update() async {
-              setState(() {});
-            }
-
-            if (v == false) {
-              CommonConfirmDialog(
-                  gFFI.dialogManager, translate('cancel-bot-confirm-tip'), () {
-                changeBot(callback: update);
-              });
-            } else {
-              changeBot(callback: update);
-            }
-          },
-        ),
-      if (enable2fa)
-        SettingsTile.switchTile(
-          title: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(translate('Enable trusted devices')),
-              Text('* ${translate('enable-trusted-devices-tip')}',
-                  style: Theme.of(context).textTheme.bodySmall),
-            ],
-          ),
-          initialValue: _enableTrustedDevices,
-          onToggle: isOptionFixed(kOptionEnableTrustedDevices)
-              ? null
-              : (v) async {
-                  try {
-                    await mainSetBoolOption(kOptionEnableTrustedDevices, v);
-                    if (!mounted) return;
-                    setState(() {
-                      _enableTrustedDevices = v;
-                    });
-                  } catch (error) {
-                    showToast(error.toString());
-                  }
-                },
-        ),
-      if (enable2fa && _enableTrustedDevices)
-        SettingsTile(
-          title: Text(translate('Trust duration (days)')),
-          trailing: trustedDeviceExpiration(
-            enabled: true,
-            showLabel: false,
-            onChanged: () {
-              if (mounted) setState(() {});
-            },
-          ),
-        ),
-      if (enable2fa && _enableTrustedDevices)
-        SettingsTile(
-            title: Text(translate('Manage trusted devices')),
-            trailing: Icon(Icons.arrow_forward_ios),
-            onPressed: (context) {
-              Navigator.push(context, MaterialPageRoute(builder: (context) {
-                return _ManageTrustedDevices();
-              }));
-            })
-    ];
-    final List<AbstractSettingsTile> shareScreenTiles = [
-      SettingsTile.switchTile(
-        title: Text(translate('Deny LAN discovery')),
-        initialValue: _denyLANDiscovery,
-        onToggle: isOptionFixed(kOptionEnableLanDiscovery)
-            ? null
-            : (v) async {
-                await bind.mainSetOption(
-                    key: kOptionEnableLanDiscovery,
-                    value: bool2option(kOptionEnableLanDiscovery, !v));
-                final newValue = !option2bool(kOptionEnableLanDiscovery,
-                    await bind.mainGetOption(key: kOptionEnableLanDiscovery));
-                setState(() {
-                  _denyLANDiscovery = newValue;
-                });
-              },
-      ),
-      SettingsTile.switchTile(
-        title: Row(children: [
-          Expanded(child: Text(translate('Use IP Whitelisting'))),
-          Offstage(
-                  offstage: !_onlyWhiteList,
-                  child: const Icon(Icons.warning_amber_rounded,
-                      color: Color.fromARGB(255, 255, 204, 0)))
-              .marginOnly(left: 5)
-        ]),
-        initialValue: _onlyWhiteList,
-        onToggle: (_) async {
-          update() async {
-            final onlyWhiteList = whitelistNotEmpty();
-            if (onlyWhiteList != _onlyWhiteList) {
-              setState(() {
-                _onlyWhiteList = onlyWhiteList;
-              });
-            }
-          }
-
-          changeWhiteList(callback: update);
-        },
-      ),
-      SettingsTile.switchTile(
-        title: Row(children: [
-          Expanded(child: Text(translate('Use ID whitelisting'))),
-          Offstage(
-                  offstage: !_onlyIdWhiteList,
-                  child: const Icon(Icons.warning_amber_rounded,
-                      color: Color.fromARGB(255, 255, 204, 0)))
-              .marginOnly(left: 5)
-        ]),
-        initialValue: _onlyIdWhiteList,
-        onToggle: (_) async {
-          update() async {
-            final onlyIdWhiteList = idWhitelistNotEmpty();
-            if (onlyIdWhiteList != _onlyIdWhiteList) {
-              setState(() {
-                _onlyIdWhiteList = onlyIdWhiteList;
-              });
-            }
-          }
-
-          changeIdWhiteList(callback: update);
-        },
-      ),
-      SettingsTile.switchTile(
-        title: Text(translate('Adaptive bitrate')),
-        initialValue: _enableAbr,
-        onToggle: isOptionFixed(kOptionEnableAbr)
-            ? null
-            : (v) async {
-                await mainSetBoolOption(kOptionEnableAbr, v);
-                final newValue = await mainGetBoolOption(kOptionEnableAbr);
-                setState(() {
-                  _enableAbr = newValue;
-                });
-              },
-      ),
-      SettingsTile.switchTile(
-        title: Text(translate('Enable recording session')),
-        initialValue: _enableRecordSession,
-        onToggle: isOptionFixed(kOptionEnableRecordSession)
-            ? null
-            : (v) async {
-                await mainSetBoolOption(kOptionEnableRecordSession, v);
-                final newValue =
-                    await mainGetBoolOption(kOptionEnableRecordSession);
-                setState(() {
-                  _enableRecordSession = newValue;
-                });
-              },
-      ),
-      SettingsTile.switchTile(
-        title: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Expanded(
-                  child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                    Text(translate("Direct IP Access")),
-                    Offstage(
-                        offstage: !_enableDirectIPAccess,
-                        child: Text(
-                          '${translate("Local Address")}: $_localIP${_directAccessPort.isEmpty ? "" : ":$_directAccessPort"}',
-                          style: Theme.of(context).textTheme.bodySmall,
-                        )),
-                  ])),
-              Offstage(
-                  offstage: !_enableDirectIPAccess,
-                  child: IconButton(
-                      padding: EdgeInsets.zero,
-                      icon: Icon(
-                        Icons.edit,
-                        size: 20,
-                      ),
-                      onPressed: isOptionFixed(kOptionDirectAccessPort)
-                          ? null
-                          : () async {
-                              final port = await changeDirectAccessPort(
-                                  _localIP, _directAccessPort);
-                              setState(() {
-                                _directAccessPort = port;
-                              });
-                            }))
-            ]),
-        initialValue: _enableDirectIPAccess,
-        onToggle: isOptionFixed(kOptionDirectServer)
-            ? null
-            : (_) async {
-                _enableDirectIPAccess = !_enableDirectIPAccess;
-                String value =
-                    bool2option(kOptionDirectServer, _enableDirectIPAccess);
-                await bind.mainSetOption(
-                    key: kOptionDirectServer, value: value);
-                setState(() {});
-              },
-      ),
-      SettingsTile.switchTile(
-        title: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Expanded(
-                  child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                    Text(translate("auto_disconnect_option_tip")),
-                    Offstage(
-                        offstage: !_allowAutoDisconnect,
-                        child: Text(
-                          '${_autoDisconnectTimeout.isEmpty ? '10' : _autoDisconnectTimeout} min',
-                          style: Theme.of(context).textTheme.bodySmall,
-                        )),
-                  ])),
-              Offstage(
-                  offstage: !_allowAutoDisconnect,
-                  child: IconButton(
-                      padding: EdgeInsets.zero,
-                      icon: Icon(
-                        Icons.edit,
-                        size: 20,
-                      ),
-                      onPressed: isOptionFixed(kOptionAutoDisconnectTimeout)
-                          ? null
-                          : () async {
-                              final timeout = await changeAutoDisconnectTimeout(
-                                  _autoDisconnectTimeout);
-                              setState(() {
-                                _autoDisconnectTimeout = timeout;
-                              });
-                            }))
-            ]),
-        initialValue: _allowAutoDisconnect,
-        onToggle: isOptionFixed(kOptionAllowAutoDisconnect)
-            ? null
-            : (_) async {
-                _allowAutoDisconnect = !_allowAutoDisconnect;
-                String value = bool2option(
-                    kOptionAllowAutoDisconnect, _allowAutoDisconnect);
-                await bind.mainSetOption(
-                    key: kOptionAllowAutoDisconnect, value: value);
-                setState(() {});
-              },
-      )
-    ];
-    if (_hasIgnoreBattery) {
-      enhancementsTiles.insert(
-          0,
-          SettingsTile.switchTile(
-              initialValue: _ignoreBatteryOpt,
-              title: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(translate('Keep RustDesk background service')),
-                    Text('* ${translate('Ignore Battery Optimizations')}',
-                        style: Theme.of(context).textTheme.bodySmall),
-                  ]),
-              onToggle: (v) async {
-                if (v) {
-                  await AndroidPermissionManager.request(
-                      kRequestIgnoreBatteryOptimizations);
-                } else {
-                  final res = await gFFI.dialogManager.show<bool>(
-                      (setState, close, context) => CustomAlertDialog(
-                            title: Text(translate("Open System Setting")),
-                            content: Text(translate(
-                                "android_open_battery_optimizations_tip")),
-                            actions: [
-                              dialogButton("Cancel",
-                                  onPressed: () => close(), isOutline: true),
-                              dialogButton(
-                                "Open System Setting",
-                                onPressed: () => close(true),
-                              ),
-                            ],
-                          ));
-                  if (res == true) {
-                    AndroidPermissionManager.startAction(
-                        kActionApplicationDetailsSettings);
-                  }
-                }
-              }));
-    }
-    enhancementsTiles.add(SettingsTile.switchTile(
-        initialValue: _enableStartOnBoot,
-        title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(translate('Start on boot')),
-          Text(
-              '* ${translate('Start the screen sharing service on boot, requires special permissions')}',
-              style: Theme.of(context).textTheme.bodySmall),
-        ]),
-        onToggle: (toValue) async {
-          if (toValue) {
-            // 1. request kIgnoreBatteryOptimizations
-            if (!await AndroidPermissionManager.check(
-                kRequestIgnoreBatteryOptimizations)) {
-              if (!await AndroidPermissionManager.request(
-                  kRequestIgnoreBatteryOptimizations)) {
-                return;
-              }
-            }
-
-            // 2. request kSystemAlertWindow
-            if (!await AndroidPermissionManager.check(kSystemAlertWindow)) {
-              if (!await AndroidPermissionManager.request(kSystemAlertWindow)) {
-                return;
-              }
-            }
-
-            // (Optional) 3. request input permission
-          }
-          setState(() => _enableStartOnBoot = toValue);
-
-          gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, toValue);
-        }));
-
-    if (!bind.isCustomClient()) {
-      enhancementsTiles.add(
-        SettingsTile.switchTile(
-          initialValue: _checkUpdateOnStartup,
-          title:
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(translate('Check for software update on startup')),
-          ]),
-          onToggle: (bool toValue) async {
-            await mainSetLocalBoolOption(kOptionEnableCheckUpdate, toValue);
-            setState(() => _checkUpdateOnStartup = toValue);
-          },
-        ),
-      );
-    }
-
-    enhancementsTiles.add(
-      SettingsTile.switchTile(
-        initialValue: _showTerminalExtraKeys,
-        title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(translate('Show terminal extra keys')),
-        ]),
-        onToggle: (bool v) async {
-          await mainSetLocalBoolOption(kOptionEnableShowTerminalExtraKeys, v);
-          final newValue =
-              mainGetLocalBoolOptionSync(kOptionEnableShowTerminalExtraKeys);
-          setState(() {
-            _showTerminalExtraKeys = newValue;
-          });
-        },
-      ),
-    );
-
-    onFloatingWindowChanged(bool toValue) async {
-      if (toValue) {
-        if (!await AndroidPermissionManager.check(kSystemAlertWindow)) {
-          if (!await AndroidPermissionManager.request(kSystemAlertWindow)) {
-            return;
-          }
-        }
-      }
-      final disable = !toValue;
-      bind.mainSetLocalOption(
-          key: kOptionDisableFloatingWindow,
-          value: disable ? 'Y' : defaultOptionNo);
-      setState(() => _floatingWindowDisabled = disable);
-      gFFI.serverModel.androidUpdatekeepScreenOn();
-    }
-
-    enhancementsTiles.add(SettingsTile.switchTile(
-        initialValue: !_floatingWindowDisabled,
-        title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(translate('Floating window')),
-          Text('* ${translate('floating_window_tip')}',
-              style: Theme.of(context).textTheme.bodySmall),
-        ]),
-        onToggle: bind.mainIsOptionFixed(key: kOptionDisableFloatingWindow)
-            ? null
-            : onFloatingWindowChanged));
-
-    enhancementsTiles.add(_getPopupDialogRadioEntry(
-      title: 'Keep screen on',
-      list: [
-        _RadioEntry('Never', _keepScreenOnToOption(KeepScreenOn.never)),
-        _RadioEntry('During controlled',
-            _keepScreenOnToOption(KeepScreenOn.duringControlled)),
-        _RadioEntry('During service is on',
-            _keepScreenOnToOption(KeepScreenOn.serviceOn)),
-      ],
-      getter: () => _keepScreenOnToOption(_floatingWindowDisabled
-          ? KeepScreenOn.never
-          : optionToKeepScreenOn(
-              bind.mainGetLocalOption(key: kOptionKeepScreenOn))),
-      asyncSetter: isOptionFixed(kOptionKeepScreenOn) || _floatingWindowDisabled
-          ? null
-          : (value) async {
-              await bind.mainSetLocalOption(
-                  key: kOptionKeepScreenOn, value: value);
-              setState(() => _keepScreenOn = optionToKeepScreenOn(value));
-              gFFI.serverModel.androidUpdatekeepScreenOn();
-            },
-    ));
-
-    final disabledSettings = bind.isDisableSettings();
-    final hideSecuritySettings =
-        bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) == 'Y';
     final settings = SettingsList(
       sections: [
         customClientSection,
@@ -767,386 +205,548 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
               ),
             ],
           ),
-        SettingsSection(title: Text(translate("Settings")), tiles: [
-          SettingsTile(
-            title: const Text('触控手势'),
-            description: Text(MacGestureConfigStore.instance.config.modeSummaryLabel),
-            leading: const Icon(Icons.touch_app_outlined),
-            onPressed: (context) async {
-              await showTouchGestureModeSheet(context);
-              if (mounted) {
-                setState(() {});
-              }
-            },
-          ),
-          if (!disabledSettings && !_hideNetwork && !_hideServer)
-            SettingsTile(
-                title: Text(translate('ID/Relay Server')),
-                leading: Icon(Icons.cloud),
-                onPressed: (context) {
-                  showServerSettings(gFFI.dialogManager, (callback) async {
-                    _isUsingPublicServer = await bind.mainIsUsingPublicServer();
-                    setState(callback);
-                  });
-                }),
-          if (!_hideNetwork && !_hideProxy)
-            SettingsTile(
-                title: Text(translate('Socks5/Http(s) Proxy')),
-                leading: Icon(Icons.network_ping),
-                onPressed: (context) {
-                  changeSocks5Proxy();
-                }),
-          if (isAndroid && !bind.isOutgoingOnly())
-            SettingsTile(
-                title: Text(translate('Deploy')),
-                leading: Icon(Icons.cloud_upload),
-                onPressed: (context) {
-                  showDeployDialog();
-                }),
-          if (!disabledSettings && !_hideNetwork && !_hideWebSocket)
-            SettingsTile.switchTile(
-              title: Text(translate('Use WebSocket')),
-              initialValue: _allowWebSocket,
-              onToggle: isOptionFixed(kOptionAllowWebSocket)
-                  ? null
-                  : (v) async {
-                      await mainSetBoolOption(kOptionAllowWebSocket, v);
-                      final newValue =
-                          await mainGetBoolOption(kOptionAllowWebSocket);
-                      setState(() {
-                        _allowWebSocket = newValue;
-                      });
-                    },
-            ),
-          if (!_isUsingPublicServer)
-            SettingsTile.switchTile(
-              title: Text(translate('Allow insecure TLS fallback')),
-              initialValue: _allowInsecureTlsFallback,
-              onToggle: isOptionFixed(kOptionAllowInsecureTLSFallback)
-                  ? null
-                  : (v) async {
-                      await mainSetBoolOption(
-                          kOptionAllowInsecureTLSFallback, v);
-                      final newValue = mainGetBoolOptionSync(
-                          kOptionAllowInsecureTLSFallback);
-                      setState(() {
-                        _allowInsecureTlsFallback = newValue;
-                      });
-                    },
-            ),
-          if (isAndroid && !outgoingOnly && !_isUsingPublicServer)
-            SettingsTile.switchTile(
-              title: Text(translate('Disable UDP')),
-              initialValue: _disableUdp,
-              onToggle: isOptionFixed(kOptionDisableUdp)
-                  ? null
-                  : (v) async {
-                      await bind.mainSetOption(
-                          key: kOptionDisableUdp, value: v ? 'Y' : 'N');
-                      final newValue =
-                          bind.mainGetOptionSync(key: kOptionDisableUdp) == 'Y';
-                      setState(() {
-                        _disableUdp = newValue;
-                      });
-                    },
-            ),
-          if (!incomingOnly)
-            SettingsTile.switchTile(
-              title: Text(translate('Enable TCP hole punching')),
-              initialValue: _enableTcpPunch,
-              onToggle: isOptionFixed(kOptionEnableTcpPunch)
-                  ? null
-                  : (v) async {
-                      await mainSetLocalBoolOption(kOptionEnableTcpPunch, v);
-                      final newValue =
-                          mainGetLocalBoolOptionSync(kOptionEnableTcpPunch);
-                      setState(() {
-                        _enableTcpPunch = newValue;
-                      });
-                    },
-            ),
-          if (!incomingOnly)
-            SettingsTile.switchTile(
-              title: Text(translate('Enable UDP hole punching')),
-              initialValue: _enableUdpPunch,
-              onToggle: isOptionFixed(kOptionEnableUdpPunch)
-                  ? null
-                  : (v) async {
-                      await mainSetLocalBoolOption(kOptionEnableUdpPunch, v);
-                      final newValue =
-                          mainGetLocalBoolOptionSync(kOptionEnableUdpPunch);
-                      setState(() {
-                        _enableUdpPunch = newValue;
-                      });
-                    },
-            ),
-          if (!incomingOnly)
-            SettingsTile.switchTile(
-              title: Text(translate('Enable IPv6 P2P connection')),
-              initialValue: _enableIpv6Punch,
-              onToggle: isOptionFixed(kOptionEnableIpv6Punch)
-                  ? null
-                  : (v) async {
-                      await mainSetLocalBoolOption(kOptionEnableIpv6Punch, v);
-                      final newValue =
-                          mainGetLocalBoolOptionSync(kOptionEnableIpv6Punch);
-                      setState(() {
-                        _enableIpv6Punch = newValue;
-                      });
-                    },
-            ),
-          if (!incomingOnly)
-            SettingsTile.switchTile(
-              title: Text(translate('Enable WebRTC P2P connection')),
-              initialValue: _enableWebrtc,
-              onToggle: isOptionFixed(kOptionEnableWebrtc)
-                  ? null
-                  : (v) async {
-                      await mainSetLocalBoolOption(kOptionEnableWebrtc, v);
-                      final newValue =
-                          mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
-                      setState(() {
-                        _enableWebrtc = newValue;
-                      });
-                    },
-            ),
-          SettingsTile(
-              title: Text(translate('Language')),
-              leading: Icon(Icons.translate),
-              onPressed: (context) {
-                showLanguageSettings(gFFI.dialogManager);
-              }),
-          SettingsTile(
-            title: Text(translate(
-                Theme.of(context).brightness == Brightness.light
-                    ? 'Light Theme'
-                    : 'Dark Theme')),
-            leading: Icon(Theme.of(context).brightness == Brightness.light
-                ? Icons.dark_mode
-                : Icons.light_mode),
-            onPressed: (context) {
-              showThemeSettings(gFFI.dialogManager);
-            },
-          ),
-          if (!disabledSettings)
-            SettingsTile.navigation(
-              leading: Icon(Icons.keyboard_outlined),
-              title: Text(translate('Keyboard shortcuts')),
-              description: Text(ShortcutModel.isEnabled()
-                  ? translate('On')
-                  : translate('Off')),
-              trailing: Icon(Icons.arrow_forward_ios),
-              onPressed: (context) {
-                Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => const MobileKeyboardShortcutsPage(),
-                    )).then((_) {
-                  if (mounted) setState(() {});
-                });
-              },
-            ),
-          if (!bind.isDisableAccount())
-            SettingsTile.switchTile(
-              title: Text(translate('note-at-conn-end-tip')),
-              initialValue: _allowAskForNoteAtEndOfConnection,
-              onToggle: (v) async {
-                if (v && !gFFI.userModel.isLogin) {
-                  final res = await loginDialog();
-                  if (res != true) return;
-                }
-                await mainSetLocalBoolOption(
-                    kOptionAllowAskForNoteAtEndOfConnection, v);
-                final newValue = mainGetLocalBoolOptionSync(
-                    kOptionAllowAskForNoteAtEndOfConnection);
-                setState(() {
-                  _allowAskForNoteAtEndOfConnection = newValue;
-                });
-              },
-            ),
-          if (!incomingOnly)
-            SettingsTile.switchTile(
-              title:
-                  Text(translate('keep-awake-during-outgoing-sessions-label')),
-              initialValue: _preventSleepWhileConnected,
-              onToggle: (v) async {
-                await mainSetLocalBoolOption(
-                    kOptionKeepAwakeDuringOutgoingSessions, v);
-                setState(() {
-                  _preventSleepWhileConnected = v;
-                });
-              },
-            ),
-        ]),
-        if (isAndroid)
-          SettingsSection(title: Text(translate('Hardware Codec')), tiles: [
-            SettingsTile.switchTile(
-              title: Text(translate('Enable hardware codec')),
-              initialValue: _enableHardwareCodec,
-              onToggle: isOptionFixed(kOptionEnableHwcodec)
-                  ? null
-                  : (v) async {
-                      await mainSetBoolOption(kOptionEnableHwcodec, v);
-                      final newValue =
-                          await mainGetBoolOption(kOptionEnableHwcodec);
-                      setState(() {
-                        _enableHardwareCodec = newValue;
-                      });
-                    },
-            ),
-          ]),
-        if (isAndroid)
-          SettingsSection(
-            title: Text(translate("Recording")),
-            tiles: [
-              if (!outgoingOnly)
-                SettingsTile.switchTile(
-                  title:
-                      Text(translate('Automatically record incoming sessions')),
-                  initialValue: _autoRecordIncomingSession,
-                  onToggle: isOptionFixed(kOptionAllowAutoRecordIncoming)
-                      ? null
-                      : (v) async {
-                          await bind.mainSetOption(
-                              key: kOptionAllowAutoRecordIncoming,
-                              value: bool2option(
-                                  kOptionAllowAutoRecordIncoming, v));
-                          final newValue = option2bool(
-                              kOptionAllowAutoRecordIncoming,
-                              await bind.mainGetOption(
-                                  key: kOptionAllowAutoRecordIncoming));
-                          setState(() {
-                            _autoRecordIncomingSession = newValue;
-                          });
-                        },
-                ),
-              if (!incomingOnly)
-                SettingsTile.switchTile(
-                  title:
-                      Text(translate('Automatically record outgoing sessions')),
-                  initialValue: _autoRecordOutgoingSession,
-                  onToggle: isOptionFixed(kOptionAllowAutoRecordOutgoing)
-                      ? null
-                      : (v) async {
-                          await bind.mainSetLocalOption(
-                              key: kOptionAllowAutoRecordOutgoing,
-                              value: bool2option(
-                                  kOptionAllowAutoRecordOutgoing, v));
-                          final newValue = option2bool(
-                              kOptionAllowAutoRecordOutgoing,
-                              bind.mainGetLocalOption(
-                                  key: kOptionAllowAutoRecordOutgoing));
-                          setState(() {
-                            _autoRecordOutgoingSession = newValue;
-                          });
-                        },
-                ),
-              SettingsTile(
-                title: Text(translate("Directory")),
-                description: Text(bind.mainVideoSaveDirectory(root: false)),
+        ...buildMobileEssentialSettingsSections(
+          context: context,
+          isZh: isZh,
+          gestureSummary: MacGestureConfigStore.instance.config.modeSummaryLabel,
+          showKeepAwake: !incomingOnly,
+          preventSleepWhileConnected: _preventSleepWhileConnected,
+          onTapTouchGesture: () async {
+            await showTouchGestureModeSheet(context);
+            if (mounted) {
+              setState(() {});
+            }
+          },
+          onToggleKeepAwake: (v) async {
+            await mainSetLocalBoolOption(
+                kOptionKeepAwakeDuringOutgoingSessions, v);
+            if (!mounted) return;
+            setState(() {
+              _preventSleepWhileConnected = v;
+            });
+          },
+          onTapLanguage: () {
+            showLanguageSettings(gFFI.dialogManager);
+          },
+          onTapTheme: () {
+            showThemeSettings(gFFI.dialogManager);
+          },
+          onTapAdvanced: () {
+            Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => const MobileAdvancedSettingsPage(),
               ),
-            ],
-          ),
-        if (isAndroid &&
-            !disabledSettings &&
-            !outgoingOnly &&
-            !hideSecuritySettings)
-          SettingsSection(title: Text('2FA'), tiles: tfaTiles),
-        if (isAndroid &&
-            !disabledSettings &&
-            !outgoingOnly &&
-            !hideSecuritySettings)
-          SettingsSection(
-            title: Text(translate("Share screen")),
-            tiles: shareScreenTiles,
-          ),
-        if (!bind.isIncomingOnly()) defaultDisplaySection(),
-        if (isAndroid &&
-            !disabledSettings &&
-            !outgoingOnly &&
-            !hideSecuritySettings)
-          SettingsSection(
-            title: Text(translate("Enhancements")),
-            tiles: enhancementsTiles,
-          ),
-        SettingsSection(
-          title: Text(translate("About")),
-          tiles: [
-            SettingsTile(
-                onPressed: (context) async {
-                  await launchUrl(Uri.parse(url));
-                },
-                title: Text(translate("Version: ") + version),
-                value: Padding(
-                  padding: EdgeInsets.symmetric(vertical: 8),
-                  child: Text('rustdesk.com',
-                      style: TextStyle(
-                        decoration: TextDecoration.underline,
-                      )),
-                ),
-                leading: Icon(Icons.info)),
-            SettingsTile(
-                title: Text(translate("Build Date")),
-                value: Padding(
-                  padding: EdgeInsets.symmetric(vertical: 8),
-                  child: Text(_buildDate),
-                ),
-                leading: Icon(Icons.query_builder)),
-            if (isAndroid)
-              SettingsTile(
-                  onPressed: (context) => onCopyFingerprint(_fingerprint),
-                  title: Text(translate("Fingerprint")),
-                  value: Padding(
-                    padding: EdgeInsets.symmetric(vertical: 8),
-                    child: Text(_fingerprint),
-                  ),
-                  leading: Icon(Icons.fingerprint)),
-            SettingsTile(
-                onPressed: (context) => onCopyId(_myId),
-                title: Text(translate("ID")),
-                value: Padding(
-                  padding: EdgeInsets.symmetric(vertical: 8),
-                  child: Text(_myId),
-                ),
-                leading: Icon(Icons.perm_identity)),
-            SettingsTile(
-              title: Text(translate("Privacy Statement")),
-              onPressed: (context) =>
-                  launchUrlString('https://rustdesk.com/privacy.html'),
-              leading: Icon(Icons.privacy_tip),
-            )
-          ],
+            );
+          },
+          appVersion: version,
         ),
       ],
     );
     return settings;
   }
+}
 
-  Future<bool> canStartOnBoot() async {
-    // start on boot depends on ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS and SYSTEM_ALERT_WINDOW
-    if (_hasIgnoreBattery && !_ignoreBatteryOpt) {
-      return false;
-    }
-    if (!await AndroidPermissionManager.check(kSystemAlertWindow)) {
-      return false;
-    }
-    return true;
+/// Pure presentation widget for the mobile Advanced Settings sub-page.
+/// Preserves server/network/proxy/hole-punching/codec/display debugging toggles
+/// without cluttering the top-level Settings screen.
+class MobileAdvancedSettingsContent extends StatelessWidget {
+  final bool? forceZh;
+  final bool showServer;
+  final bool showProxy;
+  final bool showWebSocket;
+  final bool allowWebSocket;
+  final bool showInsecureTls;
+  final bool allowInsecureTlsFallback;
+  final bool showDisableUdp;
+  final bool disableUdp;
+  final bool showP2p;
+  final bool enableTcpPunch;
+  final bool enableUdpPunch;
+  final bool enableIpv6Punch;
+  final bool enableWebrtc;
+  final bool showDisplaySettings;
+  final bool showKeyboardShortcuts;
+  final bool keyboardShortcutsEnabled;
+  final bool showHardwareCodec;
+  final bool enableHardwareCodec;
+  final bool showAndroidHostNetworkOptions;
+  final bool enableAbr;
+  final bool denyLanDiscovery;
+  final bool enableDirectIpAccess;
+  final String localIp;
+  final String directAccessPort;
+  final VoidCallback? onTapServer;
+  final VoidCallback? onTapProxy;
+  final ValueChanged<bool>? onToggleWebSocket;
+  final ValueChanged<bool>? onToggleInsecureTls;
+  final ValueChanged<bool>? onToggleDisableUdp;
+  final ValueChanged<bool>? onToggleTcpPunch;
+  final ValueChanged<bool>? onToggleUdpPunch;
+  final ValueChanged<bool>? onToggleIpv6Punch;
+  final ValueChanged<bool>? onToggleWebrtc;
+  final VoidCallback? onTapDisplaySettings;
+  final VoidCallback? onTapKeyboardShortcuts;
+  final ValueChanged<bool>? onToggleHardwareCodec;
+  final ValueChanged<bool>? onToggleAbr;
+  final ValueChanged<bool>? onToggleDenyLanDiscovery;
+  final ValueChanged<bool>? onToggleDirectIpAccess;
+  final VoidCallback? onEditDirectAccessPort;
+
+  const MobileAdvancedSettingsContent({
+    super.key,
+    this.forceZh,
+    this.showServer = true,
+    this.showProxy = true,
+    this.showWebSocket = true,
+    this.allowWebSocket = false,
+    this.showInsecureTls = false,
+    this.allowInsecureTlsFallback = false,
+    this.showDisableUdp = false,
+    this.disableUdp = false,
+    this.showP2p = true,
+    this.enableTcpPunch = false,
+    this.enableUdpPunch = false,
+    this.enableIpv6Punch = false,
+    this.enableWebrtc = false,
+    this.showDisplaySettings = true,
+    this.showKeyboardShortcuts = true,
+    this.keyboardShortcutsEnabled = false,
+    this.showHardwareCodec = false,
+    this.enableHardwareCodec = false,
+    this.showAndroidHostNetworkOptions = false,
+    this.enableAbr = false,
+    this.denyLanDiscovery = false,
+    this.enableDirectIpAccess = false,
+    this.localIp = '',
+    this.directAccessPort = '',
+    this.onTapServer,
+    this.onTapProxy,
+    this.onToggleWebSocket,
+    this.onToggleInsecureTls,
+    this.onToggleDisableUdp,
+    this.onToggleTcpPunch,
+    this.onToggleUdpPunch,
+    this.onToggleIpv6Punch,
+    this.onToggleWebrtc,
+    this.onTapDisplaySettings,
+    this.onTapKeyboardShortcuts,
+    this.onToggleHardwareCodec,
+    this.onToggleAbr,
+    this.onToggleDenyLanDiscovery,
+    this.onToggleDirectIpAccess,
+    this.onEditDirectAccessPort,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final isZh = forceZh ?? _mobileSettingsUseZh(context);
+
+    final networkTiles = <AbstractSettingsTile>[
+      if (showServer)
+        SettingsTile(
+          key: const Key('mobile_adv_server_tile'),
+          title: Text(isZh ? 'ID / 中继服务器' : 'ID/Relay Server'),
+          leading: const Icon(Icons.cloud_outlined),
+          onPressed: onTapServer == null ? null : (_) => onTapServer!(),
+        ),
+      if (showProxy)
+        SettingsTile(
+          key: const Key('mobile_adv_proxy_tile'),
+          title: Text(isZh ? 'Socks5 / HTTP(S) 代理' : 'Socks5/Http(s) Proxy'),
+          leading: const Icon(Icons.network_ping),
+          onPressed: onTapProxy == null ? null : (_) => onTapProxy!(),
+        ),
+      if (showWebSocket)
+        SettingsTile.switchTile(
+          key: const Key('mobile_adv_websocket_tile'),
+          title: Text(isZh ? '使用 WebSocket' : 'Use WebSocket'),
+          initialValue: allowWebSocket,
+          onToggle: onToggleWebSocket,
+        ),
+      if (showInsecureTls)
+        SettingsTile.switchTile(
+          key: const Key('mobile_adv_insecure_tls_tile'),
+          title: Text(
+              isZh ? '允许不安全的 TLS 回退' : 'Allow insecure TLS fallback'),
+          initialValue: allowInsecureTlsFallback,
+          onToggle: onToggleInsecureTls,
+        ),
+      if (showDisableUdp)
+        SettingsTile.switchTile(
+          key: const Key('mobile_adv_disable_udp_tile'),
+          title: Text(isZh ? '禁用 UDP' : 'Disable UDP'),
+          initialValue: disableUdp,
+          onToggle: onToggleDisableUdp,
+        ),
+    ];
+
+    final p2pTiles = <AbstractSettingsTile>[
+      if (showP2p) ...[
+        SettingsTile.switchTile(
+          key: const Key('mobile_adv_tcp_punch_tile'),
+          title: Text(isZh ? '启用 TCP 打洞' : 'Enable TCP hole punching'),
+          initialValue: enableTcpPunch,
+          onToggle: onToggleTcpPunch,
+        ),
+        SettingsTile.switchTile(
+          key: const Key('mobile_adv_udp_punch_tile'),
+          title: Text(isZh ? '启用 UDP 打洞' : 'Enable UDP hole punching'),
+          initialValue: enableUdpPunch,
+          onToggle: onToggleUdpPunch,
+        ),
+        SettingsTile.switchTile(
+          key: const Key('mobile_adv_ipv6_punch_tile'),
+          title:
+              Text(isZh ? '启用 IPv6 P2P 连接' : 'Enable IPv6 P2P connection'),
+          initialValue: enableIpv6Punch,
+          onToggle: onToggleIpv6Punch,
+        ),
+        SettingsTile.switchTile(
+          key: const Key('mobile_adv_webrtc_tile'),
+          title: Text(
+              isZh ? '启用 WebRTC P2P 连接' : 'Enable WebRTC P2P connection'),
+          initialValue: enableWebrtc,
+          onToggle: onToggleWebrtc,
+        ),
+      ],
+    ];
+
+    final codecAndDisplayTiles = <AbstractSettingsTile>[
+      if (showDisplaySettings)
+        SettingsTile.navigation(
+          key: const Key('mobile_adv_display_tile'),
+          title: Text(isZh ? '显示设置' : 'Display Settings'),
+          leading: const Icon(Icons.desktop_windows_outlined),
+          trailing: const Icon(Icons.arrow_forward_ios, size: 16),
+          onPressed:
+              onTapDisplaySettings == null ? null : (_) => onTapDisplaySettings!(),
+        ),
+      if (showKeyboardShortcuts)
+        SettingsTile.navigation(
+          key: const Key('mobile_adv_shortcuts_tile'),
+          leading: const Icon(Icons.keyboard_outlined),
+          title: Text(isZh ? '键盘快捷键' : 'Keyboard shortcuts'),
+          value: Text(keyboardShortcutsEnabled
+              ? (isZh ? '已开启' : 'On')
+              : (isZh ? '已关闭' : 'Off')),
+          trailing: const Icon(Icons.arrow_forward_ios, size: 16),
+          onPressed: onTapKeyboardShortcuts == null
+              ? null
+              : (_) => onTapKeyboardShortcuts!(),
+        ),
+      if (showHardwareCodec)
+        SettingsTile.switchTile(
+          key: const Key('mobile_adv_hwcodec_tile'),
+          title: Text(isZh ? '启用硬件编解码' : 'Enable hardware codec'),
+          initialValue: enableHardwareCodec,
+          onToggle: onToggleHardwareCodec,
+        ),
+      if (showAndroidHostNetworkOptions) ...[
+        SettingsTile.switchTile(
+          key: const Key('mobile_adv_abr_tile'),
+          title: Text(isZh ? '自适应码率' : 'Adaptive bitrate'),
+          initialValue: enableAbr,
+          onToggle: onToggleAbr,
+        ),
+        SettingsTile.switchTile(
+          key: const Key('mobile_adv_deny_lan_tile'),
+          title: Text(isZh ? '禁止局域网发现' : 'Deny LAN discovery'),
+          initialValue: denyLanDiscovery,
+          onToggle: onToggleDenyLanDiscovery,
+        ),
+        SettingsTile.switchTile(
+          key: const Key('mobile_adv_direct_ip_tile'),
+          title: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(isZh ? '直接 IP 访问' : 'Direct IP Access'),
+                    Offstage(
+                      offstage: !enableDirectIpAccess,
+                      child: Text(
+                        '$localIp${directAccessPort.isEmpty ? '' : ':$directAccessPort'}',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Offstage(
+                offstage: !enableDirectIpAccess,
+                child: IconButton(
+                  padding: EdgeInsets.zero,
+                  icon: const Icon(Icons.edit, size: 20),
+                  onPressed: onEditDirectAccessPort,
+                ),
+              ),
+            ],
+          ),
+          initialValue: enableDirectIpAccess,
+          onToggle: onToggleDirectIpAccess,
+        ),
+      ],
+    ];
+
+    return Scaffold(
+      appBar: AppBar(
+        leading: IconButton(
+          onPressed: () => Navigator.pop(context),
+          icon: const Icon(Icons.arrow_back_ios),
+        ),
+        title: Text(isZh ? '高级设置' : 'Advanced Settings'),
+        centerTitle: true,
+      ),
+      body: SettingsList(
+        sections: [
+          if (networkTiles.isNotEmpty)
+            SettingsSection(
+              title: Text(isZh ? '服务器与网络' : 'Server & Network'),
+              tiles: networkTiles,
+            ),
+          if (p2pTiles.isNotEmpty)
+            SettingsSection(
+              title: Text(isZh ? '直连与穿透' : 'P2P & Hole Punching'),
+              tiles: p2pTiles,
+            ),
+          if (codecAndDisplayTiles.isNotEmpty)
+            SettingsSection(
+              title: Text(isZh ? '显示与编解码' : 'Display & Codec'),
+              tiles: codecAndDisplayTiles,
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class MobileAdvancedSettingsPage extends StatefulWidget {
+  const MobileAdvancedSettingsPage({super.key});
+
+  @override
+  State<MobileAdvancedSettingsPage> createState() =>
+      _MobileAdvancedSettingsPageState();
+}
+
+class _MobileAdvancedSettingsPageState
+    extends State<MobileAdvancedSettingsPage> {
+  var _enableAbr = false;
+  var _denyLANDiscovery = false;
+  var _enableDirectIPAccess = false;
+  var _enableHardwareCodec = false;
+  var _allowWebSocket = false;
+  var _localIP = '';
+  var _directAccessPort = '';
+  var _hideServer = false;
+  var _hideProxy = false;
+  var _hideNetwork = false;
+  var _hideWebSocket = false;
+  var _enableTcpPunch = false;
+  var _enableUdpPunch = false;
+  var _allowInsecureTlsFallback = false;
+  var _disableUdp = false;
+  var _enableIpv6Punch = false;
+  var _enableWebrtc = false;
+  var _isUsingPublicServer = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _enableAbr = option2bool(
+        kOptionEnableAbr, bind.mainGetOptionSync(key: kOptionEnableAbr));
+    _denyLANDiscovery = !option2bool(kOptionEnableLanDiscovery,
+        bind.mainGetOptionSync(key: kOptionEnableLanDiscovery));
+    _enableDirectIPAccess = option2bool(
+        kOptionDirectServer, bind.mainGetOptionSync(key: kOptionDirectServer));
+    _enableHardwareCodec = option2bool(kOptionEnableHwcodec,
+        bind.mainGetOptionSync(key: kOptionEnableHwcodec));
+    _allowWebSocket = mainGetBoolOptionSync(kOptionAllowWebSocket);
+    _allowInsecureTlsFallback =
+        mainGetBoolOptionSync(kOptionAllowInsecureTLSFallback);
+    _disableUdp = bind.mainGetOptionSync(key: kOptionDisableUdp) == 'Y';
+    _localIP = bind.mainGetOptionSync(key: 'local-ip-addr');
+    _directAccessPort = bind.mainGetOptionSync(key: kOptionDirectAccessPort);
+    _hideServer =
+        bind.mainGetBuildinOption(key: kOptionHideServerSetting) == 'Y';
+    _hideProxy = bind.mainGetBuildinOption(key: kOptionHideProxySetting) == 'Y';
+    _hideNetwork =
+        bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) == 'Y';
+    _hideWebSocket =
+        bind.mainGetBuildinOption(key: kOptionHideWebSocketSetting) == 'Y' ||
+            isWeb;
+    _enableTcpPunch = mainGetLocalBoolOptionSync(kOptionEnableTcpPunch);
+    _enableUdpPunch = mainGetLocalBoolOptionSync(kOptionEnableUdpPunch);
+    _enableIpv6Punch = mainGetLocalBoolOptionSync(kOptionEnableIpv6Punch);
+    _enableWebrtc = mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
+
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final isUsingPublicServer = await bind.mainIsUsingPublicServer();
+      if (mounted && _isUsingPublicServer != isUsingPublicServer) {
+        setState(() {
+          _isUsingPublicServer = isUsingPublicServer;
+        });
+      }
+    });
   }
 
-  defaultDisplaySection() {
-    return SettingsSection(
-      title: Text(translate("Display Settings")),
-      tiles: [
-        SettingsTile(
-            title: Text(translate('Display Settings')),
-            leading: Icon(Icons.desktop_windows_outlined),
-            trailing: Icon(Icons.arrow_forward_ios),
-            onPressed: (context) {
-              Navigator.push(context, MaterialPageRoute(builder: (context) {
-                return _DisplayPage();
-              }));
-            })
-      ],
+  @override
+  Widget build(BuildContext context) {
+    final outgoingOnly = bind.isOutgoingOnly();
+    final incomingOnly = bind.isIncomingOnly();
+    final disabledSettings = bind.isDisableSettings();
+    final hideSecuritySettings =
+        bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) == 'Y';
+
+    return MobileAdvancedSettingsContent(
+      showServer: !disabledSettings && !_hideNetwork && !_hideServer,
+      showProxy: !_hideNetwork && !_hideProxy,
+      showWebSocket: !disabledSettings && !_hideNetwork && !_hideWebSocket,
+      allowWebSocket: _allowWebSocket,
+      showInsecureTls: !_isUsingPublicServer,
+      allowInsecureTlsFallback: _allowInsecureTlsFallback,
+      showDisableUdp: isAndroid && !outgoingOnly && !_isUsingPublicServer,
+      disableUdp: _disableUdp,
+      showP2p: !incomingOnly,
+      enableTcpPunch: _enableTcpPunch,
+      enableUdpPunch: _enableUdpPunch,
+      enableIpv6Punch: _enableIpv6Punch,
+      enableWebrtc: _enableWebrtc,
+      showDisplaySettings: !incomingOnly,
+      showKeyboardShortcuts: !disabledSettings,
+      keyboardShortcutsEnabled: ShortcutModel.isEnabled(),
+      showHardwareCodec: isAndroid,
+      enableHardwareCodec: _enableHardwareCodec,
+      showAndroidHostNetworkOptions:
+          isAndroid && !disabledSettings && !outgoingOnly && !hideSecuritySettings,
+      enableAbr: _enableAbr,
+      denyLanDiscovery: _denyLANDiscovery,
+      enableDirectIpAccess: _enableDirectIPAccess,
+      localIp: _localIP,
+      directAccessPort: _directAccessPort,
+      onTapServer: () {
+        showServerSettings(gFFI.dialogManager, (callback) async {
+          _isUsingPublicServer = await bind.mainIsUsingPublicServer();
+          if (mounted) setState(callback);
+        });
+      },
+      onTapProxy: () {
+        changeSocks5Proxy();
+      },
+      onToggleWebSocket: isOptionFixed(kOptionAllowWebSocket)
+          ? null
+          : (v) async {
+              await mainSetBoolOption(kOptionAllowWebSocket, v);
+              final newValue = await mainGetBoolOption(kOptionAllowWebSocket);
+              if (mounted) setState(() => _allowWebSocket = newValue);
+            },
+      onToggleInsecureTls: isOptionFixed(kOptionAllowInsecureTLSFallback)
+          ? null
+          : (v) async {
+              await mainSetBoolOption(kOptionAllowInsecureTLSFallback, v);
+              final newValue =
+                  mainGetBoolOptionSync(kOptionAllowInsecureTLSFallback);
+              if (mounted) setState(() => _allowInsecureTlsFallback = newValue);
+            },
+      onToggleDisableUdp: isOptionFixed(kOptionDisableUdp)
+          ? null
+          : (v) async {
+              await bind.mainSetOption(
+                  key: kOptionDisableUdp, value: v ? 'Y' : 'N');
+              final newValue =
+                  bind.mainGetOptionSync(key: kOptionDisableUdp) == 'Y';
+              if (mounted) setState(() => _disableUdp = newValue);
+            },
+      onToggleTcpPunch: isOptionFixed(kOptionEnableTcpPunch)
+          ? null
+          : (v) async {
+              await mainSetLocalBoolOption(kOptionEnableTcpPunch, v);
+              final newValue =
+                  mainGetLocalBoolOptionSync(kOptionEnableTcpPunch);
+              if (mounted) setState(() => _enableTcpPunch = newValue);
+            },
+      onToggleUdpPunch: isOptionFixed(kOptionEnableUdpPunch)
+          ? null
+          : (v) async {
+              await mainSetLocalBoolOption(kOptionEnableUdpPunch, v);
+              final newValue =
+                  mainGetLocalBoolOptionSync(kOptionEnableUdpPunch);
+              if (mounted) setState(() => _enableUdpPunch = newValue);
+            },
+      onToggleIpv6Punch: isOptionFixed(kOptionEnableIpv6Punch)
+          ? null
+          : (v) async {
+              await mainSetLocalBoolOption(kOptionEnableIpv6Punch, v);
+              final newValue =
+                  mainGetLocalBoolOptionSync(kOptionEnableIpv6Punch);
+              if (mounted) setState(() => _enableIpv6Punch = newValue);
+            },
+      onToggleWebrtc: isOptionFixed(kOptionEnableWebrtc)
+          ? null
+          : (v) async {
+              await mainSetLocalBoolOption(kOptionEnableWebrtc, v);
+              final newValue = mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
+              if (mounted) setState(() => _enableWebrtc = newValue);
+            },
+      onTapDisplaySettings: () {
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const _DisplayPage()),
+        );
+      },
+      onTapKeyboardShortcuts: () {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => const MobileKeyboardShortcutsPage(),
+          ),
+        ).then((_) {
+          if (mounted) setState(() {});
+        });
+      },
+      onToggleHardwareCodec: isOptionFixed(kOptionEnableHwcodec)
+          ? null
+          : (v) async {
+              await mainSetBoolOption(kOptionEnableHwcodec, v);
+              final newValue = await mainGetBoolOption(kOptionEnableHwcodec);
+              if (mounted) setState(() => _enableHardwareCodec = newValue);
+            },
+      onToggleAbr: isOptionFixed(kOptionEnableAbr)
+          ? null
+          : (v) async {
+              await mainSetBoolOption(kOptionEnableAbr, v);
+              final newValue = await mainGetBoolOption(kOptionEnableAbr);
+              if (mounted) setState(() => _enableAbr = newValue);
+            },
+      onToggleDenyLanDiscovery: isOptionFixed(kOptionEnableLanDiscovery)
+          ? null
+          : (v) async {
+              await bind.mainSetOption(
+                  key: kOptionEnableLanDiscovery,
+                  value: bool2option(kOptionEnableLanDiscovery, !v));
+              final newValue = !option2bool(kOptionEnableLanDiscovery,
+                  await bind.mainGetOption(key: kOptionEnableLanDiscovery));
+              if (mounted) setState(() => _denyLANDiscovery = newValue);
+            },
+      onToggleDirectIpAccess: isOptionFixed(kOptionDirectServer)
+          ? null
+          : (v) async {
+              _enableDirectIPAccess = v;
+              final value =
+                  bool2option(kOptionDirectServer, _enableDirectIPAccess);
+              await bind.mainSetOption(key: kOptionDirectServer, value: value);
+              if (mounted) setState(() {});
+            },
+      onEditDirectAccessPort: isOptionFixed(kOptionDirectAccessPort)
+          ? null
+          : () async {
+              final port =
+                  await changeDirectAccessPort(_localIP, _directAccessPort);
+              if (mounted) setState(() => _directAccessPort = port);
+            },
     );
   }
 }
@@ -1219,22 +819,11 @@ void showThemeSettings(OverlayDialogManager dialogManager) async {
 
 void showAbout(OverlayDialogManager dialogManager) {
   dialogManager.show((setState, close, context) {
+    final isZh = _mobileSettingsUseZh(context);
     return CustomAlertDialog(
-      title: Text(translate('About RustDesk')),
+      title: Text(isZh ? '关于 KapiDesk' : 'About KapiDesk'),
       content: Wrap(direction: Axis.vertical, spacing: 12, children: [
-        Text('Version: $version'),
-        InkWell(
-            onTap: () async {
-              const url = 'https://rustdesk.com/';
-              await launchUrl(Uri.parse(url));
-            },
-            child: Padding(
-              padding: EdgeInsets.symmetric(vertical: 8),
-              child: Text('rustdesk.com',
-                  style: TextStyle(
-                    decoration: TextDecoration.underline,
-                  )),
-            )),
+        Text('KapiDesk v$version'),
       ]),
       actions: [],
     );
@@ -1370,51 +959,6 @@ class __DisplayPageState extends State<_DisplayPage> {
               );
               setState(() {});
             },
-    );
-  }
-}
-
-class _ManageTrustedDevices extends StatefulWidget {
-  const _ManageTrustedDevices();
-
-  @override
-  State<_ManageTrustedDevices> createState() => __ManageTrustedDevicesState();
-}
-
-class __ManageTrustedDevicesState extends State<_ManageTrustedDevices> {
-  RxList<TrustedDevice> trustedDevices = RxList.empty(growable: true);
-  RxList<Uint8List> selectedDevices = RxList.empty();
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(translate('Manage trusted devices')),
-        centerTitle: true,
-        actions: [
-          Obx(() => IconButton(
-              icon: Icon(Icons.delete, color: Colors.white),
-              onPressed: selectedDevices.isEmpty
-                  ? null
-                  : () {
-                      confrimDeleteTrustedDevicesDialog(
-                          trustedDevices, selectedDevices);
-                    }))
-        ],
-      ),
-      body: FutureBuilder(
-          future: TrustedDevice.get(),
-          builder: (context, snapshot) {
-            if (snapshot.connectionState == ConnectionState.waiting) {
-              return Center(child: CircularProgressIndicator());
-            }
-            if (snapshot.hasError) {
-              return Center(child: Text('Error: ${snapshot.error}'));
-            }
-            final devices = snapshot.data as List<TrustedDevice>;
-            trustedDevices = devices.obs;
-            return trustedDevicesTable(trustedDevices, selectedDevices);
-          }),
     );
   }
 }

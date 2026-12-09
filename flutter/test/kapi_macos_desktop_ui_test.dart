@@ -1651,5 +1651,237 @@ void main() {
       await tester.pumpAndSettle();
       expect(triggeredAction, KapiPeerCardAction.fileTransfer);
     });
+
+    test(
+        'resolves online status from callback_query_onlines, shared AB overrides, and self ready state',
+        () {
+      final overrides = <String, bool>{};
+
+      // Shared address book peer starts with peer.online == false on its Peer instance.
+      final sharedPeer = Peer(
+        id: '884210931',
+        username: 'alice',
+        hostname: 'Alice-RustDesk',
+        alias: 'Alice PC',
+        platform: 'Windows',
+        tags: [],
+        hash: '',
+        password: '',
+        forceAlwaysRelay: false,
+        rdpPort: '',
+        rdpUsername: '',
+        loginName: '',
+        device_group_name: '',
+        note: '',
+      )..online = false;
+
+      final selfPeer = Peer(
+        id: '360934354',
+        username: 'me',
+        hostname: 'My-Mac',
+        alias: '本机 Mac',
+        platform: 'macOS',
+        tags: [],
+        hash: '',
+        password: '',
+        forceAlwaysRelay: false,
+        rdpPort: '',
+        rdpUsername: '',
+        loginName: '',
+        device_group_name: '',
+        note: '',
+      )..online = false;
+
+      // Before any callback: remote peer is offline; self peer is immediately online when svcStatus == ready.
+      expect(
+        resolveKapiPeerOnline(
+          peer: sharedPeer,
+          isSelf: false,
+          serviceStatus: SvcStatus.ready,
+          onlineOverrides: overrides,
+        ),
+        isFalse,
+      );
+      expect(
+        resolveKapiPeerOnline(
+          peer: selfPeer,
+          isSelf: true,
+          serviceStatus: SvcStatus.ready,
+          onlineOverrides: overrides,
+        ),
+        isTrue,
+      );
+      expect(
+        resolveKapiPeerOnline(
+          peer: selfPeer,
+          isSelf: true,
+          serviceStatus: SvcStatus.connecting,
+          onlineOverrides: overrides,
+        ),
+        isFalse,
+      );
+
+      // callback_query_onlines marks remote RustDesk/KapiDesk peer online (handles spaced IDs too).
+      final changed1 = applyKapiOnlineEvent(
+        {'onlines': '884 210 931,529104882', 'offlines': ''},
+        overrides,
+      );
+      expect(changed1, isTrue);
+      expect(
+        resolveKapiPeerOnline(
+          peer: sharedPeer,
+          isSelf: false,
+          serviceStatus: SvcStatus.ready,
+          onlineOverrides: overrides,
+        ),
+        isTrue,
+      );
+
+      // Idempotent repeat callback reports no change.
+      expect(
+        applyKapiOnlineEvent(
+          {'onlines': '884210931', 'offlines': ''},
+          overrides,
+        ),
+        isFalse,
+      );
+
+      // Going offline overrides even a stale peer.online == true.
+      sharedPeer.online = true;
+      final changed2 = applyKapiOnlineEvent(
+        {'onlines': '', 'offlines': '884210931'},
+        overrides,
+      );
+      expect(changed2, isTrue);
+      expect(
+        resolveKapiPeerOnline(
+          peer: sharedPeer,
+          isSelf: false,
+          serviceStatus: SvcStatus.ready,
+          onlineOverrides: overrides,
+        ),
+        isFalse,
+      );
+    });
+
+    testWidgets(
+        'renders clear green online dot + 在线 vs gray dot + 离线 for resolved peer statuses',
+        (tester) async {
+      kapiTranslateOverride = (key) => key == 'Configure' ? '配置' : key;
+
+      final onlineSharedPeer = Peer(
+        id: '884210931',
+        username: 'alice',
+        hostname: 'Alice-PC',
+        alias: '共享设备在线',
+        platform: 'Windows',
+        tags: [],
+        hash: '',
+        password: '',
+        forceAlwaysRelay: false,
+        rdpPort: '',
+        rdpUsername: '',
+        loginName: '',
+        device_group_name: '',
+        note: '',
+      )..online = false; // Raw peer.online stale false; entry override is true.
+
+      final offlinePeer = Peer(
+        id: '309776521',
+        username: 'bob',
+        hostname: 'Bob-Linux',
+        alias: '测试机离线',
+        platform: 'Linux',
+        tags: [],
+        hash: '',
+        password: '',
+        forceAlwaysRelay: false,
+        rdpPort: '',
+        rdpUsername: '',
+        loginName: '',
+        device_group_name: '',
+        note: '',
+      )..online = false;
+
+      final entries = [
+        KapiPeerEntry(
+          peer: onlineSharedPeer,
+          sourceTab: PeerTabIndex.ab,
+          tag: '来自 Alice',
+          online: true,
+        ),
+        KapiPeerEntry(
+          peer: offlinePeer,
+          sourceTab: PeerTabIndex.ab,
+          tag: '来自 Bob',
+          online: false,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopPeersPanelContent(
+            tabs: const [KapiPeerTabKind.shared],
+            activeTab: KapiPeerTabKind.shared,
+            entries: entries,
+            isGridView: true,
+            onSelectTab: (_) {},
+            onToggleSearch: () {},
+            onSearchChanged: (_) {},
+            onToggleViewMode: () {},
+            onConnect: (_) {},
+            onAction: (_, __) {},
+          ),
+          brightness: Brightness.light,
+          size: const Size(620, 220),
+        ),
+      );
+
+      expect(find.byKey(const Key('kapi_peer_status_label_884210931')),
+          findsOneWidget);
+      expect(find.text('在线'), findsOneWidget);
+      expect(find.text('离线'), findsOneWidget);
+
+      final onlineDot = tester.widget<Container>(
+        find.byKey(const Key('kapi_peer_status_dot_884210931')),
+      );
+      final onlineDeco = onlineDot.decoration as BoxDecoration;
+      expect(onlineDeco.color, const Color(0xFF16A34A));
+
+      final offlineDot = tester.widget<Container>(
+        find.byKey(const Key('kapi_peer_status_dot_309776521')),
+      );
+      final offlineDeco = offlineDot.decoration as BoxDecoration;
+      expect(offlineDeco.color, isNot(const Color(0xFF16A34A)));
+      expect(offlineDeco.color, isNot(const Color(0xFF22C55E)));
+      expect(tester.takeException(), isNull);
+
+      // Dark mode uses crisp #22C55E green dot.
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopPeersPanelContent(
+            tabs: const [KapiPeerTabKind.shared],
+            activeTab: KapiPeerTabKind.shared,
+            entries: entries,
+            isGridView: true,
+            onSelectTab: (_) {},
+            onToggleSearch: () {},
+            onSearchChanged: (_) {},
+            onToggleViewMode: () {},
+            onConnect: (_) {},
+            onAction: (_, __) {},
+          ),
+          brightness: Brightness.dark,
+          size: const Size(620, 220),
+        ),
+      );
+
+      final darkOnlineDot = tester.widget<Container>(
+        find.byKey(const Key('kapi_peer_status_dot_884210931')),
+      );
+      final darkOnlineDeco = darkOnlineDot.decoration as BoxDecoration;
+      expect(darkOnlineDeco.color, const Color(0xFF22C55E));
+      expect(tester.takeException(), isNull);
+    });
   });
 }

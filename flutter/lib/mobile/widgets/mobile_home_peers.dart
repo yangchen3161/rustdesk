@@ -6,9 +6,8 @@ import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
-import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
-    as mod_menu;
 import 'package:flutter_hbb/mobile/peer_transfer.dart';
+import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -19,12 +18,129 @@ class MobileSharedPeerInput {
   final Peer peer;
   final String ownerLabel;
   final String sharedPassword;
+  final String sharedAbName;
 
   const MobileSharedPeerInput({
     required this.peer,
     this.ownerLabel = '',
     this.sharedPassword = '',
+    this.sharedAbName = '',
   });
+}
+
+enum MobilePeerMenuAction {
+  fileTransfer,
+  toggleFavorite,
+  addToMyDevices,
+  rename,
+  forgetPassword,
+  remove,
+}
+
+@immutable
+class MobilePeerMenuItemSpec {
+  final MobilePeerMenuAction action;
+  final String label;
+  final bool isDestructive;
+  final bool dividerBefore;
+
+  const MobilePeerMenuItemSpec({
+    required this.action,
+    required this.label,
+    this.isDestructive = false,
+    this.dividerBefore = false,
+  });
+}
+
+/// Unified minimal mobile peer card menu aligned 1:1 with macOS KapiDesk.
+///
+/// Order:
+/// 1. 传输文件 (Transfer file)
+/// 2. 收藏 / 取消收藏 (or 保存到我的设备 when logged in and not yet in personal AB)
+/// 3. 重命名 (Rename)
+/// - 忘记密码 (Forget Password) — ONLY right above 移除 when a password is saved
+/// 4. 移除 (Remove — destructive red)
+List<MobilePeerMenuItemSpec> buildMobilePeerMenuSpecs({
+  required MobileHomePeerEntry entry,
+  required bool isZh,
+  required bool canAddToMyDevices,
+  required bool hasSavedPassword,
+  bool canRename = true,
+  bool canRemove = true,
+}) {
+  return [
+    MobilePeerMenuItemSpec(
+      action: MobilePeerMenuAction.fileTransfer,
+      label: isZh ? '传输文件' : 'Transfer file',
+    ),
+    if (canAddToMyDevices)
+      MobilePeerMenuItemSpec(
+        action: MobilePeerMenuAction.addToMyDevices,
+        label: isZh ? '保存到我的设备' : 'Add to My Devices',
+      )
+    else
+      MobilePeerMenuItemSpec(
+        action: MobilePeerMenuAction.toggleFavorite,
+        label: entry.isFavorite
+            ? (isZh ? '取消收藏' : 'Remove favorite')
+            : (isZh ? '收藏' : 'Favorite'),
+      ),
+    if (canRename)
+      MobilePeerMenuItemSpec(
+        action: MobilePeerMenuAction.rename,
+        label: isZh ? '重命名' : 'Rename',
+      ),
+    if (hasSavedPassword)
+      MobilePeerMenuItemSpec(
+        action: MobilePeerMenuAction.forgetPassword,
+        label: isZh ? '忘记密码' : 'Forget Password',
+      ),
+    if (canRemove)
+      MobilePeerMenuItemSpec(
+        action: MobilePeerMenuAction.remove,
+        label: isZh ? '移除' : 'Remove',
+        isDestructive: true,
+        dividerBefore: true,
+      ),
+  ];
+}
+
+List<PopupMenuEntry<MobilePeerMenuAction>> buildMobilePeerPopupMenuEntries({
+  required BuildContext context,
+  required MobileHomePeerEntry entry,
+  required bool isZh,
+  required bool canAddToMyDevices,
+  required bool hasSavedPassword,
+  bool canRename = true,
+  bool canRemove = true,
+}) {
+  final dangerColor = Theme.of(context).colorScheme.error;
+  final specs = buildMobilePeerMenuSpecs(
+    entry: entry,
+    isZh: isZh,
+    canAddToMyDevices: canAddToMyDevices,
+    hasSavedPassword: hasSavedPassword,
+    canRename: canRename,
+    canRemove: canRemove,
+  );
+  final items = <PopupMenuEntry<MobilePeerMenuAction>>[];
+  for (final spec in specs) {
+    if (spec.dividerBefore && items.isNotEmpty) {
+      items.add(const PopupMenuDivider(height: 8));
+    }
+    items.add(PopupMenuItem<MobilePeerMenuAction>(
+      key: Key('mobile_peer_menu_item_${spec.action.name}'),
+      value: spec.action,
+      height: 40,
+      child: Text(
+        spec.label,
+        style: spec.isDestructive
+            ? TextStyle(color: dangerColor, fontWeight: FontWeight.w500)
+            : null,
+      ),
+    ));
+  }
+  return items;
 }
 
 /// A single peer item prepared for rendering in the unified mobile Home list.
@@ -40,6 +156,7 @@ class MobileHomePeerEntry {
   final bool isShared;
   final String ownerLabel;
   final String sharedPassword;
+  final String sharedAbName;
 
   const MobileHomePeerEntry({
     required this.peer,
@@ -53,6 +170,7 @@ class MobileHomePeerEntry {
     this.isShared = false,
     this.ownerLabel = '',
     this.sharedPassword = '',
+    this.sharedAbName = '',
   });
 }
 
@@ -310,6 +428,7 @@ MobileHomeSections buildMobileHomeSections({
       isShared: shared != null,
       ownerLabel: shared?.ownerLabel ?? '',
       sharedPassword: shared?.sharedPassword ?? '',
+      sharedAbName: shared?.sharedAbName ?? '',
     );
   }
 
@@ -718,6 +837,7 @@ class MobileHomeSectionsList extends StatelessWidget {
                 ),
                 if (onOpenMenu != null)
                   GestureDetector(
+                    key: Key('mobile_peer_menu_btn_${peer.id}'),
                     behavior: HitTestBehavior.opaque,
                     onTapDown: (details) =>
                         onOpenMenu!(entry, details.globalPosition),
@@ -2048,6 +2168,7 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
               peer: peer,
               ownerLabel: owner.isEmpty ? ab.name() : owner,
               sharedPassword: peer.password.isEmpty ? password : peer.password,
+              sharedAbName: ab.name(),
             ));
           }
         }
@@ -2219,37 +2340,62 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     };
   }
 
+  BaseAb? _findPersonalAb() {
+    BaseAb? fallback;
+    for (final ab in gFFI.abModel.addressbooks.values) {
+      if (!ab.isPersonal()) continue;
+      if (ab.isLegacy() == gFFI.abModel.legacyMode.value) return ab;
+      fallback ??= ab;
+    }
+    return fallback;
+  }
+
   Future<void> _handleOpenMenu(
       MobileHomePeerEntry entry, Offset globalPos, String sessionKey) async {
     if (!_canUseEntry(entry, sessionKey)) return;
-    if (entry.isAccountOnly) {
-      await _showSyncedPeerMenu(entry, globalPos, sessionKey);
-      return;
-    }
-    if (entry.isImportedOnly) {
-      await _showImportedPeerMenu(entry, globalPos, sessionKey);
-      return;
-    }
-    final onConnect = entry.isShared || entry.isSyncedPersonal
-        ? _accountPeerConnect(entry, sessionKey)
+    final peer = entry.peer;
+    final isZh = _useChineseLabels(context);
+    final personalAb = _findPersonalAb();
+    final isInPersonalAb = personalAb != null &&
+        personalAb.peers.any((p) => p.id == peer.id);
+    final canAddToMyDevices = gFFI.userModel.isLogin &&
+        personalAb != null &&
+        personalAb.canWrite() &&
+        !isInPersonalAb;
+    final sharedAb = entry.sharedAbName.isNotEmpty
+        ? gFFI.abModel.addressbooks[entry.sharedAbName]
         : null;
-    final BasePeerCard card;
-    switch (entry.sourceTab) {
-      case PeerTabIndex.fav:
-        card = FavoritePeerCard(peer: entry.peer, onConnect: onConnect);
-        break;
-      case PeerTabIndex.lan:
-        card = DiscoveredPeerCard(peer: entry.peer, onConnect: onConnect);
-        break;
-      case PeerTabIndex.recent:
-      case PeerTabIndex.ab:
-      case PeerTabIndex.group:
-        card = RecentPeerCard(peer: entry.peer, onConnect: onConnect);
-        break;
+    final writableAb = (sharedAb != null && sharedAb.canWrite())
+        ? sharedAb
+        : (entry.isSyncedPersonal && personalAb != null && personalAb.canWrite()
+            ? personalAb
+            : null);
+    final canRename = !entry.isAccountOnly || writableAb != null;
+    final canRemove = !entry.isAccountOnly || writableAb != null;
+
+    var hasSavedPassword = peer.hash.isNotEmpty ||
+        (personalAb != null &&
+            personalAb.peers
+                .any((p) => p.id == peer.id && p.hash.isNotEmpty));
+    if (!hasSavedPassword && !entry.isImportedOnly) {
+      try {
+        hasSavedPassword = await bind.mainPeerHasPassword(id: peer.id);
+      } catch (_) {}
     }
-    final items = await card.buildPopupMenuEntries(context);
+    if (!_canUseEntry(entry, sessionKey)) return;
+
+    final items = buildMobilePeerPopupMenuEntries(
+      context: context,
+      entry: entry,
+      isZh: isZh,
+      canAddToMyDevices: canAddToMyDevices,
+      hasSavedPassword: hasSavedPassword,
+      canRename: canRename,
+      canRemove: canRemove,
+    );
     if (!mounted || items.isEmpty) return;
-    await mod_menu.showMenu(
+
+    final selected = await showMenu<MobilePeerMenuAction>(
       context: context,
       position: RelativeRect.fromLTRB(
         globalPos.dx,
@@ -2260,114 +2406,101 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
       items: items,
       elevation: 8,
     );
-  }
+    if (!_canUseEntry(entry, sessionKey) || selected == null) return;
 
-  Future<void> _showSyncedPeerMenu(
-      MobileHomePeerEntry entry, Offset globalPos, String sessionKey) async {
-    final isZh = _useChineseLabels(context);
-    final action = await showMenu<String>(
-      context: context,
-      position: RelativeRect.fromLTRB(
-          globalPos.dx, globalPos.dy, globalPos.dx, globalPos.dy),
-      items: [
-        PopupMenuItem(value: 'connect', child: Text(translate('Connect'))),
-        PopupMenuItem(value: 'file', child: Text(translate('Transfer file'))),
-        PopupMenuItem(
-          value: 'fav',
-          child: Text(entry.isFavorite
-              ? (isZh ? '取消收藏' : translate('Remove from Favorites'))
-              : (isZh ? '加入收藏' : translate('Add to Favorites'))),
-        ),
-      ],
-    );
-    if (!_canUseEntry(entry, sessionKey)) return;
-    switch (action) {
-      case 'connect':
-        await _handleTapPeer(entry, sessionKey);
-        break;
-      case 'file':
+    switch (selected) {
+      case MobilePeerMenuAction.fileTransfer:
         await _handleTapPeer(entry, sessionKey, isFileTransfer: true);
         break;
-      case 'fav':
+      case MobilePeerMenuAction.toggleFavorite:
         await _handleToggleFavorite(entry, sessionKey);
         break;
-    }
-  }
-
-  Future<void> _showImportedPeerMenu(
-      MobileHomePeerEntry entry, Offset globalPos, String sessionKey) async {
-    final peer = entry.peer;
-    final isZh = _useChineseLabels(context);
-    final selected = await showMenu<String>(
-      context: context,
-      position: RelativeRect.fromLTRB(
-        globalPos.dx,
-        globalPos.dy,
-        globalPos.dx,
-        globalPos.dy,
-      ),
-      items: [
-        PopupMenuItem(
-          value: 'connect',
-          child: Text(peer.alias.isEmpty
-              ? translate('Connect')
-              : '${translate('Connect')} ${peer.id}'),
-        ),
-        PopupMenuItem(
-          value: 'file',
-          child: Text(translate('Transfer file')),
-        ),
-        const PopupMenuDivider(),
-        PopupMenuItem(
-          value: 'rename',
-          child: Text(translate('Rename')),
-        ),
-        PopupMenuItem(
-          value: 'fav',
-          child: Text(entry.isFavorite
-              ? (isZh ? '取消收藏' : translate('Remove from Favorites'))
-              : (isZh ? '加入收藏' : translate('Add to Favorites'))),
-        ),
-        const PopupMenuDivider(),
-        PopupMenuItem(
-          value: 'delete',
-          child: Text(
-            translate('Delete'),
-            style: const TextStyle(color: Colors.red),
-          ),
-        ),
-      ],
-    );
-    if (!_canUseEntry(entry, sessionKey) || selected == null) return;
-    switch (selected) {
-      case 'connect':
-        await _handleTapPeer(entry, sessionKey);
+      case MobilePeerMenuAction.addToMyDevices:
+        final personalName = gFFI.abModel.personalAddressBookName();
+        final err =
+            await gFFI.abModel.addPeersTo([peer.toJson()], personalName);
+        if (err == null || err.isEmpty) {
+          showToast(translate('Successful'));
+        } else {
+          showToast(err);
+        }
         break;
-      case 'file':
-        await _handleTapPeer(entry, sessionKey, isFileTransfer: true);
-        break;
-      case 'rename':
+      case MobilePeerMenuAction.rename:
         renameDialog(
           oldName: peer.alias,
           onSubmit: (newName) async {
-            await MobileImportedPeersStore.updateAlias(peer.id, newName);
+            final trimmed = newName.trim();
+            if (entry.isImportedOnly) {
+              await MobileImportedPeersStore.updateAlias(peer.id, trimmed);
+            } else {
+              await bind.mainSetPeerAlias(id: peer.id, alias: trimmed);
+              if (_importedPeers.any((p) => p.id == peer.id)) {
+                await MobileImportedPeersStore.updateAlias(peer.id, trimmed);
+              }
+            }
+            if (writableAb != null) {
+              await writableAb.changeAlias(id: peer.id, alias: trimmed);
+              await writableAb.pullAb(quiet: true);
+            }
+            bind.mainLoadRecentPeers();
+            bind.mainLoadFavPeers();
+            bind.mainLoadLanPeers();
             showToast(translate('Successful'));
           },
         );
         break;
-      case 'fav':
-        await _handleToggleFavorite(entry, sessionKey);
+      case MobilePeerMenuAction.forgetPassword:
+        await bind.mainForgetPassword(id: peer.id);
+        if (entry.isSyncedPersonal &&
+            personalAb != null &&
+            personalAb.canWrite()) {
+          await personalAb.changePersonalHashPassword(peer.id, '');
+          await personalAb.pullAb(quiet: true);
+        }
+        showToast(translate('Successful'));
         break;
-      case 'delete':
+      case MobilePeerMenuAction.remove:
         deleteConfirmDialog(() async {
-          await MobileImportedPeersStore.remove(peer.id);
-          final favs = (await bind.mainGetFav()).toList();
-          if (favs.remove(peer.id)) {
-            await bind.mainStoreFav(favs: favs);
-            bind.mainLoadFavPeers();
+          if (entry.isImportedOnly) {
+            await MobileImportedPeersStore.remove(peer.id);
+            final favs = (await bind.mainGetFav()).toList();
+            if (favs.remove(peer.id)) {
+              await bind.mainStoreFav(favs: favs);
+              bind.mainLoadFavPeers();
+            }
+          } else if (entry.isAccountOnly) {
+            if (writableAb != null) {
+              await writableAb.deletePeers([peer.id]);
+              await writableAb.pullAb(quiet: true);
+            }
+          } else if (entry.isFavorite) {
+            final favs = (await bind.mainGetFav()).toList();
+            if (favs.remove(peer.id)) {
+              await bind.mainStoreFav(favs: favs);
+              bind.mainLoadFavPeers();
+            }
+            await MobileImportedPeersStore.setFav(peer.id, false);
+            if (mounted &&
+                sessionKey.isNotEmpty &&
+                sessionKey == _currentSessionKey()) {
+              setState(() => _accountFavoriteIds = favs);
+            }
+          } else if (entry.sourceTab == PeerTabIndex.lan) {
+            await bind.mainRemoveDiscovered(id: peer.id);
+            bind.mainLoadLanPeers();
+          } else {
+            await bind.mainRemovePeer(id: peer.id);
+            await MobileImportedPeersStore.remove(peer.id);
+            bind.mainLoadRecentPeers();
+            if (entry.isSyncedPersonal &&
+                personalAb != null &&
+                personalAb.canWrite()) {
+              await personalAb.deletePeers([peer.id]);
+              await personalAb.pullAb(quiet: true);
+            }
           }
           showToast(translate('Successful'));
-        }, '${translate('Delete')} "${peer.alias.isEmpty ? formatID(peer.id) : peer.alias}"?');
+        }, '${isZh ? '移除' : translate('Remove')} "${peer.alias.isEmpty ? formatID(peer.id) : peer.alias}"?');
         break;
     }
   }
