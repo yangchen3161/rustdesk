@@ -86,6 +86,12 @@ class Peer {
     if (includingHash) {
       res['hash'] = hash;
     }
+    if (ownedByMe) {
+      res['owned_by_me'] = true;
+    }
+    if (passwordlessScope.isNotEmpty) {
+      res['passwordless_scope'] = passwordlessScope;
+    }
     return res;
   }
 

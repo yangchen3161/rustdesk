@@ -1023,6 +1023,9 @@ pub fn main_get_error() -> String {
 }
 
 pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result<()> {
+    if is_kapi_account_trust_option(&key) {
+        return set_kapi_trust_option(key, value);
+    }
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
@@ -1936,7 +1939,7 @@ pub fn main_clear_ab() {
 }
 
 pub fn main_load_ab() -> String {
-    serde_json::to_string(&config::Ab::load()).unwrap_or_default()
+    crate::kapi_account_trust::load_ab_cache_json()
 }
 
 pub fn main_save_group(json: String) {

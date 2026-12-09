@@ -533,8 +533,29 @@ pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()>
     crate::client::adaptive_connect::try_set_mobile_auth_option_serialized(key, value)
 }
 
+pub fn is_kapi_account_trust_option(key: &str) -> bool {
+    key == crate::kapi_account_trust::OPTION_KAPI_ACCOUNT_TRUST
+        || key == crate::kapi_account_trust::OPTION_ALLOW_SAME_ACCOUNT_CONNECT
+        || key == crate::kapi_account_trust::OPTION_ALLOW_SHARED_ACCOUNT_CONNECT
+}
+
+pub fn set_kapi_trust_option(key: String, value: String) -> hbb_common::ResultType<()> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let options = ipc::update_option_strict(key, value)?;
+        *OPTIONS.lock().unwrap() = options;
+        Ok(())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    crate::client::adaptive_connect::try_set_mobile_auth_option_serialized(key, value)
+}
+
 #[inline]
 pub fn set_option(key: String, value: String) {
+    if is_kapi_account_trust_option(&key) {
+        hbb_common::allow_err!(set_kapi_trust_option(key, value));
+        return;
+    }
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION

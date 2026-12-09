@@ -762,9 +762,37 @@ class AbModel {
         _callbackPeerUpdate();
         await _saveCache();
       }
+      _showPreLoginSyncToast(
+        syncedCount: syncedCount,
+        failedCount: remaining.length,
+      );
       return syncedCount;
     } finally {
       syncingPreLoginPeers.value = false;
+    }
+  }
+
+  void _showPreLoginSyncToast({
+    required int syncedCount,
+    required int failedCount,
+  }) {
+    try {
+      final isZh = translate('Login') == '登录';
+      if (syncedCount > 0 && failedCount == 0) {
+        showToast(isZh
+            ? '已同步 $syncedCount 台设备到账号'
+            : 'Synced $syncedCount device(s) to account');
+      } else if (syncedCount > 0 && failedCount > 0) {
+        showToast(isZh
+            ? '已同步 $syncedCount 台，仍有 $failedCount 台未同步，请稍后重试'
+            : 'Synced $syncedCount device(s); $failedCount failed');
+      } else if (failedCount > 0) {
+        showToast(isZh
+            ? '同步失败，请稍后重试'
+            : 'Sync failed, please try again later');
+      }
+    } catch (_) {
+      // Ignore in headless unit tests without an active toast overlay.
     }
   }
 
@@ -807,9 +835,11 @@ class AbModel {
       }
       final lastOwner = _getLastPersonalAbOwner();
       if (!hasInitializedPersonal) {
-        await _setLastPersonalAbOwner(currentOwner);
-        pendingPreLoginSyncPeers.clear();
-        _migratedPreLoginSessionKey = sessionKey;
+        if (hasInitializedLegacy) {
+          await _setLastPersonalAbOwner(currentOwner);
+          pendingPreLoginSyncPeers.clear();
+          _migratedPreLoginSessionKey = sessionKey;
+        }
         return;
       }
       if (lastOwner.isNotEmpty && lastOwner != currentOwner) {

@@ -10,6 +10,22 @@ const String kOptionAllowSharedAccountConnect = 'allow-shared-account-connect';
 const String kLocalOptionPreLoginSyncDismissedOwner =
     'kapi-prelogin-sync-dismissed-owner';
 
+const Duration kKapiAccountTrustRefreshInterval = Duration(minutes: 30);
+const Duration kKapiAccountTrustRetryBackoff = Duration(seconds: 10);
+
+String? _pendingKapiAccountTrustWrite;
+DateTime? _lastKapiAccountTrustWriteAttemptAt;
+DateTime? _lastKapiAccountTrustRefreshAt;
+bool _kapiAccountTrustReconcileInFlight = false;
+
+@visibleForTesting
+void resetKapiAccountTrustSyncStateForTest() {
+  _pendingKapiAccountTrustWrite = null;
+  _lastKapiAccountTrustWriteAttemptAt = null;
+  _lastKapiAccountTrustRefreshAt = null;
+  _kapiAccountTrustReconcileInFlight = false;
+}
+
 /// Extracts a normalized non-secret trust binding JSON string for the local
 /// host daemon from a `/api/currentUser` or `/api/oidc/auth-query` payload.
 ///
@@ -68,34 +84,161 @@ String? parseKapiAccountTrustJson(Map<String, dynamic>? payload) {
   });
 }
 
-Future<void> applyKapiAccountTrustPayload(
-  Map<String, dynamic>? payload, {
+Future<bool> _writeKapiAccountTrustOption(
+  String encoded, {
   Future<void> Function(String key, String value)? setOptionOverride,
+  DateTime? now,
 }) async {
-  final encoded = parseKapiAccountTrustJson(payload);
-  if (encoded == null) return;
   try {
     if (setOptionOverride != null) {
       await setOptionOverride(kOptionKapiAccountTrust, encoded);
     } else {
       await bind.mainSetOption(key: kOptionKapiAccountTrust, value: encoded);
     }
+    _pendingKapiAccountTrustWrite = null;
+    _lastKapiAccountTrustWriteAttemptAt = null;
+    return true;
   } catch (e) {
-    debugPrint('applyKapiAccountTrustPayload ignored: $e');
+    _pendingKapiAccountTrustWrite = encoded;
+    _lastKapiAccountTrustWriteAttemptAt = now ?? DateTime.now();
+    debugPrint('write kapi-account-trust failed (queued for retry): $e');
+    return false;
+  }
+}
+
+Future<void> applyKapiAccountTrustPayload(
+  Map<String, dynamic>? payload, {
+  Future<void> Function(String key, String value)? setOptionOverride,
+  DateTime? now,
+}) async {
+  final encoded = parseKapiAccountTrustJson(payload);
+  if (encoded == null) return;
+  final ok = await _writeKapiAccountTrustOption(
+    encoded,
+    setOptionOverride: setOptionOverride,
+    now: now,
+  );
+  if (ok) {
+    _lastKapiAccountTrustRefreshAt = now ?? DateTime.now();
   }
 }
 
 Future<void> clearKapiAccountTrust({
+  bool skipIfAlreadyEmpty = false,
+  Future<void> Function(String key, String value)? setOptionOverride,
+  String Function(String key)? getOptionOverride,
+  DateTime? now,
+}) async {
+  _lastKapiAccountTrustRefreshAt = null;
+  if (skipIfAlreadyEmpty) {
+    try {
+      final current = getOptionOverride != null
+          ? getOptionOverride(kOptionKapiAccountTrust)
+          : bind.mainGetOptionSync(key: kOptionKapiAccountTrust);
+      if (current.isEmpty) {
+        _pendingKapiAccountTrustWrite = null;
+        return;
+      }
+    } catch (_) {
+      // Fall through to explicit clear if read fails.
+    }
+  }
+  await _writeKapiAccountTrustOption(
+    '',
+    setOptionOverride: setOptionOverride,
+    now: now,
+  );
+}
+
+Future<void> maybeRefreshKapiAccountTrust({
+  required Future<void> Function() refreshUser,
+  Duration interval = kKapiAccountTrustRefreshInterval,
+  DateTime? now,
+  bool Function()? isDisabledOverride,
+  String Function(String key)? getLocalOptionOverride,
+}) async {
+  final disabled =
+      isDisabledOverride != null ? isDisabledOverride() : bind.isDisableAccount();
+  if (disabled) return;
+  final token = (getLocalOptionOverride != null
+          ? getLocalOptionOverride('access_token')
+          : bind.mainGetLocalOption(key: 'access_token'))
+      .trim();
+  if (token.isEmpty) return;
+
+  final currentNow = now ?? DateTime.now();
+  if (_lastKapiAccountTrustRefreshAt != null &&
+      currentNow.difference(_lastKapiAccountTrustRefreshAt!) < interval) {
+    return;
+  }
+  _lastKapiAccountTrustRefreshAt = currentNow;
+  await refreshUser();
+}
+
+/// Reconciles desktop daemon `kapi-account-trust` state once IPC options are
+/// synced: retries any write/revocation that failed while the daemon was down,
+/// clears stale daemon trust when logged out, and periodically refreshes trust
+/// keys for unattended signed-in hosts.
+Future<void> reconcileDesktopKapiAccountTrust({
+  required Future<void> Function() refreshUser,
+  DateTime? now,
+  Future<bool> Function()? optionSyncedOverride,
+  bool Function()? isDisabledOverride,
+  String Function(String key)? getLocalOptionOverride,
+  String Function(String key)? getOptionOverride,
   Future<void> Function(String key, String value)? setOptionOverride,
 }) async {
+  if (_kapiAccountTrustReconcileInFlight) return;
+  _kapiAccountTrustReconcileInFlight = true;
   try {
-    if (setOptionOverride != null) {
-      await setOptionOverride(kOptionKapiAccountTrust, '');
-    } else {
-      await bind.mainSetOption(key: kOptionKapiAccountTrust, value: '');
+    final synced = optionSyncedOverride != null
+        ? await optionSyncedOverride()
+        : await bind.optionSynced();
+    if (!synced) return;
+
+    final currentNow = now ?? DateTime.now();
+    final backoffElapsed = _lastKapiAccountTrustWriteAttemptAt == null ||
+        currentNow.difference(_lastKapiAccountTrustWriteAttemptAt!) >=
+            kKapiAccountTrustRetryBackoff;
+
+    final token = (getLocalOptionOverride != null
+            ? getLocalOptionOverride('access_token')
+            : bind.mainGetLocalOption(key: 'access_token'))
+        .trim();
+
+    if (token.isEmpty) {
+      final currentTrust = getOptionOverride != null
+          ? getOptionOverride(kOptionKapiAccountTrust)
+          : bind.mainGetOptionSync(key: kOptionKapiAccountTrust);
+      if ((_pendingKapiAccountTrustWrite == '' || currentTrust.isNotEmpty) &&
+          backoffElapsed) {
+        await clearKapiAccountTrust(
+          setOptionOverride: setOptionOverride,
+          getOptionOverride: getOptionOverride,
+          now: currentNow,
+        );
+      }
+      return;
     }
+
+    if (_pendingKapiAccountTrustWrite != null && backoffElapsed) {
+      await _writeKapiAccountTrustOption(
+        _pendingKapiAccountTrustWrite!,
+        setOptionOverride: setOptionOverride,
+        now: currentNow,
+      );
+    }
+
+    await maybeRefreshKapiAccountTrust(
+      refreshUser: refreshUser,
+      now: currentNow,
+      isDisabledOverride: isDisabledOverride,
+      getLocalOptionOverride: getLocalOptionOverride,
+    );
   } catch (e) {
-    debugPrint('clearKapiAccountTrust ignored: $e');
+    debugPrint('reconcileDesktopKapiAccountTrust ignored: $e');
+  } finally {
+    _kapiAccountTrustReconcileInFlight = false;
   }
 }
 

@@ -1,36 +1,52 @@
+#[cfg(any(test, not(target_os = "ios")))]
 use hbb_common::{
     config::Config,
-    log,
-    serde_derive::{Deserialize, Serialize},
+    password_security::{self as password, ApproveMode},
     sodiumoxide::{
-        base64,
         crypto::sign::ed25519::{self, PublicKey, Signature},
         randombytes,
     },
 };
+use hbb_common::{
+    log,
+    serde_derive::{Deserialize, Serialize},
+    sodiumoxide::base64,
+};
 use sha2::{Digest, Sha256};
+#[cfg(any(test, not(target_os = "ios")))]
 use std::{
     collections::HashMap,
     sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
+use std::time::Duration;
 
 pub const OPTION_KAPI_ACCOUNT_TRUST: &str = "kapi-account-trust";
 pub const OPTION_ALLOW_SAME_ACCOUNT_CONNECT: &str = "allow-same-account-connect";
 pub const OPTION_ALLOW_SHARED_ACCOUNT_CONNECT: &str = "allow-shared-account-connect";
 
+#[cfg(any(test, not(target_os = "ios")))]
 pub const TICKET_ISSUER: &str = "kapidesk-api";
+#[cfg(any(test, not(target_os = "ios")))]
 pub const TICKET_VERSION: u32 = 1;
+#[cfg(any(test, not(target_os = "ios")))]
 pub const TICKET_SCOPE_OWNER: &str = "owner";
+#[cfg(any(test, not(target_os = "ios")))]
 pub const TICKET_SCOPE_SHARED: &str = "shared";
 
+#[cfg(any(test, not(target_os = "ios")))]
 const TICKET_SIGNING_DOMAIN: &[u8] = b"kapidesk-ticket-v1\n";
 const CHALLENGE_HASH_DOMAIN: &[u8] = b"kapidesk-ticket-ch-v1\n";
+#[cfg(any(test, not(target_os = "ios")))]
 const MAX_CLOCK_SKEW_SECS: i64 = 30;
+#[cfg(any(test, not(target_os = "ios")))]
 const MAX_TICKET_LIFETIME_SECS: i64 = 120;
+#[cfg(any(test, not(target_os = "ios")))]
 const REPLAY_CACHE_GRACE_SECS: i64 = 60;
+#[cfg(any(test, not(target_os = "ios")))]
 const REPLAY_CACHE_MAX_ENTRIES: usize = 4096;
 
+#[cfg(any(test, not(target_os = "ios")))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrustPublicKey {
     pub kid: String,
@@ -38,6 +54,7 @@ pub struct TrustPublicKey {
     pub public_key: String,
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountTrustBinding {
     #[serde(default = "default_issuer")]
@@ -49,10 +66,12 @@ pub struct AccountTrustBinding {
     pub keys: Vec<TrustPublicKey>,
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 fn default_issuer() -> String {
     TICKET_ISSUER.to_owned()
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct TicketClaims {
     pub v: u32,
@@ -76,6 +95,7 @@ pub struct TicketClaims {
     pub exp: i64,
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedConnectTicket {
     pub scope: String,
@@ -86,6 +106,7 @@ pub struct VerifiedConnectTicket {
     pub jti: String,
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TicketVerifyError {
     Disabled,
@@ -104,17 +125,20 @@ pub enum TicketVerifyError {
     Replayed,
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 impl std::fmt::Display for TicketVerifyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:?}", self)
     }
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 #[derive(Default)]
 pub struct ReplayCache {
     seen: Mutex<HashMap<String, i64>>,
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 impl ReplayCache {
     pub fn check_and_insert(&self, jti: &str, exp: i64, now_secs: i64) -> bool {
         let mut guard = self.seen.lock().unwrap();
@@ -142,10 +166,12 @@ impl ReplayCache {
     }
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 lazy_static::lazy_static! {
     static ref GLOBAL_REPLAY_CACHE: ReplayCache = ReplayCache::default();
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 pub fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -153,6 +179,7 @@ pub fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 pub fn generate_ticket_nonce() -> String {
     let bytes = randombytes::randombytes(16);
     base64::encode(&bytes, base64::Variant::UrlSafeNoPadding)
@@ -171,19 +198,23 @@ pub fn compute_challenge_hash(salt: &str, challenge: &str, nonce: &str) -> Strin
     base64::encode(&digest[..], base64::Variant::UrlSafeNoPadding)
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 pub fn allow_same_account_connect_enabled() -> bool {
     Config::get_option(OPTION_ALLOW_SAME_ACCOUNT_CONNECT) != "N"
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 pub fn allow_shared_account_connect_enabled() -> bool {
     Config::get_option(OPTION_ALLOW_SHARED_ACCOUNT_CONNECT) != "N"
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 pub fn load_trust_binding_from_config() -> Option<AccountTrustBinding> {
     let raw = Config::get_option(OPTION_KAPI_ACCOUNT_TRUST);
     parse_trust_binding(&raw)
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 pub fn parse_trust_binding(raw: &str) -> Option<AccountTrustBinding> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -200,6 +231,7 @@ pub fn parse_trust_binding(raw: &str) -> Option<AccountTrustBinding> {
     Some(binding)
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 fn decode_ed25519_pubkey(key: &TrustPublicKey) -> Option<PublicKey> {
     if key.kid.trim().is_empty() || key.alg != "Ed25519" {
         return None;
@@ -213,29 +245,75 @@ fn decode_ed25519_pubkey(key: &TrustPublicKey) -> Option<PublicKey> {
     Some(PublicKey(arr))
 }
 
-pub fn host_supports_account_ticket() -> bool {
-    if !allow_same_account_connect_enabled() && !allow_shared_account_connect_enabled() {
+#[cfg(any(test, not(target_os = "ios")))]
+fn host_supports_account_ticket_with(
+    approve_mode: ApproveMode,
+    allow_same: bool,
+    allow_shared: bool,
+    has_binding: bool,
+) -> bool {
+    // Explicit "Accept sessions via click" mode forbids any unattended bypass.
+    if approve_mode == ApproveMode::Click {
         return false;
     }
-    load_trust_binding_from_config().is_some()
+    if !allow_same && !allow_shared {
+        return false;
+    }
+    has_binding
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
+pub fn host_supports_account_ticket() -> bool {
+    host_supports_account_ticket_with(
+        password::approve_mode(),
+        allow_same_account_connect_enabled(),
+        allow_shared_account_connect_enabled(),
+        load_trust_binding_from_config().is_some(),
+    )
+}
+
+#[cfg(any(test, not(target_os = "ios")))]
+#[allow(clippy::too_many_arguments)]
+fn verify_ticket_with_policy(
+    approve_mode: ApproveMode,
+    allow_owner: bool,
+    allow_shared: bool,
+    binding: Option<&AccountTrustBinding>,
+    ticket: &str,
+    expected_dst_peer_id: &str,
+    expected_challenge_hash: &str,
+    now_secs: i64,
+    replay_cache: &ReplayCache,
+) -> Result<VerifiedConnectTicket, TicketVerifyError> {
+    if approve_mode == ApproveMode::Click || (!allow_owner && !allow_shared) {
+        return Err(TicketVerifyError::Disabled);
+    }
+    let binding = binding.ok_or(TicketVerifyError::Unbound)?;
+    verify_ticket(
+        ticket,
+        binding,
+        allow_owner,
+        allow_shared,
+        expected_dst_peer_id,
+        expected_challenge_hash,
+        now_secs,
+        replay_cache,
+    )
+}
+
+#[cfg(any(test, not(target_os = "ios")))]
 pub fn verify_ticket_from_config(
     ticket: &str,
     expected_dst_peer_id: &str,
     expected_challenge_hash: &str,
 ) -> Result<VerifiedConnectTicket, TicketVerifyError> {
-    let allow_owner = allow_same_account_connect_enabled();
-    let allow_shared = allow_shared_account_connect_enabled();
-    if !allow_owner && !allow_shared {
-        return Err(TicketVerifyError::Disabled);
-    }
-    let binding = load_trust_binding_from_config().ok_or(TicketVerifyError::Unbound)?;
-    verify_ticket(
+    let binding = load_trust_binding_from_config();
+    verify_ticket_with_policy(
+        password::approve_mode(),
+        allow_same_account_connect_enabled(),
+        allow_shared_account_connect_enabled(),
+        binding.as_ref(),
         ticket,
-        &binding,
-        allow_owner,
-        allow_shared,
         expected_dst_peer_id,
         expected_challenge_hash,
         now_unix_secs(),
@@ -243,6 +321,7 @@ pub fn verify_ticket_from_config(
     )
 }
 
+#[cfg(any(test, not(target_os = "ios")))]
 #[allow(clippy::too_many_arguments)]
 pub fn verify_ticket(
     ticket: &str,
@@ -297,7 +376,7 @@ pub fn verify_ticket(
     if claims.exp <= now_secs
         || claims.iat > now_secs + MAX_CLOCK_SKEW_SECS
         || claims.exp <= claims.iat
-        || claims.exp - claims.iat > MAX_TICKET_LIFETIME_SECS
+        || claims.exp.saturating_sub(claims.iat) > MAX_TICKET_LIFETIME_SECS
     {
         return Err(TicketVerifyError::ExpiredOrNotYetValid);
     }
@@ -358,9 +437,10 @@ struct ConnectTicketResponse {
     ticket: Option<String>,
 }
 
-/// Requests a short-lived Ed25519 connect ticket from kapidesk-api.
-/// Returns `None` on unauthorized/forbidden/network errors so callers can
-/// transparently fall back to saved-password or password-prompt authentication.
+/// Requests a short-lived Ed25519 connect ticket from kapidesk-api using the
+/// standard RustDesk HTTP + TLS negotiation + TCP proxy fallback pipeline.
+/// Returns `None` on unauthorized/forbidden/network errors or timeout so callers
+/// can transparently fall back to saved-password or password-prompt auth.
 pub async fn fetch_connect_ticket(
     api_server: &str,
     access_token: &str,
@@ -369,46 +449,189 @@ pub async fn fetch_connect_ticket(
     challenge_hash: &str,
 ) -> Option<String> {
     let base = api_server.trim().trim_end_matches('/');
+    let token = access_token.trim();
     if base.is_empty()
         || (!base.starts_with("https://") && !base.starts_with("http://"))
-        || access_token.trim().is_empty()
+        || token.is_empty()
+        || token.contains(['\r', '\n'])
         || target_peer_id.trim().is_empty()
         || challenge_hash.trim().is_empty()
     {
         return None;
     }
     let url = format!("{base}/api/connect-ticket");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(2500))
-        .build()
-        .ok()?;
-    let resp = match client
-        .post(&url)
-        .bearer_auth(access_token.trim())
-        .json(&ConnectTicketRequest {
-            target_peer_id: target_peer_id.trim(),
-            source_peer_id: source_peer_id.trim(),
-            challenge_hash: challenge_hash.trim(),
-        })
-        .send()
-        .await
+    let body_str = hbb_common::serde_json::to_string(&ConnectTicketRequest {
+        target_peer_id: target_peer_id.trim(),
+        source_peer_id: source_peer_id.trim(),
+        challenge_hash: challenge_hash.trim(),
+    })
+    .ok()?;
+    let header = format!("Authorization: Bearer {token}");
+    let (status, resp_body) = match hbb_common::tokio::time::timeout(
+        Duration::from_millis(3500),
+        crate::common::post_request_with_status(url, body_str, &header),
+    )
+    .await
     {
-        Ok(r) => r,
-        Err(err) => {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
             log::debug!("fetch_connect_ticket request failed: {}", err);
             return None;
         }
+        Err(_) => {
+            log::debug!("fetch_connect_ticket timed out for target={}", target_peer_id);
+            return None;
+        }
     };
-    if !resp.status().is_success() {
+    if !(200..300).contains(&status) {
         log::debug!(
             "fetch_connect_ticket declined: status={} target={}",
-            resp.status(),
+            status,
             target_peer_id
         );
         return None;
     }
-    let body: ConnectTicketResponse = resp.json().await.ok()?;
+    let body: ConnectTicketResponse = hbb_common::serde_json::from_str(&resp_body).ok()?;
     body.ticket.filter(|t| !t.trim().is_empty())
+}
+
+#[cfg(any(test, feature = "flutter"))]
+fn deserialize_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::de::DeserializeOwned,
+{
+    let val = <hbb_common::serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(hbb_common::serde_json::from_value(val).unwrap_or_default())
+}
+
+#[cfg(any(test, feature = "flutter"))]
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct AbCachePeer {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_or_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    id: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_or_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    hash: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_or_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    username: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_or_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    hostname: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_or_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    platform: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_or_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    alias: String,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    tags: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_or_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    owned_by_me: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_or_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    passwordless_scope: String,
+}
+
+#[cfg(any(test, feature = "flutter"))]
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct AbCacheEntry {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_or_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    guid: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_or_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    peers: Vec<AbCachePeer>,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    tags: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_or_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    tag_colors: String,
+}
+
+#[cfg(any(test, feature = "flutter"))]
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct AbCache {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_or_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    access_token: String,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    ab_entries: Vec<AbCacheEntry>,
+}
+
+#[cfg(any(test, feature = "flutter"))]
+fn normalize_ab_cache_json(raw: &str) -> Option<String> {
+    let ab: AbCache = hbb_common::serde_json::from_str(raw).ok()?;
+    hbb_common::serde_json::to_string(&ab).ok()
+}
+
+/// Loads the encrypted/compressed address-book cache written by `config::Ab::store`
+/// while preserving KapiDesk passwordless metadata (`owned_by_me`, `passwordless_scope`)
+/// without modifying the upstream `libs/hbb_common` submodule.
+#[cfg(any(test, feature = "flutter"))]
+pub fn load_ab_cache_json() -> String {
+    use std::io::Read;
+
+    let filename = format!(
+        "{}_ab",
+        hbb_common::config::APP_NAME.read().unwrap().clone()
+    );
+    let path = hbb_common::config::Config::path(filename);
+    if let Ok(mut file) = std::fs::File::open(path) {
+        let mut data = Vec::new();
+        if file.read_to_end(&mut data).is_ok() {
+            if let Ok(decrypted) = hbb_common::password_security::symmetric_crypt(&data, false) {
+                let decompressed = hbb_common::compress::decompress(&decrypted);
+                if let Some(json) = normalize_ab_cache_json(&String::from_utf8_lossy(&decompressed))
+                {
+                    return json;
+                }
+            }
+        }
+    }
+    hbb_common::config::Ab::remove();
+    hbb_common::serde_json::to_string(&AbCache::default()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -587,5 +810,101 @@ mod tests {
             verify_ticket(&tampered, &binding, true, true, "360934354", &ch, now + 5, &replay),
             Err(TicketVerifyError::BadSignature)
         );
+    }
+
+    #[test]
+    fn click_only_approve_mode_disables_account_ticket_advertising_and_verification() {
+        let (pk, sk) = ed25519::gen_keypair();
+        let binding = make_binding(&pk, "kid-1", "u-alice");
+        let ch = compute_challenge_hash("salt-1", "chal-1", "nonce-1");
+        let now = 1_800_000_000;
+        let tok = sign_test_ticket(
+            &sk, "kid-1", "owner", "u-alice", "u-alice", "360934354", &ch, "jti-click", now,
+            now + 60,
+        );
+        let replay = ReplayCache::default();
+
+        assert!(!host_supports_account_ticket_with(
+            ApproveMode::Click,
+            true,
+            true,
+            true
+        ));
+        assert!(host_supports_account_ticket_with(
+            ApproveMode::Both,
+            true,
+            true,
+            true
+        ));
+        assert!(host_supports_account_ticket_with(
+            ApproveMode::Password,
+            true,
+            false,
+            true
+        ));
+        assert_eq!(
+            verify_ticket_with_policy(
+                ApproveMode::Click,
+                true,
+                true,
+                Some(&binding),
+                &tok,
+                "360934354",
+                &ch,
+                now + 5,
+                &replay,
+            ),
+            Err(TicketVerifyError::Disabled)
+        );
+        // Same ticket succeeds under ApproveMode::Both and ApproveMode::Password.
+        assert!(verify_ticket_with_policy(
+            ApproveMode::Both,
+            true,
+            true,
+            Some(&binding),
+            &tok,
+            "360934354",
+            &ch,
+            now + 5,
+            &replay,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn ab_cache_round_trip_preserves_passwordless_metadata_and_handles_legacy() {
+        let raw = r#"{
+            "access_token": "tok-1",
+            "ab_entries": [{
+                "guid": "personal",
+                "name": "My address book",
+                "peers": [
+                    {"id": "360934354", "hostname": "MyMac", "owned_by_me": true, "passwordless_scope": "owner"},
+                    {"id": "111222333", "hostname": "LegacyPeer", "owned_by_me": null, "tags": null}
+                ]
+            }]
+        }"#;
+        let normalized = normalize_ab_cache_json(raw).expect("normalize AbCache JSON");
+        let parsed: hbb_common::serde_json::Value =
+            hbb_common::serde_json::from_str(&normalized).expect("parse normalized JSON");
+        let peers = parsed["ab_entries"][0]["peers"].as_array().unwrap();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0]["id"], "360934354");
+        assert_eq!(peers[0]["owned_by_me"], true);
+        assert_eq!(peers[0]["passwordless_scope"], "owner");
+        assert_eq!(peers[1]["id"], "111222333");
+        assert!(peers[1].get("owned_by_me").is_none());
+        assert!(peers[1].get("passwordless_scope").is_none());
+
+        // Verify symmetric_crypt + compress round-trip matches config::Ab::store layout.
+        let compressed = hbb_common::compress::compress(raw.as_bytes());
+        let encrypted =
+            hbb_common::password_security::symmetric_crypt(&compressed, true).expect("encrypt");
+        let decrypted =
+            hbb_common::password_security::symmetric_crypt(&encrypted, false).expect("decrypt");
+        let decompressed = hbb_common::compress::decompress(&decrypted);
+        let decoded = normalize_ab_cache_json(&String::from_utf8_lossy(&decompressed))
+            .expect("decode encrypted payload");
+        assert_eq!(decoded, normalized);
     }
 }

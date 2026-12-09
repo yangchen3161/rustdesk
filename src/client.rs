@@ -4581,6 +4581,7 @@ pub struct LoginConfigHandler {
     pub peer_info: Option<PeerInfo>,
     password_source: PasswordSource, // where the sent password comes from
     rejected_personal_ab_password: Option<Vec<u8>>, // personal ab password already rejected in this session
+    pub(crate) used_account_ticket: bool, // true when current login attempt attached a KapiDesk Ed25519 connect ticket
     shared_password: Option<String>, // Store the shared password
     pub enable_trusted_devices: bool,
     pub record_state: bool,
@@ -4828,7 +4829,7 @@ impl LoginConfigHandler {
             && !self.force_relay
             && !self.policy_relay
             && !self.peer_relay
-            && !self.password.is_empty()
+            && (!self.password.is_empty() || self.used_account_ticket)
             && !self.skips_saved_password()
     }
 
@@ -5480,24 +5481,26 @@ impl LoginConfigHandler {
         let password0 = config.password.clone();
         let remember = self.remember;
         let hash = self.hash.clone();
-        if remember && !self.skips_saved_password() {
-            // remember is true: use PeerConfig password or ui login
-            // not sync shared password to recent
-            if !password.is_empty()
-                && password != password0
-                && !self.password_source.is_shared_ab(&password, &hash)
-            {
-                config.password = password.clone();
-                log::debug!("remember password of {}", self.id);
-            }
-        } else if !self.skips_saved_password() {
-            if self.password_source.is_personal_ab(&password) {
-                // sync personal ab password to recent automatically
-                config.password = password.clone();
-                log::debug!("save ab password of {} to recent", self.id);
-            } else if !password0.is_empty() {
-                config.password = Default::default();
-                log::debug!("remove password of {}", self.id);
+        if !self.used_account_ticket {
+            if remember && !self.skips_saved_password() {
+                // remember is true: use PeerConfig password or ui login
+                // not sync shared password to recent
+                if !password.is_empty()
+                    && password != password0
+                    && !self.password_source.is_shared_ab(&password, &hash)
+                {
+                    config.password = password.clone();
+                    log::debug!("remember password of {}", self.id);
+                }
+            } else if !self.skips_saved_password() {
+                if self.password_source.is_personal_ab(&password) {
+                    // sync personal ab password to recent automatically
+                    config.password = password.clone();
+                    log::debug!("save ab password of {} to recent", self.id);
+                } else if !password0.is_empty() {
+                    config.password = Default::default();
+                    log::debug!("remove password of {}", self.id);
+                }
             }
         }
         if let Some((_, b, c)) = self.other_server.as_ref() {
@@ -5517,7 +5520,8 @@ impl LoginConfigHandler {
         #[cfg(feature = "flutter")]
         {
             // sync connected password to personal ab automatically if it is not shared password
-            if !self.skips_saved_password()
+            if !self.used_account_ticket
+                && !self.skips_saved_password()
                 && !config.password.is_empty()
                 && !self.password_source.is_shared_ab(&password, &hash)
                 && !self.password_source.is_personal_ab(&password)
@@ -6529,6 +6533,7 @@ pub fn handle_login_error(
             let mut lc = lc.write().unwrap();
             lc.password = Default::default();
             lc.password_source = Default::default();
+            lc.used_account_ticket = false;
         }
         interface.msgbox("input-password", "Password Required", "", "");
         true
@@ -6540,6 +6545,7 @@ pub fn handle_login_error(
             }
             lc.password = Default::default();
             lc.password_source = Default::default();
+            lc.used_account_ticket = false;
         }
         interface.msgbox("re-input-password", err, "Do you want to enter again?", "");
         true
@@ -6783,15 +6789,12 @@ pub async fn handle_hash(
             let guard = lc.read().unwrap();
             (
                 guard.other_server.is_some(),
-                guard.id.clone(),
+                crate::ui_interface::handle_relay_id(&guard.id).to_owned(),
                 Config::get_id(),
             )
         };
         if !access_token.is_empty() && !has_other_server {
-            let api_server = crate::common::get_api_server(
-                Config::get_option("api-server"),
-                Config::get_option("custom-rendezvous-server"),
-            );
+            let api_server = crate::ui_interface::get_api_server();
             let ch = crate::kapi_account_trust::compute_challenge_hash(
                 &hash.salt,
                 &hash.challenge,
@@ -6810,6 +6813,7 @@ pub async fn handle_hash(
             }
         }
     }
+    lc.write().unwrap().used_account_ticket = !account_ticket.is_empty();
 
     let password = if password.is_empty() {
         // login without password, the remote side can click accept
@@ -6960,6 +6964,7 @@ async fn send_login(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
+    lc.write().unwrap().used_account_ticket = false;
     send_login_with_ticket(lc, os_username, os_password, password, String::new(), trust, peer).await
 }
 
@@ -8872,5 +8877,53 @@ mod personal_ab_password_authority_tests {
         });
         assert!(iface.lc.read().unwrap().rejected_personal_ab_password.is_none());
         assert_eq!(PeerConfig::load(&peer_id).password, expected_salted);
+    }
+
+    #[tokio::test]
+    async fn account_ticket_login_does_not_overwrite_or_clear_saved_peer_password() {
+        let _lock = ACCOUNT_CONFIG_LOCK.lock().await;
+        let mut guard = GlobalAccountConfigGuard::capture();
+        let peer_id = format!("ticket-peer-{}", uuid::Uuid::new_v4());
+        guard.track_peer(&peer_id);
+        let mut cfg = PeerConfig::load(&peer_id);
+        let original_saved = vec![11u8, 22, 33, 44];
+        cfg.password = original_saved.clone();
+        cfg.store(&peer_id);
+
+        let mut lc = LoginConfigHandler::default();
+        lc.id = peer_id.clone();
+        lc.remember = true;
+        lc.password = vec![99u8, 88, 77];
+        lc.used_account_ticket = true;
+        lc.handle_peer_info(&PeerInfo {
+            platform: "Mac OS".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            PeerConfig::load(&peer_id).password,
+            original_saved,
+            "ticket-authenticated session must not persist unverified password over saved fallback"
+        );
+
+        // Also ensure remember=false + empty password does not erase saved fallback when ticket succeeded.
+        lc.remember = false;
+        lc.password.clear();
+        lc.used_account_ticket = true;
+        lc.handle_peer_info(&PeerInfo {
+            platform: "Mac OS".into(),
+            ..Default::default()
+        });
+        assert_eq!(PeerConfig::load(&peer_id).password, original_saved);
+    }
+
+    #[test]
+    fn account_ticket_session_allows_silent_adaptive_reconnect_without_saved_password() {
+        let mut lc = LoginConfigHandler::default();
+        lc.conn_type = super::ConnType::DEFAULT_CONN;
+        assert!(!lc.can_silent_adaptive_reconnect());
+        lc.used_account_ticket = true;
+        assert!(lc.can_silent_adaptive_reconnect());
+        lc.force_relay = true;
+        assert!(!lc.can_silent_adaptive_reconnect());
     }
 }

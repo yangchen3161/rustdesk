@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
+import 'package:flutter_hbb/models/kapi_account_trust.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -583,6 +584,7 @@ Future<bool?> showKapiSsoLoginDialog(
   );
 
   if (result == true) {
+    await gFFI.userModel.refreshCurrentUser(refreshOtherModels: false);
     await UserModel.updateOtherModels();
     final isZh = kapiTranslate('Login') == '登录';
     showToast(isZh ? '公司 SSO 登录成功' : translate('Successful'));
@@ -597,6 +599,7 @@ Future<bool> completeKapiDesktopSsoAuthBody(
   Map<String, dynamic> authBody, {
   LoginResponse Function(Map<String, dynamic> body)? parseAuthBody,
   Future<void> Function(String token)? persistAccessToken,
+  Future<void> Function(Map<String, dynamic> body)? applyTrustPayload,
 }) async {
   final resp =
       (parseAuthBody ?? gFFI.userModel.getLoginResponseFromAuthBody)(authBody);
@@ -611,6 +614,11 @@ Future<bool> completeKapiDesktopSsoAuthBody(
         key: 'access_token',
         value: token,
       );
+    }
+    if (applyTrustPayload != null) {
+      await applyTrustPayload(authBody);
+    } else {
+      await applyKapiAccountTrustPayload(authBody);
     }
     return true;
   }

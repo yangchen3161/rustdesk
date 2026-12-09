@@ -105,6 +105,8 @@ pub struct AuthBody {
     #[serde(default)]
     pub secret: String,
     pub user: UserPayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_trust: Option<serde_json::Value>,
 }
 
 pub struct OidcSession {
@@ -396,5 +398,41 @@ impl OidcSession {
 
     pub fn get_result() -> AuthResult {
         OIDC_SESSION.read().unwrap().get_result_()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_body_preserves_account_trust_and_handles_legacy() {
+        let with_trust = serde_json::json!({
+            "access_token": "tok-123",
+            "type": "access_token",
+            "user": { "name": "alice", "display_name": "Alice", "info": {} },
+            "account_trust": {
+                "bound": true,
+                "bound_owner_user_id": "u-alice",
+                "issuer": "kapidesk-api",
+                "keys": [{
+                    "kid": "k1",
+                    "alg": "Ed25519",
+                    "public_key": "DXVQdU4IAKXSN-71gmA1dmubPloVhoqUCrKJlYeI47A"
+                }]
+            }
+        });
+        let parsed: AuthBody = serde_json::from_value(with_trust).unwrap();
+        let out = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(out["account_trust"]["bound"], true);
+        assert_eq!(out["account_trust"]["bound_owner_user_id"], "u-alice");
+
+        let legacy = serde_json::json!({
+            "access_token": "tok-old",
+            "type": "access_token",
+            "user": { "name": "bob", "info": {} }
+        });
+        let parsed_legacy: AuthBody = serde_json::from_value(legacy).unwrap();
+        assert!(parsed_legacy.account_trust.is_none());
     }
 }

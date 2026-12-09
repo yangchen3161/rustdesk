@@ -13,6 +13,7 @@ import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_peers_panel.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_sso_login.dart';
 import 'package:flutter_hbb/desktop/widgets/update_progress.dart';
+import 'package:flutter_hbb/models/kapi_account_trust.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
@@ -523,6 +524,14 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     unawaited(_applyMacWindowTitle());
     unawaited(_refreshPermanentPasswordState());
     _refreshPermissions(forceAll: true, notify: true);
+    _maybeRefreshAccountTrustOnFocus();
+  }
+
+  void _maybeRefreshAccountTrustOnFocus() {
+    unawaited(maybeRefreshKapiAccountTrust(
+      refreshUser: () =>
+          gFFI.userModel.refreshCurrentUser(refreshOtherModels: false),
+    ));
   }
 
   @override

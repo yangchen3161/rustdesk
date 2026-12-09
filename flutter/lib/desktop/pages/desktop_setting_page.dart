@@ -1044,6 +1044,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               child: Column(children: [
                 permissions(context),
                 password(context),
+                kapiPasswordlessAccess(context),
                 _Card(title: '2FA', children: [tfa()]),
                 if (!isChangeIdDisabled())
                   _Card(title: 'ID', children: [changeId()]),
@@ -1172,56 +1173,8 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
         ],
       ).marginOnly(left: 30);
 
-      final sameAccountPassless = Row(
-        children: [
-          Flexible(
-            child: CheckboxListTile(
-              contentPadding: EdgeInsets.zero,
-              controlAffinity: ListTileControlAffinity.leading,
-              dense: true,
-              title: Text(translate('Login') == '登录'
-                  ? '允许同账号设备免密连接'
-                  : 'Allow passwordless connection from same SSO account'),
-              value: isKapiSameAccountConnectEnabled(),
-              onChanged: locked
-                  ? null
-                  : (v) async {
-                      if (v == null) return;
-                      await setKapiSameAccountConnectEnabled(v);
-                      if (mounted) setState(() {});
-                    },
-            ),
-          ),
-        ],
-      ).marginOnly(left: 30);
-
-      final sharedAccountPassless = Row(
-        children: [
-          Flexible(
-            child: CheckboxListTile(
-              contentPadding: EdgeInsets.zero,
-              controlAffinity: ListTileControlAffinity.leading,
-              dense: true,
-              title: Text(translate('Login') == '登录'
-                  ? '允许共享给同事的设备免密连接'
-                  : 'Allow passwordless connection from authorized shared users'),
-              value: isKapiSharedAccountConnectEnabled(),
-              onChanged: locked
-                  ? null
-                  : (v) async {
-                      if (v == null) return;
-                      await setKapiSharedAccountConnectEnabled(v);
-                      if (mounted) setState(() {});
-                    },
-            ),
-          ),
-        ],
-      ).marginOnly(left: 30);
-
       return Column(
         children: [
-          sameAccountPassless,
-          sharedAccountPassless,
           tfa,
           bot,
           trust,
@@ -1240,6 +1193,61 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
     }
 
     return tmpWrapper();
+  }
+
+  Widget kapiPasswordlessAccess(BuildContext context) {
+    final isZh = translate('Login') == '登录';
+    final sameFixed = isOptionFixed(kOptionAllowSameAccountConnect);
+    final sharedFixed = isOptionFixed(kOptionAllowSharedAccountConnect);
+    return _Card(
+      title: isZh ? '免密直连' : 'Passwordless Access',
+      children: [
+        CheckboxListTile(
+          key: const Key('desktop_safety_same_account_passwordless'),
+          contentPadding: EdgeInsets.only(left: _kCheckBoxLeftMargin),
+          controlAffinity: ListTileControlAffinity.leading,
+          dense: true,
+          title: Text(isZh
+              ? '允许同账号设备免密连接'
+              : 'Allow passwordless connection from same SSO account'),
+          value: isKapiSameAccountConnectEnabled(),
+          onChanged: (locked || sameFixed)
+              ? null
+              : (v) async {
+                  if (v == null) return;
+                  try {
+                    await setKapiSameAccountConnectEnabled(v);
+                  } catch (error) {
+                    showToast(error.toString());
+                  } finally {
+                    if (mounted) setState(() {});
+                  }
+                },
+        ),
+        CheckboxListTile(
+          key: const Key('desktop_safety_shared_account_passwordless'),
+          contentPadding: EdgeInsets.only(left: _kCheckBoxLeftMargin),
+          controlAffinity: ListTileControlAffinity.leading,
+          dense: true,
+          title: Text(isZh
+              ? '允许共享给同事的设备免密连接'
+              : 'Allow passwordless connection from authorized shared users'),
+          value: isKapiSharedAccountConnectEnabled(),
+          onChanged: (locked || sharedFixed)
+              ? null
+              : (v) async {
+                  if (v == null) return;
+                  try {
+                    await setKapiSharedAccountConnectEnabled(v);
+                  } catch (error) {
+                    showToast(error.toString());
+                  } finally {
+                    if (mounted) setState(() {});
+                  }
+                },
+        ),
+      ],
+    );
   }
 
   Widget changeId() {

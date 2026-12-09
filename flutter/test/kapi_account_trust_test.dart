@@ -3,7 +3,10 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/kapi_pure_sso_dialog.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_peers_panel.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_sso_login.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/mobile/pages/settings_page.dart';
+import 'package:flutter_hbb/mobile/widgets/mobile_home_peers.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
@@ -161,6 +164,178 @@ void main() {
     final roundTrip = Peer.fromJson(p.toJson());
     expect(roundTrip.ownedByMe, isTrue);
     expect(roundTrip.passwordlessScope, 'owner');
+    final cacheRoundTrip = Peer.fromJson(p.toCustomJson(includingHash: true));
+    expect(cacheRoundTrip.ownedByMe, isTrue);
+    expect(cacheRoundTrip.passwordlessScope, 'owner');
+  });
+
+  test('macOS desktop SSO completion writes kapi-account-trust immediately',
+      () async {
+    final fake = _TrustBinding();
+    platformFFI.setBindingForTesting(fake);
+    final userModel = UserModel(WeakReference(_FakeFfi()));
+    final ok = await completeKapiDesktopSsoAuthBody(
+      {
+        'type': 'access_token',
+        'access_token': 'tok-mac-fresh',
+        'user': {
+          'name': 'alice',
+          'display_name': 'Alice',
+          'status': 1,
+        },
+        'account_trust': {
+          'user_id': 'u-alice',
+          'username': 'alice',
+          'bound': true,
+          'bound_owner_user_id': 'u-alice',
+          'issuer': 'kapidesk-api',
+          'keys': [
+            {
+              'kid': 'kid-mac-1',
+              'alg': 'Ed25519',
+              'public_key': 'DXVQdU4IAKXSN-71gmA1dmubPloVhoqUCrKJlYeI47A',
+            }
+          ],
+        },
+      },
+      parseAuthBody: userModel.getLoginResponseFromAuthBody,
+    );
+    expect(ok, isTrue);
+    expect(fake.localOptions['access_token'], 'tok-mac-fresh');
+    expect(fake.options[kOptionKapiAccountTrust], contains('kid-mac-1'));
+    expect(fake.options[kOptionKapiAccountTrust], contains('u-alice'));
+  });
+
+  test(
+      'buildMobileHomeSections preserves ownedByMe on local/fav peers and sorts owned devices first',
+      () {
+    final localMac = Peer.fromJson({'id': '100', 'hostname': 'My Mac'});
+    final cloudMacOwned = Peer.fromJson({
+      'id': '100',
+      'hostname': 'My Mac',
+      'owned_by_me': true,
+      'passwordless_scope': 'owner',
+    });
+    final cloudManualPeer = Peer.fromJson({
+      'id': '200',
+      'hostname': 'Other PC',
+      'owned_by_me': false,
+    });
+    final cloudSecondOwned = Peer.fromJson({
+      'id': '300',
+      'hostname': 'Studio Mac',
+      'owned_by_me': true,
+      'passwordless_scope': 'owner',
+    });
+
+    final sections = buildMobileHomeSections(
+      favPeers: [localMac],
+      lanPeers: const [],
+      recentPeers: const [],
+      personalAbPeers: [cloudMacOwned, cloudManualPeer, cloudSecondOwned],
+    );
+
+    expect(sections.favorites.length, 1);
+    expect(sections.favorites.first.peer.id, '100');
+    expect(sections.favorites.first.peer.ownedByMe, isTrue);
+    expect(sections.favorites.first.peer.passwordlessScope, 'owner');
+
+    expect(sections.syncedPersonal.map((e) => e.peer.id).toList(), ['300', '200']);
+    expect(sections.syncedPersonal.first.peer.ownedByMe, isTrue);
+    expect(sections.syncedPersonal.last.peer.ownedByMe, isFalse);
+  });
+
+  testWidgets(
+      'MobileHomeSectionsList renders pre-login sync banner and Direct/免密 badge',
+      (tester) async {
+    var synced = false;
+    var dismissed = false;
+    final owned = Peer.fromJson({
+      'id': '360934354',
+      'hostname': 'Yomi-Mac',
+      'owned_by_me': true,
+      'passwordless_scope': 'owner',
+    });
+    final sections = buildMobileHomeSections(
+      favPeers: const [],
+      lanPeers: const [],
+      recentPeers: const [],
+      personalAbPeers: [owned],
+    );
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: MobileHomeSectionsList(
+          sections: sections,
+          forceZh: true,
+          pendingPreLoginCount: 2,
+          onSyncPreLoginPeers: () => synced = true,
+          onDismissPreLoginPeers: () => dismissed = true,
+          onTapPeer: (_) {},
+          onToggleFavorite: (_) {},
+          platformIconBuilder: (_) => const Icon(Icons.laptop_mac),
+        ),
+      ),
+    ));
+
+    expect(find.byKey(const Key('mobile_prelogin_sync_banner')), findsOneWidget);
+    expect(find.byKey(const Key('mobile_peer_passwordless_badge_360934354')),
+        findsOneWidget);
+    expect(find.text('免密'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('mobile_prelogin_sync_confirm_btn')));
+    expect(synced, isTrue);
+    await tester.tap(find.byKey(const Key('mobile_prelogin_sync_dismiss_btn')));
+    expect(dismissed, isTrue);
+  });
+
+  testWidgets(
+      'MobileAdvancedSettingsContent exposes passwordless host toggles only on Android host',
+      (tester) async {
+    bool? sameAccountToggled;
+    bool? sharedAccountToggled;
+
+    await tester.pumpWidget(MaterialApp(
+      home: MobileAdvancedSettingsContent(
+        forceZh: true,
+        showServer: false,
+        showProxy: false,
+        showWebSocket: false,
+        showP2p: false,
+        showDisplaySettings: false,
+        showKeyboardShortcuts: false,
+        showHardwareCodec: false,
+        showAndroidHostNetworkOptions: true,
+        allowSameAccountConnect: true,
+        allowSharedAccountConnect: false,
+        onToggleSameAccountConnect: (v) => sameAccountToggled = v,
+        onToggleSharedAccountConnect: (v) => sharedAccountToggled = v,
+      ),
+    ));
+
+    expect(find.byKey(const Key('mobile_adv_same_account_connect_tile')),
+        findsOneWidget);
+    expect(find.byKey(const Key('mobile_adv_shared_account_connect_tile')),
+        findsOneWidget);
+
+    await tester
+        .tap(find.byKey(const Key('mobile_adv_same_account_connect_tile')));
+    await tester
+        .tap(find.byKey(const Key('mobile_adv_shared_account_connect_tile')));
+    expect(sameAccountToggled, isFalse);
+    expect(sharedAccountToggled, isTrue);
+
+    // Hidden on iOS (outgoing-only)
+    await tester.pumpWidget(const MaterialApp(
+      home: MobileAdvancedSettingsContent(
+        forceZh: true,
+        showAndroidHostNetworkOptions: false,
+      ),
+    ));
+    expect(find.byKey(const Key('mobile_adv_same_account_connect_tile')),
+        findsNothing);
+    expect(find.byKey(const Key('mobile_adv_shared_account_connect_tile')),
+        findsNothing);
   });
 
   testWidgets(
@@ -197,5 +372,154 @@ void main() {
     expect(synced, isTrue);
     await tester.tap(find.byKey(const Key('kapi_prelogin_sync_dismiss_btn')));
     expect(dismissed, isTrue);
+  });
+
+  test(
+      'applyKapiAccountTrustPayload and clearKapiAccountTrust never skip daemon revocation by default',
+      () async {
+    resetKapiAccountTrustSyncStateForTest();
+    final fake = _TrustBinding();
+    platformFFI.setBindingForTesting(fake);
+
+    // Even when local UI cache is empty (e.g. before OPTION_SYNCED), unbound payload
+    // and clearKapiAccountTrust must still call mainSetOption to clear daemon state.
+    await applyKapiAccountTrustPayload({
+      'account_trust': {'bound': false}
+    });
+    expect(fake.options.containsKey(kOptionKapiAccountTrust), isTrue);
+    expect(fake.options[kOptionKapiAccountTrust], '');
+
+    fake.options.clear();
+    await clearKapiAccountTrust();
+    expect(fake.options.containsKey(kOptionKapiAccountTrust), isTrue);
+    expect(fake.options[kOptionKapiAccountTrust], '');
+
+    // Opt-in skipIfAlreadyEmpty avoids writing a spurious key on mobile migrations.
+    fake.options.clear();
+    await clearKapiAccountTrust(skipIfAlreadyEmpty: true);
+    expect(fake.options.containsKey(kOptionKapiAccountTrust), isFalse);
+  });
+
+  test(
+      'reconcileDesktopKapiAccountTrust retries failed revocation, clears stale daemon trust, and refreshes every 30m',
+      () async {
+    resetKapiAccountTrustSyncStateForTest();
+    var daemonAvailable = false;
+    var optionSynced = false;
+    var token = '';
+    var daemonTrust = '{"owner_user_id":"u-old"}';
+    var setCalls = <String>[];
+    var refreshCalls = 0;
+
+    Future<void> setOpt(String key, String value) async {
+      if (!daemonAvailable) {
+        throw StateError('host unavailable');
+      }
+      setCalls.add(value);
+      daemonTrust = value;
+    }
+
+    final t0 = DateTime.utc(2026, 12, 9, 10, 0, 0);
+
+    // 1. Logout while daemon is down queues revocation.
+    await clearKapiAccountTrust(setOptionOverride: setOpt, now: t0);
+    expect(setCalls, isEmpty);
+
+    // 2. Before optionSynced is true, reconcile does nothing.
+    daemonAvailable = true;
+    await reconcileDesktopKapiAccountTrust(
+      refreshUser: () async => refreshCalls++,
+      now: t0.add(const Duration(seconds: 20)),
+      optionSyncedOverride: () async => optionSynced,
+      isDisabledOverride: () => false,
+      getLocalOptionOverride: (k) => k == 'access_token' ? token : '',
+      getOptionOverride: (_) => daemonTrust,
+      setOptionOverride: setOpt,
+    );
+    expect(setCalls, isEmpty);
+
+    // 3. Once optionSynced is true and retry backoff elapsed, daemon revocation lands.
+    optionSynced = true;
+    await reconcileDesktopKapiAccountTrust(
+      refreshUser: () async => refreshCalls++,
+      now: t0.add(const Duration(seconds: 20)),
+      optionSyncedOverride: () async => optionSynced,
+      isDisabledOverride: () => false,
+      getLocalOptionOverride: (k) => k == 'access_token' ? token : '',
+      getOptionOverride: (_) => daemonTrust,
+      setOptionOverride: setOpt,
+    );
+    expect(setCalls, ['']);
+    expect(daemonTrust, '');
+
+    // 4. Fresh startup while logged out still revokes stale daemon trust.
+    resetKapiAccountTrustSyncStateForTest();
+    setCalls.clear();
+    daemonTrust = '{"owner_user_id":"u-stale"}';
+    await reconcileDesktopKapiAccountTrust(
+      refreshUser: () async => refreshCalls++,
+      now: t0.add(const Duration(minutes: 1)),
+      optionSyncedOverride: () async => true,
+      isDisabledOverride: () => false,
+      getLocalOptionOverride: (k) => k == 'access_token' ? '' : '',
+      getOptionOverride: (_) => daemonTrust,
+      setOptionOverride: setOpt,
+    );
+    expect(setCalls, ['']);
+    expect(daemonTrust, '');
+
+    // 5. Logged-in unattended host refreshes every 30 minutes and throttles in between.
+    resetKapiAccountTrustSyncStateForTest();
+    token = 'tok-live';
+    await reconcileDesktopKapiAccountTrust(
+      refreshUser: () async => refreshCalls++,
+      now: t0.add(const Duration(minutes: 2)),
+      optionSyncedOverride: () async => true,
+      isDisabledOverride: () => false,
+      getLocalOptionOverride: (k) => k == 'access_token' ? token : '',
+      getOptionOverride: (_) => '',
+      setOptionOverride: setOpt,
+    );
+    expect(refreshCalls, 1);
+
+    await reconcileDesktopKapiAccountTrust(
+      refreshUser: () async => refreshCalls++,
+      now: t0.add(const Duration(minutes: 20)),
+      optionSyncedOverride: () async => true,
+      isDisabledOverride: () => false,
+      getLocalOptionOverride: (k) => k == 'access_token' ? token : '',
+      getOptionOverride: (_) => '',
+      setOptionOverride: setOpt,
+    );
+    expect(refreshCalls, 1);
+
+    await reconcileDesktopKapiAccountTrust(
+      refreshUser: () async => refreshCalls++,
+      now: t0.add(const Duration(minutes: 33)),
+      optionSyncedOverride: () async => true,
+      isDisabledOverride: () => false,
+      getLocalOptionOverride: (k) => k == 'access_token' ? token : '',
+      getOptionOverride: (_) => '',
+      setOptionOverride: setOpt,
+    );
+    expect(refreshCalls, 2);
+
+    // 6. Logout while daemon is down still clears refresh throttle for next login.
+    daemonAvailable = false;
+    await clearKapiAccountTrust(
+      setOptionOverride: setOpt,
+      now: t0.add(const Duration(minutes: 34)),
+    );
+    daemonAvailable = true;
+    await reconcileDesktopKapiAccountTrust(
+      refreshUser: () async => refreshCalls++,
+      now: t0.add(const Duration(minutes: 35)),
+      optionSyncedOverride: () async => true,
+      isDisabledOverride: () => false,
+      getLocalOptionOverride: (k) => k == 'access_token' ? 'tok-user-b' : '',
+      getOptionOverride: (_) => '',
+      setOptionOverride: setOpt,
+    );
+    expect(refreshCalls, 3);
   });
 }

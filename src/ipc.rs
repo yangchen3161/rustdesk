@@ -2071,6 +2071,40 @@ pub async fn set_options(value: HashMap<String, String>) -> ResultType<()> {
     Ok(())
 }
 
+/// Atomically reads live options from the host daemon over a single IPC
+/// connection, updates one security-sensitive key, awaits daemon confirmation,
+/// and mirrors the confirmed map into user-local config. Never falls back to
+/// stale local options or silently succeeds when the host daemon is unreachable.
+#[tokio::main(flavor = "current_thread")]
+pub async fn update_option_strict(
+    key: String,
+    value: String,
+) -> ResultType<HashMap<String, String>> {
+    let _nat = CheckTestNatType::new();
+    let Ok(mut c) = connect(1000, "").await else {
+        bail!("The host is unavailable; security settings were not changed");
+    };
+    c.send(&Data::Options(None)).await?;
+    let mut options = match c.next_timeout(1000).await? {
+        Some(Data::Options(Some(v))) => v,
+        _ => bail!("The host did not return current configuration"),
+    };
+    if value.is_empty() {
+        options.remove(&key);
+    } else {
+        options.insert(key, value);
+    }
+    c.send(&Data::Options(Some(options.clone()))).await?;
+    match c.next_timeout(1000).await {
+        Ok(Some(Data::Options(None))) => {}
+        Ok(Some(Data::SecurityConfigError(error))) => bail!(error),
+        Err(error) => return Err(error),
+        _ => bail!("The host did not confirm the configuration update"),
+    }
+    Config::set_options(options.clone());
+    Ok(options)
+}
+
 #[inline]
 async fn get_nat_type_(ms_timeout: u64) -> ResultType<i32> {
     let mut c = connect(ms_timeout, "").await?;

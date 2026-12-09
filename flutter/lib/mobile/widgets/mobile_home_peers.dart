@@ -8,11 +8,12 @@ import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
 import 'package:flutter_hbb/mobile/peer_transfer.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
+import 'package:flutter_hbb/models/kapi_account_trust.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
-import 'package:get/get.dart' show Worker, ever;
+import 'package:get/get.dart' show Obx, Worker, ever;
 
 class MobileSharedPeerInput {
   final Peer peer;
@@ -467,6 +468,11 @@ MobileHomeSections buildMobileHomeSections({
       if (display.hostname.trim().isEmpty) display.hostname = fallback.hostname;
       if (display.username.trim().isEmpty) display.username = fallback.username;
       if (display.platform.trim().isEmpty) display.platform = fallback.platform;
+      if (fallback.ownedByMe) display.ownedByMe = true;
+      if (display.passwordlessScope.isEmpty &&
+          fallback.passwordlessScope.isNotEmpty) {
+        display.passwordlessScope = fallback.passwordlessScope;
+      }
     }
     return MobileHomePeerEntry(
       peer: display,
@@ -513,6 +519,12 @@ MobileHomeSections buildMobileHomeSections({
         : PeerTabIndex.group;
     syncedPersonal.add(entryFor(peer, tab));
   }
+  syncedPersonal.sort((a, b) {
+    if (a.peer.ownedByMe != b.peer.ownedByMe) {
+      return a.peer.ownedByMe ? -1 : 1;
+    }
+    return 0;
+  });
   final shared = <MobileHomePeerEntry>[];
   for (final input in sharedById.values) {
     if (!seen.add(input.peer.id)) continue;
@@ -554,6 +566,10 @@ class MobileHomeSectionsList extends StatelessWidget {
   final Future<void> Function()? onRefresh;
   final Widget Function(String platform)? platformIconBuilder;
   final bool? forceZh;
+  final int pendingPreLoginCount;
+  final bool isSyncingPreLogin;
+  final VoidCallback? onSyncPreLoginPeers;
+  final VoidCallback? onDismissPreLoginPeers;
 
   const MobileHomeSectionsList({
     super.key,
@@ -565,17 +581,93 @@ class MobileHomeSectionsList extends StatelessWidget {
     this.onRefresh,
     this.platformIconBuilder,
     this.forceZh,
+    this.pendingPreLoginCount = 0,
+    this.isSyncingPreLogin = false,
+    this.onSyncPreLoginPeers,
+    this.onDismissPreLoginPeers,
   });
+
+  Widget _buildPreLoginSyncBanner(BuildContext context, bool isZh) {
+    final theme = Theme.of(context);
+    return Container(
+      key: const Key('mobile_prelogin_sync_banner'),
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.primaryContainer.withOpacity(0.45),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: theme.colorScheme.primary.withOpacity(0.22),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.devices_other_rounded,
+            size: 16,
+            color: theme.colorScheme.primary,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              isZh
+                  ? '本机有 $pendingPreLoginCount 台登录前连接过的设备'
+                  : '$pendingPreLoginCount pre-login local device(s)',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          TextButton(
+            key: const Key('mobile_prelogin_sync_dismiss_btn'),
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: isSyncingPreLogin ? null : onDismissPreLoginPeers,
+            child: Text(
+              isZh ? '仅留本机' : 'Keep Local',
+              style: const TextStyle(fontSize: 12),
+            ),
+          ),
+          const SizedBox(width: 4),
+          FilledButton(
+            key: const Key('mobile_prelogin_sync_confirm_btn'),
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: isSyncingPreLogin ? null : onSyncPreLoginPeers,
+            child: Text(
+              isSyncingPreLogin
+                  ? (isZh ? '同步中…' : 'Syncing…')
+                  : (isZh ? '同步到账号' : 'Sync'),
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final isZh = forceZh ?? _useChineseLabels(context);
 
     Widget content;
-    if (sections.isEmpty) {
+    if (sections.isEmpty && pendingPreLoginCount <= 0) {
       content = _buildEmptyState(context, isZh);
     } else {
       final children = <Widget>[];
+      if (pendingPreLoginCount > 0) {
+        children.add(_buildPreLoginSyncBanner(context, isZh));
+      }
 
       if (sections.favorites.isNotEmpty) {
         children.add(_SectionHeader(
@@ -824,6 +916,28 @@ class MobileHomeSectionsList extends StatelessWidget {
                                   fontSize: 10.5,
                                   fontWeight: FontWeight.w600,
                                   color: Color(0xFF10B981),
+                                ),
+                              ),
+                            ),
+                          ],
+                          if (peer.ownedByMe && !entry.isShared) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              key: Key(
+                                  'mobile_peer_passwordless_badge_${peer.id}'),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 1.5),
+                              decoration: BoxDecoration(
+                                color: theme.colorScheme.primary
+                                    .withOpacity(0.12),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                isZh ? '免密' : 'Direct',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: theme.colorScheme.primary,
                                 ),
                               ),
                             ),
@@ -2071,6 +2185,10 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
         _lastAccountSync = now;
         _loadAllPeers(force: true);
       }
+      unawaited(maybeRefreshKapiAccountTrust(
+        refreshUser: () =>
+            gFFI.userModel.refreshCurrentUser(refreshOtherModels: false),
+      ));
     }
   }
 
@@ -2304,8 +2422,7 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
   Future<void> _handleRefresh() async {
     _importedPeers = MobileImportedPeersStore.load();
     final user = gFFI.userModel;
-    if (user.networkError.value.isNotEmpty &&
-        (user.isLogin || bind.mainGetLocalOption(key: 'access_token').isNotEmpty)) {
+    if (user.isLogin || bind.mainGetLocalOption(key: 'access_token').isNotEmpty) {
       await user.refreshCurrentUser(refreshOtherModels: false);
       if (!mounted) return;
     }
@@ -2555,13 +2672,27 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
   Widget build(BuildContext context) {
     final sessionKey = _syncedSessionKey;
     final sections = _currentSections();
-    return MobileHomeSectionsList(
-      sections: sections,
-      onTapPeer: (entry) => _handleTapPeer(entry, sessionKey),
-      onToggleFavorite: (entry) => _handleToggleFavorite(entry, sessionKey),
-      onOpenMenu: (entry, pos) => _handleOpenMenu(entry, pos, sessionKey),
-      onTapNewConnection: widget.onTapNewConnection,
-      onRefresh: _handleRefresh,
-    );
+    return Obx(() {
+      final hasSyncedSession =
+          sessionKey.isNotEmpty && sessionKey == _currentSessionKey();
+      final pendingCount = hasSyncedSession
+          ? gFFI.abModel.pendingPreLoginSyncPeers.length
+          : 0;
+      final isSyncing = gFFI.abModel.syncingPreLoginPeers.value;
+      return MobileHomeSectionsList(
+        sections: sections,
+        pendingPreLoginCount: pendingCount,
+        isSyncingPreLogin: isSyncing,
+        onSyncPreLoginPeers: () =>
+            unawaited(gFFI.abModel.syncPendingPreLoginPeersToAccount()),
+        onDismissPreLoginPeers: () =>
+            unawaited(gFFI.abModel.dismissPendingPreLoginPeers()),
+        onTapPeer: (entry) => _handleTapPeer(entry, sessionKey),
+        onToggleFavorite: (entry) => _handleToggleFavorite(entry, sessionKey),
+        onOpenMenu: (entry, pos) => _handleOpenMenu(entry, pos, sessionKey),
+        onTapNewConnection: widget.onTapNewConnection,
+        onRefresh: _handleRefresh,
+      );
+    });
   }
 }

@@ -2599,7 +2599,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         let lc = self.handler.lc.read().unwrap();
                         lc.conn_type == ConnType::DEFAULT_CONN
                             && !lc.is_terminal_admin
-                            && !lc.password.is_empty()
+                            && (!lc.password.is_empty() || lc.used_account_ticket)
                             && !lc.skips_saved_password()
                     };
                     self.adaptive_session

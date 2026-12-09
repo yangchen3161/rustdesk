@@ -14,6 +14,7 @@ import '../../common.dart';
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/login.dart';
 import '../../consts.dart';
+import '../../models/kapi_account_trust.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
@@ -278,6 +279,8 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
   final bool enableDirectIpAccess;
   final String localIp;
   final String directAccessPort;
+  final bool allowSameAccountConnect;
+  final bool allowSharedAccountConnect;
   final VoidCallback? onTapServer;
   final VoidCallback? onTapProxy;
   final ValueChanged<bool>? onToggleWebSocket;
@@ -294,6 +297,8 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
   final ValueChanged<bool>? onToggleDenyLanDiscovery;
   final ValueChanged<bool>? onToggleDirectIpAccess;
   final VoidCallback? onEditDirectAccessPort;
+  final ValueChanged<bool>? onToggleSameAccountConnect;
+  final ValueChanged<bool>? onToggleSharedAccountConnect;
 
   const MobileAdvancedSettingsContent({
     super.key,
@@ -322,6 +327,8 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
     this.enableDirectIpAccess = false,
     this.localIp = '',
     this.directAccessPort = '',
+    this.allowSameAccountConnect = true,
+    this.allowSharedAccountConnect = true,
     this.onTapServer,
     this.onTapProxy,
     this.onToggleWebSocket,
@@ -338,6 +345,8 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
     this.onToggleDenyLanDiscovery,
     this.onToggleDirectIpAccess,
     this.onEditDirectAccessPort,
+    this.onToggleSameAccountConnect,
+    this.onToggleSharedAccountConnect,
   });
 
   @override
@@ -491,6 +500,22 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
           initialValue: enableDirectIpAccess,
           onToggle: onToggleDirectIpAccess,
         ),
+        SettingsTile.switchTile(
+          key: const Key('mobile_adv_same_account_connect_tile'),
+          title: Text(isZh
+              ? '允许同账号设备免密连接'
+              : 'Allow same-account passwordless access'),
+          initialValue: allowSameAccountConnect,
+          onToggle: onToggleSameAccountConnect,
+        ),
+        SettingsTile.switchTile(
+          key: const Key('mobile_adv_shared_account_connect_tile'),
+          title: Text(isZh
+              ? '允许共享给同事的设备免密连接'
+              : 'Allow shared colleagues passwordless access'),
+          initialValue: allowSharedAccountConnect,
+          onToggle: onToggleSharedAccountConnect,
+        ),
       ],
     ];
 
@@ -554,6 +579,8 @@ class _MobileAdvancedSettingsPageState
   var _enableIpv6Punch = false;
   var _enableWebrtc = false;
   var _isUsingPublicServer = false;
+  var _allowSameAccountConnect = true;
+  var _allowSharedAccountConnect = true;
 
   @override
   void initState() {
@@ -584,6 +611,8 @@ class _MobileAdvancedSettingsPageState
     _enableUdpPunch = mainGetLocalBoolOptionSync(kOptionEnableUdpPunch);
     _enableIpv6Punch = mainGetLocalBoolOptionSync(kOptionEnableIpv6Punch);
     _enableWebrtc = mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
+    _allowSameAccountConnect = isKapiSameAccountConnectEnabled();
+    _allowSharedAccountConnect = isKapiSharedAccountConnectEnabled();
 
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       final isUsingPublicServer = await bind.mainIsUsingPublicServer();
@@ -629,6 +658,8 @@ class _MobileAdvancedSettingsPageState
       enableDirectIpAccess: _enableDirectIPAccess,
       localIp: _localIP,
       directAccessPort: _directAccessPort,
+      allowSameAccountConnect: _allowSameAccountConnect,
+      allowSharedAccountConnect: _allowSharedAccountConnect,
       onTapServer: () {
         showServerSettings(gFFI.dialogManager, (callback) async {
           _isUsingPublicServer = await bind.mainIsUsingPublicServer();
@@ -749,6 +780,35 @@ class _MobileAdvancedSettingsPageState
                   await changeDirectAccessPort(_localIP, _directAccessPort);
               if (mounted) setState(() => _directAccessPort = port);
             },
+      onToggleSameAccountConnect: isOptionFixed(kOptionAllowSameAccountConnect)
+          ? null
+          : (v) async {
+              try {
+                await setKapiSameAccountConnectEnabled(v);
+              } catch (error) {
+                showToast(error.toString());
+              } finally {
+                if (mounted) {
+                  setState(() => _allowSameAccountConnect =
+                      isKapiSameAccountConnectEnabled());
+                }
+              }
+            },
+      onToggleSharedAccountConnect:
+          isOptionFixed(kOptionAllowSharedAccountConnect)
+              ? null
+              : (v) async {
+                  try {
+                    await setKapiSharedAccountConnectEnabled(v);
+                  } catch (error) {
+                    showToast(error.toString());
+                  } finally {
+                    if (mounted) {
+                      setState(() => _allowSharedAccountConnect =
+                          isKapiSharedAccountConnectEnabled());
+                    }
+                  }
+                },
     );
   }
 }

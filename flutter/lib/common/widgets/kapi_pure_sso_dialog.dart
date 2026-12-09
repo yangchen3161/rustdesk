@@ -629,6 +629,7 @@ Future<bool?> _runPureSsoDialog() async {
   });
 
   if (res == true) {
+    await gFFI.userModel.refreshCurrentUser(refreshOtherModels: false);
     await UserModel.updateOtherModels();
     final isZh = _isKapiPureSsoZhUi();
     showToast(isZh ? '公司 SSO 登录成功' : _ssoTranslate('Successful'));
