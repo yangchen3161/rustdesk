@@ -1131,7 +1131,7 @@ class KapiDesktopHomeContent extends StatelessWidget {
         : 'K';
 
     return Container(
-      width: 176,
+      width: 188,
       decoration: BoxDecoration(
         color: p.sidebarBg,
         border: Border(right: BorderSide(color: p.border)),
@@ -1311,14 +1311,14 @@ class KapiDesktopHomeContent extends StatelessWidget {
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: p.border),
       ),
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
       child: Row(
         children: [
           Container(
-            width: 28,
-            height: 28,
+            width: 26,
+            height: 26,
             decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(8),
+              borderRadius: BorderRadius.circular(7),
               gradient: const LinearGradient(
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
@@ -1330,12 +1330,12 @@ class KapiDesktopHomeContent extends StatelessWidget {
               avatarChar,
               style: const TextStyle(
                 color: Colors.white,
-                fontSize: 12.5,
+                fontSize: 12,
                 fontWeight: FontWeight.w700,
               ),
             ),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 7),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1346,7 +1346,7 @@ class KapiDesktopHomeContent extends StatelessWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 12.5,
+                    fontSize: 12,
                     fontWeight: FontWeight.w600,
                     color: p.textPrimary,
                   ),

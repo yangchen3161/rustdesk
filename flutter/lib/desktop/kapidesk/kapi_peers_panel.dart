@@ -827,22 +827,25 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
       children: [
         Row(
           children: [
-            Flexible(
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Container(
-                  key: const Key('kapi_peers_segmented_bar'),
-                  padding: const EdgeInsets.all(2),
-                  decoration: BoxDecoration(
-                    color: p.subtle,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: p.border),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (final tab in tabs) _buildPill(p, tab, isZh),
-                    ],
+            Expanded(
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Container(
+                    key: const Key('kapi_peers_segmented_bar'),
+                    padding: const EdgeInsets.all(2),
+                    decoration: BoxDecoration(
+                      color: p.subtle,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: p.border),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (final tab in tabs) _buildPill(p, tab, isZh),
+                      ],
+                    ),
                   ),
                 ),
               ),
