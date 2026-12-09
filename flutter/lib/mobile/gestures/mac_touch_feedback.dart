@@ -2,12 +2,120 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
+import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 
 enum MacTouchRippleKind {
   leftTap,
   rightTap,
+}
+
+enum MacLeftHolder { canvasDrag, virtualLeft }
+
+// One native down/up pair. Teardown can interrupt its pulse or wait directly
+// for an in-flight down, even when cursor motion is blocking the input queue.
+class _NativeButtonPress {
+  final MouseButtons button;
+  final MacGestureActionSink? sink;
+  final int pressEpoch;
+  Duration minHoldDuration = Duration.zero;
+  MacLeftHolder? pulseOwner;
+  final _downReady = Completer<void>();
+  final _heldFor = WidgetsBinding.instance.samplingClock.stopwatch();
+  Completer<void>? _pulse;
+  Timer? _timer;
+  Future<void>? _up;
+  bool _ending = false;
+
+  _NativeButtonPress(this.button, this.sink, {this.pressEpoch = 0});
+
+  bool get hasPendingPulse =>
+      pulseOwner != null && _heldFor.elapsed < minHoldDuration;
+  bool get isPulsing => _pulse != null && !_pulse!.isCompleted;
+
+  Future<void> down() async {
+    try {
+      final target = sink;
+      if (target != null) await target.mouseDown(button);
+      _heldFor.start();
+    } finally {
+      _downReady.complete();
+    }
+  }
+
+  Future<void> release(Duration minimum,
+      [MacGestureActionSink? fallback, bool flushMotion = true]) async {
+    if (_up != null) return _up!;
+    final remaining = minimum - _heldFor.elapsed;
+    if (isPulsing) {
+      await _pulse!.future;
+    } else if (!_ending && remaining > Duration.zero) {
+      final pulse = _pulse = Completer<void>();
+      _timer = Timer(remaining, pulse.complete);
+      await pulse.future;
+    }
+    final target = sink ?? fallback;
+    if (flushMotion &&
+        !_ending &&
+        button == MouseButtons.left &&
+        target is FfiMacGestureActionSink) {
+      final motion = target.flushCursorMoves();
+      if (motion != null) await motion;
+    }
+    await _sendUp(target);
+  }
+
+  Future<void> endNow([MacGestureActionSink? fallback]) {
+    _ending = true;
+    _timer?.cancel();
+    final pulse = _pulse;
+    if (pulse != null && !pulse.isCompleted) pulse.complete();
+    final target = sink ?? fallback;
+    if (!_downReady.isCompleted) {
+      return _downReady.future.then((_) => _sendUp(target));
+    }
+    return _sendUp(target);
+  }
+
+  Future<void> _sendUp(MacGestureActionSink? target) {
+    if (target == null) return Future<void>.value();
+    return _up ??=
+        button == MouseButtons.left && target is FfiMacGestureActionSink
+            ? target.sendLeftUp()
+            : target.mouseUp(button);
+  }
+}
+
+class _LeftHoldToken {
+  final MacLeftHolder holder;
+  final MacGestureActionSink? sink;
+  final Offset? dragOrigin;
+  final int pressEpoch;
+  bool canceled = false;
+  bool teardown = false;
+  bool enteredNative = false;
+  bool released = false;
+  Duration minHoldDuration = Duration.zero;
+
+  _LeftHoldToken(this.holder, this.sink, this.dragOrigin, this.pressEpoch);
+}
+
+class _RightHoldToken {
+  _NativeButtonPress? native;
+  bool teardown = false;
+}
+
+class _HeldCursorMove {
+  final MacGestureActionSink sink;
+  final bool absolute;
+  final _LeftHoldToken? token;
+  final bool Function()? isCanceled;
+  Offset offset;
+
+  _HeldCursorMove(
+      this.sink, this.offset, this.absolute, this.token, this.isCanceled);
 }
 
 class MacTouchRipple {
@@ -24,14 +132,12 @@ class MacTouchRipple {
 
 /// Shared visual state for native-feeling mobile touch feedback:
 /// - Short tap / right-click ripples (replaces permanent PC cursor arrow)
-/// - Touch-and-hold charging ring before right-click / precision cursor activates
-/// - Dragging halo during tap-and-drag
-/// - On-demand iPadOS-style frosted dot reticle during precision-tuning,
-///   capsule one-handed trackpad, or enhanced trackpad cursor motion
+/// - Touch-and-hold charging ring before right-click / drag-select activates
+/// - Dragging halo during long-press drag-select and tap-and-drag
+/// - On-demand iPadOS-style frosted dot reticle during
+///   capsule one-handed trackpad or enhanced trackpad cursor motion
 class MacTouchFeedbackBus extends ChangeNotifier {
-  static final MacTouchFeedbackBus instance = MacTouchFeedbackBus._();
-
-  MacTouchFeedbackBus._();
+  static final MacTouchFeedbackBus instance = MacTouchFeedbackBus();
 
   static const Duration kRippleDuration = Duration(milliseconds: 220);
   static const Duration kReticleIdleFadeDelay = Duration(milliseconds: 1400);
@@ -41,10 +147,21 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   DateTime? _holdStartedAt;
   bool _holdArmed = false;
   Offset? _dragPosition;
-  Offset? _precisionFingerPosition;
   bool _reticleVisible = false;
   bool _reticleSticky = false;
-  bool _virtualLeftButtonHeld = false;
+  final _input = MacInputQueue();
+  // Pointer events update active holders immediately. Each token takes and
+  // releases its share of the native button only when its FIFO job runs.
+  final _activeHoldTokens = <MacLeftHolder, _LeftHoldToken>{};
+  final _queuedTokens = <_LeftHoldToken>{};
+  final _nativeLeftTokens = <_LeftHoldToken>{};
+  int _pressEpoch = 0;
+  _NativeButtonPress? _nativeLeft;
+  _HeldCursorMove? _pendingMove;
+  FfiMacGestureActionSink? _activeMovingSink;
+
+  _RightHoldToken? _activeRightToken;
+  final _queuedRightTokens = <_RightHoldToken>{};
 
   Timer? _reticleFadeTimer;
 
@@ -53,14 +170,287 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   DateTime? get holdStartedAt => _holdStartedAt;
   bool get holdArmed => _holdArmed;
   Offset? get dragPosition => _dragPosition;
-  Offset? get precisionFingerPosition => _precisionFingerPosition;
   bool get reticleVisible => _reticleVisible;
-  bool get virtualLeftButtonHeld => _virtualLeftButtonHeld;
+  bool get virtualLeftButtonHeld =>
+      _activeHoldTokens.containsKey(MacLeftHolder.virtualLeft);
+  bool get canvasDragHeld =>
+      _activeHoldTokens.containsKey(MacLeftHolder.canvasDrag);
+  bool get leftButtonHeld => _activeHoldTokens.isNotEmpty;
+  bool get hasPendingLeftInput => _input.isBusy;
+  bool get virtualRightButtonActive =>
+      _activeRightToken != null ||
+      _queuedRightTokens.any((token) => !token.teardown);
+
+  bool acquireLeftHold(MacLeftHolder holder, MacGestureActionSink? sink,
+      {Offset? dragOrigin}) {
+    if (_activeHoldTokens.containsKey(holder)) return false;
+    final first = _activeHoldTokens.isEmpty;
+    if (first) _pressEpoch++;
+    final token = _LeftHoldToken(holder, sink, dragOrigin, _pressEpoch);
+    _activeHoldTokens[holder] = token;
+    _queuedTokens.add(token);
+    // An external hold is already down. Joining it on an idle queue needs
+    // no native call before the first relative cursor update.
+    final external = _activeHoldTokens[MacLeftHolder.virtualLeft];
+    if (sink == null ||
+        (external != null &&
+            external.sink == null &&
+            dragOrigin == null &&
+            !_input.isBusy)) {
+      unawaited(_joinNativeLeft(token));
+    } else {
+      unawaited(queueLeftInput(() => _enterLeftToken(token)));
+    }
+    notifyListeners();
+    return first;
+  }
+
+  Future<void> _enterLeftToken(_LeftHoldToken token) async {
+    if (token.holder == MacLeftHolder.virtualLeft) await Future<void>.value();
+    if (!token.canceled && token.dragOrigin != null) {
+      final positioned = await token.sink!.moveCursorToLocal(token.dragOrigin!);
+      if (!positioned) token.canceled = true;
+    }
+    if (token.canceled) {
+      _queuedTokens.remove(token);
+      if (identical(_activeHoldTokens[token.holder], token)) {
+        _activeHoldTokens.remove(token.holder);
+        if (identical(_pendingMove?.token, token)) _pendingMove = null;
+        notifyListeners();
+      }
+      return;
+    }
+    await _joinNativeLeft(token);
+  }
+
+  Future<void> _joinNativeLeft(_LeftHoldToken token) {
+    token.enteredNative = true;
+    _nativeLeftTokens.add(token);
+    if (_nativeLeft != null) return Future<void>.value();
+    final press = _nativeLeft = _NativeButtonPress(MouseButtons.left, token.sink,
+        pressEpoch: token.pressEpoch);
+    return press.down();
+  }
+
+  bool releaseLeftHold(MacLeftHolder holder, MacGestureActionSink? sink,
+      {Duration minHoldDuration = Duration.zero,
+      bool cancelUnstarted = false}) {
+    final token = _activeHoldTokens.remove(holder);
+    if (token == null) return false;
+    token.minHoldDuration = minHoldDuration;
+    if (cancelUnstarted && !token.enteredNative) token.canceled = true;
+    final last = _activeHoldTokens.isEmpty;
+    if (last) unawaited(_activeMovingSink?.flushCursorMoves());
+    unawaited(queueLeftInput(() => _exitLeftToken(token, sink)));
+    notifyListeners();
+    return last;
+  }
+
+  bool cancelLeftHold(MacLeftHolder holder, [MacGestureActionSink? sink]) {
+    final token = _activeHoldTokens.remove(holder);
+    if (token == null) return false;
+    _markLeftTeardown(token);
+    if (token.pressEpoch == _nativeLeft?.pressEpoch) {
+      _maybeFastReleaseNativeLeft(sink);
+    }
+    unawaited(queueLeftInput(() => _exitLeftToken(token, sink)));
+    notifyListeners();
+    return _activeHoldTokens.isEmpty;
+  }
+
+  void forceReleaseLeftHold(MacLeftHolder holder,
+      [MacGestureActionSink? sink]) {
+    final active = _activeHoldTokens.remove(holder);
+    final virtualEpoch =
+        _activeHoldTokens[MacLeftHolder.virtualLeft]?.pressEpoch;
+    for (final token in _queuedTokens.where((t) => t.holder == holder)) {
+      // A normal canvas lift has already committed its last move. Keep it
+      // when the overlay is still holding the same native button down.
+      _markLeftTeardown(token,
+          keepMotion: token != active &&
+              token.enteredNative &&
+              token.pressEpoch == virtualEpoch);
+    }
+    _maybeFastReleaseNativeLeft(sink, teardownHolder: holder);
+    if (active != null) {
+      unawaited(queueLeftInput(() => _exitLeftToken(active, sink)));
+      notifyListeners();
+    }
+  }
+
+  void _markLeftTeardown(_LeftHoldToken token, {bool keepMotion = false}) {
+    token.teardown = true;
+    if (!keepMotion) token.canceled = true;
+    if (identical(_pendingMove?.token, token)) _pendingMove = null;
+  }
+
+  void _maybeFastReleaseNativeLeft(MacGestureActionSink? fallback,
+      {MacLeftHolder? teardownHolder}) {
+    final press = _nativeLeft;
+    if (press == null) return;
+    // Canceling one pointer cannot revoke a pulse committed by an earlier tap.
+    final revokedPulse =
+        teardownHolder != null && press.pulseOwner == teardownHolder;
+    if (revokedPulse) {
+      press.minHoldDuration = Duration.zero;
+      press.pulseOwner = null;
+    }
+    if (_activeHoldTokens.values.any((t) => t.pressEpoch == press.pressEpoch) ||
+        _nativeLeftTokens.any((t) => !t.teardown) ||
+        _queuedTokens.any((t) =>
+            t.pressEpoch == press.pressEpoch &&
+            !t.canceled &&
+            !t.teardown &&
+            !t.released &&
+            !(revokedPulse && press.isPulsing))) {
+      return;
+    }
+    _activeMovingSink?.discardPendingCursorMove();
+    for (final token in _nativeLeftTokens) {
+      token.released = true;
+    }
+    _nativeLeftTokens.clear();
+    if (press.hasPendingPulse) {
+      unawaited(press.release(press.minHoldDuration, fallback, false));
+    } else {
+      unawaited(press.endNow(fallback));
+    }
+  }
+
+  Future<void> _exitLeftToken(
+      _LeftHoldToken token, MacGestureActionSink? fallback) async {
+    try {
+      if (!token.enteredNative) return;
+      _nativeLeftTokens.remove(token);
+      final press = _nativeLeft;
+      if (press == null) return;
+      if (!token.teardown && token.minHoldDuration > press.minHoldDuration) {
+        press.minHoldDuration = token.minHoldDuration;
+        press.pulseOwner = token.holder;
+      }
+      if (_nativeLeftTokens.isNotEmpty) return;
+      try {
+        if (token.teardown && !press.hasPendingPulse) {
+          await press.endNow(fallback);
+        } else {
+          await press.release(
+              press.minHoldDuration, token.sink == null ? null : fallback);
+        }
+      } finally {
+        _nativeLeft = null;
+      }
+    } finally {
+      token.released = true;
+      _queuedTokens.remove(token);
+    }
+  }
+
+  Future<T> queueLeftInput<T>(FutureOr<T> Function() send) {
+    _pendingMove = null;
+    return _input.run(send);
+  }
+
+  void acquireRightHold(MacGestureActionSink sink) {
+    if (_activeRightToken != null) return;
+    final token = _activeRightToken = _RightHoldToken();
+    _queuedRightTokens.add(token);
+    unawaited(queueLeftInput(() async {
+      await Future<void>.value();
+      if (token.teardown) return;
+      final press = token.native = _NativeButtonPress(MouseButtons.right, sink);
+      await press.down();
+    }));
+    notifyListeners();
+  }
+
+  Future<void> releaseRightHold({Duration minHoldDuration = Duration.zero}) {
+    final token = _activeRightToken;
+    if (token == null) return Future<void>.value();
+    _activeRightToken = null;
+    return queueLeftInput(() async {
+      try {
+        await token.native?.release(minHoldDuration);
+      } finally {
+        _queuedRightTokens.remove(token);
+        notifyListeners();
+      }
+    });
+  }
+
+  void cancelRightHold() {
+    final token = _activeRightToken;
+    if (token == null) return;
+    token.teardown = true;
+    unawaited(token.native?.endNow());
+    unawaited(releaseRightHold());
+  }
+
+  void forceReleaseRightHold() {
+    for (final token in _queuedRightTokens) {
+      token.teardown = true;
+      unawaited(token.native?.endNow());
+    }
+    unawaited(releaseRightHold());
+  }
+
+  void moveHeldCursor(MacGestureActionSink sink, Offset delta,
+          {bool bindHold = true, bool Function()? isCanceled}) =>
+      _queueCursorMove(sink, delta,
+          absolute: false, bindHold: bindHold, isCanceled: isCanceled);
+
+  void moveHeldCursorToLocal(MacGestureActionSink sink, Offset position) {
+    if (canvasDragHeld) _queueCursorMove(sink, position, absolute: true);
+  }
+
+  void _queueCursorMove(MacGestureActionSink sink, Offset offset,
+      {required bool absolute,
+      bool bindHold = true,
+      bool Function()? isCanceled}) {
+    final token = bindHold
+        ? (_activeHoldTokens[MacLeftHolder.canvasDrag] ??
+            _activeHoldTokens[MacLeftHolder.virtualLeft])
+        : null;
+    final pending = _pendingMove;
+    if (pending != null &&
+        identical(pending.sink, sink) &&
+        identical(pending.token, token) &&
+        identical(pending.isCanceled, isCanceled) &&
+        pending.absolute == absolute) {
+      pending.offset = absolute ? offset : pending.offset + offset;
+      return;
+    }
+    final move = _HeldCursorMove(sink, offset, absolute, token, isCanceled);
+    _pendingMove = move;
+    unawaited(_input.run<void>(() async {
+      if (identical(_pendingMove, move)) _pendingMove = null;
+      if (isCanceled?.call() == true) return;
+      if (token != null &&
+          (token.canceled || token.released || !token.enteredNative)) return;
+      if (absolute) {
+        if (_nativeLeft != null) await sink.moveCursorToLocal(move.offset);
+        return;
+      }
+      final frameSink = sink is FfiMacGestureActionSink ? sink : null;
+      _activeMovingSink = frameSink;
+      try {
+        final moved = sink.moveCursorByDelta(move.offset, isTouchMode: false);
+        if (token == null ||
+            !identical(token, _activeHoldTokens[token.holder])) {
+          unawaited(frameSink?.flushCursorMoves());
+        }
+        await moved;
+      } finally {
+        _activeMovingSink = null;
+      }
+    }));
+  }
 
   void setVirtualLeftButtonHeld(bool held) {
-    if (_virtualLeftButtonHeld == held) return;
-    _virtualLeftButtonHeld = held;
-    notifyListeners();
+    if (held) {
+      acquireLeftHold(MacLeftHolder.virtualLeft, null);
+    } else {
+      releaseLeftHold(MacLeftHolder.virtualLeft, null);
+    }
   }
 
   bool get needsContinuousAnimation =>
@@ -97,12 +487,6 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   void updateDrag(Offset? position) {
     if (_dragPosition == position) return;
     _dragPosition = position;
-    notifyListeners();
-  }
-
-  void updatePrecisionFinger(Offset? position) {
-    if (_precisionFingerPosition == position) return;
-    _precisionFingerPosition = position;
     notifyListeners();
   }
 
@@ -156,10 +540,19 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     _holdStartedAt = null;
     _holdArmed = false;
     _dragPosition = null;
-    _precisionFingerPosition = null;
     _reticleVisible = false;
     _reticleSticky = false;
-    _virtualLeftButtonHeld = false;
+    // The canvas resets these visuals on disposal. Its sibling overlay can
+    // still own a real press and will release it on pointer up or disposal.
+    final external = _activeHoldTokens[MacLeftHolder.virtualLeft];
+    if (external != null && external.sink == null) {
+      _activeHoldTokens.remove(MacLeftHolder.virtualLeft);
+      _queuedTokens.remove(external);
+      _nativeLeftTokens.remove(external);
+      if (_nativeLeftTokens.isEmpty && _nativeLeft?.sink == null) {
+        _nativeLeft = null;
+      }
+    }
     notifyListeners();
   }
 }
@@ -177,16 +570,6 @@ Offset computeRemoteCursorScreenPos({
     cursorX * canvasScale + canvasX,
     cursorY * canvasScale + canvasY + adjustY,
   );
-}
-
-/// Pure helper computing the upward-offset precision anchor so the user's finger
-/// never obscures tiny macOS window buttons or text characters.
-Offset computePrecisionOffsetOrigin(
-  Offset fingerDownPos, {
-  double upwardOffset = 36.0,
-}) {
-  final y = math.max(4.0, fingerDownPos.dy - upwardOffset);
-  return Offset(fingerDownPos.dx, y);
 }
 
 /// Non-interactive overlay rendering mobile-native touch ripples, hold rings,
@@ -293,7 +676,7 @@ class _MacTouchVisualOverlayState extends State<MacTouchVisualOverlay>
 
   void _onCursorOrCanvasChanged() {
     if (!mounted) return;
-    if (!_bus.reticleVisible && _bus.precisionFingerPosition == null) {
+    if (!_bus.reticleVisible) {
       return;
     }
     setState(() {});
@@ -337,9 +720,6 @@ class _MacTouchVisualOverlayState extends State<MacTouchVisualOverlay>
               holdStartedAt: _bus.holdStartedAt,
               holdArmed: _bus.holdArmed,
               dragPosition: _bus.dragPosition,
-              precisionFingerPosition:
-                  showReticle ? _bus.precisionFingerPosition : null,
-              reticlePosition: showReticle ? cursorPos : null,
               now: DateTime.now(),
             ),
           ),
@@ -363,8 +743,6 @@ class _MacTouchFeedbackPainter extends CustomPainter {
   final DateTime? holdStartedAt;
   final bool holdArmed;
   final Offset? dragPosition;
-  final Offset? precisionFingerPosition;
-  final Offset? reticlePosition;
   final DateTime now;
 
   static const int _holdDelayShowMs = 110;
@@ -376,8 +754,6 @@ class _MacTouchFeedbackPainter extends CustomPainter {
     required this.holdStartedAt,
     required this.holdArmed,
     required this.dragPosition,
-    required this.precisionFingerPosition,
-    required this.reticlePosition,
     required this.now,
   });
 
@@ -455,7 +831,7 @@ class _MacTouchFeedbackPainter extends CustomPainter {
       }
     }
 
-    // 3. Dragging halo during tap-and-drag.
+    // 3. Dragging halo during long-press drag-select and tap-and-drag.
     if (dragPosition != null) {
       canvas.drawCircle(
         dragPosition!,
@@ -473,24 +849,6 @@ class _MacTouchFeedbackPainter extends CustomPainter {
           ..strokeWidth = 1.8,
       );
     }
-
-    // 4. Subtle guide tether connecting finger to offset precision reticle.
-    if (precisionFingerPosition != null && reticlePosition != null) {
-      canvas.drawLine(
-        precisionFingerPosition!,
-        reticlePosition!,
-        Paint()
-          ..color = Colors.white.withOpacity(0.32)
-          ..strokeWidth = 1.2,
-      );
-      canvas.drawCircle(
-        precisionFingerPosition!,
-        5.0,
-        Paint()
-          ..color = Colors.white.withOpacity(0.35)
-          ..style = PaintingStyle.fill,
-      );
-    }
   }
 
   @override
@@ -503,9 +861,7 @@ class _MacTouchFeedbackPainter extends CustomPainter {
     }
     return oldDelegate.holdOrigin != holdOrigin ||
         oldDelegate.holdArmed != holdArmed ||
-        oldDelegate.dragPosition != dragPosition ||
-        oldDelegate.precisionFingerPosition != precisionFingerPosition ||
-        oldDelegate.reticlePosition != reticlePosition;
+        oldDelegate.dragPosition != dragPosition;
   }
 }
 

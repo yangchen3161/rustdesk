@@ -372,7 +372,7 @@ void main() {
     });
 
     testWidgets(
-        'long press triggers right click on lift, precision cursor on move',
+        'long press triggers right click on lift, left-button drag on move',
         (tester) async {
       final sink = _RecordingSink();
       final controller = MacTouchGestureController(
@@ -394,19 +394,29 @@ void main() {
         );
 
         sink.mouseEvents.clear();
+        sink.cursorMovesTo.clear();
         sink.cursorDeltas.clear();
 
-        // Long press -> move => precision damped cursor movement, no right click
+        // Long press -> move => left-button hold drag/selection, no right click
         controller.handlePointerDown(_down(2, const Offset(150, 150), 600));
         await tester.pump(const Duration(milliseconds: 450));
         controller.handlePointerMove(_move(2, const Offset(170, 150), 1060));
+        await tester.pump();
         controller.handlePointerMove(_move(2, const Offset(190, 150), 1080));
         controller.handlePointerUp(_up(2, const Offset(190, 150), 1100));
         await tester.pump();
 
-        expect(sink.mouseEvents, isEmpty);
-        expect(sink.cursorDeltas, isNotEmpty);
-        expect(sink.cursorDeltas.first.dx, closeTo(20 * 0.35, 0.01));
+        expect(
+          sink.mouseEvents,
+          [('down', MouseButtons.left), ('up', MouseButtons.left)],
+        );
+        expect(sink.cursorDeltas, isEmpty);
+        expect(
+          sink.cursorMovesTo,
+          containsAllInOrder(
+            [const Offset(150, 150), const Offset(170, 150), const Offset(190, 150)],
+          ),
+        );
       } finally {
         controller.dispose();
       }
@@ -627,7 +637,7 @@ void main() {
     });
 
     testWidgets(
-        'cursorless touch emits ripples, upward-offset precision reticle, and optional auto-click',
+        'cursorless touch emits ripples and unified long-press drag halo',
         (tester) async {
       final sink = _RecordingSink();
       final bus = MacTouchFeedbackBus.instance..resetAll();
@@ -653,7 +663,8 @@ void main() {
         expect(bus.ripples.last.kind, MacTouchRippleKind.leftTap);
         expect(bus.reticleVisible, isFalse);
 
-        // Long press -> move reveals upward-offset reticle (-36px) & auto-clicks on lift.
+        // Long press -> move holds left button at press point, shows drag halo,
+        // keeps reticle hidden, and releases once on lift (ignoring legacy flag).
         sink.cursorMovesTo.clear();
         sink.mouseEvents.clear();
         controller.handlePointerDown(_down(2, const Offset(200, 300), 600));
@@ -661,22 +672,23 @@ void main() {
         expect(bus.holdArmed, isTrue);
 
         controller.handlePointerMove(_move(2, const Offset(215, 300), 1070));
-        expect(bus.reticleVisible, isTrue);
+        expect(bus.holdOrigin, isNull);
+        expect(bus.dragPosition, const Offset(215, 300));
+        expect(bus.reticleVisible, isFalse);
+        await tester.pump();
         expect(
-          sink.cursorMovesTo.last,
-          computePrecisionOffsetOrigin(const Offset(200, 300)),
+          sink.cursorMovesTo,
+          containsAllInOrder([const Offset(200, 300), const Offset(215, 300)]),
         );
+        expect(sink.mouseEvents, [('down', MouseButtons.left)]);
 
         controller.handlePointerUp(_up(2, const Offset(215, 300), 1100));
         await tester.pump(const Duration(milliseconds: 40));
+        expect(bus.dragPosition, isNull);
         expect(
           sink.mouseEvents,
           [('down', MouseButtons.left), ('up', MouseButtons.left)],
         );
-
-        // Reticle auto-fades after brief release delay.
-        await tester.pump(const Duration(milliseconds: 260));
-        expect(bus.reticleVisible, isFalse);
 
         // Cursor screen coordinate math matches CursorPaint mapping.
         expect(

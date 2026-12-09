@@ -1,11 +1,8 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_controller.dart';
-import 'package:flutter_hbb/models/input_model.dart';
 
 /// Optional, draggable floating Left/Right virtual mouse buttons mounted above
 /// [MacTouchGestureSurface].
@@ -48,14 +45,8 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
   Offset? _position;
 
   int? _leftPointerId;
-  bool _leftDownSent = false;
-  DateTime? _leftDownAt;
-  Timer? _leftReleaseTimer;
 
   int? _rightPointerId;
-  bool _rightDownSent = false;
-  DateTime? _rightDownAt;
-  Timer? _rightReleaseTimer;
 
   MacGestureConfigStore get _store =>
       widget.configStore ?? MacGestureConfigStore.instance;
@@ -111,126 +102,65 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
 
   void _onLeftPointerDown(PointerDownEvent event) {
     if (_leftPointerId != null) return;
-    if (_leftReleaseTimer != null) {
-      _leftReleaseTimer?.cancel();
-      _leftReleaseTimer = null;
-      _commitLeftRelease(notifyUi: false);
-    }
     _leftPointerId = event.pointer;
-    _leftDownSent = true;
-    _leftDownAt = DateTime.now();
-    _feedback.setVirtualLeftButtonHeld(true);
+    _feedback.acquireLeftHold(MacLeftHolder.virtualLeft, widget.sink);
     _feedback.showReticle(sticky: true);
     widget.sink.triggerHaptic(MacHapticType.light);
-    unawaited(widget.sink.mouseDown(MouseButtons.left));
     if (mounted) setState(() {});
   }
 
   void _onLeftPointerUp(PointerUpEvent event) {
     if (_leftPointerId != event.pointer) return;
-    _leftPointerId = null;
-    _scheduleOrCommitLeftRelease();
+    _commitLeftRelease();
   }
 
   void _onLeftPointerCancel(PointerCancelEvent event) {
     if (_leftPointerId != event.pointer) return;
+    _commitLeftRelease(cancelPointer: true);
+  }
+
+  void _commitLeftRelease(
+      {bool notifyUi = true, bool teardown = false, bool cancelPointer = false}) {
+    final wasDown = _leftPointerId != null;
     _leftPointerId = null;
-    _leftReleaseTimer?.cancel();
-    _leftReleaseTimer = null;
-    _commitLeftRelease();
-  }
-
-  void _scheduleOrCommitLeftRelease() {
-    if (!_leftDownSent) return;
-    final elapsed = _leftDownAt != null
-        ? DateTime.now().difference(_leftDownAt!)
-        : widget.clickPulseDuration;
-    final remaining = widget.clickPulseDuration - elapsed;
-    if (remaining > Duration.zero) {
-      _leftReleaseTimer?.cancel();
-      _leftReleaseTimer = Timer(remaining, () {
-        _leftReleaseTimer = null;
-        _commitLeftRelease();
-      });
-      return;
+    if (teardown) {
+      _feedback.forceReleaseLeftHold(MacLeftHolder.virtualLeft);
+    } else if (cancelPointer) {
+      _feedback.cancelLeftHold(MacLeftHolder.virtualLeft, widget.sink);
+    } else if (wasDown) {
+      _feedback.releaseLeftHold(MacLeftHolder.virtualLeft, widget.sink,
+          minHoldDuration: widget.clickPulseDuration);
     }
-    _commitLeftRelease();
-  }
-
-  void _commitLeftRelease({bool notifyUi = true}) {
-    final wasDown = _leftDownSent;
-    _leftDownSent = false;
-    _leftDownAt = null;
-    _feedback.setVirtualLeftButtonHeld(false);
-    if (wasDown) {
-      _feedback.hideReticle(delay: const Duration(milliseconds: 220));
-      unawaited(widget.sink.mouseUp(MouseButtons.left));
-    }
+    if (wasDown) _feedback.hideReticle(delay: const Duration(milliseconds: 220));
     if (notifyUi && mounted) setState(() {});
   }
 
   void _onRightPointerDown(PointerDownEvent event) {
     if (_rightPointerId != null) return;
-    if (_rightReleaseTimer != null) {
-      _rightReleaseTimer?.cancel();
-      _rightReleaseTimer = null;
-      _commitRightRelease(notifyUi: false);
-    }
     _rightPointerId = event.pointer;
-    _rightDownSent = true;
-    _rightDownAt = DateTime.now();
+    _feedback.acquireRightHold(widget.sink);
     widget.sink.triggerHaptic(MacHapticType.light);
-    unawaited(widget.sink.mouseDown(MouseButtons.right));
     if (mounted) setState(() {});
   }
 
-  void _onRightPointerUp(PointerUpEvent event) {
+  Future<void> _onRightPointerUp(PointerUpEvent event) async {
     if (_rightPointerId != event.pointer) return;
     _rightPointerId = null;
-    if (!_rightDownSent) return;
-    final elapsed = _rightDownAt != null
-        ? DateTime.now().difference(_rightDownAt!)
-        : widget.clickPulseDuration;
-    final remaining = widget.clickPulseDuration - elapsed;
-    if (remaining > Duration.zero) {
-      _rightReleaseTimer?.cancel();
-      _rightReleaseTimer = Timer(remaining, () {
-        _rightReleaseTimer = null;
-        _commitRightRelease();
-      });
-      return;
-    }
-    _commitRightRelease();
+    await _feedback.releaseRightHold(minHoldDuration: widget.clickPulseDuration);
+    if (mounted) setState(() {});
   }
 
   void _onRightPointerCancel(PointerCancelEvent event) {
     if (_rightPointerId != event.pointer) return;
     _rightPointerId = null;
-    _rightReleaseTimer?.cancel();
-    _rightReleaseTimer = null;
-    _commitRightRelease();
-  }
-
-  void _commitRightRelease({bool notifyUi = true}) {
-    final wasDown = _rightDownSent;
-    _rightDownSent = false;
-    _rightDownAt = null;
-    if (wasDown) {
-      unawaited(widget.sink.mouseUp(MouseButtons.right));
-    }
-    if (notifyUi && mounted) setState(() {});
+    _feedback.cancelRightHold();
+    if (mounted) setState(() {});
   }
 
   void _forceReleaseAll({bool notifyUi = true}) {
-    _leftPointerId = null;
-    _leftReleaseTimer?.cancel();
-    _leftReleaseTimer = null;
-    _commitLeftRelease(notifyUi: notifyUi);
-
     _rightPointerId = null;
-    _rightReleaseTimer?.cancel();
-    _rightReleaseTimer = null;
-    _commitRightRelease(notifyUi: notifyUi);
+    _feedback.forceReleaseRightHold();
+    _commitLeftRelease(notifyUi: notifyUi, teardown: true);
   }
 
   Offset _clampedPosition(Size viewport) {
@@ -263,8 +193,8 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
             return const SizedBox.shrink();
           }
           final pos = _clampedPosition(viewport);
-          final leftActive = _leftPointerId != null || _leftDownSent;
-          final rightActive = _rightPointerId != null || _rightDownSent;
+          final leftActive = _leftPointerId != null;
+          final rightActive = _feedback.virtualRightButtonActive;
 
           return Stack(
             fit: StackFit.expand,

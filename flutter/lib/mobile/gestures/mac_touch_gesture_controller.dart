@@ -12,7 +12,6 @@ enum MacGesturePhase {
   idle,
   singlePending,
   longPressArmed,
-  precisionCursor,
   dragging,
   panningCanvas,
   scrolling,
@@ -54,7 +53,7 @@ class _ActivePointer {
 /// Key properties:
 /// - Eliminates the legacy 200ms debounce timer in [CustomTouchGestureRecognizer].
 /// - Feeds macOS pixel-level bidirectional trackpad scrolling (`type: 'trackpad'`) with inertial fling.
-/// - Separates single-finger scroll, tap-and-drag, long-press right-click, and long-press precision cursor.
+/// - Separates single-finger scroll, tap-and-drag, long-press right-click, and long-press drag-select.
 /// - Prevents accidental single-finger taps/drags when lifting multi-finger gestures asynchronously.
 class MacTouchGestureController {
   // Matches Android's natural thumb tap tolerance so tiny finger-pad jitter
@@ -96,6 +95,10 @@ class MacTouchGestureController {
   bool _isSecondTapCandidate = false;
   bool _gestureBlocked = false;
 
+  late final _leftHold = feedback ?? MacTouchFeedbackBus();
+  MacGesturePreset? _activeGesturePreset;
+  bool _suppressTwoFingerTap = false;
+
   Timer? _longPressTimer;
   Offset? _longPressArmedPos;
   Duration? _lastSingleTapUpTs;
@@ -124,8 +127,6 @@ class MacTouchGestureController {
   // Three-finger tracking state.
   Offset _threeFingerInitialFocal = Offset.zero;
   bool _threeFingerTriggered = false;
-  bool _directDragStartInFlight = false;
-  Offset? _pendingDirectDragPos;
 
   MacTouchGestureController({
     required this.sink,
@@ -140,6 +141,8 @@ class MacTouchGestureController {
   bool get isLeftButtonHeld => _leftButtonHeld;
 
   MacGestureConfig get _config => configProvider();
+  MacGesturePreset get _effectivePreset =>
+      _activeGesturePreset ?? _config.preset;
 
   void handlePointerDown(PointerDownEvent event) {
     if (!kTouchBasedDeviceKinds.contains(event.kind)) return;
@@ -218,7 +221,7 @@ class MacTouchGestureController {
     if (!kTouchBasedDeviceKinds.contains(event.kind)) return;
     _pointers.remove(event.pointer);
     _cancelLongPressTimer();
-    _releaseLeftButtonIfHeld();
+    _releaseLeftButtonIfHeld(interrupted: true);
     if (_pointers.isEmpty) {
       sink.showStatusHint(null);
       _resetGestureCycle();
@@ -235,13 +238,15 @@ class MacTouchGestureController {
   void dispose() {
     stopFling();
     _cancelLongPressTimer();
-    _releaseLeftButtonIfHeld();
+    _leftButtonHeld = false;
+    _leftHold.forceReleaseLeftHold(MacLeftHolder.canvasDrag, sink);
     _pointers.clear();
   }
 
   // --- Single-finger handling ---
 
   void _onFirstFingerDown(PointerDownEvent event) {
+    _activeGesturePreset = _config.preset;
     _gestureBlocked = sink.isBlocked(event.localPosition);
     if (_gestureBlocked) {
       _phase = MacGesturePhase.settled;
@@ -268,9 +273,9 @@ class MacTouchGestureController {
 
     // Pre-hover on finger down in direct-touch mode so macOS/Electron apps
     // finish processing mouseMoved/mouseEntered before the click arrives on lift.
-    if (_config.preset == MacGesturePreset.directTouchScroll &&
+    if (_effectivePreset == MacGesturePreset.directTouchScroll &&
         sink.isInRemoteRect(event.localPosition)) {
-      unawaited(sink.moveCursorToLocal(event.localPosition));
+      unawaited(_moveDirectCursor(event.localPosition));
     }
   }
 
@@ -287,10 +292,10 @@ class MacTouchGestureController {
       _phase = MacGesturePhase.longPressArmed;
       feedback?.markHoldArmed();
       sink.triggerHaptic(MacHapticType.medium);
-      sink.showStatusHint('松手右键 · 移动微调光标', transient: false);
-      if (_config.preset == MacGesturePreset.directTouchScroll &&
+      sink.showStatusHint('松手右键 · 拖动左键框选', transient: false);
+      if (_effectivePreset == MacGesturePreset.directTouchScroll &&
           sink.isInRemoteRect(armedPos)) {
-        unawaited(sink.moveCursorToLocal(armedPos));
+        unawaited(_moveDirectCursor(armedPos));
       }
     });
   }
@@ -308,7 +313,7 @@ class MacTouchGestureController {
         return;
       }
 
-      if (_config.preset == MacGesturePreset.directTouchScroll) {
+      if (_effectivePreset == MacGesturePreset.directTouchScroll) {
         if (_config.directTouchLayout ==
             DirectTouchScrollLayout.singleFingerScrollTwoFingerPan) {
           _phase = MacGesturePhase.scrolling;
@@ -338,44 +343,42 @@ class MacTouchGestureController {
         }
         break;
       case MacGesturePhase.longPressArmed:
-        final armedDist = (track.position -
-                (_longPressArmedPos ?? track.downPosition))
-            .distance;
+        final armedOrigin = _longPressArmedPos ?? track.downPosition;
+        final armedDist = (track.position - armedOrigin).distance;
         if (armedDist >= kPrecisionMoveSlop) {
-          _phase = MacGesturePhase.precisionCursor;
           feedback?.clearHold();
-          feedback?.showReticle(sticky: true);
-          feedback?.updatePrecisionFinger(track.position);
-          sink.triggerHaptic(MacHapticType.selection);
-          sink.showStatusHint(
-            _config.precisionAutoClickOnRelease
-                ? '精准微调 · 松手点击'
-                : '精准微调光标',
-            transient: false,
-          );
-          if (_config.preset == MacGesturePreset.directTouchScroll) {
-            final offsetAnchor =
-                computePrecisionOffsetOrigin(track.downPosition);
-            if (sink.isInRemoteRect(offsetAnchor)) {
-              unawaited(sink.moveCursorToLocal(offsetAnchor));
+          if (_effectivePreset == MacGesturePreset.directTouchScroll) {
+            if (!sink.isInRemoteRect(armedOrigin) ||
+                !sink.isInRemoteRect(track.position)) {
+              _phase = MacGesturePhase.settled;
+              sink.showStatusHint(null);
+              break;
             }
+            _phase = MacGesturePhase.dragging;
+            feedback?.updateDrag(track.position);
+            sink.triggerHaptic(MacHapticType.light);
+            sink.showStatusHint('拖拽中', transient: false);
+            _acquireCanvasDrag(origin: armedOrigin);
+            _leftHold.moveHeldCursorToLocal(sink, track.position);
+          } else {
+            _phase = MacGesturePhase.dragging;
+            feedback?.updateDrag(track.position);
+            feedback?.showReticle(sticky: false);
+            sink.triggerHaptic(MacHapticType.light);
+            sink.showStatusHint('拖拽中', transient: false);
+            _acquireCanvasDrag();
+            _moveCursorAccelerated(
+              track.position - armedOrigin,
+              track.velocityTracker.getVelocity().pixelsPerSecond.distance,
+            );
           }
-          _moveCursorPrecision(delta);
         }
-        break;
-      case MacGesturePhase.precisionCursor:
-        feedback?.updatePrecisionFinger(track.position);
-        _moveCursorPrecision(delta);
         break;
       case MacGesturePhase.dragging:
         feedback?.updateDrag(track.position);
-        if (_config.preset == MacGesturePreset.directTouchScroll) {
-          if (sink.isInRemoteRect(track.position)) {
-            if (_directDragStartInFlight) {
-              _pendingDirectDragPos = track.position;
-            } else {
-              unawaited(sink.moveCursorToLocal(track.position));
-            }
+        if (_effectivePreset == MacGesturePreset.directTouchScroll) {
+          if (_leftHold.canvasDragHeld && sink.isInRemoteRect(track.position)) {
+            _leftHold.moveHeldCursorToLocal(sink, track.position);
           }
         } else {
           feedback?.showReticle(sticky: false);
@@ -409,16 +412,18 @@ class MacTouchGestureController {
     sink.triggerHaptic(MacHapticType.light);
     sink.showStatusHint('拖拽中', transient: false);
 
-    if (_config.preset == MacGesturePreset.directTouchScroll) {
+    if (_effectivePreset == MacGesturePreset.directTouchScroll) {
       if (!sink.isInRemoteRect(track.downPosition)) {
         _phase = MacGesturePhase.settled;
         return;
       }
-      _leftButtonHeld = true;
-      unawaited(_startDirectDragAsync(track.downPosition, track.position));
+      // A normal lift can arrive before the previous tap's native up completes.
+      _acquireCanvasDrag(origin: track.downPosition);
+      if (sink.isInRemoteRect(track.position)) {
+        _leftHold.moveHeldCursorToLocal(sink, track.position);
+      }
     } else {
-      _leftButtonHeld = true;
-      unawaited(sink.mouseDown(MouseButtons.left));
+      _acquireCanvasDrag();
       _moveCursorAccelerated(
         track.position - track.downPosition,
         track.velocityTracker.getVelocity().pixelsPerSecond.distance,
@@ -426,25 +431,14 @@ class MacTouchGestureController {
     }
   }
 
-  Future<void> _startDirectDragAsync(Offset startPos, Offset currentPos) async {
-    _directDragStartInFlight = true;
-    _pendingDirectDragPos = currentPos;
-    try {
-      final moved = await sink.moveCursorToLocal(startPos);
-      if (!moved || !_leftButtonHeld) return;
-      await sink.mouseDown(MouseButtons.left);
-      final targetPos = _pendingDirectDragPos;
-      _pendingDirectDragPos = null;
-      if (_leftButtonHeld &&
-          targetPos != null &&
-          sink.isInRemoteRect(targetPos)) {
-        await sink.moveCursorToLocal(targetPos);
-      }
-    } finally {
-      _directDragStartInFlight = false;
-      _pendingDirectDragPos = null;
-    }
+  void _acquireCanvasDrag({Offset? origin}) {
+    _leftButtonHeld = true;
+    _leftHold.acquireLeftHold(MacLeftHolder.canvasDrag, sink,
+        dragOrigin: origin);
   }
+
+  Future<bool> _moveDirectCursor(Offset position) =>
+      _leftHold.queueLeftInput(() => sink.moveCursorToLocal(position));
 
   void _onSingleFingerUp(_ActivePointer track, PointerUpEvent event) {
     _cancelLongPressTimer();
@@ -454,7 +448,7 @@ class MacTouchGestureController {
     switch (_phase) {
       case MacGesturePhase.singlePending:
         final tapPos = event.localPosition;
-        if (_config.preset == MacGesturePreset.directTouchScroll) {
+        if (_effectivePreset == MacGesturePreset.directTouchScroll) {
           if (sink.isInRemoteRect(tapPos)) {
             _recordTapForPotentialDoubleTap(tapPos, event.timeStamp);
             feedback?.emitRipple(tapPos, kind: MacTouchRippleKind.leftTap);
@@ -472,15 +466,11 @@ class MacTouchGestureController {
           kind: MacTouchRippleKind.rightTap,
         );
         sink.showStatusHint('右键');
-        unawaited(_performPulsedClick(MouseButtons.right));
-        break;
-      case MacGesturePhase.precisionCursor:
-        feedback?.updatePrecisionFinger(null);
-        sink.showStatusHint(null);
-        if (_config.precisionAutoClickOnRelease) {
-          unawaited(_performPulsedClick(MouseButtons.left));
+        if (_effectivePreset == MacGesturePreset.directTouchScroll) {
+          unawaited(_performDirectRightTap());
+        } else {
+          unawaited(_performPulsedClick(MouseButtons.right));
         }
-        feedback?.hideReticle(delay: const Duration(milliseconds: 220));
         break;
       case MacGesturePhase.dragging:
         _releaseLeftButtonIfHeld();
@@ -509,20 +499,23 @@ class MacTouchGestureController {
     Offset localPosition, {
     required Offset downPos,
   }) async {
-    // Only re-send move if finger shifted noticeably from the pre-hovered downPos.
-    if ((localPosition - downPos).distance > 2.0) {
-      final moved = await sink.moveCursorToLocal(localPosition);
-      if (!moved) return;
-      if (clickPulseDuration > Duration.zero) {
-        await Future<void>.delayed(const Duration(milliseconds: 12));
+    final shouldClick = !_leftHold.leftButtonHeld;
+    final needsMove = (localPosition - downPos).distance > 2.0;
+    if (!needsMove && !shouldClick) return;
+    await _leftHold.queueLeftInput(() async {
+      if (needsMove) {
+        if (!await sink.moveCursorToLocal(localPosition)) return;
+        if (shouldClick && clickPulseDuration > Duration.zero) {
+          await Future<void>.delayed(const Duration(milliseconds: 12));
+        }
       }
-    }
-    await _performPulsedClick(MouseButtons.left);
+      if (shouldClick) await _emitPulsedClick(MouseButtons.left);
+    });
   }
 
   /// Holds the mouse button briefly so macOS WindowServer / Electron / Web apps
   /// reliably register the click instead of treating a 0ms down+up as focus-only.
-  Future<void> _performPulsedClick(MouseButtons button) async {
+  Future<void> _emitPulsedClick(MouseButtons button) async {
     await sink.mouseDown(button);
     if (clickPulseDuration > Duration.zero) {
       await Future<void>.delayed(clickPulseDuration);
@@ -530,19 +523,25 @@ class MacTouchGestureController {
     await sink.mouseUp(button);
   }
 
+  Future<void> _performPulsedClick(MouseButtons button) async {
+    if (button == MouseButtons.left) {
+      if (!_leftHold.leftButtonHeld) {
+        await _leftHold.queueLeftInput(() => _emitPulsedClick(button));
+      }
+    } else {
+      await _emitPulsedClick(button);
+    }
+  }
+
   // --- Two-finger handling ---
 
   void _onSecondFingerDown(PointerDownEvent event) {
+    _suppressTwoFingerTap = _phase != MacGesturePhase.singlePending;
     _cancelLongPressTimer();
-    _releaseLeftButtonIfHeld();
+    _releaseLeftButtonIfHeld(interrupted: true);
     feedback?.clearHold();
     feedback?.updateDrag(null);
-    feedback?.updatePrecisionFinger(null);
-    if (_phase == MacGesturePhase.precisionCursor) {
-      feedback?.hideReticle();
-    }
     if (_phase == MacGesturePhase.longPressArmed ||
-        _phase == MacGesturePhase.precisionCursor ||
         _phase == MacGesturePhase.dragging) {
       sink.showStatusHint(null);
     }
@@ -603,7 +602,7 @@ class MacTouchGestureController {
         _phase = sink.isCanvasLocked
             ? MacGesturePhase.twoFingerRemoteZoom
             : MacGesturePhase.twoFingerCanvas;
-      } else if (_config.preset == MacGesturePreset.directTouchScroll &&
+      } else if (_effectivePreset == MacGesturePreset.directTouchScroll &&
           _config.directTouchLayout ==
               DirectTouchScrollLayout.singleFingerScrollTwoFingerPan) {
         _phase = sink.isCanvasLocked
@@ -658,8 +657,8 @@ class MacTouchGestureController {
   void _onTwoFingerAllUp(Duration timeStamp) {
     if (_phase == MacGesturePhase.twoFingerUndecided) {
       final elapsed = timeStamp - _twoFingerDownTs;
-      if (elapsed <= kTwoFingerTapMaxDuration) {
-        if (_config.preset == MacGesturePreset.directTouchScroll) {
+      if (!_suppressTwoFingerTap && elapsed <= kTwoFingerTapMaxDuration) {
+        if (_effectivePreset == MacGesturePreset.directTouchScroll) {
           if (sink.isInRemoteRect(_twoFingerInitialFocal)) {
             feedback?.emitRipple(
               _twoFingerInitialFocal,
@@ -676,14 +675,16 @@ class MacTouchGestureController {
     }
   }
 
-  Future<void> _performDirectRightTap(Offset localPosition) async {
-    final moved = await sink.moveCursorToLocal(localPosition);
-    if (!moved) return;
-    if (clickPulseDuration > Duration.zero) {
-      await Future<void>.delayed(const Duration(milliseconds: 12));
-    }
-    await _performPulsedClick(MouseButtons.right);
-  }
+  Future<void> _performDirectRightTap([Offset? localPosition]) =>
+      _leftHold.queueLeftInput(() async {
+        if (localPosition != null) {
+          if (!await sink.moveCursorToLocal(localPosition)) return;
+          if (clickPulseDuration > Duration.zero) {
+            await Future<void>.delayed(const Duration(milliseconds: 12));
+          }
+        }
+        await _performPulsedClick(MouseButtons.right);
+      });
 
   // --- Three-finger handling ---
 
@@ -739,13 +740,13 @@ class MacTouchGestureController {
   void _moveCursorAccelerated(Offset delta, double speedPxPerSec) {
     if (delta == Offset.zero) return;
     final gain = computeCursorGain(speedPxPerSec, _config.trackpadSensitivity);
-    unawaited(sink.moveCursorByDelta(delta * gain, isTouchMode: false));
-  }
-
-  void _moveCursorPrecision(Offset delta) {
-    if (delta == Offset.zero) return;
-    final scaled = delta * _config.precisionCursorFactor;
-    unawaited(sink.moveCursorByDelta(scaled, isTouchMode: false));
+    if (_phase == MacGesturePhase.dragging ||
+        _leftHold.virtualLeftButtonHeld ||
+        _leftHold.hasPendingLeftInput) {
+      _leftHold.moveHeldCursor(sink, delta * gain);
+    } else {
+      unawaited(sink.moveCursorByDelta(delta * gain, isTouchMode: false));
+    }
   }
 
   void _resetScrollAxisState() {
@@ -882,10 +883,15 @@ class MacTouchGestureController {
     _longPressTimer = null;
   }
 
-  void _releaseLeftButtonIfHeld() {
+  void _releaseLeftButtonIfHeld({bool interrupted = false}) {
     if (_leftButtonHeld) {
       _leftButtonHeld = false;
-      unawaited(sink.mouseUp(MouseButtons.left));
+      _leftHold.releaseLeftHold(
+        MacLeftHolder.canvasDrag,
+        sink,
+        cancelUnstarted:
+            interrupted && _effectivePreset == MacGesturePreset.directTouchScroll,
+      );
     }
   }
 
@@ -894,8 +900,9 @@ class MacTouchGestureController {
     _releaseLeftButtonIfHeld();
     feedback?.clearHold();
     feedback?.updateDrag(null);
-    feedback?.updatePrecisionFinger(null);
     _phase = MacGesturePhase.idle;
+    _activeGesturePreset = null;
+    _suppressTwoFingerTap = false;
     _maxPointersInGesture = 0;
     _isSecondTapCandidate = false;
     _gestureBlocked = false;
