@@ -1581,7 +1581,6 @@ void main() {
           KapiDesktopPeersPanelContent(
             tabs: const [
               KapiPeerTabKind.recent,
-              KapiPeerTabKind.favorites,
               KapiPeerTabKind.lan,
             ],
             activeTab: KapiPeerTabKind.recent,
@@ -1658,8 +1657,6 @@ void main() {
               KapiPeerTabKind.myDevices,
               KapiPeerTabKind.shared,
               KapiPeerTabKind.recent,
-              KapiPeerTabKind.favorites,
-              KapiPeerTabKind.lan,
             ],
             activeTab: KapiPeerTabKind.myDevices,
             entries: entries,
@@ -1934,19 +1931,31 @@ void main() {
     });
 
     testWidgets(
-        'KapiCollapsibleSection hides advanced security controls until tapped',
+        'KapiSafetyLayout keeps advanced security toggle interactive while locked and builds children lazily',
         (tester) async {
       var expanded = false;
+      var innerTapped = 0;
+      var builderCalls = 0;
       await tester.pumpWidget(
         _wrapTheme(
           StatefulBuilder(
-            builder: (context, setState) => KapiCollapsibleSection(
-              toggleKey: const Key('desktop_safety_advanced_toggle'),
-              contentKey: const Key('desktop_safety_advanced_content'),
-              title: '高级安全设置',
-              expanded: expanded,
-              onToggle: () => setState(() => expanded = !expanded),
-              children: const [Text('2FA'), Text('IP Whitelist')],
+            builder: (context, setState) => KapiSafetyLayout(
+              locked: true,
+              lockBanner: const Text('Unlock Security Settings'),
+              primaryChildren: const [Text('Passwordless'), Text('Password')],
+              advancedTitle: '高级安全设置',
+              advancedExpanded: expanded,
+              onToggleAdvanced: () => setState(() => expanded = !expanded),
+              advancedChildrenBuilder: () {
+                builderCalls++;
+                return [
+                  TextButton(
+                    key: const Key('locked_inner_btn'),
+                    onPressed: () => innerTapped++,
+                    child: const Text('2FA'),
+                  ),
+                ];
+              },
             ),
           ),
         ),
@@ -1955,15 +1964,135 @@ void main() {
       expect(find.text('高级安全设置'), findsOneWidget);
       expect(find.byKey(const Key('desktop_safety_advanced_content')),
           findsNothing);
-      expect(find.text('2FA'), findsNothing);
+      expect(builderCalls, 0);
 
+      // Even when locked == true, toggling Advanced Security must open read-only view.
       await tester.tap(find.byKey(const Key('desktop_safety_advanced_toggle')));
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('desktop_safety_advanced_content')),
           findsOneWidget);
       expect(find.text('2FA'), findsOneWidget);
-      expect(find.text('IP Whitelist'), findsOneWidget);
+      expect(builderCalls, 1);
+
+      // Inner advanced controls remain blocked by preventMouseKeyBuilder while locked.
+      await tester.tap(find.byKey(const Key('locked_inner_btn')),
+          warnIfMissed: false);
+      await tester.pump();
+      expect(innerTapped, 0);
+    });
+
+    testWidgets(
+        'logged-in shared peer menu keeps both Add to My Devices and Favorite toggle',
+        (tester) async {
+      kapiTranslateOverride = (key) => key == 'Login' ? '登录' : key;
+      addTearDown(() => kapiTranslateOverride = null);
+      final actions = <KapiPeerCardAction>[];
+      final entry = KapiPeerEntry(
+        peer: Peer.fromJson({
+          'id': '777111222',
+          'hostname': 'Colleague-Mac',
+        }),
+        sourceTab: PeerTabIndex.ab,
+        tag: '来自 bob',
+        online: true,
+        isFavorite: true,
+        canAddToMyDevices: true,
+      );
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopPeersPanelContent(
+            tabs: const [
+              KapiPeerTabKind.myDevices,
+              KapiPeerTabKind.shared,
+              KapiPeerTabKind.recent,
+            ],
+            activeTab: KapiPeerTabKind.shared,
+            entries: [entry],
+            onSelectTab: (_) {},
+            onToggleSearch: () {},
+            onSearchChanged: (_) {},
+            onToggleViewMode: () {},
+            onConnect: (_) {},
+            onAction: (_, action) => actions.add(action),
+          ),
+          size: const Size(640, 320),
+        ),
+      );
+
+      await tester.tap(find.byKey(const Key('kapi_peer_menu_777111222')));
+      await tester.pumpAndSettle();
+      expect(find.text('保存到我的设备'), findsOneWidget);
+      expect(find.text('取消收藏'), findsOneWidget);
+
+      await tester.tap(find.text('取消收藏'));
+      await tester.pumpAndSettle();
+      expect(actions, [KapiPeerCardAction.toggleFavorite]);
+    });
+
+    test(
+        'LAN merge, refresh visibility, and stable >32 favorite pinning behave consistently',
+        () {
+      final standardLoggedIn = computeKapiPeerTabs(
+        isLoggedIn: true,
+        discoveryEnabled: true,
+        abEnabled: true,
+        groupEnabled: true,
+      );
+      expect(
+        shouldMergeLanIntoRecent(
+          isLoggedIn: true,
+          discoveryEnabled: true,
+          visibleTabs: standardLoggedIn,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldShowKapiPeersRefresh(
+          activeTab: KapiPeerTabKind.recent,
+          isLoggedIn: true,
+          discoveryEnabled: true,
+          visibleTabs: standardLoggedIn,
+        ),
+        isTrue,
+      );
+
+      // When AB & group are disabled, a dedicated LAN tab exists -> do NOT duplicate LAN in Recent.
+      final fallbackLoggedIn = computeKapiPeerTabs(
+        isLoggedIn: true,
+        discoveryEnabled: true,
+        abEnabled: false,
+        groupEnabled: false,
+      );
+      expect(
+        shouldMergeLanIntoRecent(
+          isLoggedIn: true,
+          discoveryEnabled: true,
+          visibleTabs: fallbackLoggedIn,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldShowKapiPeersRefresh(
+          activeTab: KapiPeerTabKind.recent,
+          isLoggedIn: true,
+          discoveryEnabled: true,
+          visibleTabs: fallbackLoggedIn,
+        ),
+        isFalse,
+      );
+
+      // Stable partitioning over 50 items preserves exact relative order (>32 Quicksort threshold).
+      final items = List<int>.generate(50, (i) => i);
+      final pinned = stablePinKapiPeers<int>(
+        items,
+        (v) => (v == 45 || v == 3 || v == 38) ? 0 : 1,
+      );
+      expect(pinned.sublist(0, 3), [3, 38, 45]);
+      final rest = pinned.sublist(3);
+      for (var i = 1; i < rest.length; i++) {
+        expect(rest[i], greaterThan(rest[i - 1]));
+      }
     });
   });
 }

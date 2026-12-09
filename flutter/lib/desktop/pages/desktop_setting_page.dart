@@ -1035,35 +1035,27 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
     final isZh = translate('Login') == '登录';
     return SingleChildScrollView(
         controller: scrollController,
-        child: Column(
-          children: [
-            _lock(locked, 'Unlock Security Settings', () {
-              locked = false;
-              setState(() => {});
-            }),
-            preventMouseKeyBuilder(
-              block: locked,
-              child: Column(children: [
-                kapiPasswordlessAccess(context),
-                password(context),
-                KapiCollapsibleSection(
-                  toggleKey: const Key('desktop_safety_advanced_toggle'),
-                  contentKey: const Key('desktop_safety_advanced_content'),
-                  title: isZh ? '高级安全设置' : 'Advanced Security',
-                  expanded: _advancedExpanded,
-                  onToggle: () {
-                    setState(() => _advancedExpanded = !_advancedExpanded);
-                  },
-                  children: [
-                    permissions(context),
-                    _Card(title: '2FA', children: [tfa()]),
-                    if (!isChangeIdDisabled())
-                      _Card(title: 'ID', children: [changeId()]),
-                    more(context),
-                  ],
-                ),
-              ]),
-            ),
+        child: KapiSafetyLayout(
+          locked: locked,
+          lockBanner: _lock(locked, 'Unlock Security Settings', () {
+            locked = false;
+            setState(() => {});
+          }),
+          primaryChildren: [
+            kapiPasswordlessAccess(context),
+            password(context),
+          ],
+          advancedTitle: isZh ? '高级安全设置' : 'Advanced Security',
+          advancedExpanded: _advancedExpanded,
+          onToggleAdvanced: () {
+            setState(() => _advancedExpanded = !_advancedExpanded);
+          },
+          advancedChildrenBuilder: () => [
+            permissions(context),
+            _Card(title: '2FA', children: [tfa()]),
+            if (!isChangeIdDisabled())
+              _Card(title: 'ID', children: [changeId()]),
+            more(context),
           ],
         )).marginOnly(bottom: _kListViewBottomMargin);
   }
@@ -2781,6 +2773,56 @@ Widget _Card(
   );
 }
 
+/// Desktop Security Settings layout that keeps the collapsible toggle
+/// interactive even when security settings are locked for read-only inspection,
+/// while blocking edits on both primary and expanded advanced controls.
+class KapiSafetyLayout extends StatelessWidget {
+  final bool locked;
+  final Widget lockBanner;
+  final List<Widget> primaryChildren;
+  final String advancedTitle;
+  final bool advancedExpanded;
+  final VoidCallback onToggleAdvanced;
+  final List<Widget> Function() advancedChildrenBuilder;
+
+  const KapiSafetyLayout({
+    super.key,
+    required this.locked,
+    required this.lockBanner,
+    required this.primaryChildren,
+    required this.advancedTitle,
+    required this.advancedExpanded,
+    required this.onToggleAdvanced,
+    required this.advancedChildrenBuilder,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        lockBanner,
+        preventMouseKeyBuilder(
+          block: locked,
+          child: Column(children: primaryChildren),
+        ),
+        KapiCollapsibleSection(
+          toggleKey: const Key('desktop_safety_advanced_toggle'),
+          contentKey: const Key('desktop_safety_advanced_content'),
+          title: advancedTitle,
+          expanded: advancedExpanded,
+          onToggle: onToggleAdvanced,
+          childrenBuilder: () => [
+            preventMouseKeyBuilder(
+              block: locked,
+              child: Column(children: advancedChildrenBuilder()),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
 /// Clean collapsible container used to keep advanced security controls out of
 /// the primary desktop Security Settings view while preserving full access.
 class KapiCollapsibleSection extends StatelessWidget {
@@ -2790,6 +2832,7 @@ class KapiCollapsibleSection extends StatelessWidget {
   final bool expanded;
   final VoidCallback onToggle;
   final List<Widget> children;
+  final List<Widget> Function()? childrenBuilder;
 
   const KapiCollapsibleSection({
     super.key,
@@ -2798,11 +2841,14 @@ class KapiCollapsibleSection extends StatelessWidget {
     required this.title,
     required this.expanded,
     required this.onToggle,
-    required this.children,
+    this.children = const [],
+    this.childrenBuilder,
   });
 
   @override
   Widget build(BuildContext context) {
+    final resolvedChildren =
+        expanded ? (childrenBuilder?.call() ?? children) : const <Widget>[];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -2851,7 +2897,7 @@ class KapiCollapsibleSection extends StatelessWidget {
           Column(
             key: contentKey,
             crossAxisAlignment: CrossAxisAlignment.start,
-            children: children,
+            children: resolvedChildren,
           ),
       ],
     );

@@ -154,6 +154,55 @@ List<KapiPeerTabKind> computeKapiPeerTabs({
   return tabs;
 }
 
+/// Stably partitions [items] into buckets ordered by ascending integer [rank],
+/// preserving original relative order within each bucket even for > 32 items.
+@visibleForTesting
+List<T> stablePinKapiPeers<T>(Iterable<T> items, int Function(T) rank) {
+  final buckets = <int, List<T>>{};
+  for (final item in items) {
+    (buckets[rank(item)] ??= <T>[]).add(item);
+  }
+  final keys = buckets.keys.toList()..sort();
+  return [
+    for (final k in keys) ...buckets[k]!,
+  ];
+}
+
+/// Returns whether LAN peers should be merged into the converged `最近` tab.
+/// Only merges when logged in, LAN discovery is enabled, and no dedicated LAN
+/// tab is already present (avoiding duplicate LAN entries).
+@visibleForTesting
+bool shouldMergeLanIntoRecent({
+  required bool isLoggedIn,
+  required bool discoveryEnabled,
+  required List<KapiPeerTabKind> visibleTabs,
+}) {
+  return isLoggedIn &&
+      discoveryEnabled &&
+      !visibleTabs.contains(KapiPeerTabKind.lan);
+}
+
+/// Returns whether the toolbar refresh button should be shown for [activeTab].
+@visibleForTesting
+bool shouldShowKapiPeersRefresh({
+  required KapiPeerTabKind activeTab,
+  required bool isLoggedIn,
+  required bool discoveryEnabled,
+  required List<KapiPeerTabKind> visibleTabs,
+}) {
+  if (activeTab == KapiPeerTabKind.myDevices ||
+      activeTab == KapiPeerTabKind.shared ||
+      activeTab == KapiPeerTabKind.lan) {
+    return true;
+  }
+  return activeTab == KapiPeerTabKind.recent &&
+      shouldMergeLanIntoRecent(
+        isLoggedIn: isLoggedIn,
+        discoveryEnabled: discoveryEnabled,
+        visibleTabs: visibleTabs,
+      );
+}
+
 /// Filters [entries] case-insensitively by device ID (ignoring spaces),
 /// alias, hostname, username, and tag.
 List<KapiPeerEntry> filterKapiPeerEntries(
@@ -347,7 +396,9 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
 
   void _onPeersModelChanged() {
     if (!mounted) return;
-    _favoriteIds = gFFI.favoritePeersModel.peers.map((e) => e.id).toSet();
+    // Refresh from persistent mainGetFav() instead of overwriting _favoriteIds
+    // with favoritePeersModel.peers, which omits cloud-only favorites.
+    unawaited(_loadFavoritesCache());
     setState(() {});
     _queryVisibleOnlines();
   }
@@ -381,13 +432,19 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   }
 
   void _loadTabData(KapiPeerTabKind tab, {required bool forceCloud}) {
+    final isLoggedIn = gFFI.userModel.isLogin;
     final discoveryEnabled =
         bind.mainGetLocalOption(key: 'disable-discovery-panel') != 'Y';
+    final visibleTabs = _visibleTabs(isLoggedIn);
     switch (tab) {
       case KapiPeerTabKind.recent:
         bind.mainLoadFavPeers();
         bind.mainLoadRecentPeers();
-        if (gFFI.userModel.isLogin && discoveryEnabled) {
+        if (shouldMergeLanIntoRecent(
+          isLoggedIn: isLoggedIn,
+          discoveryEnabled: discoveryEnabled,
+          visibleTabs: visibleTabs,
+        )) {
           bind.mainLoadLanPeers();
           bind.mainDiscover();
         }
@@ -438,8 +495,10 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   }
 
   void _queryVisibleOnlines({bool force = false}) {
+    final tabs = _visibleTabs(gFFI.userModel.isLogin);
+    final activeTab = tabs.contains(_activeTab) ? _activeTab : tabs.first;
     final entries =
-        _collectEntries(_activeTab, _isZhUi, stateGlobal.svcStatus.value);
+        _collectEntries(activeTab, _isZhUi, stateGlobal.svcStatus.value);
     final ids = <String>{
       for (final e in entries)
         if (e.peer.id.trim().isNotEmpty) e.peer.id.trim(),
@@ -498,17 +557,15 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     switch (tab) {
       case KapiPeerTabKind.myDevices:
         if (personalAb == null) return const [];
-        final sortedPeers = personalAb.peers.toList(growable: false)
-          ..sort((a, b) {
-            final aSelf = myCleanId.isNotEmpty && trimID(a.id) == myCleanId;
-            final bSelf = myCleanId.isNotEmpty && trimID(b.id) == myCleanId;
-            if (aSelf != bSelf) return aSelf ? -1 : 1;
-            final aFav = _favoriteIds.contains(a.id);
-            final bFav = _favoriteIds.contains(b.id);
-            if (aFav != bFav) return aFav ? -1 : 1;
-            if (a.ownedByMe != b.ownedByMe) return a.ownedByMe ? -1 : 1;
-            return 0;
-          });
+        final sortedPeers = stablePinKapiPeers<Peer>(personalAb.peers, (peer) {
+          final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
+          if (isSelf) return 0;
+          final isFav = _favoriteIds.contains(peer.id);
+          if (isFav && peer.ownedByMe) return 1;
+          if (isFav) return 2;
+          if (peer.ownedByMe) return 3;
+          return 4;
+        });
         return sortedPeers.map((peer) {
           final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
           final tag = isSelf
@@ -584,15 +641,20 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
                 !personalIds.contains(peer.id),
           ));
         }
-        result.sort((a, b) {
-          if (a.isFavorite != b.isFavorite) return a.isFavorite ? -1 : 1;
-          return 0;
-        });
-        return result;
+        return stablePinKapiPeers<KapiPeerEntry>(
+          result,
+          (entry) => entry.isFavorite ? 0 : 1,
+        );
 
       case KapiPeerTabKind.recent:
         final discoveryEnabled =
             bind.mainGetLocalOption(key: 'disable-discovery-panel') != 'Y';
+        final visibleTabs = _visibleTabs(isLoggedIn);
+        final mergeLan = shouldMergeLanIntoRecent(
+          isLoggedIn: isLoggedIn,
+          discoveryEnabled: discoveryEnabled,
+          visibleTabs: visibleTabs,
+        );
         final merged = <KapiPeerEntry>[];
         final seen = <String>{};
         for (final peer in gFFI.favoritePeersModel.peers) {
@@ -632,7 +694,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             canRemove: true,
           ));
         }
-        if (isLoggedIn && discoveryEnabled) {
+        if (mergeLan) {
           for (final peer in gFFI.lanPeersModel.peers) {
             if (!seen.add(peer.id)) continue;
             final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
@@ -838,18 +900,32 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     final id = entry.peer.id;
     switch (entry.sourceTab) {
       case PeerTabIndex.recent:
-        await bind.mainRemovePeer(id: id);
-        await bind.mainLoadRecentPeers();
-        break;
       case PeerTabIndex.fav:
-        final favs = (await bind.mainGetFav()).toList()..remove(id);
-        await bind.mainStoreFav(favs: favs);
-        await bind.mainLoadFavPeers();
-        await _loadFavoritesCache();
-        break;
       case PeerTabIndex.lan:
-        await bind.mainRemoveDiscovered(id: id);
-        await bind.mainLoadLanPeers();
+        // In the converged `最近` tab, a local peer can exist simultaneously in
+        // favorites, recent history, and LAN discovery; remove all matching
+        // local records so one "移除" does not make the peer reappear below.
+        final inFav = entry.sourceTab == PeerTabIndex.fav ||
+            _favoriteIds.contains(id) ||
+            gFFI.favoritePeersModel.peers.any((p) => p.id == id);
+        final inRecent = entry.sourceTab == PeerTabIndex.recent ||
+            gFFI.recentPeersModel.peers.any((p) => p.id == id);
+        final inLan = entry.sourceTab == PeerTabIndex.lan ||
+            gFFI.lanPeersModel.peers.any((p) => p.id == id);
+        if (inFav) {
+          final favs = (await bind.mainGetFav()).toList()..remove(id);
+          await bind.mainStoreFav(favs: favs);
+          await bind.mainLoadFavPeers();
+          await _loadFavoritesCache();
+        }
+        if (inRecent) {
+          await bind.mainRemovePeer(id: id);
+          await bind.mainLoadRecentPeers();
+        }
+        if (inLan) {
+          await bind.mainRemoveDiscovered(id: id);
+          await bind.mainLoadLanPeers();
+        }
         break;
       case PeerTabIndex.ab:
         final targetAb = entry.sharedAbName != null
@@ -910,6 +986,8 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
                   : null))
           : null;
 
+      final discoveryEnabled =
+          bind.mainGetLocalOption(key: 'disable-discovery-panel') != 'Y';
       return KapiDesktopPeersPanelContent(
         tabs: tabs,
         activeTab: activeTab,
@@ -921,7 +999,12 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         searchFocusNode: _searchFocusNode,
         isLoading: isLoading,
         errorMessage: errorMessage,
-        showRefresh: isCloudTab || activeTab == KapiPeerTabKind.lan,
+        showRefresh: shouldShowKapiPeersRefresh(
+          activeTab: activeTab,
+          isLoggedIn: isLoggedIn,
+          discoveryEnabled: discoveryEnabled,
+          visibleTabs: tabs,
+        ),
         pendingPreLoginCount: pendingPreLoginCount,
         isSyncingPreLogin: isSyncingPreLogin,
         onSyncPreLoginPeers: () =>
@@ -1546,14 +1629,13 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
         item(
           KapiPeerCardAction.addToMyDevices,
           isZh ? '保存到我的设备' : 'Add to My Devices',
-        )
-      else
-        item(
-          KapiPeerCardAction.toggleFavorite,
-          entry.isFavorite
-              ? (isZh ? '取消收藏' : 'Remove favorite')
-              : (isZh ? '收藏' : 'Favorite'),
         ),
+      item(
+        KapiPeerCardAction.toggleFavorite,
+        entry.isFavorite
+            ? (isZh ? '取消收藏' : 'Remove favorite')
+            : (isZh ? '收藏' : 'Favorite'),
+      ),
       if (entry.canRename)
         item(KapiPeerCardAction.rename, isZh ? '重命名' : kapiTranslate('Rename')),
       if (entry.hasSavedPassword)

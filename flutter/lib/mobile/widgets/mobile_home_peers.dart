@@ -262,13 +262,12 @@ class MobileHomeSections {
 /// Pure sectioning & deduplication logic for the mobile Home screen.
 ///
 /// Rules:
-/// - Favorites come first. If a favorited peer is also discovered on LAN,
-///   its entry carries `isLan: true` so the UI can show a subtle LAN badge
-///   without duplicating it in the LAN section.
+/// - Logged-out mode shows `favorites`, `lanDiscovered`, and `recent`.
+/// - Signed-in mode converges into 3 clean sections: `syncedPersonal` (我的设备),
+///   `shared` (共享设备), and `recent` (最近连接), pinning favorites stably in-place
+///   and carrying `isLan: true` badges without duplicating peers across sections.
 /// - Imported peers (before first connection) seamlessly fill Favorites or
 ///   Recent and deduplicate automatically once Rust creates a live PeerConfig.
-/// - LAN discovered peers exclude any peer already shown in Favorites.
-/// - Personal and shared devices follow LAN. Recent contains the remaining IDs.
 /// - Online status is merged across all sources and [onlineOverrides] so
 ///   pinning/unpinning never causes a peer's online dot to flicker offline.
 MobileHomeSections buildMobileHomeSections({
@@ -505,42 +504,47 @@ MobileHomeSections buildMobileHomeSections({
   // 2) 共享设备 (starred -> remaining shared/team)
   // 3) 最近连接 (remaining local starred -> recent -> LAN-only, with LAN badge)
   final seen = <String>{};
-  final syncedPersonal = <MobileHomePeerEntry>[];
+  final syncedPersonalRaw = <MobileHomePeerEntry>[];
   for (final peer in personalById.values) {
     if (!seen.add(peer.id)) continue;
     final tab = personalAbById.containsKey(peer.id)
         ? PeerTabIndex.ab
         : PeerTabIndex.group;
-    syncedPersonal.add(entryFor(
+    syncedPersonalRaw.add(entryFor(
       peer,
       tab,
       isFav: allFavoriteIds.contains(peer.id),
     ));
   }
-  syncedPersonal.sort((a, b) {
-    if (a.isFavorite != b.isFavorite) return a.isFavorite ? -1 : 1;
-    if (a.peer.ownedByMe != b.peer.ownedByMe) {
-      return a.peer.ownedByMe ? -1 : 1;
-    }
-    return 0;
-  });
+  final syncedPersonal = <MobileHomePeerEntry>[
+    for (final e in syncedPersonalRaw)
+      if (e.isFavorite && e.peer.ownedByMe) e,
+    for (final e in syncedPersonalRaw)
+      if (e.isFavorite && !e.peer.ownedByMe) e,
+    for (final e in syncedPersonalRaw)
+      if (!e.isFavorite && e.peer.ownedByMe) e,
+    for (final e in syncedPersonalRaw)
+      if (!e.isFavorite && !e.peer.ownedByMe) e,
+  ];
 
-  final shared = <MobileHomePeerEntry>[];
+  final sharedRaw = <MobileHomePeerEntry>[];
   for (final input in sharedById.values) {
     if (!seen.add(input.peer.id)) continue;
     final tab = sharedAbIds.contains(input.peer.id)
         ? PeerTabIndex.ab
         : PeerTabIndex.group;
-    shared.add(entryFor(
+    sharedRaw.add(entryFor(
       input.peer,
       tab,
       isFav: allFavoriteIds.contains(input.peer.id),
     ));
   }
-  shared.sort((a, b) {
-    if (a.isFavorite != b.isFavorite) return a.isFavorite ? -1 : 1;
-    return 0;
-  });
+  final shared = <MobileHomePeerEntry>[
+    for (final e in sharedRaw)
+      if (e.isFavorite) e,
+    for (final e in sharedRaw)
+      if (!e.isFavorite) e,
+  ];
 
   final remainingRecent = <MobileHomePeerEntry>[
     for (final entry in favorites)
