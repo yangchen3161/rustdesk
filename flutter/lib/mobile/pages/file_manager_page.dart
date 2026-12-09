@@ -87,19 +87,29 @@ class _FileManagerPageState extends State<FileManagerPage> {
     }
   }
 
+  bool _isDocumentPickerSessionActive(int generation) {
+    return mounted &&
+        !gFFI.closed &&
+        gFFI.ffiModel.isMobileCloseSessionLive(generation);
+  }
+
   Future<void> _importFiles() async {
     var imported = 0;
     var failed = false;
     final importController = currentFileController;
     final importDirectory = currentDir.path;
     final importIsWindows = currentOptions.isWindows;
+    final sessionGeneration = gFFI.ffiModel.currentMobileCloseGeneration;
     try {
       final selectedFiles = await _runAndroidDocumentPicker(() =>
           gFFI.invokeMethodWithResult<List<dynamic>>(
               AndroidChannel.kPickImportFiles));
-      if (selectedFiles == null || selectedFiles.isEmpty) return;
+      if (!_isDocumentPickerSessionActive(sessionGeneration) ||
+          selectedFiles == null ||
+          selectedFiles.isEmpty) return;
 
       for (final selected in selectedFiles) {
+        if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
         final uri = (selected as Map<dynamic, dynamic>)['uri'] as String?;
         final selectedName = selected['name'] as String?;
         final name = selectedName?.replaceAll('\\', '/').split('/').last;
@@ -113,13 +123,16 @@ class _FileManagerPageState extends State<FileManagerPage> {
           PathUtil.join(importDirectory, name, importIsWindows);
         var overwrite = false;
         if (await File(destination).exists()) {
+          if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
           final overwriteResult = await model.showFileConfirmDialog(
               translate('Overwrite'), destination, false, false);
+          if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
           if (overwriteResult == false) break;
           if (overwriteResult != true) continue;
           overwrite = true;
         }
         try {
+          if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
           final success = await gFFI.invokeMethod(
               AndroidChannel.kImportFile,
               {'uri': uri, 'path': destination, 'overwrite': overwrite});
@@ -137,7 +150,9 @@ class _FileManagerPageState extends State<FileManagerPage> {
       failed = true;
       debugPrint('Failed to select files for import: $e');
     }
+    if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
     await importController.refresh();
+    if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
     if (failed) {
       showToast(translate('Failed'));
     } else if (imported > 0) {
@@ -185,11 +200,14 @@ class _FileManagerPageState extends State<FileManagerPage> {
     final importController = currentFileController;
     final importDirectory = currentDir.path;
     final importIsWindows = currentOptions.isWindows;
+    final sessionGeneration = gFFI.ffiModel.currentMobileCloseGeneration;
     try {
       final picked = await _runAndroidDocumentPicker(() =>
           gFFI.invokeMethodWithResult<Map<dynamic, dynamic>>(
               AndroidChannel.kPickImportDirectory));
-      if (picked == null || picked.isEmpty) return;
+      if (!_isDocumentPickerSessionActive(sessionGeneration) ||
+          picked == null ||
+          picked.isEmpty) return;
       final uri = picked['uri'] as String?;
       final name =
           (picked['name'] as String?)?.replaceAll('\\', '/').split('/').last;
@@ -203,18 +221,23 @@ class _FileManagerPageState extends State<FileManagerPage> {
       }
       final destination = PathUtil.join(importDirectory, name, importIsWindows);
       final destinationType = await FileSystemEntity.type(destination);
+      if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
       var overwrite = false;
       if (destinationType == FileSystemEntityType.directory) {
+        if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
         final overwriteResult = await model.showFileConfirmDialog(
             translate('Overwrite'), destination, false, false);
+        if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
         if (overwriteResult != true) return;
         overwrite = true;
       } else if (destinationType != FileSystemEntityType.notFound) {
         showToast(translate('Failed'));
         return;
       }
+      if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
       final success = await gFFI.invokeMethod(AndroidChannel.kImportDirectory,
           {'uri': uri, 'path': destination, 'overwrite': overwrite});
+      if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
       if (success == true) {
         showToast(translate('Successful'));
       } else {
@@ -222,8 +245,11 @@ class _FileManagerPageState extends State<FileManagerPage> {
       }
     } catch (e) {
       debugPrint('Failed to import folder: $e');
-      showToast(translate('Failed'));
+      if (_isDocumentPickerSessionActive(sessionGeneration)) {
+        showToast(translate('Failed'));
+      }
     }
+    if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
     await importController.refresh();
   }
 
