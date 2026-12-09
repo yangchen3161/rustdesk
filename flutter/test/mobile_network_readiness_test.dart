@@ -37,6 +37,7 @@ class _Binding extends Fake implements RustdeskImpl {
   final inputs = <String>[];
   final gpuRegistrations = <(int, int)>[];
   final refreshedDisplays = <int>[];
+  final nextRgbaDisplays = <int>[];
   final displayUpdates = <String>[];
 
   @override
@@ -113,6 +114,15 @@ class _Binding extends Fake implements RustdeskImpl {
   }) async {
     refreshedDisplays.add(display);
     displayUpdates.add('refresh $display');
+  }
+
+  @override
+  void sessionNextRgba({
+    required common.SessionID sessionId,
+    required int display,
+    dynamic hint,
+  }) {
+    nextRgbaDisplays.add(display);
   }
 
   @override
@@ -342,6 +352,14 @@ class _Session extends Fake implements FFI {
   late final ffiModel = _MobileModel(this);
   @override
   late final qualityMonitorModel = QualityMonitorModel(WeakReference(this));
+  final onEvent2UIRgbaCalls = <(EventToUI?, bool)>[];
+
+  @override
+  Future<void> onEvent2UIRgba([EventToUI? nativeFrame]) async {
+    onEvent2UIRgbaCalls.add((nativeFrame, imageModel.image != null));
+    ffiModel.waitForFirstImage.value = false;
+    ffiModel.waitForImageDialogShow.value = false;
+  }
 }
 
 Future<void> _pushPathChanged(
@@ -1083,6 +1101,7 @@ void main() {
         final images = ImageModel(WeakReference(session));
         textures.updateCurrentDisplay(0);
         await tester.pump();
+        await images.onMobileTextureEvent(const EventToUI_Texture(0, true));
         expect(binding.gpuRegistrations, [(0, 42)]);
         await beginDisplayRestore();
         expect(model.onVideoFrame(const EventToUI.texture(1, true)), isFalse);
@@ -1127,8 +1146,10 @@ void main() {
           expect(model.silentResumeReconnecting.value, isTrue);
           if (interruption == 'fallback') {
             await images.onMobileTextureEvent(const EventToUI_Texture(1, false));
-            expect(textures.mobileTextureId.value, -1);
-            expect(disposed, [42]);
+            // Keep the retired GPU texture visible until a replacement frame
+            // (software RGBA or recovered GPU texture) lands.
+            expect(textures.mobileTextureId.value, 7);
+            expect(disposed, isEmpty);
             expect(model.silentResumeReconnecting.value, isTrue);
           }
           await images.onMobileTextureEvent(const EventToUI_Texture(1, true));
@@ -1211,7 +1232,11 @@ void main() {
       expect(
           await images.onMobileTextureEvent(const EventToUI_Texture(1, false)),
           isFalse);
-      expect(images.hasTextureFrame, isFalse);
+      // Texture remains active through fallback notification until decoded RGBA
+      // is actually installed, preventing a blank-canvas flash.
+      expect(images.hasTextureFrame, isTrue);
+      await tester.pump();
+      expect(find.byType(Texture), findsOneWidget);
       expect(model.onVideoFrame(const EventToUI.texture(1, false)), isFalse);
       expect(model.silentResumeReconnecting.value, isTrue);
 
@@ -1237,6 +1262,125 @@ void main() {
       images.dispose();
       canvas.dispose();
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets(
+        'failed decode preserves prior software frame while explicit update(null) still disposes on close',
+        (tester) async {
+      final images = ImageModel(WeakReference(session));
+      final canvas = CanvasModel(WeakReference(session));
+      model.pi.isSet.value = true;
+      model.pi.displays.value = [
+        Display()
+          ..width = 2
+          ..height = 2,
+      ];
+      model.pi.currentDisplay = 0;
+      final recorder = ui.PictureRecorder();
+      ui.Canvas(recorder).drawColor(const Color(0xff00aaff), ui.BlendMode.src);
+      final picture = recorder.endRecording();
+      final validFrame = picture.toImageSync(2, 2);
+      picture.dispose();
+
+      await images.update(validFrame);
+      final seqAfterValid = images.softwareImageSeq;
+      expect(images.image, same(validFrame));
+      expect(validFrame.debugDisposed, isFalse);
+
+      // Failed RGBA decode (undersized buffer -> null image) must keep validFrame.
+      var notifications = 0;
+      images.addListener(() => notifications++);
+      await tester.runAsync(() async {
+        await images.decodeAndUpdate(0, Uint8List(4));
+      });
+      expect(images.image, same(validFrame));
+      expect(validFrame.debugDisposed, isFalse);
+      expect(images.softwareImageSeq, seqAfterValid);
+      expect(notifications, 0);
+
+      // Explicit update(null) (used by FFI.close()) still releases the image.
+      await images.update(null);
+      expect(images.image, isNull);
+      expect(validFrame.debugDisposed, isTrue);
+      expect(images.softwareImageSeq, seqAfterValid);
+      expect(notifications, 0);
+
+      images.disposeImage();
+      images.dispose();
+      canvas.dispose();
+    },
+        variant: TargetPlatformVariant(
+            {TargetPlatform.iOS, TargetPlatform.android}));
+
+    testWidgets(
+        'RGBA handler keeps waiting state and prior frame on failed decode, then dismisses after valid install',
+        (tester) async {
+      final images = session.imageModel = ImageModel(WeakReference(session));
+      model.pi.isSet.value = true;
+      model.pi.displays.value = [
+        Display()
+          ..width = 2
+          ..height = 2,
+      ];
+      model.pi.currentDisplay = 0;
+      model.waitForFirstImage.value = true;
+      model.waitForImageDialogShow.value = true;
+      binding.nextRgbaDisplays.clear();
+      session.onEvent2UIRgbaCalls.clear();
+
+      // 1. Corrupt/undersized RGBA buffer fails decodeImageFromPixels -> null.
+      // Must NOT dismiss waiting state, yet must still request nextRgba.
+      await tester.runAsync(() async {
+        await FFI.handleRgbaFrameForTesting(
+          session,
+          const EventToUI_Rgba(0),
+          Uint8List(4),
+        );
+      });
+      expect(images.image, isNull);
+      expect(images.softwareImageSeq, 0);
+      expect(session.onEvent2UIRgbaCalls, isEmpty);
+      expect(model.waitForFirstImage.value, isTrue);
+      expect(model.waitForImageDialogShow.value, isTrue);
+      expect(binding.nextRgbaDisplays, [0]);
+
+      // 2. Valid 2x2 BGRA buffer installs ui.Image BEFORE onEvent2UIRgba runs.
+      final validBytes = Uint8List(2 * 2 * 4)..fillRange(0, 16, 0xFF);
+      await tester.runAsync(() async {
+        await FFI.handleRgbaFrameForTesting(
+          session,
+          const EventToUI_Rgba(0),
+          validBytes,
+        );
+      });
+      expect(images.image, isNotNull);
+      expect(images.softwareImageSeq, 1);
+      expect(session.onEvent2UIRgbaCalls, hasLength(1));
+      expect(session.onEvent2UIRgbaCalls.single.$2, isTrue);
+      expect(model.waitForFirstImage.value, isFalse);
+      expect(model.waitForImageDialogShow.value, isFalse);
+      expect(binding.nextRgbaDisplays, [0, 0]);
+
+      // 3. Subsequent failed decode keeps the previously installed valid frame
+      // without triggering onEvent2UIRgba again.
+      final installed = images.image!;
+      await tester.runAsync(() async {
+        await FFI.handleRgbaFrameForTesting(
+          session,
+          const EventToUI_Rgba(0),
+          Uint8List(4),
+        );
+      });
+      expect(images.image, same(installed));
+      expect(installed.debugDisposed, isFalse);
+      expect(images.softwareImageSeq, 1);
+      expect(session.onEvent2UIRgbaCalls, hasLength(1));
+      expect(binding.nextRgbaDisplays, [0, 0, 0]);
+
+      images.disposeImage();
+      images.dispose();
+    },
+        variant: TargetPlatformVariant(
+            {TargetPlatform.iOS, TargetPlatform.android}));
 
     testWidgets(
       'restores previously active display 1 after multi-display silent reconnect',

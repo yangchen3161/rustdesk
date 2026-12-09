@@ -2239,8 +2239,10 @@ class VirtualMouseMode with ChangeNotifier {
 class ImageModel with ChangeNotifier {
   ui.Image? _image;
   int _imageEpoch = 0;
+  int _softwareImageSeq = 0;
 
   ui.Image? get image => _image;
+  int get softwareImageSeq => _softwareImageSeq;
 
   bool _hasTextureFrame = false;
   bool get hasTextureFrame => _hasTextureFrame;
@@ -2279,19 +2281,28 @@ class ImageModel with ChangeNotifier {
         (active && ffi.ffiModel._ignoreResumeFrame(frame))) {
       return false;
     }
-    final wasReady = hasFrame;
-    _hasTextureFrame = active;
-    if (active) {
-      _imageEpoch++;
-      ffi.textureModel.commitPendingMobileGpuTexture(frame.field0);
-    } else {
-      ffi.textureModel.releaseRetiredMobileTexture();
+    if (!active) {
+      // Retain a usable GPU texture until the first replacement software image
+      // is installed in update(), avoiding a blank-canvas flash between
+      // EventToUI_Texture(false) and async RGBA decoding.
+      final keepTexture =
+          _hasTextureFrame && ffi.textureModel.mobileTextureId.value >= 0;
+      if (!keepTexture) {
+        _hasTextureFrame = false;
+        ffi.textureModel.releaseRetiredMobileTexture();
+        notifyListeners();
+      }
+      return false;
     }
-    if (active && !wasReady) {
+    final wasReady = hasFrame;
+    _hasTextureFrame = true;
+    _imageEpoch++;
+    ffi.textureModel.commitPendingMobileGpuTexture(frame.field0);
+    if (!wasReady) {
       await initializeCursorAndCanvas(ffi);
     }
     notifyListeners();
-    return active;
+    return true;
   }
 
   Future<void> onTextureFrame(int display, {required bool gpuTexture}) async {
@@ -2356,8 +2367,9 @@ class ImageModel with ChangeNotifier {
           ? ui.PixelFormat.rgba8888
           : ui.PixelFormat.bgra8888,
     );
+    if (image == null) return;
     if (!isCurrentSession()) {
-      image?.dispose();
+      image.dispose();
       return;
     }
     await update(image, isCurrentSession: isCurrentSession);
@@ -2380,6 +2392,7 @@ class ImageModel with ChangeNotifier {
     _image?.dispose();
     _image = image;
     if (image != null) {
+      _softwareImageSeq++;
       if (isMobile && defaultTargetPlatform == TargetPlatform.android) {
         _hasTextureFrame = false;
         parent.target?.textureModel.releaseRetiredMobileTexture();
@@ -4848,8 +4861,7 @@ class FFI {
         }
         final rgba = platformFFI.getRgba(sessionId, display, sz);
         if (rgba != null) {
-          onEvent2UIRgba(message);
-          await imageModel.onRgba(display, rgba);
+          await _dispatchRgbaFrame(this, message, rgba);
         } else {
           platformFFI.nextRgba(sessionId, display);
         }
@@ -4915,6 +4927,28 @@ class FFI {
     });
     // every instance will bind a stream
     this.id = id;
+  }
+
+  @visibleForTesting
+  static Future<void> handleRgbaFrameForTesting(
+    FFI ffi,
+    EventToUI_Rgba message,
+    Uint8List rgba,
+  ) =>
+      _dispatchRgbaFrame(ffi, message, rgba);
+
+  static Future<void> _dispatchRgbaFrame(
+    FFI ffi,
+    EventToUI_Rgba message,
+    Uint8List rgba,
+  ) async {
+    final beforeSeq = ffi.imageModel.softwareImageSeq;
+    await ffi.imageModel.onRgba(message.field0, rgba);
+    if (!ffi.closed &&
+        ffi.imageModel.softwareImageSeq != beforeSeq &&
+        ffi.imageModel.image != null) {
+      await ffi.onEvent2UIRgba(message);
+    }
   }
 
   Future<void> onEvent2UIRgba([EventToUI? nativeFrame]) async {
