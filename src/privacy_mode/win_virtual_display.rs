@@ -549,6 +549,16 @@ impl PrivacyMode for PrivacyModeImpl {
     }
 
     #[inline]
+    fn transfer_conn_id(&mut self, old_conn_id: i32, new_conn_id: i32) -> bool {
+        if self.conn_id != INVALID_PRIVACY_MODE_CONN_ID && self.conn_id == old_conn_id {
+            self.conn_id = new_conn_id;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
     fn get_impl_key(&self) -> &str {
         &self.impl_key
     }

@@ -1112,7 +1112,7 @@ pub fn main_set_options(json: String) -> hbb_common::anyhow::Result<()> {
         crate::kapi_privacy_guard::OPTION_KAPI_PRIVACY_GUARD,
         crate::kapi_privacy_guard::OPTION_KAPI_AUTO_UNLOCK_ENABLED,
     ] {
-        let current = config::Config::get_option(key);
+        let current = get_option(key.to_owned());
         if current.is_empty() {
             map.remove(key);
         } else {

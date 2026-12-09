@@ -1,5 +1,6 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <OpenDirectory/OpenDirectory.h>
@@ -878,8 +879,12 @@ extern "C" bool MacSetPrivacyMode(bool on) {
         // desktop, missing Accessibility permission must fail honestly.
         bool tapReady = SetupEventTapOnMainThread();
         if (!tapReady) {
-            if (!MacIsScreenLocked()) {
-                NSLog(@"MacSetPrivacyMode: CGEventTap failed on unlocked desktop; aborting privacy mode");
+            bool locked = MacIsScreenLocked();
+            bool axTrusted = AXIsProcessTrusted();
+            if (!locked || !axTrusted) {
+                NSLog(@"MacSetPrivacyMode: CGEventTap failed (locked=%d, axTrusted=%d); aborting privacy mode",
+                      locked ? 1 : 0,
+                      axTrusted ? 1 : 0);
                 return false;
             }
             NSLog(@"MacSetPrivacyMode: CGEventTap unavailable at Lock Screen (Secure Input); continuing with Gamma blackout and deferred EventTap retry");

@@ -280,9 +280,38 @@ void main() {
           tester.widget<EditableText>(find.byType(EditableText));
       expect(editable.focusNode.hasFocus, isTrue);
 
-      // Full password + Done + Enter submits exactly ONCE (one-shot guard prevents duplicate submit).
+      // Rebuilding the outer builder (e.g. OS theme switch in OverlayDialogManager)
+      // must preserve typed text and keep the OK submit callback working.
       await tester.enterText(textFieldFinder, 'secret-123');
       await tester.pump();
+      await tester.pumpWidget(MaterialApp(
+        theme: ThemeData.dark(),
+        home: Scaffold(
+          body: buildKapiConnectPasswordAlertDialog(
+            requirePassword: true,
+            initialPasswordError: '密码错误',
+            brandName: 'KapiDesk',
+            onCancel: () {},
+            onSubmit: ({
+              required String osUsername,
+              required String osPassword,
+              required String password,
+              required bool rememberPassword,
+            }) {
+              submissions.add((password, rememberPassword));
+            },
+          ),
+        ),
+      ));
+      await tester.pump();
+      expect(
+        tester.widget<EditableText>(find.byType(EditableText)).controller.text,
+        'secret-123',
+      );
+      expect(find.text('密码错误'), findsNothing);
+
+      // OK button + Done + Enter submits exactly ONCE (one-shot guard prevents duplicate submit).
+      await tester.tap(find.text('确认'));
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pump();

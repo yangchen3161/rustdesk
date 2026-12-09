@@ -1238,11 +1238,6 @@ impl Connection {
             conn.try_empty_file_clipboard();
         }
 
-        if let Some(video_privacy_conn_id) = privacy_mode::get_privacy_mode_conn_id() {
-            if video_privacy_conn_id == id {
-                let _ = Self::turn_off_privacy_to_msg(id, String::new());
-            }
-        }
         video_service::notify_video_frame_fetched_by_conn_id(id, None);
         if let Err(err) = conn.try_port_forward_loop(&mut rx_from_cm).await {
             conn.on_close(&err.to_string(), false).await;
@@ -1259,6 +1254,11 @@ impl Connection {
             try_stop_record_cursor_pos();
         }
         conn.on_close("End", true).await;
+        if let Some(video_privacy_conn_id) = privacy_mode::get_privacy_mode_conn_id() {
+            if video_privacy_conn_id == id {
+                let _ = Self::turn_off_privacy_to_msg(id, String::new());
+            }
+        }
         log::info!("#{} connection loop exited", id);
     }
 
@@ -1948,6 +1948,33 @@ impl Connection {
         } else {
             (0, AuthConnType::Remote)
         };
+        // Latch host-enforced Privacy Guard and atomically take over any active
+        // same-session Privacy Mode BEFORE publishing this connection into
+        // `AUTHED_CONNS` (zero `.await` points between transfer and registration).
+        // Otherwise the previous connection could observe `session_reconnected == true`,
+        // skip locking, and still tear down blackout while we are suspended in display
+        // sync / enrollment / LoginResponse awaits — or leave the desktop unlocked if
+        // this handshake aborts before `apply_kapi_privacy_guard_on_connect()`.
+        if auth_conn_type == AuthConnType::Remote
+            && crate::kapi_privacy_guard::is_privacy_guard_enabled()
+        {
+            self.kapi_privacy_guard_active = true;
+            if privacy_mode::is_privacy_mode_supported() && privacy_mode::is_in_privacy_mode() {
+                if let Some(owner_conn_id) = privacy_mode::get_privacy_mode_conn_id() {
+                    if owner_conn_id != self.inner.id()
+                        && raii::AuthedConnID::conn_matches_session(
+                            owner_conn_id,
+                            &self.session_key(),
+                        )
+                    {
+                        let _ = privacy_mode::turn_on_privacy_transfer_conn_id(
+                            owner_conn_id,
+                            self.inner.id(),
+                        );
+                    }
+                }
+            }
+        }
         self.authed_conn_id = Some(self::raii::AuthedConnID::new(
             self.inner.id(),
             auth_conn_type,

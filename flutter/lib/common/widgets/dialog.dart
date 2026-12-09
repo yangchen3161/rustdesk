@@ -1037,10 +1037,18 @@ _connectDialog(
   });
 }
 
+class _KapiConnectPasswordSubmitController {
+  VoidCallback? _onSubmit;
+
+  void submit() => _onSubmit?.call();
+}
+
 /// Builds the [CustomAlertDialog] used for connection password/OS-account prompts.
 /// Delegates mutable controllers and inline error state to [_KapiConnectPasswordBody]
-/// so inline error clears never rebuild [CustomAlertDialog] (preserving its
-/// [FocusScopeNode] and mobile keyboard) and external `dismissAll()` disposes cleanly.
+/// without allocating a fresh [GlobalKey] per rebuild, so theme/overlay rebuilds
+/// preserve typed text and inline error clears never rebuild [CustomAlertDialog]
+/// (preserving its [FocusScopeNode] and mobile keyboard), while external
+/// `dismissAll()` disposes cleanly.
 @visibleForTesting
 CustomAlertDialog buildKapiConnectPasswordAlertDialog({
   bool requireOsAccount = false,
@@ -1058,8 +1066,7 @@ CustomAlertDialog buildKapiConnectPasswordAlertDialog({
   }) onSubmit,
 }) {
   final tr = translateFn ?? translate;
-  final bodyKey = GlobalKey<_KapiConnectPasswordBodyState>();
-  void triggerSubmit() => bodyKey.currentState?.submit();
+  final submitController = _KapiConnectPasswordSubmitController();
 
   return CustomAlertDialog(
     title: Row(
@@ -1070,7 +1077,7 @@ CustomAlertDialog buildKapiConnectPasswordAlertDialog({
       ],
     ),
     content: _KapiConnectPasswordBody(
-      key: bodyKey,
+      submitController: submitController,
       requireOsAccount: requireOsAccount,
       requirePassword: requirePassword,
       osAccountDescTip: osAccountDescTip,
@@ -1089,15 +1096,16 @@ CustomAlertDialog buildKapiConnectPasswordAlertDialog({
       dialogButton(
         'OK',
         icon: const Icon(Icons.done_rounded),
-        onPressed: triggerSubmit,
+        onPressed: submitController.submit,
       ),
     ],
-    onSubmit: triggerSubmit,
+    onSubmit: submitController.submit,
     onCancel: onCancel,
   );
 }
 
 class _KapiConnectPasswordBody extends StatefulWidget {
+  final _KapiConnectPasswordSubmitController submitController;
   final bool requireOsAccount;
   final bool requirePassword;
   final String? osAccountDescTip;
@@ -1113,6 +1121,7 @@ class _KapiConnectPasswordBody extends StatefulWidget {
 
   const _KapiConnectPasswordBody({
     Key? key,
+    required this.submitController,
     this.requireOsAccount = false,
     this.requirePassword = false,
     this.osAccountDescTip,
@@ -1144,6 +1153,7 @@ class _KapiConnectPasswordBodyState extends State<_KapiConnectPasswordBody> {
   @override
   void initState() {
     super.initState();
+    widget.submitController._onSubmit = submit;
     _errUsername = ValueNotifier<String>('');
     _errPassword =
         ValueNotifier<String>((widget.initialPasswordError ?? '').trim());
@@ -1159,6 +1169,17 @@ class _KapiConnectPasswordBodyState extends State<_KapiConnectPasswordBody> {
       _passwordController = TextEditingController();
       _lastPasswordText = _passwordController!.text;
       _passwordController!.addListener(_clearPasswordError);
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _KapiConnectPasswordBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.submitController != widget.submitController) {
+      if (oldWidget.submitController._onSubmit == submit) {
+        oldWidget.submitController._onSubmit = null;
+      }
+      widget.submitController._onSubmit = submit;
     }
   }
 
@@ -1182,6 +1203,9 @@ class _KapiConnectPasswordBodyState extends State<_KapiConnectPasswordBody> {
 
   @override
   void dispose() {
+    if (widget.submitController._onSubmit == submit) {
+      widget.submitController._onSubmit = null;
+    }
     _osUsernameController?.removeListener(_clearUsernameError);
     _passwordController?.removeListener(_clearPasswordError);
     _osUsernameController?.dispose();
