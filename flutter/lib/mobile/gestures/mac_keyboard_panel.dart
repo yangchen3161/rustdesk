@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_key_repeat.dart';
 
 /// Active tab of the unified bottom keyboard panel.
 enum MacKeyboardTab {
@@ -54,6 +55,7 @@ class MacVirtualKeyboardController {
     MacGestureActionSink sink,
     String vkName, {
     bool extraShift = false,
+    bool haptic = true,
   }) async {
     final useCtrl = ctrl;
     final useShift = shift || extraShift;
@@ -64,7 +66,9 @@ class MacVirtualKeyboardController {
       clearModifiers();
     }
 
-    sink.triggerHaptic(MacHapticType.selection);
+    if (haptic) {
+      sink.triggerHaptic(MacHapticType.selection);
+    }
     await sink.sendMacCombo(
       vkName,
       ctrl: useCtrl,
@@ -135,6 +139,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
   late final MacVirtualKeyboardController _ctrl;
   late final PageController _pageController;
   int _currentPage = 0;
+  int _inFlightDispatches = 0;
 
   static const List<_KeySpec> _symbolRow = [
     _KeySpec('-', 'VK_MINUS', shiftedLabel: '_'),
@@ -214,7 +219,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
   }
 
   void _pressKey(String vkName) {
-    unawaited(_ctrl.dispatchKey(widget.sink, vkName));
+    unawaited(_dispatchPanelKey(vkName));
     setState(() {});
   }
 
@@ -557,6 +562,25 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
     );
   }
 
+  Future<void> _dispatchPanelKey(String vkName, {bool haptic = true}) async {
+    _inFlightDispatches++;
+    try {
+      await _ctrl.dispatchKey(widget.sink, vkName, haptic: haptic);
+    } finally {
+      _inFlightDispatches--;
+    }
+  }
+
+  Future<void> _pressRepeatableKey(String vkName,
+      {required bool isRepeat}) async {
+    final clearsModifiers = !_ctrl.comboMode && _ctrl.hasAnyModifier;
+    final dispatch = _dispatchPanelKey(vkName, haptic: !isRepeat);
+    if (clearsModifiers && mounted) {
+      setState(() {});
+    }
+    await dispatch;
+  }
+
   Widget _buildKeyRow(List<_KeySpec> keys) {
     return Expanded(
       child: Row(
@@ -567,62 +591,75 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
           final displayLabel =
               (_ctrl.shift && k.shiftedLabel != null) ? k.shiftedLabel! : k.label;
           final showDualSymbol = k.shiftedLabel != null && !_ctrl.shift;
+          final keyColor = k.accent
+              ? const Color(0xFF2D313C)
+              : const Color(0xFF22252E);
+          final keyContent = Center(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: showDualSymbol
+                  ? Column(
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text(
+                          k.shiftedLabel!,
+                          style: TextStyle(
+                            color: Colors.white.withOpacity(0.5),
+                            fontSize: 9,
+                            height: 1.0,
+                          ),
+                        ),
+                        Text(
+                          k.label,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12.5,
+                            height: 1.05,
+                          ),
+                        ),
+                      ],
+                    )
+                  : Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 2),
+                      child: Text(
+                        displayLabel,
+                        maxLines: 1,
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: displayLabel.length > 3 ? 11 : 13.5,
+                          fontWeight: FontWeight.w400,
+                        ),
+                      ),
+                    ),
+            ),
+          );
+          final repeatProfile = macKeyRepeatProfileFor(k.vkName);
           return Expanded(
             flex: k.flex,
             child: Padding(
               padding: const EdgeInsets.all(2),
-              child: Material(
-                color: k.accent
-                    ? const Color(0xFF2D313C)
-                    : const Color(0xFF22252E),
-                borderRadius: BorderRadius.circular(5),
-                child: InkWell(
-                  onTap: () => _pressKey(k.vkName),
-                  borderRadius: BorderRadius.circular(5),
-                  child: Center(
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: showDualSymbol
-                          ? Column(
-                              mainAxisSize: MainAxisSize.min,
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Text(
-                                  k.shiftedLabel!,
-                                  style: TextStyle(
-                                    color: Colors.white.withOpacity(0.5),
-                                    fontSize: 9,
-                                    height: 1.0,
-                                  ),
-                                ),
-                                Text(
-                                  k.label,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 12.5,
-                                    height: 1.05,
-                                  ),
-                                ),
-                              ],
-                            )
-                          : Padding(
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 2),
-                              child: Text(
-                                displayLabel,
-                                maxLines: 1,
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontSize:
-                                      displayLabel.length > 3 ? 11 : 13.5,
-                                  fontWeight: FontWeight.w400,
-                                ),
-                              ),
-                            ),
+              child: repeatProfile != null
+                  ? MacRepeatableKeyButton(
+                      key: ValueKey('mac-kb-repeat-${k.vkName}'),
+                      vkName: k.vkName,
+                      profile: repeatProfile,
+                      canFireRepeat: () => _inFlightDispatches == 0,
+                      backgroundColor: keyColor,
+                      borderRadius: BorderRadius.circular(5),
+                      onFire: (isRepeat) =>
+                          _pressRepeatableKey(k.vkName, isRepeat: isRepeat),
+                      child: keyContent,
+                    )
+                  : Material(
+                      color: keyColor,
+                      borderRadius: BorderRadius.circular(5),
+                      child: InkWell(
+                        onTap: () => _pressKey(k.vkName),
+                        borderRadius: BorderRadius.circular(5),
+                        child: keyContent,
+                      ),
                     ),
-                  ),
-                ),
-              ),
             ),
           );
         }).toList(),
