@@ -8,6 +8,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_bottom_dock.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_ime_input_bridge.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_keyboard_panel.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_virtual_mouse_overlay.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
@@ -30,8 +31,6 @@ import '../../models/shortcut_model.dart';
 import '../../utils/image.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
-
-final initText = '1' * 1024;
 
 // Workaround for Android (default input method, Microsoft SwiftKey keyboard) when using physical keyboard.
 // When connecting a physical keyboard, `KeyEvent.physicalKey.usbHidUsage` are wrong is using Microsoft SwiftKey keyboard.
@@ -155,12 +154,28 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   late final int? _attemptToken;
 
   final TextEditingController _textController =
-      TextEditingController(text: initText);
+      TextEditingController(text: kMacImeSentinel);
+  late final MacImeInputBridge _imeBridge;
 
   _RemotePageState(String id) {
     initSharedStates(id);
     gFFI.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
     gFFI.dialogManager.loadMobileActionsOverlayVisible();
+    _imeBridge = MacImeInputBridge(
+      controller: _textController,
+      isAllowed: () =>
+          inputModel.keyboardInputAllowed &&
+          inputModel.keyboardPerm &&
+          !inputModel.isViewCamera,
+      isInputActive: () => _showEdit,
+      focusNode: _mobileFocusNode,
+      sendKey: _sendImeKeyAsync,
+      captureModifiers: () => inputModel.imeModifiers,
+      sendString: _sendImeStringAsync,
+      onAutoPairReset: isAndroid ? _openKeyboardUnlocked : null,
+    );
+    inputModel.mobileIme = _imeBridge;
+    assert(_value.isEmpty);
   }
 
   @override
@@ -290,7 +305,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     gFFI.inputModel.listenToMouse(false);
     gFFI.imageModel.disposeImage();
     gFFI.cursorModel.disposeImages();
+    if (inputModel.mobileIme == _imeBridge) {
+      inputModel.mobileIme = null;
+    }
+    _imeBridge.dispose();
     await gFFI.invokeMethod("enable_soft_keyboard", true);
+    _textController.dispose();
     _mobileFocusNode.dispose();
     _physicalFocusNode.dispose();
     clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
@@ -491,125 +511,35 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
     // update for Scaffold
     setState(() {});
+    if (!visible) _imeBridge.flushPending();
   }
 
-  void _handleIOSSoftKeyboardInput(String newValue) {
-    var oldValue = _value;
-    _value = newValue;
-    var i = newValue.length - 1;
-    for (; i >= 0 && newValue[i] != '1'; --i) {}
-    var j = oldValue.length - 1;
-    for (; j >= 0 && oldValue[j] != '1'; --j) {}
-    if (i < j) j = i;
-    var subNewValue = newValue.substring(j + 1);
-    var subOldValue = oldValue.substring(j + 1);
-
-    // get common prefix of subNewValue and subOldValue
-    var common = 0;
-    for (;
-        common < subOldValue.length &&
-            common < subNewValue.length &&
-            subNewValue[common] == subOldValue[common];
-        ++common) {}
-
-    // get newStr from subNewValue
-    var newStr = "";
-    if (subNewValue.length > common) {
-      newStr = subNewValue.substring(common);
-    }
-
-    // Set the value to the old value and early return if is still composing. (1 && 2)
-    // 1. The composing range is valid
-    // 2. The new string is shorter than the composing range.
-    if (_textController.value.isComposingRangeValid) {
-      final composingLength = _textController.value.composing.end -
-          _textController.value.composing.start;
-      if (composingLength > newStr.length) {
-        _value = oldValue;
-        return;
-      }
-    }
-
-    // Delete the different part in the old value.
-    for (i = 0; i < subOldValue.length - common; ++i) {
-      inputModel.inputKey('VK_BACK');
-    }
-
-    // Input the new string.
-    if (newStr.length > 1) {
-      bind.sessionInputString(sessionId: sessionId, value: newStr);
-    } else {
-      inputChar(newStr);
-    }
-  }
-
-  void _handleNonIOSSoftKeyboardInput(String newValue) {
-    var oldValue = _value;
-    _value = newValue;
-    if (oldValue.isNotEmpty &&
-        newValue.isNotEmpty &&
-        oldValue[0] == '1' &&
-        newValue[0] != '1') {
-      // clipboard
-      oldValue = '';
-    }
-    // This length-only diff assumes the IME appends at the end. If an IME
-    // leaves the caret inside paired punctuation, later insertions can replay
-    // the closing symbol: "()" -> "(a)" sends ")" instead of "a". This is a
-    // client text-diff issue, independent of the host keyboard layout.
-    if (newValue.length == oldValue.length) {
-      // ?
-    } else if (newValue.length < oldValue.length) {
-      final char = 'VK_BACK';
-      inputModel.inputKey(char);
-    } else {
-      final content = newValue.substring(oldValue.length);
-      if (content.length > 1) {
-        if (oldValue != '' &&
-            content.length == 2 &&
-            (content == '""' ||
-                content == '()' ||
-                content == '[]' ||
-                content == '<>' ||
-                content == "{}" ||
-                content == '”“' ||
-                content == '《》' ||
-                content == '（）' ||
-                content == '【】')) {
-          // can not only input content[0], because when input ], [ are also auo insert, which cause ] never be input
-          bind.sessionInputString(sessionId: sessionId, value: content);
-          _openKeyboardUnlocked();
-          return;
-        }
-        bind.sessionInputString(sessionId: sessionId, value: content);
-      } else {
-        inputChar(content);
-      }
-    }
-  }
-
-  // handle mobile virtual keyboard
-  void handleSoftKeyboardInput(String newValue) {
-    if (!inputModel.keyboardInputAllowed) {
+  Future<void> _sendImeKeyAsync(
+      String keyName, MacImeModifiers modifiers) async {
+    if (!inputModel.keyboardInputAllowed ||
+        !inputModel.keyboardPerm ||
+        inputModel.isViewCamera) {
       return;
     }
-    if (isIOS) {
-      _handleIOSSoftKeyboardInput(newValue);
-    } else {
-      _handleNonIOSSoftKeyboardInput(newValue);
-    }
+    await bind.sessionInputKey(
+      sessionId: sessionId,
+      name: keyName,
+      down: false,
+      press: true,
+      alt: modifiers.alt,
+      ctrl: modifiers.ctrl,
+      shift: modifiers.shift,
+      command: modifiers.command,
+    );
   }
 
-  void inputChar(String char) {
-    if (!inputModel.keyboardInputAllowed) {
+  Future<void> _sendImeStringAsync(String text) async {
+    if (!inputModel.keyboardInputAllowed ||
+        !inputModel.keyboardPerm ||
+        inputModel.isViewCamera) {
       return;
     }
-    if (char == '\n') {
-      char = 'VK_RETURN';
-    } else if (char == ' ') {
-      char = 'VK_SPACE';
-    }
-    inputModel.inputKey(char);
+    await bind.sessionInputString(sessionId: sessionId, value: text);
   }
 
   void openKeyboard() {
@@ -637,9 +567,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void _openKeyboardUnlocked() {
     inputModel.keyboardInputAllowed = true;
     gFFI.invokeMethod("enable_soft_keyboard", true);
-    // destroy first, so that our _value trick can work
-    _value = initText;
-    _textController.text = _value;
+    _imeBridge.flushPending();
+    _imeBridge.reset();
     setState(() => _showEdit = false);
     _timer?.cancel();
     _timer = Timer(kMobileDelaySoftKeyboard, () {
@@ -1450,15 +1379,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                       controller: _textController,
                       // trick way to make backspace work always
                       keyboardType: TextInputType.multiline,
-                      // `onChanged` may be called depending on the input method if this widget is wrapped in
-                      // `Focus(onKeyEvent: ..., child: ...)`
-                      // For `Backspace` button in the soft keyboard:
-                      // en/fr input method:
-                      //      1. The button will not trigger `onKeyEvent` if the text field is not empty.
-                      //      2. The button will trigger `onKeyEvent` if the text field is empty.
-                      // ko/zh/ja input method: the button will trigger `onKeyEvent`
-                      //                     and the event will not popup if `KeyEventResult.handled` is returned.
-                      onChanged: handleSoftKeyboardInput,
+                      // Full TextEditingValue (including IME composing range) is
+                      // observed by `_imeBridge` via `_textController.addListener`.
                     ).workaroundFreezeLinuxMint(),
             ),
           ];
@@ -1473,6 +1395,19 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             paints.add(FloatingMouseWidgets(
               ffi: gFFI,
             ));
+          }
+          if (_showEdit &&
+              (keyboardVisibilityController.isVisible ||
+                  MediaQuery.viewInsetsOf(context).bottom > 0 ||
+                  _macKeyboardPanelOpen)) {
+            paints.add(
+              Positioned(
+                left: 8,
+                right: 8,
+                bottom: 6,
+                child: MacImePreviewPill(previewText: _imeBridge.previewText),
+              ),
+            );
           }
           return paints;
         }()));

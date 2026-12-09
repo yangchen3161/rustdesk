@@ -192,14 +192,11 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     if (handleTouch) {
-      final isMoved =
-          await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
-      if (isMoved) {
-        // If pan already handled 'down', don't send it again.
-        if (lastTapDownDetails != null && !_touchModePanStarted) {
-          await inputModel.tapDown(MouseButtons.left);
-        }
-        await inputModel.tapUp(MouseButtons.left);
+      final pos = ffi.cursorModel.prepareTouchMove(
+          d.localPosition.dx, d.localPosition.dy);
+      if (pos != null) {
+        await inputModel.tapAt(pos,
+            sendDown: lastTapDownDetails != null && !_touchModePanStarted);
       }
     }
   }
