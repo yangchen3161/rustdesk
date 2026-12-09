@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 
 import 'package:bot_toast/bot_toast.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -14,6 +15,8 @@ import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/mobile_connect_warmup.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
+import 'package:flutter_hbb/mobile/mobile_background_keepalive.dart';
+import 'package:flutter_hbb/mobile/mobile_network_readiness.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
@@ -125,6 +128,20 @@ class FfiModel with ChangeNotifier {
   late VirtualMouseMode virtualMouseMode;
   Timer? _timer;
   Timer? _restartReconnectDelayTimer;
+  final RxBool silentResumeReconnecting = false.obs;
+  bool _mobileInBackground = false;
+  bool _silentResumePeerInfoReceived = false;
+  int? _silentResumeSavedDisplay;
+  int? _silentResumeExpectedDisplay;
+  bool _silentResumeSwitchConfirmed = false;
+  DateTime? _mobileResumedUntil;
+  Timer? _silentResumeEscalationTimer;
+  final SilentResumeRetryPolicy _silentResumeRetryPolicy =
+      SilentResumeRetryPolicy();
+
+  @visibleForTesting
+  SilentResumeRetryPolicy get silentResumeRetryPolicy =>
+      _silentResumeRetryPolicy;
   var _reconnects = 1;
   DateTime? _offlineReconnectStartTime;
   bool _androidDocumentPickerActive = false;
@@ -373,7 +390,7 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'set_multiple_windows_session') {
         handleMultipleWindowsSession(evt, sessionId, peerId);
       } else if (name == 'peer_info') {
-        handlePeerInfo(evt, peerId, false);
+        await handlePeerInfo(evt, peerId, false);
       } else if (name == 'sync_peer_info') {
         handleSyncPeerInfo(evt, sessionId, peerId);
       } else if (name == 'sync_platform_additions') {
@@ -381,10 +398,16 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'connection_ready') {
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
-        resetRestartReconnectState();
+        if (_silentResumeRetryPolicy.hasDispatchedAttempt) {
+          _silentResumeRetryPolicy.disarmPendingAttempt();
+        }
+        if (!silentResumeReconnecting.value &&
+            !_silentResumeRetryPolicy.hasPendingAttempt) {
+          resetRestartReconnectState();
+        }
       } else if (name == 'switch_display') {
         // switch display is kept for backward compatibility
-        handleSwitchDisplay(evt, sessionId, peerId);
+        await handleSwitchDisplay(evt, sessionId, peerId);
       } else if (name == 'cursor_id') {
         updateLastCursorId(evt);
         handleCursorId(evt);
@@ -853,8 +876,8 @@ class FfiModel with ChangeNotifier {
     }
   }
 
-  handleSwitchDisplay(
-      Map<String, dynamic> evt, SessionID sessionId, String peerId) {
+  Future<void> handleSwitchDisplay(
+      Map<String, dynamic> evt, SessionID sessionId, String peerId) async {
     final display = int.parse(evt['display']);
 
     if (_pi.currentDisplay != kAllDisplayValue) {
@@ -902,6 +925,12 @@ class FfiModel with ChangeNotifier {
     if (!_pi.isSupportMultiUiSession || _pi.currentDisplay == display) {
       handleResolutions(peerId, evt['resolutions']);
     }
+    if (_silentResumeExpectedDisplay == display &&
+        _pi.currentDisplay == display &&
+        !_silentResumeSwitchConfirmed) {
+      _silentResumeSwitchConfirmed = true;
+      await parent.target?.textureModel.requestFreshMobileGpuFrame(display);
+    }
     notifyListeners();
   }
 
@@ -915,6 +944,7 @@ class FfiModel with ChangeNotifier {
   handleMultipleWindowsSession(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) {
     if (parent.target == null) return;
+    _exitSilentResumeForInteractiveFlow();
     final dialogManager = parent.target!.dialogManager;
     final sessions = evt['windows_sessions'];
     final title = translate('Multiple Windows sessions found');
@@ -946,6 +976,8 @@ class FfiModel with ChangeNotifier {
       _androidDocumentPickerInterruptedConnection = true;
       return;
     }
+
+    if (_handleSilentResumeReconnect(evt, sessionId, peerId)) return;
 
     // Disable relative mouse mode on any error-type message to ensure cursor is released.
     // This includes connection errors, session-ending messages, elevation errors, etc.
@@ -1049,7 +1081,204 @@ class FfiModel with ChangeNotifier {
     }
   }
 
+  void markMobileBackgrounded() {
+    _mobileInBackground = true;
+    _silentResumeRetryPolicy.deferRetriesWhileBackgrounded();
+    _mobileResumedUntil = null;
+    _silentResumeEscalationTimer?.cancel();
+    _silentResumeEscalationTimer = null;
+  }
+
+  void markMobileForegroundResumed(
+      {Duration window = const Duration(seconds: 10)}) {
+    _mobileInBackground = false;
+    _mobileResumedUntil = DateTime.now().add(window);
+    _silentResumeRetryPolicy.resumeDeferredRetry();
+    _scheduleSilentResumeEscalation();
+  }
+
+  bool _handleSilentResumeReconnect(
+      Map<String, dynamic> evt, SessionID sessionId, String peerId) {
+    if (evt['text'] == kMsgboxTextWaitingForImage) return false;
+    final type = evt['type']?.toString();
+    final title = evt['title']?.toString();
+    final text = evt['text']?.toString();
+    final until = _mobileResumedUntil;
+    final withinWindow = until != null && DateTime.now().isBefore(until);
+    final heldAfterEscalation = !silentResumeReconnecting.value &&
+        _silentResumeRetryPolicy.hasPendingAttempt;
+    if (silentResumeReconnecting.value || heldAfterEscalation) {
+      final canRetry = !isNonRetryableResumeError(
+            type: type,
+            title: title,
+            text: text,
+          ) &&
+          shouldUseSilentResumeReconnect(
+            isMobile: isMobile,
+            hasFrame: heldAfterEscalation ||
+                (parent.target?.imageModel.hasFrame ?? false),
+            isBackgrounded: _mobileInBackground,
+            withinResumeWindow: heldAfterEscalation || withinWindow,
+            type: type,
+            title: title,
+            text: text,
+          );
+      if (heldAfterEscalation && canRetry) return true;
+      if (canRetry &&
+          _silentResumeRetryPolicy.scheduleRetry(
+            () => _dispatchSilentResumeReconnect(sessionId),
+            allowInBackground: !_mobileInBackground,
+          )) {
+        _silentResumePeerInfoReceived = false;
+        _silentResumeSavedDisplay ??=
+            _pi.isSet.isTrue ? _pi.currentDisplay : null;
+        return true;
+      }
+      _exitSilentResumeForInteractiveFlow();
+      return false;
+    }
+    if (!_mobileInBackground && until == null) return false;
+    if (isNonRetryableResumeError(type: type, title: title, text: text) ||
+        !shouldUseSilentResumeReconnect(
+          isMobile: isMobile,
+          hasFrame: parent.target?.imageModel.hasFrame ?? false,
+          isBackgrounded: _mobileInBackground,
+          withinResumeWindow: withinWindow,
+          type: type,
+          title: title,
+          text: text,
+        )) {
+      clearSilentResumeReconnect();
+      return false;
+    }
+    _restartReconnectDelayTimer?.cancel();
+    _restartReconnectDelayTimer = null;
+    _timer?.cancel();
+    parent.target?.inputModel.setRelativeMouseMode(false);
+    _silentResumePeerInfoReceived = false;
+    _silentResumeSavedDisplay = pendingMonitorRestore ??
+        (_pi.isSet.isTrue ? _pi.currentDisplay : null);
+    _cancelPendingMonitorRestore();
+    silentResumeReconnecting.value = true;
+    final knownLanPeer = _direct == true &&
+        (parent.target?.lanPeersModel.peers.any((peer) => peer.id == peerId) ??
+            false);
+    _silentResumeRetryPolicy.beginInitialAttempt(
+      () => _dispatchSilentResumeReconnect(sessionId),
+      requireInternetValidation: !knownLanPeer && !isDirectIpOrLanPeer(peerId),
+    );
+    _scheduleSilentResumeEscalation();
+    return true;
+  }
+
+  void _dispatchSilentResumeReconnect(SessionID sessionId) {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed) {
+      return;
+    }
+    bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
+    clearPermissions();
+  }
+
+  void _scheduleSilentResumeEscalation() {
+    if (_mobileInBackground ||
+        !silentResumeReconnecting.value ||
+        _silentResumeEscalationTimer != null) {
+      return;
+    }
+    _silentResumeEscalationTimer =
+        Timer(SilentResumeRetryPolicy.escalationWindow, () {
+      final ffi = parent.target;
+      if (ffi != null && !ffi.closed && silentResumeReconnecting.value) {
+        _escalateSilentResumeToDialog(ffi.dialogManager, sessionId);
+      }
+    });
+  }
+
+  void _escalateSilentResumeToDialog(
+      OverlayDialogManager dialogManager, SessionID sessionId) {
+    final waitingForVideo = _silentResumePeerInfoReceived;
+    final hadPendingAttempt = _silentResumeRetryPolicy.hasPendingAttempt;
+    final keepNetworkWait = _silentResumeRetryPolicy.waitingForNetwork;
+    _exitSilentResumeForInteractiveFlow(keepNetworkWait: keepNetworkWait);
+    dialogManager.dismissAll();
+    if (waitingForVideo) {
+      showConnectedWaitingForImage(dialogManager, sessionId,
+          'custom-nook-nocancel-hasclose', translate('Connected'),
+          kMsgboxTextWaitingForImage);
+    } else {
+      waitForImageDialogShow.value = true;
+      if (hadPendingAttempt && !keepNetworkWait) {
+        _dispatchSilentResumeReconnect(sessionId);
+      }
+      dialogManager.showLoading(translate('Connecting...'),
+          onCancel: closeConnection);
+    }
+  }
+
+  void _exitSilentResumeForInteractiveFlow({bool keepNetworkWait = false}) {
+    if (!keepNetworkWait) _silentResumeRetryPolicy.reset();
+    if (!silentResumeReconnecting.value) return;
+    _clearSilentResumeState();
+    parent.target?.imageModel.clearImage();
+    waitForFirstImage.value = true;
+    isRefreshing = false;
+  }
+
+  void clearSilentResumeReconnect({bool leavingSession = false}) {
+    if (leavingSession) _mobileInBackground = false;
+    _silentResumeRetryPolicy.reset();
+    _clearSilentResumeState();
+  }
+
+  void _clearSilentResumeState() {
+    _mobileResumedUntil = null;
+    _silentResumeEscalationTimer?.cancel();
+    _silentResumeEscalationTimer = null;
+    _clearSilentResumeDisplay();
+    _silentResumePeerInfoReceived = false;
+    _silentResumeSavedDisplay = null;
+    silentResumeReconnecting.value = false;
+  }
+
+  void _clearSilentResumeDisplay() {
+    _silentResumeExpectedDisplay = null;
+    _silentResumeSwitchConfirmed = false;
+  }
+
+  bool _ignoreResumeFrame(EventToUI frame) {
+    if (_silentResumeRetryPolicy.hasPendingAttempt) return true;
+    final expected = _silentResumeExpectedDisplay;
+    if (expected == null) return false;
+    if (!_silentResumeSwitchConfirmed) return true;
+    if (frame is EventToUI_Texture) {
+      return frame.field0 != expected ||
+          (defaultTargetPlatform == TargetPlatform.android && !frame.field1);
+    }
+    return frame is EventToUI_Rgba && frame.field0 != expected;
+  }
+
+  bool onVideoFrame(EventToUI? frame) {
+    // A waiting-for-image timer can report the cached image without a native frame event.
+    if (!silentResumeReconnecting.value ||
+        !_silentResumePeerInfoReceived ||
+        frame == null ||
+        (frame is! EventToUI_Texture && frame is! EventToUI_Rgba) ||
+        _ignoreResumeFrame(frame)) {
+      return false;
+    }
+    clearSilentResumeReconnect();
+    return true;
+  }
+
+  @override
+  void dispose() {
+    clearSilentResumeReconnect(leavingSession: true);
+    super.dispose();
+  }
+
   void resetRestartReconnectState() {
+    clearSilentResumeReconnect();
     _restartReconnectDelayTimer?.cancel();
     _restartReconnectDelayTimer = null;
   }
@@ -1269,6 +1498,7 @@ class FfiModel with ChangeNotifier {
 
   void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
       bool forceRelay) {
+    clearSilentResumeReconnect();
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
@@ -1345,6 +1575,8 @@ class FfiModel with ChangeNotifier {
 
   void showConnectedWaitingForImage(OverlayDialogManager dialogManager,
       SessionID sessionId, String type, String title, String text) {
+    if (silentResumeReconnecting.value ||
+        _silentResumeRetryPolicy.hasPendingAttempt) return;
     onClose() {
       closeConnection();
     }
@@ -1547,6 +1779,9 @@ class FfiModel with ChangeNotifier {
 
   /// Handle the peer info event based on [evt].
   handlePeerInfo(Map<String, dynamic> evt, String peerId, bool isCache) async {
+    if (!isCache && _silentResumeRetryPolicy.hasPendingAttempt) {
+      _silentResumeRetryPolicy.disarmPendingAttempt();
+    }
     parent.target?.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
 
     _queryAuditGuid(peerId);
@@ -1647,7 +1882,8 @@ class FfiModel with ChangeNotifier {
       // After reconnecting, restore the last selected monitor once the canvas is ready.
       // Switching earlier can offset the view if the monitor sizes differ.
       // New monitor windows keep their selection in currentDisplay.
-      final last = lastUserDisplay ?? _pi.currentDisplay;
+      final last =
+          _silentResumeSavedDisplay ?? lastUserDisplay ?? _pi.currentDisplay;
       pendingMonitorRestore = (!isCache &&
               last != currentDisplay &&
               bind.sessionGetUseAllMyDisplaysForTheRemoteSession(
@@ -1667,9 +1903,9 @@ class FfiModel with ChangeNotifier {
       if (displays.isNotEmpty) {
         _reconnects = 1;
         _offlineReconnectStartTime = null;
-        resetRestartReconnectState();
-        if (!alreadyHasFrame) {
-          waitForFirstImage.value = true;
+        if (!silentResumeReconnecting.value) {
+          resetRestartReconnectState();
+          if (!alreadyHasFrame) waitForFirstImage.value = true;
         }
         isRefreshing = false;
       }
@@ -1679,6 +1915,27 @@ class FfiModel with ChangeNotifier {
         handleResolutions(peerId, evt["resolutions"]);
       }
       parent.target?.elevationModel.onPeerInfo(_pi);
+    }
+    if (!isCache && silentResumeReconnecting.value) {
+      _silentResumePeerInfoReceived = true;
+      final savedDisplay = _silentResumeSavedDisplay;
+      _clearSilentResumeDisplay();
+      if (savedDisplay != null &&
+          (connType == ConnType.defaultConn ||
+              connType == ConnType.viewCamera) &&
+          _pi.displays.length > 1 &&
+          savedDisplay >= 0 &&
+          savedDisplay < _pi.displays.length &&
+          _pi.currentDisplay != savedDisplay) {
+        _cancelPendingMonitorRestore();
+        _silentResumeExpectedDisplay = savedDisplay;
+        bind.sessionSwitchDisplay(
+          isDesktop: isDesktop,
+          sessionId: sessionId,
+          value: Int32List.fromList([savedDisplay]),
+        );
+        switchToNewDisplay(savedDisplay, sessionId, peerId);
+      }
     }
     if (connType == ConnType.defaultConn) {
       setViewOnly(
@@ -1717,6 +1974,7 @@ class FfiModel with ChangeNotifier {
     // that `_pi.displays` and `_rect` are populated.
     final ffi = parent.target;
     if (ffi != null &&
+        !silentResumeReconnecting.value &&
         ffi.imageModel.hasFrame &&
         (connType == ConnType.defaultConn || connType == ConnType.viewCamera)) {
       if (waitForImageDialogShow.isTrue) {
@@ -2168,8 +2426,11 @@ class VirtualMouseMode with ChangeNotifier {
 
 class ImageModel with ChangeNotifier {
   ui.Image? _image;
+  int _imageEpoch = 0;
+  int _softwareImageSeq = 0;
 
   ui.Image? get image => _image;
+  int get softwareImageSeq => _softwareImageSeq;
 
   bool _hasTextureFrame = false;
   bool get hasTextureFrame => _hasTextureFrame;
@@ -2204,21 +2465,47 @@ class ImageModel with ChangeNotifier {
   addCallbackOnFirstImage(Function(String) cb) => callbacksOnFirstImage.add(cb);
 
   clearImage() {
+    _imageEpoch++;
     _image = null;
     _hasTextureFrame = false;
     _decodeEpoch++;
   }
 
-  Future<void> onTextureFrame(int display, {required bool gpuTexture}) async {
-    final active = isIOS || gpuTexture;
-    final wasReady = hasFrame;
-    if (_hasTextureFrame != active) {
-      _hasTextureFrame = active;
+  Future<bool> onMobileTextureEvent(EventToUI_Texture frame) async {
+    // Android sends a renderer change, without a video frame, on GPU fallback.
+    final active = isIOS || frame.field1;
+    final ffi = parent.target;
+    if (ffi == null ||
+        ffi.ffiModel._silentResumeRetryPolicy.hasPendingAttempt ||
+        (active && ffi.ffiModel._ignoreResumeFrame(frame))) {
+      return false;
     }
-    if (active && !wasReady && parent.target != null) {
-      await initializeCursorAndCanvas(parent.target!);
+    if (!active) {
+      // Retain a usable GPU texture until the first replacement software image
+      // is installed in update(), avoiding a blank-canvas flash between
+      // EventToUI_Texture(false) and async RGBA decoding.
+      final keepTexture =
+          _hasTextureFrame && ffi.textureModel.mobileTextureId.value >= 0;
+      if (!keepTexture) {
+        _hasTextureFrame = false;
+        ffi.textureModel.releaseRetiredMobileTexture();
+        notifyListeners();
+      }
+      return false;
+    }
+    final wasReady = hasFrame;
+    _hasTextureFrame = true;
+    _imageEpoch++;
+    ffi.textureModel.commitPendingMobileGpuTexture(frame.field0);
+    if (!wasReady) {
+      await initializeCursorAndCanvas(ffi);
     }
     notifyListeners();
+    return true;
+  }
+
+  Future<void> onTextureFrame(int display, {required bool gpuTexture}) async {
+    await onMobileTextureEvent(EventToUI_Texture(display, gpuTexture));
   }
 
   void notifyFrameLayoutChanged() {
@@ -2292,6 +2579,8 @@ class ImageModel with ChangeNotifier {
 
   decodeAndUpdate(int display, Uint8List rgba) async {
     final pid = parent.target?.id;
+    final epoch = _imageEpoch;
+    bool isCurrentSession() => epoch == _imageEpoch && parent.target?.id == pid;
     final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
     final image = await img.decodeImageFromPixels(
       rgba,
@@ -2301,11 +2590,12 @@ class ImageModel with ChangeNotifier {
           ? ui.PixelFormat.rgba8888
           : ui.PixelFormat.bgra8888,
     );
-    if (parent.target?.id != pid) {
-      image?.dispose();
+    if (image == null) return;
+    if (!isCurrentSession()) {
+      image.dispose();
       return;
     }
-    await update(image);
+    await update(image, isCurrentSession: isCurrentSession);
   }
 
   Future<void> update(ui.Image? image,
@@ -2324,7 +2614,14 @@ class ImageModel with ChangeNotifier {
     if (_disposeIfStale(image, isCurrentSession)) return;
     _image?.dispose();
     _image = image;
-    if (image != null) notifyListeners();
+    if (image != null) {
+      _softwareImageSeq++;
+      if (isMobile && defaultTargetPlatform == TargetPlatform.android) {
+        _hasTextureFrame = false;
+        parent.target?.textureModel.releaseRetiredMobileTexture();
+      }
+      notifyListeners();
+    }
   }
 
   bool _disposeIfStale(ui.Image? image, bool Function()? isCurrentSession) {
@@ -4796,6 +5093,7 @@ class FFI {
 
   /// Mobile reuse FFI
   void mobileReset() {
+    ffiModel._mobileInBackground = false;
     ffiModel.resetRestartReconnectState();
     _mobileStartEpoch++;
     ffiModel.waitForFirstImage.value = true;
@@ -5034,6 +5332,7 @@ class FFI {
                 .onSessionClosed(attemptToken: attemptToken));
           }
           closed = true;
+          ffiModel.clearSilentResumeReconnect(leavingSession: true);
           debugPrint('Exit session event loop');
           return;
         }
@@ -5062,6 +5361,11 @@ class FFI {
         }
       } else if (message is EventToUI_Rgba) {
         final display = message.field0;
+        if (isMobile && ffiModel._ignoreResumeFrame(message)) {
+          // Release the stale buffer without replacing the preserved image.
+          platformFFI.nextRgba(sessionId, display);
+          return;
+        }
         // Fetch the image buffer from rust codes.
         final sz = platformFFI.getRgbaSize(sessionId, display);
         if (sz == 0) {
@@ -5070,8 +5374,7 @@ class FFI {
         }
         final rgba = platformFFI.getRgba(sessionId, display, sz);
         if (rgba != null) {
-          onEvent2UIRgba();
-          await imageModel.onRgba(display, rgba);
+          await _dispatchRgbaFrame(this, message, rgba);
         } else {
           platformFFI.nextRgba(sessionId, display);
         }
@@ -5088,14 +5391,8 @@ class FFI {
           return;
         }
         textureModel.setTextureType(display: display, gpuTexture: gpuTexture);
-        if (isMobile) {
-          await imageModel.onTextureFrame(display, gpuTexture: gpuTexture);
-        }
-        // On Android, gpuTexture=false signals a fallback back to software RGBA;
-        // wait for the actual EventToUI_Rgba frame before dismissing the dialog.
-        if (!isMobile || isIOS || gpuTexture) {
-          await onEvent2UIRgba();
-        }
+        if (isMobile && !await imageModel.onMobileTextureEvent(message)) return;
+        await onEvent2UIRgba(message);
       }
     }
     Future<void> dispatchQueued(EventToUI message) async {
@@ -5131,7 +5428,12 @@ class FFI {
         });
         isToNewWindowNotified.value = true;
       }
-      if (message is EventToUI_Event || message is EventToUI_Texture) {
+      // The first resume RGBA must observe any PeerInfo already queued ahead of it.
+      if (message is EventToUI_Event ||
+          message is EventToUI_Texture ||
+          (message is EventToUI_Rgba &&
+              isMobile &&
+              ffiModel.silentResumeReconnecting.value)) {
         controlEventChain = controlEventChain
             .then((_) => dispatchQueued(message))
             .catchError((e, st) {
@@ -5146,13 +5448,38 @@ class FFI {
     this.id = id;
   }
 
-  Future<void> onEvent2UIRgba() async {
+  @visibleForTesting
+  static Future<void> handleRgbaFrameForTesting(
+    FFI ffi,
+    EventToUI_Rgba message,
+    Uint8List rgba,
+  ) =>
+      _dispatchRgbaFrame(ffi, message, rgba);
+
+  static Future<void> _dispatchRgbaFrame(
+    FFI ffi,
+    EventToUI_Rgba message,
+    Uint8List rgba,
+  ) async {
+    final beforeSeq = ffi.imageModel.softwareImageSeq;
+    await ffi.imageModel.onRgba(message.field0, rgba);
+    if (!ffi.closed &&
+        ffi.imageModel.softwareImageSeq != beforeSeq &&
+        ffi.imageModel.image != null) {
+      await ffi.onEvent2UIRgba(message);
+    }
+  }
+
+  Future<void> onEvent2UIRgba([EventToUI? nativeFrame]) async {
+    if (isMobile && ffiModel._silentResumeRetryPolicy.hasPendingAttempt) return;
+    final resumeFrame = isMobile && ffiModel.silentResumeReconnecting.value;
+    if (resumeFrame && !ffiModel.onVideoFrame(nativeFrame)) return;
     if (ffiModel.waitForImageDialogShow.isTrue) {
       ffiModel.waitForImageDialogShow.value = false;
       ffiModel.waitForImageTimer?.cancel();
       clearWaitingForImage(dialogManager, sessionId);
     }
-    if (ffiModel.waitForFirstImage.value == true) {
+    if (ffiModel.waitForFirstImage.value || resumeFrame) {
       ffiModel.waitForFirstImage.value = false;
       ffiModel.cancelPendingRestoreTimer();
       ffiModel.resetRestartReconnectState();
@@ -5264,6 +5591,7 @@ class FFI {
         keepalive?.hasLiveOwner(sessionId.toString()) == true;
     if (hasLivePage()) return;
     closed = true;
+    ffiModel.clearSilentResumeReconnect(leavingSession: true);
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }

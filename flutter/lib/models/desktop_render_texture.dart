@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_gpu_texture_renderer/flutter_gpu_texture_renderer.dart';
@@ -144,33 +145,34 @@ class _MobileGpuTexture {
   static const MethodChannel _channel =
       MethodChannel('com.orbilume.lumedesk/video_texture');
 
-  int _textureId = -1;
   int _handle = 0;
+  int _textureId = -1;
   int _display = 0;
-  SessionID? _sessionId;
-  bool _destroying = false;
+  late SessionID _sessionId;
+  Future<void>? _decoderDrain;
 
-  int get display => _display;
-  int get textureId => _textureId;
-
-  Future<void> create(int d, SessionID sessionId, FFI ffi) async {
+  Future<void> create(
+      int d, SessionID sessionId, FFI ffi, int generation,
+      {bool deferPublish = false}) async {
     _display = d;
     _sessionId = sessionId;
-    _destroying = false;
     try {
       final res =
           await _channel.invokeMapMethod<String, dynamic>('createTexture');
       final tid = (res?['textureId'] as num?)?.toInt() ?? -1;
       final handle = (res?['handle'] as num?)?.toInt() ?? 0;
-      if (_destroying || tid < 0 || handle == 0) {
+      if (generation != ffi.textureModel._mobileRecreateGen ||
+          ffi.closed ||
+          tid < 0 ||
+          handle == 0) {
         if (handle != 0) {
           await _channel.invokeMethod('disposeTexture', {'handle': handle});
         }
         return;
       }
-      _textureId = tid;
       _handle = handle;
-      ffi.textureModel.setMobileTextureId(tid);
+      _textureId = tid;
+      if (!deferPublish) ffi.textureModel.setMobileTextureId(tid);
       ffi.textureModel.setGpuTextureId(display: d, id: tid);
       if (isIOS) {
         ffi.textureModel.setRgbaTextureId(display: d, id: tid);
@@ -183,26 +185,24 @@ class _MobileGpuTexture {
     }
   }
 
-  Future<void> destroy(bool unregisterTexture, FFI ffi) async {
-    if (_destroying) return;
-    _destroying = true;
+  void unregister() {
+    if (_handle == 0 || _decoderDrain != null) return;
+    platformFFI.registerGpuTexture(_sessionId, _display, 0);
+    _decoderDrain = Future<void>.delayed(const Duration(milliseconds: 50));
+  }
+
+  Future<void> destroy(bool unregisterTexture) async {
+    if (unregisterTexture) unregister();
     final handle = _handle;
-    final sid = _sessionId;
     _handle = 0;
-    _textureId = -1;
-    ffi.textureModel.setMobileTextureId(-1);
-    if (unregisterTexture && sid != null && handle != 0) {
-      platformFFI.registerGpuTexture(sid, _display, 0);
-      await Future.delayed(const Duration(milliseconds: 50));
-    }
     if (handle != 0) {
+      await _decoderDrain;
       try {
         await _channel.invokeMethod('disposeTexture', {'handle': handle});
       } catch (e) {
         debugPrint('Failed to dispose mobile gpu texture: $e');
       }
     }
-    _destroying = false;
   }
 }
 
@@ -212,9 +212,74 @@ class TextureModel {
   final Map<int, _PixelbufferTexture> _pixelbufferRenderTextures = {};
   final Map<int, _GpuTexture> _gpuRenderTextures = {};
   _MobileGpuTexture? _mobileRenderTexture;
+  _MobileGpuTexture? _retiringMobileTexture;
+  int _mobileRecreateGen = 0;
   final RxInt mobileTextureId = (-1).obs;
 
   TextureModel(this.parent);
+
+  Future<void> requestFreshMobileGpuFrame(int display) async {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed) return;
+    final old = _mobileRenderTexture;
+    if (defaultTargetPlatform == TargetPlatform.android && old != null) {
+      final generation = ++_mobileRecreateGen;
+      final replacement = _MobileGpuTexture();
+      _mobileRenderTexture = replacement;
+      // Keep the last painted surface alive after detaching it from the decoder.
+      if (old._handle != 0 && mobileTextureId.value == old._textureId) {
+        old.unregister();
+        _retiringMobileTexture = old;
+      } else {
+        old.destroy(true); // An unpublished allocation was superseded.
+      }
+      await replacement.create(display, ffi.sessionId, ffi, generation,
+          deferPublish: true);
+      if (generation != _mobileRecreateGen || ffi.closed) return;
+    } else if (defaultTargetPlatform == TargetPlatform.iOS) {
+      final target =
+          ffi.ffiModel.pi.tryGetDisplayIfNotAllDisplay(display: display);
+      if (target != null && target.width > 0 && target.height > 0) {
+        // Even unchanged dimensions rearm the native render-type notification.
+        await bind.sessionSetSize(
+          sessionId: ffi.sessionId,
+          display: display,
+          width: target.width,
+          height: target.height,
+        );
+        if (ffi.closed) return;
+      }
+    }
+    await bind.sessionRefresh(sessionId: ffi.sessionId, display: display);
+  }
+
+  Future<void> _disposeMobileTexture(bool unregister) async {
+    ++_mobileRecreateGen;
+    final texture = _mobileRenderTexture;
+    _mobileRenderTexture = null;
+    setMobileTextureId(-1);
+    final retiring = releaseRetiredMobileTexture();
+    await texture?.destroy(unregister);
+    await retiring;
+  }
+
+  void commitPendingMobileGpuTexture(int display) {
+    final texture = _mobileRenderTexture;
+    if (texture == null ||
+        texture._display != display ||
+        texture._handle == 0 ||
+        texture._textureId == mobileTextureId.value) return;
+    setMobileTextureId(texture._textureId);
+    releaseRetiredMobileTexture();
+  }
+
+  Future<void>? releaseRetiredMobileTexture() {
+    final retired = _retiringMobileTexture;
+    if (retired == null) return null;
+    _retiringMobileTexture = null;
+    if (mobileTextureId.value == retired._textureId) setMobileTextureId(-1);
+    return retired.destroy(false);
+  }
 
   void setMobileTextureId(int id) {
     mobileTextureId.value = id;
@@ -261,7 +326,7 @@ class TextureModel {
       if (_mobileRenderTexture == null) {
         final mobileTex = _MobileGpuTexture();
         _mobileRenderTexture = mobileTex;
-        mobileTex.create(0, ffi.sessionId, ffi);
+        mobileTex.create(0, ffi.sessionId, ffi, _mobileRecreateGen);
       }
       return;
     }
@@ -309,9 +374,7 @@ class TextureModel {
     final ffi = parent.target;
     if (ffi == null) return;
     if (_mobileRenderTexture != null) {
-      final mobileTex = _mobileRenderTexture!;
-      _mobileRenderTexture = null;
-      await mobileTex.destroy(closeSession, ffi);
+      await _disposeMobileTexture(closeSession);
     }
     for (final texture in _pixelbufferRenderTextures.values) {
       await texture.destroy(closeSession, ffi);
@@ -328,9 +391,7 @@ class TextureModel {
     final ffi = parent.target;
     if (ffi == null) return;
     if (_mobileRenderTexture != null) {
-      final mobileTex = _mobileRenderTexture!;
-      _mobileRenderTexture = null;
-      await mobileTex.destroy(closeSession, ffi);
+      await _disposeMobileTexture(closeSession);
     }
     for (final texture in _pixelbufferRenderTextures.values) {
       await texture.destroy(closeSession, ffi);

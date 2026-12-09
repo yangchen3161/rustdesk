@@ -255,6 +255,7 @@ pub struct FlutterHandler {
     // ui session id -> display handler data
     session_handlers: Arc<RwLock<HashMap<SessionID, SessionHandler>>>,
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
+    drop_frames_until_peer_info: Arc<AtomicBool>,
     peer_info: Arc<RwLock<PeerInfo>>,
     use_texture_render: Arc<AtomicBool>,
 }
@@ -264,6 +265,7 @@ impl Default for FlutterHandler {
         Self {
             session_handlers: Default::default(),
             display_rgbas: Default::default(),
+            drop_frames_until_peer_info: Arc::new(AtomicBool::new(false)),
             peer_info: Default::default(),
             use_texture_render: Arc::new(
                 AtomicBool::new(crate::ui_interface::use_texture_render()),
@@ -1055,6 +1057,9 @@ impl InvokeUiSession for FlutterHandler {
     #[inline]
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
+        if self.drop_frames_until_peer_info.load(Ordering::Acquire) {
+            return;
+        }
         #[cfg(target_os = "ios")]
         if self.use_texture_render.load(Ordering::Relaxed) {
             let handle = self.get_mobile_gpu_surface_handle(display);
@@ -1098,7 +1103,9 @@ impl InvokeUiSession for FlutterHandler {
 
     #[cfg(any(target_os = "ios", target_os = "android"))]
     fn on_mobile_gpu_frame(&self, display: usize) {
-        if !self.use_texture_render.load(Ordering::Relaxed) {
+        if self.drop_frames_until_peer_info.load(Ordering::Acquire)
+            || !self.use_texture_render.load(Ordering::Relaxed)
+        {
             return;
         }
         for (_, session) in self.session_handlers.read().unwrap().iter() {
@@ -1116,6 +1123,10 @@ impl InvokeUiSession for FlutterHandler {
     #[inline]
     #[cfg(feature = "vram")]
     fn on_texture(&self, display: usize, texture: *mut c_void) {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if self.drop_frames_until_peer_info.load(Ordering::Acquire) {
+            return;
+        }
         if !self.use_texture_render.load(Ordering::Relaxed) {
             return;
         }
@@ -1168,6 +1179,7 @@ impl InvokeUiSession for FlutterHandler {
             ],
             &[],
         );
+        self.drop_frames_until_peer_info.store(false, Ordering::Release);
     }
 
     fn set_displays(&self, displays: &Vec<DisplayInfo>) {
@@ -1495,10 +1507,22 @@ impl FlutterHandler {
         }
     }
 
+    fn discard_staged_rgba_for_reconnect(&self) {
+        // Flutter may still hold a pointer to the active frame until next_rgba().
+        let mut rgbas = self.display_rgbas.write().unwrap();
+        self.drop_frames_until_peer_info.store(true, Ordering::Release);
+        for rgba_data in rgbas.values_mut() {
+            rgba_data.staging_valid = false;
+        }
+    }
+
     #[inline]
     fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
         let should_notify = {
             let mut rgba_write_lock = self.display_rgbas.write().unwrap();
+            if self.drop_frames_until_peer_info.load(Ordering::Acquire) {
+                return;
+            }
             rgba_write_lock
                 .entry(display)
                 .or_default()
@@ -2227,9 +2251,14 @@ pub fn session_on_waiting_for_image_dialog_show(session_id: SessionID) {
 #[inline]
 pub fn session_reset_for_reconnect(session_id: SessionID) {
     for s in sessions::get_sessions() {
-        if let Some(h) = s.session_handlers.write().unwrap().get_mut(&session_id) {
+        {
+            let mut handlers = s.session_handlers.write().unwrap();
+            let Some(h) = handlers.get_mut(&session_id) else {
+                continue;
+            };
             h.reset_for_reconnect();
         }
+        s.discard_staged_rgba_for_reconnect();
     }
 }
 
@@ -2727,7 +2756,37 @@ pub(super) mod async_tasks {
 
 #[cfg(test)]
 mod rgba_mailbox_tests {
-    use super::RgbaData;
+    use super::{FlutterHandler, InvokeUiSession, RgbaData};
+
+    #[test]
+    fn reconnect_keeps_borrowed_rgba_and_accepts_new_staging_only_after_login() {
+        let handler = FlutterHandler::default();
+        let mut slot = RgbaData::default();
+        assert!(slot.push_frame(&mut vec![1; 4]));
+        assert!(!slot.push_frame(&mut vec![2; 4]));
+        let borrowed = slot.data.as_ptr();
+        handler.display_rgbas.write().unwrap().insert(0, slot);
+
+        handler.discard_staged_rgba_for_reconnect();
+        let mut rgba = scrap::ImageRgb::new(scrap::ImageFormat::ARGB, 1);
+        rgba.raw = vec![3; 4];
+        handler.on_rgba_soft_render(0, &mut rgba);
+        {
+            let slots = handler.display_rgbas.read().unwrap();
+            assert!(slots[&0].valid);
+            assert_eq!(slots[&0].data.as_ptr(), borrowed);
+            assert_eq!(slots[&0].data, [1; 4]);
+            assert!(!slots[&0].staging_valid);
+        }
+
+        handler.set_peer_info(&Default::default());
+        rgba.raw = vec![4; 4];
+        handler.on_rgba_soft_render(0, &mut rgba);
+        let mut slots = handler.display_rgbas.write().unwrap();
+        let slot = slots.get_mut(&0).unwrap();
+        assert!(slot.release_and_promote());
+        assert_eq!(slot.data, [4; 4]);
+    }
 
     #[test]
     fn stages_latest_frame_while_busy_and_promotes_immediately_on_release() {

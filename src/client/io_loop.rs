@@ -78,8 +78,301 @@ use std::{
     },
 };
 
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+mod mobile_resume_watchdog {
+    use super::{Duration, Instant};
+
+    const MOBILE_SUSPEND_JUMP_THRESHOLD: Duration = Duration::from_secs(3);
+    const MOBILE_RESUME_WATCHDOG_GRACE: Duration = Duration::from_secs(4);
+    const MOBILE_REFRESH_GRACE_MIN_SILENCE: Duration = Duration::from_secs(2);
+
+    pub(super) struct MobileResumeWatchdog {
+        prev_status_tick: Instant,
+        prev_kcp_silence: Option<Duration>,
+        grace_until: Option<Instant>,
+        suspend_armed_for_last_recv: Option<Instant>,
+        refresh_armed_for_last_recv: Option<Instant>,
+    }
+
+    impl MobileResumeWatchdog {
+        pub(super) fn new(now: Instant) -> Self {
+            Self {
+                prev_status_tick: now,
+                prev_kcp_silence: None,
+                grace_until: None,
+                suspend_armed_for_last_recv: None,
+                refresh_armed_for_last_recv: None,
+            }
+        }
+
+        pub(super) fn on_peer_rx(&mut self, kcp_still_silent: bool) {
+            if kcp_still_silent {
+                return;
+            }
+            self.grace_until = None;
+            self.suspend_armed_for_last_recv = None;
+            self.refresh_armed_for_last_recv = None;
+        }
+
+        fn missed_status_tick(&self, now: Instant) -> bool {
+            now.saturating_duration_since(self.prev_status_tick) >= MOBILE_SUSPEND_JUMP_THRESHOLD
+        }
+
+        fn can_arm_suspend_grace(
+            &self,
+            now: Instant,
+            last_recv_time: Instant,
+            transport_silent: bool,
+        ) -> bool {
+            self.suspend_armed_for_last_recv.is_none()
+                && (transport_silent
+                    || now.saturating_duration_since(last_recv_time)
+                        >= MOBILE_REFRESH_GRACE_MIN_SILENCE)
+        }
+
+        pub(super) fn on_status_tick(
+            &mut self,
+            now: Instant,
+            last_recv_time: Instant,
+            peer_gone: bool,
+            kcp_silence: Option<Duration>,
+        ) -> bool {
+            let missed = self.missed_status_tick(now);
+            let kcp_fresh_udp = matches!(
+                (self.prev_kcp_silence, kcp_silence),
+                (Some(prev), Some(cur)) if cur < prev
+            );
+            self.prev_kcp_silence = kcp_silence;
+            if kcp_fresh_udp && !missed {
+                // An ACK re-arms future wakes. The current deadline still protects pending app data.
+                self.suspend_armed_for_last_recv = None;
+                self.refresh_armed_for_last_recv = None;
+            }
+            let transport_silent = peer_gone
+                || kcp_silence.is_some_and(|silent| silent >= MOBILE_REFRESH_GRACE_MIN_SILENCE);
+            let arm = missed && self.can_arm_suspend_grace(now, last_recv_time, transport_silent);
+            if arm {
+                self.suspend_armed_for_last_recv = Some(last_recv_time);
+                self.grace_until = Some(now + MOBILE_RESUME_WATCHDOG_GRACE);
+            }
+            self.prev_status_tick = now;
+            arm
+        }
+
+        pub(super) fn on_resume_refresh(&mut self, now: Instant, last_recv_time: Instant) -> bool {
+            if now.saturating_duration_since(last_recv_time) < MOBILE_REFRESH_GRACE_MIN_SILENCE
+                || self.refresh_armed_for_last_recv.is_some()
+            {
+                return false;
+            }
+            self.refresh_armed_for_last_recv = Some(last_recv_time);
+            self.grace_until = Some(now + MOBILE_RESUME_WATCHDOG_GRACE);
+            true
+        }
+
+        pub(super) fn in_grace(&self, now: Instant) -> bool {
+            self.grace_until.map_or(false, |until| now < until)
+        }
+
+        pub(super) fn timeout_retry_at(
+            &self,
+            now: Instant,
+            last_recv_time: Instant,
+        ) -> Option<Instant> {
+            if self.in_grace(now) {
+                return self.grace_until;
+            }
+            // Both timers may be ready on wake. Let the status tick arm grace first.
+            (self.missed_status_tick(now) && self.can_arm_suspend_grace(now, last_recv_time, false))
+                .then(|| now + MOBILE_RESUME_WATCHDOG_GRACE)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn regular_ticks_do_not_arm_but_a_suspend_jump_grants_four_seconds() {
+            let rx = Instant::now();
+            let mut watchdog = MobileResumeWatchdog::new(rx);
+            for second in 1..=30 {
+                let now = rx + Duration::from_secs(second);
+                assert!(!watchdog.on_status_tick(now, rx, false, None));
+                assert!(watchdog.timeout_retry_at(now, rx).is_none());
+            }
+            let wake = rx + Duration::from_secs(33);
+            let deadline = wake + Duration::from_secs(4);
+            assert_eq!(watchdog.timeout_retry_at(wake, rx), Some(deadline));
+            assert!(watchdog.on_status_tick(wake, rx, false, None));
+            let just_before = deadline - Duration::from_millis(1);
+            assert!(watchdog.in_grace(just_before));
+            assert_eq!(watchdog.timeout_retry_at(just_before, rx), Some(deadline));
+            assert!(watchdog.timeout_retry_at(deadline, rx).is_none());
+            assert!(!watchdog.on_status_tick(deadline, rx, false, None));
+            assert!(!watchdog.in_grace(deadline));
+        }
+
+        #[test]
+        fn peer_packet_clears_grace_and_allows_the_next_suspend_jump() {
+            let start = Instant::now();
+            let mut watchdog = MobileResumeWatchdog::new(start);
+            let wake = start + Duration::from_secs(3);
+            assert!(watchdog.on_status_tick(wake, start, false, None));
+            let rx = wake + Duration::from_secs(1);
+            watchdog.on_peer_rx(false);
+            assert!(!watchdog.in_grace(rx));
+            assert!(watchdog.on_status_tick(rx + Duration::from_secs(3), rx, false, None));
+        }
+
+        #[test]
+        fn manual_refresh_does_not_consume_the_next_suspend_grace() {
+            let rx = Instant::now();
+            let mut watchdog = MobileResumeWatchdog::new(rx);
+            assert!(!watchdog.on_resume_refresh(rx + Duration::from_secs(1), rx));
+            let refresh = rx + Duration::from_secs(3);
+            assert!(watchdog.on_resume_refresh(refresh, rx));
+            for second in 4..=8 {
+                assert!(!watchdog.on_resume_refresh(rx + Duration::from_secs(second), rx));
+            }
+            let wake = rx + Duration::from_secs(9);
+            let deadline = wake + Duration::from_secs(4);
+            assert!(!watchdog.in_grace(wake));
+            assert_eq!(watchdog.timeout_retry_at(wake, rx), Some(deadline));
+            assert!(watchdog.on_status_tick(wake, rx, false, None));
+            assert!(!watchdog.on_resume_refresh(deadline, rx));
+            assert!(!watchdog.on_status_tick(deadline, rx, false, None));
+            assert!(!watchdog.in_grace(deadline));
+            watchdog.on_peer_rx(false);
+            assert!(watchdog.on_resume_refresh(deadline + Duration::from_secs(2), deadline));
+        }
+
+        #[test]
+        fn peer_packet_on_wake_skips_grace_and_advances_the_status_tick() {
+            let start = Instant::now();
+            let mut watchdog = MobileResumeWatchdog::new(start);
+            let rx = start + Duration::from_secs(30);
+            watchdog.on_peer_rx(false);
+            let now = rx + Duration::from_secs(1);
+            assert!(watchdog.timeout_retry_at(now, rx).is_none());
+            assert!(!watchdog.on_status_tick(now, rx, false, None));
+            assert!(!watchdog.in_grace(now));
+            assert!(!watchdog.on_status_tick(now + Duration::from_secs(1), rx, false, None));
+        }
+
+        #[test]
+        fn buffered_packet_on_kcp_wake_gets_one_grace_period() {
+            let start = Instant::now();
+            let mut watchdog = MobileResumeWatchdog::new(start);
+            let secs = Duration::from_secs;
+            let wake = start + secs(9);
+            watchdog.on_peer_rx(true);
+            assert!(watchdog.on_status_tick(wake, wake, true, Some(secs(9))));
+            for second in 1..=4 {
+                let now = wake + secs(second);
+                assert!(!watchdog.on_status_tick(now, wake, true, Some(secs(9 + second))));
+                assert_eq!(watchdog.in_grace(now), second < 4);
+            }
+            assert!(!watchdog.on_status_tick(wake + secs(9), wake, true, Some(secs(18))));
+        }
+
+        #[test]
+        fn seven_second_kcp_suspend_protects_the_eight_second_silence_tick() {
+            let start = Instant::now();
+            let mut watchdog = MobileResumeWatchdog::new(start);
+            let secs = Duration::from_secs;
+            watchdog.on_status_tick(start, start, false, Some(secs(1)));
+            let wake = start + secs(7);
+            watchdog.on_peer_rx(false);
+            assert!(watchdog.on_status_tick(wake, wake, false, Some(secs(7))));
+            let next_tick = wake + secs(1);
+            assert!(!watchdog.on_status_tick(next_tick, wake, true, Some(secs(8))));
+            assert!(watchdog.in_grace(next_tick));
+            assert_eq!(watchdog.timeout_retry_at(next_tick, wake), Some(wake + secs(4)));
+        }
+
+        #[test]
+        fn kcp_ack_on_wake_preserves_grace_for_the_due_app_timeout() {
+            let rx = Instant::now();
+            let mut watchdog = MobileResumeWatchdog::new(rx);
+            let secs = Duration::from_secs;
+            watchdog.on_status_tick(rx + secs(1), rx, false, Some(secs(1)));
+            let wake = rx + secs(30);
+            let deadline = Some(wake + secs(4));
+            // Either timer may run first when the application resumes.
+            assert_eq!(watchdog.timeout_retry_at(wake, rx), deadline);
+            assert!(watchdog.on_status_tick(wake, rx, false, Some(Duration::from_millis(500))));
+            assert_eq!(watchdog.timeout_retry_at(wake, rx), deadline);
+            let next_tick = wake + secs(1);
+            assert!(!watchdog.on_status_tick(next_tick, rx, false, Some(Duration::ZERO)));
+            assert_eq!(watchdog.timeout_retry_at(next_tick, rx), deadline);
+        }
+
+        #[test]
+        fn kcp_ack_without_an_application_frame_allows_a_second_wake() {
+            let rx = Instant::now();
+            let mut watchdog = MobileResumeWatchdog::new(rx);
+            let secs = Duration::from_secs;
+            assert!(watchdog.on_resume_refresh(rx + secs(2), rx));
+            let wake = rx + secs(9);
+            assert!(watchdog.on_status_tick(wake, rx, true, Some(secs(9))));
+            let ack = wake + secs(1);
+            assert!(!watchdog.on_status_tick(ack, rx, false, Some(Duration::ZERO)));
+            assert_eq!(watchdog.timeout_retry_at(ack, rx), Some(wake + secs(4)));
+            let next_wake = ack + secs(9);
+            assert!(watchdog.on_status_tick(next_wake, rx, true, Some(secs(9))));
+            assert_eq!(watchdog.timeout_retry_at(next_wake, rx), Some(next_wake + secs(4)));
+            assert!(watchdog.on_resume_refresh(next_wake, rx));
+        }
+
+        #[test]
+        fn dead_kcp_peer_with_increasing_silence_expires_after_four_seconds() {
+            let rx = Instant::now();
+            let mut watchdog = MobileResumeWatchdog::new(rx);
+            let secs = Duration::from_secs;
+            for second in 8..=12 {
+                let now = rx + secs(second);
+                assert_eq!(watchdog.on_status_tick(now, rx, true, Some(secs(second))), second == 8);
+                assert_eq!(watchdog.in_grace(now), second < 12);
+            }
+            let later = rx + secs(16);
+            assert!(!watchdog.on_status_tick(later, rx, true, Some(secs(16))));
+            assert_eq!(watchdog.timeout_retry_at(later, rx), None);
+        }
+
+        #[test]
+        fn buffered_packet_after_wake_keeps_the_original_deadline_until_live_rx() {
+            let start = Instant::now();
+            let wake = start + Duration::from_secs(9);
+            let mut watchdog = MobileResumeWatchdog::new(start);
+            assert!(watchdog.on_status_tick(wake, start, true, Some(Duration::from_secs(9))));
+            let buffered_rx = wake + Duration::from_secs(1);
+            watchdog.on_peer_rx(true);
+            assert!(!watchdog.on_status_tick(buffered_rx, buffered_rx, true, Some(Duration::from_secs(10))));
+            let deadline = wake + MOBILE_RESUME_WATCHDOG_GRACE;
+            assert_eq!(
+                watchdog.timeout_retry_at(buffered_rx, buffered_rx),
+                Some(deadline)
+            );
+            assert!(!watchdog.on_status_tick(deadline, buffered_rx, true, Some(Duration::from_secs(13))));
+            assert!(!watchdog.in_grace(deadline));
+            watchdog.on_peer_rx(false);
+            let next_wake = deadline + Duration::from_secs(3);
+            assert!(watchdog.on_status_tick(next_wake, deadline, false, Some(Duration::from_secs(3))));
+            watchdog.on_peer_rx(true);
+            assert!(watchdog.in_grace(next_wake));
+            watchdog.on_peer_rx(false);
+            assert!(!watchdog.in_grace(next_wake));
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use mobile_resume_watchdog::MobileResumeWatchdog;
+
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
+    current_round: u32,
     audio_sender: MediaSender,
     receiver: mpsc::UnboundedReceiver<Data>,
     sender: mpsc::UnboundedSender<Data>,
@@ -90,6 +383,9 @@ pub struct Remote<T: InvokeUiSession> {
     write_jobs: Vec<fs::TransferJob>,
     remove_jobs: HashMap<i32, RemoveJob>,
     timer: crate::RustDeskInterval,
+    last_recv_time: Instant,
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    resume_watchdog: MobileResumeWatchdog,
     last_update_jobs_status: (Instant, HashMap<i32, u64>),
     // Set after PeerInfo for this round, not when the transport connects.
     is_connected: bool,
@@ -139,6 +435,7 @@ impl<T: InvokeUiSession> Remote<T> {
     ) -> Self {
         Self {
             handler,
+            current_round: 0,
             audio_sender: crate::client::start_audio_thread(),
             receiver,
             sender,
@@ -146,6 +443,9 @@ impl<T: InvokeUiSession> Remote<T> {
             write_jobs: Vec::new(),
             remove_jobs: Default::default(),
             timer: crate::rustdesk_interval(time::interval(SEC30)),
+            last_recv_time: Instant::now(),
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            resume_watchdog: MobileResumeWatchdog::new(Instant::now()),
             last_update_jobs_status: (Instant::now(), Default::default()),
             is_connected: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -171,6 +471,7 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
+        self.current_round = round;
         #[cfg(target_os = "windows")]
         let _file_clip_context_holder = {
             // `is_port_forward()` will not reach here, but we still check it for clarity.
@@ -331,7 +632,11 @@ impl<T: InvokeUiSession> Remote<T> {
                 if conn_type == ConnType::DEFAULT_CONN {
                     peer.set_send_timeout(8_000);
                 }
-                let mut last_recv_time = Instant::now();
+                self.last_recv_time = Instant::now();
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                {
+                    self.resume_watchdog = MobileResumeWatchdog::new(self.last_recv_time);
+                }
                 let mut webrtc_suspect_since: Option<Instant> = None;
                 let mut last_rx_progress = peer.rx_progress();
                 let mut peer_gone = false;
@@ -365,7 +670,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                         break;
                                     }
                                     Ok(ref bytes) => {
-                                        last_recv_time = Instant::now();
+                                        self.last_recv_time = Instant::now();
+                                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                                        self.resume_watchdog.on_peer_rx(
+                                            kcp.as_ref().and_then(|k| k.peer_silent_for())
+                                                .map_or(false, |silent| silent >= KCP_PEER_SILENCE_LIMIT)
+                                        );
                                         if !received {
                                             received = true;
                                             self.handler.update_received(true);
@@ -414,7 +724,16 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handle_local_clipboard_msg(&mut peer, _msg).await;
                         }
                         _ = self.timer.tick() => {
-                            if last_recv_time.elapsed() >= SEC30 {
+                            let timed_out = self.last_recv_time.elapsed() >= SEC30;
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
+                            let retry_at = if timed_out {
+                                self.resume_watchdog.timeout_retry_at(Instant::now(), self.last_recv_time)
+                            } else {
+                                None
+                            };
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            let retry_at: Option<Instant> = None;
+                            if timed_out && retry_at.is_none() {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 break;
                             }
@@ -425,12 +744,13 @@ impl<T: InvokeUiSession> Remote<T> {
                                 }
                                 self.update_jobs_status();
                             } else {
-                                self.timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
+                                let next_tick = retry_at.unwrap_or_else(|| Instant::now() + SEC30);
+                                self.timer = crate::rustdesk_interval(time::interval_at(next_tick, SEC30));
                             }
                         }
                         _ = status_timer.tick() => {
                             if self.handler.is_restarting_remote_device()
-                                && last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
+                                && self.last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
                             {
                                 self.handler.msgbox("restarting-show", "Restarting remote device", "Connection in progress. Please wait.", "");
                                 break;
@@ -453,17 +773,24 @@ impl<T: InvokeUiSession> Remote<T> {
                             let mobile_tcp_silent = conn_type == ConnType::DEFAULT_CONN
                                 && self.is_connected
                                 && kcp.is_none()
-                                && last_recv_time.elapsed() >= MOBILE_TCP_PEER_SILENCE_LIMIT;
+                                && self.last_recv_time.elapsed() >= MOBILE_TCP_PEER_SILENCE_LIMIT;
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
                             let mobile_tcp_silent = false;
 
+                            let kcp_silence = kcp.as_ref().and_then(|k| k.peer_silent_for());
                             peer_gone = webrtc_suspect_since
                                 .map_or(false, |since| since.elapsed() >= WEBRTC_SUSPECT_GRACE)
-                                || kcp
-                                    .as_ref()
-                                    .and_then(|k| k.peer_silent_for())
-                                    .map_or(false, |silent| silent >= KCP_PEER_SILENCE_LIMIT)
+                                || kcp_silence.is_some_and(|silent| silent >= KCP_PEER_SILENCE_LIMIT)
                                 || mobile_tcp_silent;
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
+                            {
+                                let now = Instant::now();
+                                self.resume_watchdog.on_status_tick(now, self.last_recv_time, peer_gone, kcp_silence);
+                                if self.resume_watchdog.in_grace(now) {
+                                    webrtc_suspect_since = None;
+                                    peer_gone = false;
+                                }
+                            }
                             if peer_gone {
                                 log::info!("Peer stopped answering, reconnecting");
                                 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -516,6 +843,11 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.video_threads.iter().for_each(|(_, v)| {
                                 *v.frame_count.write().unwrap() = 0;
                             });
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
+                            if !self.resume_watchdog.in_grace(Instant::now()) {
+                                self.fps_control(direct, fps.clone(), &mut peer).await;
+                            }
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
                             self.fps_control(direct, fps.clone(), &mut peer).await;
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
@@ -1325,11 +1657,15 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(misc::Union::RefreshVideo(_)) => {
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
+                            self.resume_watchdog.on_resume_refresh(Instant::now(), self.last_recv_time);
                             self.video_threads.iter().for_each(|(_, v)| {
                                 *v.discard_queue.write().unwrap() = true;
                             });
                         }
                         Some(misc::Union::RefreshVideoDisplay(display)) => {
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
+                            self.resume_watchdog.on_resume_refresh(Instant::now(), self.last_recv_time);
                             if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
                                 *v.discard_queue.write().unwrap() = true;
                             }
@@ -3465,6 +3801,8 @@ impl<T: InvokeUiSession> Remote<T> {
             decode_ms: decode_ms.clone(),
         };
         let handler = self.handler.ui_handler.clone();
+        let round = self.current_round;
+        let round_state = self.handler.connection_round_state.clone();
         crate::client::start_video_thread(
             self.handler.clone(),
             display,
@@ -3479,6 +3817,9 @@ impl<T: InvokeUiSession> Remote<T> {
                   data: &mut scrap::ImageRgb,
                   _texture: *mut c_void,
                   pixelbuffer: bool| {
+                if round_state.lock().unwrap().is_round_gt(round) {
+                    return;
+                }
                 *frame_count.write().unwrap() += 1;
                 if pixelbuffer {
                     handler.on_rgba(display, data);
@@ -3726,8 +4067,9 @@ struct VideoThread {
 
 impl Drop for VideoThread {
     fn drop(&mut self) {
-        // since channels are buffered, messages sent before the disconnect will still be properly received.
         *self.discard_queue.write().unwrap() = true;
+        let queue = self.video_queue.read().unwrap();
+        while queue.pop().is_some() {}
     }
 }
 
@@ -3736,6 +4078,28 @@ impl Drop for VideoThread {
 mod tests {
     use super::*;
     use crate::flutter::FlutterHandler;
+
+    #[test]
+    fn dropping_video_thread_drains_queued_frames() {
+        let video_queue = Arc::new(RwLock::new(ArrayQueue::new(2)));
+        for _ in 0..2 {
+            video_queue.read().unwrap().push(VideoFrame::default()).unwrap();
+        }
+        let (video_sender, _receiver) = std::sync::mpsc::channel();
+        let discard_queue = Arc::new(RwLock::new(false));
+        drop(VideoThread {
+            video_queue: video_queue.clone(),
+            video_sender,
+            discard_queue: discard_queue.clone(),
+            decode_fps: Default::default(),
+            frame_count: Default::default(),
+            fps_control: Default::default(),
+            decode_mode: Default::default(),
+            decode_ms: Default::default(),
+        });
+        assert!(*discard_queue.read().unwrap());
+        assert!(video_queue.read().unwrap().is_empty());
+    }
 
     /// A round's `Remote` over a loopback pair, before any login: what it sends to `peer`
     /// arrives at `far`.

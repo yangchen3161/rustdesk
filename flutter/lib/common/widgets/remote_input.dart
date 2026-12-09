@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/gestures.dart';
 
@@ -105,6 +106,8 @@ class _RawTouchGestureDetectorRegionState
   // `onDoubleTap()` does not provide the position of the tap event.
   Offset _lastPosOfDoubleTapDown = Offset.zero;
   bool _touchModePanStarted = false;
+  bool _longPressDragButtonDown = false;
+  bool _touchLeftButtonDown = false;
   Offset _doubleFinerTapPosition = Offset.zero;
 
   // For mouse mode, we need to block the events when the cursor is in a blocked area.
@@ -116,7 +119,8 @@ class _RawTouchGestureDetectorRegionState
   FFI get ffi => widget.ffi;
   FfiModel get ffiModel => widget.ffiModel;
   InputModel get inputModel => widget.inputModel;
-  bool get handleTouch => (isDesktop || isWebDesktop) || ffiModel.touchMode;
+  bool get handleTouch =>
+      (!isMobile && (isDesktop || isWebDesktop)) || ffiModel.touchMode;
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
@@ -145,9 +149,14 @@ class _RawTouchGestureDetectorRegionState
               child: widget.child,
             );
           }
-          return RawGestureDetector(
-            child: widget.child,
-            gestures: makeGestures(context),
+          return Listener(
+            onPointerCancel: (_) {
+              if (!isSpecialHoldDragActive) _releaseTouchLeft();
+            },
+            child: RawGestureDetector(
+              child: widget.child,
+              gestures: makeGestures(context),
+            ),
           );
         });
       },
@@ -251,6 +260,8 @@ class _RawTouchGestureDetectorRegionState
         return;
       }
     }
+    // The double-tap recognizer owns both releases once it wins the arena.
+    _touchLeftButtonDown = false;
     await inputModel.tap(MouseButtons.left);
     await inputModel.tap(MouseButtons.left);
   }
@@ -270,7 +281,7 @@ class _RawTouchGestureDetectorRegionState
       if (ffiModel.isPeerMobile) {
         await ffi.cursorModel
             .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
-        await inputModel.tapDown(MouseButtons.left);
+        await _pressTouchLeft();
       }
     } else {
       _lastTapDownPositionForMouseMode = d.localPosition;
@@ -282,7 +293,7 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     if (handleTouch) {
-      await inputModel.tapUp(MouseButtons.left);
+      await _releaseTouchLeft();
     }
   }
 
@@ -354,7 +365,11 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     if (!handleTouch) {
-      if (isSpecialHoldDragActive) return;
+      if (isSpecialHoldDragActive ||
+          _longPressDragButtonDown ||
+          !inputModel.keyboardPerm ||
+          inputModel.isViewCamera) return;
+      _longPressDragButtonDown = true;
       await inputModel.sendMouse('down', MouseButtons.left);
     }
   }
@@ -369,13 +384,33 @@ class _RawTouchGestureDetectorRegionState
     }
   }
 
-  onHoldDragEnd(DragEndDetails d) async {
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if (!handleTouch) {
-      await inputModel.sendMouse('up', MouseButtons.left);
-    }
+  Future<void> _pressTouchLeft() async {
+    if (_touchLeftButtonDown ||
+        !mounted ||
+        ffiModel.silentResumeReconnecting.value ||
+        !inputModel.keyboardPerm ||
+        inputModel.isViewCamera) return;
+    _touchLeftButtonDown = true;
+    await inputModel.tapDown(MouseButtons.left);
+  }
+
+  Future<void> _releaseTouchLeft() async {
+    if (!_touchLeftButtonDown) return;
+    _touchLeftButtonDown = false;
+    await inputModel.tapUp(MouseButtons.left);
+  }
+
+  void _releaseHoldDrag() {
+    if (!_longPressDragButtonDown) return;
+    _longPressDragButtonDown = false;
+    inputModel.sendMouse('up', MouseButtons.left);
+  }
+
+  @override
+  void dispose() {
+    _releaseTouchLeft();
+    _releaseHoldDrag();
+    super.dispose();
   }
 
   onOneFingerPanStart(BuildContext context, DragStartDetails d) async {
@@ -414,7 +449,7 @@ class _RawTouchGestureDetectorRegionState
       }
       // In relative mouse mode, skip mouse down - only send movement via sendMobileRelativeMouseMove
       if (!inputModel.relativeMouseMode.value) {
-        await inputModel.sendMouse('down', MouseButtons.left);
+        await _pressTouchLeft();
       }
       await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
     } else {
@@ -456,12 +491,7 @@ class _RawTouchGestureDetectorRegionState
     if (isDesktop || isWebDesktop) {
       ffi.cursorModel.clearRemoteWindowCoords();
     }
-    if (handleTouch) {
-      // In relative mouse mode, skip mouse up - matches the skipped mouse down in onOneFingerPanStart
-      if (!inputModel.relativeMouseMode.value) {
-        await inputModel.sendMouse('up', MouseButtons.left);
-      }
-    }
+    await _releaseTouchLeft();
   }
 
   // Reset `_touchModePanStarted` if the one-finger pan gesture is cancelled
@@ -485,7 +515,7 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTwoFingerScaleUpdate(ScaleUpdateDetails d) async {
-    if (isNotTouchBasedDevice()) {
+    if (ffiModel.silentResumeReconnecting.value || isNotTouchBasedDevice()) {
       return;
     }
 
@@ -522,6 +552,11 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTwoFingerScaleEnd(ScaleEndDetails d) async {
+    if (ffiModel.silentResumeReconnecting.value) {
+      _scale = 1;
+      if (!isSpecialHoldDragActive) await _releaseTouchLeft();
+      return;
+    }
     if (isNotTouchBasedDevice()) {
       return;
     }
@@ -538,11 +573,14 @@ class _RawTouchGestureDetectorRegionState
       // bind.sessionSetViewStyle(sessionId: sessionId, value: "");
     }
     if (!isSpecialHoldDragActive) {
-      await inputModel.sendMouse('up', MouseButtons.left);
+      if (handleTouch || _touchLeftButtonDown) {
+        await _releaseTouchLeft();
+      } else {
+        await inputModel.sendMouse('up', MouseButtons.left);
+      }
     }
   }
 
-  get onHoldDragCancel => null;
   get onThreeFingerVerticalDragUpdate => ffi.ffiModel.isPeerAndroid
       ? null
       : (d) {
@@ -564,7 +602,13 @@ class _RawTouchGestureDetectorRegionState
               () => TapGestureRecognizer(), (instance) {
         instance
           ..onTapDown = onTapDown
-          ..onTapUp = onTapUp
+          ..onTapUp = (d) async {
+            try {
+              await onTapUp(d);
+            } finally {
+              if (handleTouch) _touchLeftButtonDown = false;
+            }
+          }
           ..onTap = onTap;
       }),
       DoubleTapGestureRecognizer:
@@ -590,8 +634,8 @@ class _RawTouchGestureDetectorRegionState
               (instance) => instance
                 ..onHoldDragStart = onHoldDragStart
                 ..onHoldDragUpdate = onHoldDragUpdate
-                ..onHoldDragCancel = onHoldDragCancel
-                ..onHoldDragEnd = onHoldDragEnd),
+                ..onHoldDragCancel = _releaseHoldDrag
+                ..onHoldDragEnd = (_) => _releaseHoldDrag()),
       DoubleFinerTapGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<DoubleFinerTapGestureRecognizer>(
               () => DoubleFinerTapGestureRecognizer(), (instance) {
@@ -617,6 +661,72 @@ class _RawTouchGestureDetectorRegionState
   }
 }
 
+/// Blocks remote input during silent resume, including before the overlay rebuilds.
+class SilentResumeInputGuard extends SingleChildRenderObjectWidget {
+  final FFI ffi;
+
+  final VoidCallback? onInterrupt;
+
+  SilentResumeInputGuard(
+      {required this.ffi, required Widget child, this.onInterrupt})
+      : super(key: ObjectKey(ffi), child: child);
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderSilentResumeInputGuard(ffi, onInterrupt);
+
+  @override
+  void updateRenderObject(BuildContext context, RenderObject renderObject) {
+    (renderObject as _RenderSilentResumeInputGuard).onInterrupt = onInterrupt;
+  }
+}
+
+class _RenderSilentResumeInputGuard extends RenderProxyBoxWithHitTestBehavior {
+  _RenderSilentResumeInputGuard(this.ffi, this.onInterrupt);
+
+  VoidCallback? onInterrupt;
+
+  final FFI ffi;
+  final _downPointers = <int>{};
+  late Worker _worker;
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _worker = ever(ffi.ffiModel.silentResumeReconnecting, (bool active) {
+      if (!active) return;
+      onInterrupt?.call();
+      for (final pointer in _downPointers.toList()) {
+        GestureBinding.instance.cancelPointer(pointer);
+      }
+    });
+  }
+
+  @override
+  void detach() {
+    _worker.dispose();
+    _downPointers.clear();
+    super.detach();
+  }
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    if (ffi.ffiModel.silentResumeReconnecting.value) {
+      return size.contains(position);
+    }
+    return super.hitTest(result, position: position);
+  }
+
+  @override
+  void handleEvent(PointerEvent event, HitTestEntry entry) {
+    // Trackpads must deliver their real PanZoomEnd to the scale recognizer.
+    if (event is PointerDownEvent) _downPointers.add(event.pointer);
+    if (event is PointerUpEvent || event is PointerCancelEvent) {
+      _downPointers.remove(event.pointer);
+    }
+  }
+}
+
 class RawPointerMouseRegion extends StatelessWidget {
   final InputModel inputModel;
   final Widget child;
@@ -638,7 +748,7 @@ class RawPointerMouseRegion extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Listener(
+    final region = Listener(
       onPointerHover: inputModel.onPointHoverImage,
       onPointerDown: (evt) {
         onPointerDown?.call(evt);
@@ -662,6 +772,14 @@ class RawPointerMouseRegion extends StatelessWidget {
         child: child,
       ),
     );
+    final ffi = isMobile ? inputModel.parent.target : null;
+    return ffi == null
+        ? region
+        : SilentResumeInputGuard(
+            ffi: ffi,
+            onInterrupt: inputModel.interruptTrackpadGesture,
+            child: region,
+          );
   }
 }
 
