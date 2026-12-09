@@ -6,8 +6,11 @@ import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_home_view.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_peers_panel.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_server_card.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_sso_login.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
+import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -157,7 +160,7 @@ void main() {
             serviceStopped: false,
             serviceStatus: SvcStatus.ready,
             systemError: '',
-            missingPermissions: const [],
+            systemPermissions: const [],
             peersSection: const Center(child: Text('EmbeddedPeerTabPage')),
             idController: idController,
             onCopyId: () => copiedId = true,
@@ -270,19 +273,25 @@ void main() {
             needsInstallInApplications: true,
             onOpenApplicationsGuide: () => openAppsTriggered = true,
             onRevealAppInFinder: () => revealAppTriggered = true,
-            missingPermissions: [
-              KapiMissingPermissionItem(
-                label: 'Screen Capture required for KapiDesk',
+            systemPermissions: [
+              KapiSystemPermissionItem(
+                id: 'screen',
+                label: 'Screen Recording',
+                granted: false,
                 actionLabel: 'Configure',
                 onAction: () => permTriggered = true,
               ),
-              KapiMissingPermissionItem(
-                label: 'Accessibility required for KapiDesk',
+              KapiSystemPermissionItem(
+                id: 'acc',
+                label: 'Accessibility',
+                granted: false,
                 actionLabel: 'Configure',
                 onAction: () => accTriggered = true,
               ),
-              KapiMissingPermissionItem(
-                label: 'Input Monitoring required for KapiDesk',
+              KapiSystemPermissionItem(
+                id: 'input',
+                label: 'Input Monitoring',
+                granted: false,
                 actionLabel: 'Configure',
                 onAction: () => inputTriggered = true,
               ),
@@ -301,31 +310,19 @@ void main() {
       );
 
       expect(find.text('Security Alert'), findsOneWidget);
-      expect(find.text('Screen Capture required for KapiDesk'), findsOneWidget);
-      expect(find.text('Accessibility required for KapiDesk'), findsOneWidget);
-      expect(
-          find.text('Input Monitoring required for KapiDesk'), findsOneWidget);
       expect(find.byKey(const Key('kapi_home_install_apps_strip')), findsOneWidget);
-      expect(find.byKey(const Key('kapi_home_permissions_card')), findsOneWidget);
+      expect(find.byKey(const Key('kapi_home_perm_strip')), findsOneWidget);
+      expect(
+        find.text('Missing 3 permissions (Screen Recording / Accessibility / Input Monitoring)'),
+        findsOneWidget,
+      );
       expect(find.byKey(const Key('kapi_home_update_strip')), findsOneWidget);
       final badgeRect =
           tester.getRect(find.byKey(const Key('kapi_home_header_status_badge')));
-      expect(badgeRect.right, closeTo(800 - 16, 1.0));
+      expect(badgeRect.right, closeTo(800 - 18, 1.0));
 
       await tester.tap(find.byKey(const Key('kapi_home_open_apps_btn')));
       expect(openAppsTriggered, isTrue);
-
-      await tester.tap(find.byKey(const Key('kapi_home_reveal_app_btn')));
-      expect(revealAppTriggered, isTrue);
-
-      await tester.tap(find.byKey(const Key('kapi_home_alert_action_btn')));
-      expect(permTriggered, isTrue);
-
-      await tester.tap(find.byKey(const Key('kapi_home_alert_action_btn_1')));
-      expect(accTriggered, isTrue);
-
-      await tester.tap(find.byKey(const Key('kapi_home_alert_action_btn_2')));
-      expect(inputTriggered, isTrue);
 
       await tester.tap(find.byKey(const Key('kapi_home_update_action_btn')));
       expect(updateTriggered, isTrue);
@@ -335,6 +332,27 @@ void main() {
 
       await tester.tap(find.byKey(const Key('kapi_home_update_dismiss_btn')));
       expect(updateDismissed, isTrue);
+
+      // Opening the collapsed 1-line permission bar opens the modal with Finder reveal & 3 rows.
+      await tester.tap(find.byKey(const Key('kapi_home_open_perms_btn')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('kapi_permissions_dialog')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('kapi_perms_reveal_app_btn')));
+      expect(revealAppTriggered, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_perm_action_screen')));
+      expect(permTriggered, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_perm_action_acc')));
+      expect(accTriggered, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_perm_action_input')));
+      expect(inputTriggered, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_perms_close_btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('kapi_permissions_dialog')), findsNothing);
     });
 
     testWidgets(
@@ -364,7 +382,7 @@ void main() {
             serviceStopped: false,
             serviceStatus: SvcStatus.notReady,
             systemError: '',
-            missingPermissions: const [],
+            systemPermissions: const [],
             idController: idController,
             onCopyId: () {},
             onCopyPassword: () {},
@@ -398,7 +416,7 @@ void main() {
             serviceStopped: false,
             serviceStatus: SvcStatus.ready,
             systemError: '',
-            missingPermissions: const [],
+            systemPermissions: const [],
             idController: idController,
             onCopyId: () {},
             onCopyPassword: () {},
@@ -476,7 +494,7 @@ void main() {
             serviceStopped: false,
             serviceStatus: SvcStatus.ready,
             systemError: '',
-            missingPermissions: const [],
+            systemPermissions: const [],
             autocompletePeers: savedPeers,
             idController: idController,
             onCopyId: () {},
@@ -564,7 +582,7 @@ void main() {
                 serviceStopped: false,
                 serviceStatus: SvcStatus.ready,
                 systemError: '',
-                missingPermissions: const [],
+                systemPermissions: const [],
                 autocompletePeers: peers,
                 onAutocompleteMatches: (matches) =>
                     queriedBatches.add(matches.map((p) => p.id).toList()),
@@ -1111,6 +1129,442 @@ void main() {
 
       await tester.tap(find.byKey(const Key('kapi_cm_close_btn')));
       expect(closed, isTrue);
+    });
+  });
+
+  group('KapiSsoLogin', () {
+    test('computes macOS api-server bootstrap safely without hijacking custom servers',
+        () {
+      expect(
+        computeKapiMacApiServerDefault(
+          currentIdServer: 'uu.kapi.work',
+          currentApiServer: '',
+          initFlag: '',
+        ),
+        kKapiMacDefaultApiServer,
+      );
+      expect(
+        computeKapiMacApiServerDefault(
+          currentIdServer: 'https://UU.KAPI.WORK:21116/',
+          currentApiServer: '',
+          initFlag: '',
+        ),
+        kKapiMacDefaultApiServer,
+      );
+      // Respects existing API server.
+      expect(
+        computeKapiMacApiServerDefault(
+          currentIdServer: 'uu.kapi.work',
+          currentApiServer: 'https://custom-api.example.com',
+          initFlag: '',
+        ),
+        isNull,
+      );
+      // Never hijacks third-party or public ID server.
+      expect(
+        computeKapiMacApiServerDefault(
+          currentIdServer: 'rs.other-company.com',
+          currentApiServer: '',
+          initFlag: '',
+        ),
+        isNull,
+      );
+      expect(
+        computeKapiMacApiServerDefault(
+          currentIdServer: '',
+          currentApiServer: '',
+          initFlag: '',
+        ),
+        isNull,
+      );
+      // Respects one-time init flag on passive startup, but restores on explicit login.
+      expect(
+        computeKapiMacApiServerDefault(
+          currentIdServer: 'uu.kapi.work',
+          currentApiServer: '',
+          initFlag: 'Y',
+          forceForExplicitLogin: false,
+        ),
+        isNull,
+      );
+      expect(
+        computeKapiMacApiServerDefault(
+          currentIdServer: 'uu.kapi.work',
+          currentApiServer: '',
+          initFlag: 'Y',
+          forceForExplicitLogin: true,
+        ),
+        kKapiMacDefaultApiServer,
+      );
+    });
+
+    test('parses OIDC providers and formats ZH/EN button labels', () {
+      final providers = parseKapiOidcProviders([
+        {'name': 'kapi-sso', 'display_name': '公司 SSO'},
+        {'name': 'kapi-sso', 'display_name': 'duplicate'},
+        'github',
+      ]);
+      expect(providers.length, 2);
+      expect(providers[0].op, 'kapi-sso');
+      expect(providers[0].displayName, '公司 SSO');
+      expect(formatKapiSsoButtonLabel(providers[0], isZh: true), '使用公司 SSO 登录');
+      expect(formatKapiSsoButtonLabel(providers[0], isZh: false),
+          'Continue with 公司 SSO');
+      expect(providers[1].op, 'github');
+      expect(providers[1].displayName, 'GitHub');
+    });
+
+    testWidgets(
+        'renders pure Company SSO modal with zero username/password inputs and supports waiting/cancel/error states',
+        (tester) async {
+      kapiTranslateOverride = (key) => key == 'Login' ? '登录' : key;
+      KapiOidcProvider? selected;
+      var canceled = false;
+      var retried = false;
+      var openedBrowserUrl = '';
+      var copiedUrl = '';
+      var closed = false;
+
+      const kapiProvider = KapiOidcProvider(
+        op: 'kapi-sso',
+        displayName: '公司 SSO',
+      );
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          Center(
+            child: KapiSsoLoginDialogContent(
+              isLoadingOptions: false,
+              providers: const [kapiProvider],
+              onSelectProvider: (p) => selected = p,
+              onCancelAuth: () => canceled = true,
+              onRetryLoad: () => retried = true,
+              onOpenAuthUrl: (u) => openedBrowserUrl = u,
+              onCopyAuthUrl: (u) => copiedUrl = u,
+              onClose: () => closed = true,
+            ),
+          ),
+        ),
+      );
+
+      expect(find.byType(TextField), findsNothing);
+      expect(find.text('使用公司 SSO 登录'), findsOneWidget);
+      expect(find.text('暂不登录'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('kapi_sso_primary_btn')));
+      expect(selected?.op, 'kapi-sso');
+
+      await tester.tap(find.byKey(const Key('kapi_sso_skip_btn')));
+      expect(closed, isTrue);
+
+      // Waiting state displays browser link actions and cancel button.
+      await tester.pumpWidget(
+        _wrapTheme(
+          Center(
+            child: KapiSsoLoginDialogContent(
+              isLoadingOptions: false,
+              providers: const [kapiProvider],
+              activeOp: 'kapi-sso',
+              authUrl: 'https://sso.example.com/auth?code=1',
+              onSelectProvider: (_) {},
+              onCancelAuth: () => canceled = true,
+              onRetryLoad: () {},
+              onOpenAuthUrl: (u) => openedBrowserUrl = u,
+              onCopyAuthUrl: (u) => copiedUrl = u,
+              onClose: () {},
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('正在等待浏览器 SSO 授权…'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('kapi_sso_open_browser_btn')));
+      expect(openedBrowserUrl, 'https://sso.example.com/auth?code=1');
+      await tester.tap(find.byKey(const Key('kapi_sso_copy_url_btn')));
+      expect(copiedUrl, 'https://sso.example.com/auth?code=1');
+      await tester.tap(find.byKey(const Key('kapi_sso_cancel_auth_btn')));
+      expect(canceled, isTrue);
+
+      // Error state without providers shows retry button and zero password fields.
+      await tester.pumpWidget(
+        _wrapTheme(
+          Center(
+            child: KapiSsoLoginDialogContent(
+              isLoadingOptions: false,
+              providers: const [],
+              errorMessage: 'Network error',
+              onSelectProvider: (_) {},
+              onCancelAuth: () {},
+              onRetryLoad: () => retried = true,
+              onClose: () {},
+            ),
+          ),
+        ),
+      );
+      expect(find.byType(TextField), findsNothing);
+      expect(find.byKey(const Key('kapi_sso_error_box')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('kapi_sso_retry_btn')));
+      expect(retried, isTrue);
+    });
+
+    testWidgets(
+        'home sidebar and header toggle prominently between logged-out SSO buttons and logged-in user card',
+        (tester) async {
+      kapiTranslateOverride = (key) => key == 'Login' ? '登录' : key;
+      final idController = IDTextEditingController();
+      addTearDown(idController.dispose);
+
+      var ssoClickCount = 0;
+      var loggedOut = false;
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopHomeContent(
+            serverId: '360 934 354',
+            password: 'secret',
+            showOneTimePassword: true,
+            passwordVisible: false,
+            isIncomingOnly: false,
+            isOutgoingOnly: false,
+            disableSettings: false,
+            isLoggedIn: false,
+            onOpenSsoLogin: () => ssoClickCount++,
+            onLogout: () => loggedOut = true,
+            serviceStopped: false,
+            serviceStatus: SvcStatus.ready,
+            systemError: '',
+            idController: idController,
+            onCopyId: () {},
+            onCopyPassword: () {},
+            onTogglePasswordVisible: () {},
+            onRefreshPassword: () {},
+            onOpenSettings: () {},
+            onOpenSafetySettings: () {},
+            onStartService: () {},
+            onConnect: (_, __) {},
+          ),
+        ),
+      );
+
+      expect(find.byKey(const Key('kapi_home_sidebar_sso_btn')), findsOneWidget);
+      expect(find.byKey(const Key('kapi_home_header_sso_btn')), findsOneWidget);
+      expect(find.byKey(const Key('kapi_home_sidebar_user_card')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('kapi_home_sidebar_sso_btn')));
+      await tester.tap(find.byKey(const Key('kapi_home_header_sso_btn')));
+      expect(ssoClickCount, 2);
+
+      // Logged-in state shows user card + logout and hides header SSO button.
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopHomeContent(
+            serverId: '360 934 354',
+            password: 'secret',
+            showOneTimePassword: true,
+            passwordVisible: false,
+            isIncomingOnly: false,
+            isOutgoingOnly: false,
+            disableSettings: false,
+            isLoggedIn: true,
+            accountDisplayName: 'miyongpeng',
+            onOpenSsoLogin: () {},
+            onLogout: () => loggedOut = true,
+            serviceStopped: false,
+            serviceStatus: SvcStatus.ready,
+            systemError: '',
+            idController: idController,
+            onCopyId: () {},
+            onCopyPassword: () {},
+            onTogglePasswordVisible: () {},
+            onRefreshPassword: () {},
+            onOpenSettings: () {},
+            onOpenSafetySettings: () {},
+            onStartService: () {},
+            onConnect: (_, __) {},
+          ),
+        ),
+      );
+
+      expect(find.byKey(const Key('kapi_home_sidebar_sso_btn')), findsNothing);
+      expect(find.byKey(const Key('kapi_home_header_sso_btn')), findsNothing);
+      expect(
+          find.byKey(const Key('kapi_home_sidebar_user_card')), findsOneWidget);
+      expect(find.text('miyongpeng'), findsOneWidget);
+      expect(find.text('公司 SSO'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('kapi_home_sidebar_logout_btn')));
+      expect(loggedOut, isTrue);
+    });
+  });
+
+  group('KapiDesktopPeersPanel', () {
+    test('computes segmented tabs for unlogged vs logged-in states', () {
+      expect(
+        computeKapiPeerTabs(
+          isLoggedIn: false,
+          discoveryEnabled: true,
+          abEnabled: true,
+          groupEnabled: true,
+        ),
+        const [
+          KapiPeerTabKind.recent,
+          KapiPeerTabKind.favorites,
+          KapiPeerTabKind.lan,
+        ],
+      );
+      expect(
+        computeKapiPeerTabs(
+          isLoggedIn: true,
+          discoveryEnabled: true,
+          abEnabled: true,
+          groupEnabled: true,
+        ),
+        const [
+          KapiPeerTabKind.myDevices,
+          KapiPeerTabKind.shared,
+          KapiPeerTabKind.recent,
+          KapiPeerTabKind.favorites,
+          KapiPeerTabKind.lan,
+        ],
+      );
+      expect(
+        computeKapiPeerTabs(
+          isLoggedIn: false,
+          discoveryEnabled: false,
+          abEnabled: true,
+          groupEnabled: true,
+        ),
+        const [KapiPeerTabKind.recent, KapiPeerTabKind.favorites],
+      );
+    });
+
+    testWidgets(
+        'renders segmented pills, clean empty state without sad face, device cards, search, and view toggle',
+        (tester) async {
+      kapiTranslateOverride = (key) => key == 'Configure' ? '配置' : key;
+      KapiPeerTabKind selectedTab = KapiPeerTabKind.recent;
+      KapiPeerEntry? connectedEntry;
+      KapiPeerCardAction? triggeredAction;
+      var toggledView = false;
+
+      // 1. Clean empty state (no sad face icon).
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopPeersPanelContent(
+            tabs: const [
+              KapiPeerTabKind.recent,
+              KapiPeerTabKind.favorites,
+              KapiPeerTabKind.lan,
+            ],
+            activeTab: KapiPeerTabKind.recent,
+            entries: const [],
+            onSelectTab: (t) => selectedTab = t,
+            onToggleSearch: () {},
+            onSearchChanged: (_) {},
+            onToggleViewMode: () => toggledView = true,
+            onConnect: (e) => connectedEntry = e,
+            onAction: (_, a) => triggeredAction = a,
+          ),
+          size: const Size(580, 260),
+        ),
+      );
+
+      expect(find.byKey(const Key('kapi_peers_empty_state')), findsOneWidget);
+      expect(find.text('暂无会话'), findsOneWidget);
+      expect(find.byIcon(Icons.sentiment_very_dissatisfied_rounded),
+          findsNothing);
+
+      await tester.tap(find.byKey(const Key('kapi_peers_tab_lan')));
+      expect(selectedTab, KapiPeerTabKind.lan);
+
+      // 2. Populated logged-in cloud devices with search and menu actions.
+      final entries = [
+        KapiPeerEntry(
+          peer: Peer(
+            id: '529104882',
+            username: 'yomi',
+            hostname: 'Mac-Studio',
+            alias: '办公室 Mac Studio',
+            platform: 'macOS',
+            tags: [],
+            hash: '',
+            password: '',
+            forceAlwaysRelay: false,
+            rdpPort: '',
+            rdpUsername: '',
+            loginName: '',
+            device_group_name: '',
+            note: '',
+          )..online = true,
+          sourceTab: PeerTabIndex.ab,
+          tag: '云端同步',
+          canRename: true,
+          canRemove: true,
+        ),
+        KapiPeerEntry(
+          peer: Peer(
+            id: '309776521',
+            username: 'dev',
+            hostname: 'Ubuntu-Test',
+            alias: '研发测试机 Ubuntu',
+            platform: 'Linux',
+            tags: [],
+            hash: '',
+            password: '',
+            forceAlwaysRelay: false,
+            rdpPort: '',
+            rdpUsername: '',
+            loginName: '',
+            device_group_name: '',
+            note: '',
+          )..online = false,
+          sourceTab: PeerTabIndex.ab,
+          tag: '云端同步',
+        ),
+      ];
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopPeersPanelContent(
+            tabs: const [
+              KapiPeerTabKind.myDevices,
+              KapiPeerTabKind.shared,
+              KapiPeerTabKind.recent,
+              KapiPeerTabKind.favorites,
+              KapiPeerTabKind.lan,
+            ],
+            activeTab: KapiPeerTabKind.myDevices,
+            entries: entries,
+            isGridView: true,
+            searchExpanded: true,
+            searchQuery: 'Studio',
+            onSelectTab: (_) {},
+            onToggleSearch: () {},
+            onSearchChanged: (_) {},
+            onToggleViewMode: () => toggledView = true,
+            onConnect: (e) => connectedEntry = e,
+            onAction: (_, a) => triggeredAction = a,
+          ),
+          size: const Size(580, 260),
+        ),
+      );
+
+      expect(find.byKey(const Key('kapi_peer_card_529104882')), findsOneWidget);
+      expect(find.byKey(const Key('kapi_peer_card_309776521')), findsNothing);
+      expect(find.text('办公室 Mac Studio'), findsOneWidget);
+      expect(find.text('云端同步'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('kapi_peer_connect_529104882')));
+      expect(connectedEntry?.peer.id, '529104882');
+
+      await tester.tap(find.byKey(const Key('kapi_peers_view_toggle_btn')));
+      expect(toggledView, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_peer_menu_529104882')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('传输文件'));
+      await tester.pumpAndSettle();
+      expect(triggeredAction, KapiPeerCardAction.fileTransfer);
     });
   });
 }
