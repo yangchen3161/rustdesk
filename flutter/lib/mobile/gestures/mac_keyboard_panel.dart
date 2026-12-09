@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -110,6 +111,7 @@ class MacKeyboardPanel extends StatefulWidget {
   final VoidCallback onClose;
   final MacVirtualKeyboardController? controller;
   final String peerPlatform;
+  final double? bottomSafeInset;
 
   const MacKeyboardPanel({
     super.key,
@@ -119,17 +121,34 @@ class MacKeyboardPanel extends StatefulWidget {
     required this.onClose,
     this.controller,
     this.peerPlatform = kPeerPlatformMacOS,
+    this.bottomSafeInset,
   });
+
+  /// Header strip height adapted per orientation (36pt portrait, 32pt landscape).
+  static double headerHeightFor(Orientation orientation) {
+    return orientation == Orientation.landscape ? 32.0 : kHeaderHeight;
+  }
 
   /// Estimated total height occupied by the panel when in [MacKeyboardTab.pcKeyboard]
   /// mode, used to compute vertical cursor avoidance above the keyboard.
-  static double estimatedPcKeyboardHeight(Orientation orientation) {
-    return kHeaderHeight +
-        (orientation == Orientation.landscape ? 192.0 : 284.0);
+  static double estimatedPcKeyboardHeight(Orientation orientation,
+      {double bottomSafeInset = 0}) {
+    return headerHeightFor(orientation) +
+        _pcBodyHeight(orientation, bottomSafeInset);
   }
 
-  /// Slim header bar height when using the system IME tab.
-  static const double kHeaderHeight = 28.0;
+  static double _pcBodyHeight(Orientation orientation, double bottomSafeInset) {
+    return (orientation == Orientation.landscape ? 186.0 : 278.0) +
+        (bottomSafeInset > 0 ? bottomSafeInset : 6.0);
+  }
+
+  static double bottomSafeInsetOf(BuildContext context) {
+    return math.max(MediaQuery.paddingOf(context).bottom,
+        MediaQuery.viewPaddingOf(context).bottom);
+  }
+
+  /// Portrait header bar height when using the system IME tab.
+  static const double kHeaderHeight = 36.0;
 
   @override
   State<MacKeyboardPanel> createState() => _MacKeyboardPanelState();
@@ -226,26 +245,39 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
   @override
   Widget build(BuildContext context) {
     final orientation = MediaQuery.orientationOf(context);
+    final isLandscape = orientation == Orientation.landscape;
+    final mediaPadding = MediaQuery.paddingOf(context);
+    final viewPadding = MediaQuery.viewPaddingOf(context);
+    final leftSafe = math.max(mediaPadding.left, viewPadding.left);
+    final rightSafe = math.max(mediaPadding.right, viewPadding.right);
     final bottomInset = widget.activeTab == MacKeyboardTab.pcKeyboard
-        ? MediaQuery.paddingOf(context).bottom
+        ? widget.bottomSafeInset ?? MacKeyboardPanel.bottomSafeInsetOf(context)
         : 0.0;
-    final pcBodyHeight = orientation == Orientation.landscape ? 186.0 : 278.0;
 
     return Material(
       color: const Color(0xFF16181F),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          _buildHeaderStrip(),
+          _buildHeaderStrip(
+            orientation,
+            leftSafe: leftSafe,
+            rightSafe: rightSafe,
+          ),
           if (widget.activeTab == MacKeyboardTab.pcKeyboard)
             Container(
+              width: double.infinity,
               color: const Color(0xFF101218),
-              padding: EdgeInsets.only(bottom: bottomInset > 0 ? bottomInset : 6),
-              height: pcBodyHeight + (bottomInset > 0 ? bottomInset : 6),
+              padding: EdgeInsets.fromLTRB(
+                leftSafe,
+                0,
+                rightSafe,
+                bottomInset > 0 ? bottomInset : 6,
+              ),
+              height: MacKeyboardPanel._pcBodyHeight(orientation, bottomInset),
               child: Column(
                 children: [
-                  _buildModifierRow(
-                      compact: orientation == Orientation.landscape),
+                  _buildModifierRow(compact: isLandscape),
                   Expanded(
                     child: PageView(
                       controller: _pageController,
@@ -266,65 +298,71 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
     );
   }
 
-  Widget _buildHeaderStrip() {
+  Widget _buildHeaderStrip(
+    Orientation orientation, {
+    required double leftSafe,
+    required double rightSafe,
+  }) {
+    final isLandscape = orientation == Orientation.landscape;
+    final headerHeight = MacKeyboardPanel.headerHeightFor(orientation);
     return Container(
-      height: MacKeyboardPanel.kHeaderHeight,
-      decoration: BoxDecoration(
-        color: const Color(0xFF1F222B),
+      width: double.infinity,
+      height: headerHeight,
+      color: const Color(0xFF1F222B),
+      foregroundDecoration: BoxDecoration(
         border: Border(
           top: BorderSide(color: Colors.white.withOpacity(0.1), width: 0.6),
         ),
       ),
-      padding: const EdgeInsets.symmetric(horizontal: 8),
-      child: Row(
-        children: [
-          const SizedBox(width: 24),
-          Expanded(
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                _tabHeaderButton(
-                  label: '输入法',
-                  selected: widget.activeTab == MacKeyboardTab.ime,
-                  onTap: () => widget.onSelectTab(MacKeyboardTab.ime),
-                ),
-                const SizedBox(width: 24),
-                _tabHeaderButton(
-                  label: '电脑键盘',
-                  selected: widget.activeTab == MacKeyboardTab.pcKeyboard,
-                  onTap: () => widget.onSelectTab(MacKeyboardTab.pcKeyboard),
-                ),
-              ],
-            ),
-          ),
-          InkWell(
-            key: const ValueKey('mac-keyboard-close-btn'),
-            onTap: () {
-              widget.sink.triggerHaptic(MacHapticType.selection);
-              widget.onClose();
-            },
-            borderRadius: BorderRadius.circular(12),
-            child: SizedBox(
-              width: 24,
-              height: MacKeyboardPanel.kHeaderHeight,
-              child: Center(
-                child: Container(
-                  width: 18,
-                  height: 18,
-                  decoration: BoxDecoration(
-                    color: Colors.white.withOpacity(0.86),
-                    shape: BoxShape.circle,
+      child: Padding(
+        padding: EdgeInsets.only(
+          left: leftSafe + 8.0,
+          right: rightSafe + 8.0,
+        ),
+        child: Row(
+          children: [
+            const SizedBox(width: 40.0),
+            Expanded(
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  _tabHeaderButton(
+                    label: '输入法',
+                    selected: widget.activeTab == MacKeyboardTab.ime,
+                    headerHeight: headerHeight,
+                    onTap: () => widget.onSelectTab(MacKeyboardTab.ime),
                   ),
-                  child: const Icon(
-                    Icons.close_rounded,
-                    color: Color(0xFF1F222B),
-                    size: 13,
+                  const SizedBox(width: 24),
+                  _tabHeaderButton(
+                    label: '电脑键盘',
+                    selected: widget.activeTab == MacKeyboardTab.pcKeyboard,
+                    headerHeight: headerHeight,
+                    onTap: () => widget.onSelectTab(MacKeyboardTab.pcKeyboard),
+                  ),
+                ],
+              ),
+            ),
+            InkWell(
+              key: const ValueKey('mac-keyboard-close-btn'),
+              onTap: () {
+                widget.sink.triggerHaptic(MacHapticType.selection);
+                widget.onClose();
+              },
+              borderRadius: BorderRadius.circular(8),
+              child: SizedBox(
+                width: 40.0,
+                height: headerHeight,
+                child: Center(
+                  child: Icon(
+                    Icons.keyboard_hide_rounded,
+                    color: Colors.white.withOpacity(0.84),
+                    size: isLandscape ? 20.0 : 22.0,
                   ),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -332,6 +370,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
   Widget _tabHeaderButton({
     required String label,
     required bool selected,
+    required double headerHeight,
     required VoidCallback onTap,
   }) {
     return InkWell(
@@ -340,7 +379,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
         onTap();
       },
       child: SizedBox(
-        height: MacKeyboardPanel.kHeaderHeight,
+        height: headerHeight,
         child: Stack(
           alignment: Alignment.center,
           children: [
@@ -353,7 +392,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
                   color: selected
                       ? const Color(0xFF4C8DFF)
                       : Colors.white.withOpacity(0.84),
-                  fontSize: 12.0,
+                  fontSize: 14.0,
                   height: 1.1,
                   fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
                 ),

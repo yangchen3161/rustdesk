@@ -102,6 +102,15 @@ class MacShortcutDispatcher {
     }
   }
 
+  /// Toggles macOS automatic Dock hide/show (`Option + Command + D`).
+  /// No-op on non-macOS peers.
+  Future<void> toggleDock() {
+    if (peerPlatform != kPeerPlatformMacOS) return Future<void>.value();
+    sink.triggerHaptic(MacHapticType.light);
+    sink.showStatusHint('程序坞 ⌥⌘D');
+    return sink.sendMacCombo('VK_D', alt: true, command: true);
+  }
+
   Future<void> switchSpaceLeft() {
     sink.triggerHaptic(MacHapticType.light);
     sink.showStatusHint('← 上一桌面');

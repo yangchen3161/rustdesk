@@ -2540,6 +2540,11 @@ class CanvasModel with ChangeNotifier {
   // after showing the soft keyboard.
   bool isMobileCanvasChanged = false;
 
+  // Live visible canvas viewport measured by LayoutBuilder inside RemotePage;
+  // kept separate from `_size` so `updateViewStyle()` is never affected.
+  Size _liveViewportSize = Size.zero;
+  double _mobileBottomOverscroll = 0.0;
+
   final ScrollController _horizontal = ScrollController();
   final ScrollController _vertical = ScrollController();
 
@@ -2557,6 +2562,10 @@ class CanvasModel with ChangeNotifier {
   bool get locked => _locked;
   double get devicePixelRatio => _devicePixelRatio;
   Size get size => _size;
+  Size get liveViewportSize => _liveViewportSize;
+  double get mobileBottomOverscroll => _mobileBottomOverscroll;
+  Size get _effectiveMobileViewportSize =>
+      !_liveViewportSize.isEmpty ? _liveViewportSize : _size;
   ScrollStyle get scrollStyle => _scrollStyle;
   ViewStyle get viewStyle => _lastViewStyle;
   RxBool get imageOverflow => _imageOverflow;
@@ -2995,13 +3004,55 @@ class CanvasModel with ChangeNotifier {
     notifyListeners();
   }
 
+  bool updateMobileViewportSize(Size size) {
+    if (size.isEmpty || !size.isFinite) return false;
+    final widthChanged = size.width != _liveViewportSize.width;
+    _liveViewportSize = size;
+    return widthChanged;
+  }
+
+  void setMobileBottomOverscroll(double value, {bool clampNow = true}) {
+    final next = value > 0 && value.isFinite ? value : 0.0;
+    final decreased = next < _mobileBottomOverscroll;
+    _mobileBottomOverscroll = next;
+    if (clampNow && decreased) {
+      clampMobileOffsetToViewport();
+    }
+  }
+
+  void clampMobileOffsetToViewport({bool recenterIfFits = false}) {
+    if (!(parent.target?.imageModel.hasFrame ?? false)) return;
+    if (_size.isEmpty) {
+      updateSize();
+    }
+    final viewport = _effectiveMobileViewportSize;
+    if (viewport.isEmpty) return;
+    final scaled = Size(
+      getDisplayWidth() * _scale,
+      getDisplayHeight() * _scale,
+    );
+    final bounded = clampMobileCanvasOffset(
+      currentOffset: Offset(_x, _y),
+      viewportSize: viewport,
+      scaledDisplaySize: scaled,
+      bottomOverscroll: _mobileBottomOverscroll,
+      recenterUnzoomed: recenterIfFits,
+    );
+    if (bounded.dx == _x && bounded.dy == _y) return;
+    _x = bounded.dx;
+    _y = bounded.dy;
+    notifyListeners();
+  }
+
   /// Mobile-only: pans zoomed axes within viewport bounds while keeping
-  /// unzoomed axes locked in place.
+  /// unzoomed axes locked in place (or unlocking bounded vertical travel when
+  /// IME bottom overscroll is active).
   void panClamped(Offset delta) {
     if (!(parent.target?.imageModel.hasFrame ?? false)) return;
     if (_size.isEmpty) {
       updateSize();
     }
+    final viewport = _effectiveMobileViewportSize;
     final scaled = Size(
       getDisplayWidth() * _scale,
       getDisplayHeight() * _scale,
@@ -3009,10 +3060,12 @@ class CanvasModel with ChangeNotifier {
     final next = clampCanvasPanOffset(
       currentOffset: Offset(_x, _y),
       delta: delta,
-      viewportSize: _size,
+      viewportSize: viewport,
       scaledDisplaySize: scaled,
+      bottomOverscroll: _mobileBottomOverscroll,
     );
     if (next.dx == _x && next.dy == _y) return;
+    _timerMobileFocusCanvasCursor?.cancel();
     _x = next.dx;
     _y = next.dy;
     if (isMobile) {
@@ -3028,6 +3081,8 @@ class CanvasModel with ChangeNotifier {
     if (_size.isEmpty) {
       updateSize();
     }
+    final viewport = _effectiveMobileViewportSize;
+    _timerMobileFocusCanvasCursor?.cancel();
     updateScale(factor, focalPoint, notify: false);
     final scaled = Size(
       getDisplayWidth() * _scale,
@@ -3035,8 +3090,9 @@ class CanvasModel with ChangeNotifier {
     );
     final bounded = clampCanvasAfterScale(
       currentOffset: Offset(_x, _y),
-      viewportSize: _size,
+      viewportSize: viewport,
       scaledDisplaySize: scaled,
+      bottomOverscroll: _mobileBottomOverscroll,
     );
     _x = bounded.dx;
     _y = bounded.dy;
@@ -3089,6 +3145,8 @@ class CanvasModel with ChangeNotifier {
     _timerMobileRestoreCanvasOffset?.cancel();
     _offsetBeforeMobileSoftKeyboard = null;
     _scaleBeforeMobileSoftKeyboard = null;
+    _liveViewportSize = Size.zero;
+    _mobileBottomOverscroll = 0.0;
   }
 
   updateScrollPercent() {
@@ -3115,25 +3173,64 @@ class CanvasModel with ChangeNotifier {
         .isEffectiveForPeer(ffiModel.pi.platform);
   }
 
+  void focusAfterPcKeyboardLayout({
+    required bool Function() isPcKeyboardOpen,
+    required double estimatedPanelHeight,
+  }) {
+    _timerMobileFocusCanvasCursor?.cancel();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!isPcKeyboardOpen()) return;
+      clampMobileOffsetToViewport();
+      if (!isMobileCanvasChanged) {
+        mobileFocusCanvasCursor(
+          extraBottomInset: estimatedPanelHeight,
+          ignoreSystemBottomInset: true,
+          skipIfUserChanged: true,
+          delay: Duration.zero,
+        );
+      }
+    });
+  }
+
   void mobileFocusCanvasCursor({
     double extraBottomInset = 0,
     bool ignoreSystemBottomInset = false,
+    bool skipIfUserChanged = false,
     Duration delay = const Duration(milliseconds: 100),
   }) {
     _timerMobileFocusCanvasCursor?.cancel();
     _timerMobileFocusCanvasCursor = Timer(delay, () async {
+      if (skipIfUserChanged && isMobileCanvasChanged) return;
       updateSize();
       if (_isMacTouchGestureActive()) {
         final cursor = parent.target?.cursorModel;
         if (cursor != null) {
-          final effectiveSize =
-              ignoreSystemBottomInset ? getSize(ignoreBottomInset: true) : _size;
-          final visibleHeight =
-              max(0.0, effectiveSize.height - extraBottomInset);
+          final double visibleHeight;
+          var nextX = _x;
+          if (!_liveViewportSize.isEmpty) {
+            // Live viewport from LayoutBuilder already excludes the keyboard
+            // panel and any active Scaffold viewInsets.bottom.
+            visibleHeight = max(0.0, _liveViewportSize.height - getAdjustY());
+            nextX = clampMobileCanvasOffset(
+              currentOffset: Offset(_x, _y),
+              viewportSize: _liveViewportSize,
+              scaledDisplaySize: Size(
+                getDisplayWidth() * _scale,
+                getDisplayHeight() * _scale,
+              ),
+            ).dx;
+          } else {
+            final effectiveSize = ignoreSystemBottomInset
+                ? getSize(ignoreBottomInset: true)
+                : _size;
+            visibleHeight = max(0.0, effectiveSize.height - extraBottomInset);
+          }
           final baseY = (!isMobileCanvasChanged &&
                   _offsetBeforeMobileSoftKeyboard != null)
               ? _offsetBeforeMobileSoftKeyboard!.dy
               : _y;
+          // Auto-avoidance uses 0px overscroll so accurately-reported keyboards
+          // sit flush without an artificial gap.
           final nextY = computeKeyboardAvoidanceOffsetY(
             currentCanvasY: baseY,
             cursorY: cursor.y,
@@ -3141,7 +3238,8 @@ class CanvasModel with ChangeNotifier {
             visibleHeight: visibleHeight,
             displayHeight: getDisplayHeight().toDouble(),
           );
-          if (nextY != _y) {
+          if (nextX != _x || nextY != _y) {
+            _x = nextX;
             _y = nextY;
             notifyListeners();
           }
@@ -3177,6 +3275,23 @@ class CanvasModel with ChangeNotifier {
           _x = targetOffset.dx;
           _y = targetOffset.dy;
           _scale = targetScale;
+        }
+      } else if (macActive) {
+        final viewport = _effectiveMobileViewportSize;
+        if (!viewport.isEmpty) {
+          final scaled = Size(
+            getDisplayWidth() * _scale,
+            getDisplayHeight() * _scale,
+          );
+          final bounded = clampMobileCanvasOffset(
+            currentOffset: Offset(_x, _y),
+            viewportSize: viewport,
+            scaledDisplaySize: scaled,
+            bottomOverscroll: 0.0,
+            recenterUnzoomed: true,
+          );
+          _x = bounded.dx;
+          _y = bounded.dy;
         }
       }
       _offsetBeforeMobileSoftKeyboard = null;
