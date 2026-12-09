@@ -24,6 +24,8 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:window_size/window_size.dart' as window_size;
 import '../widgets/button.dart';
+import '../kapidesk/kapi_desktop_home_view.dart';
+import '../kapidesk/kapi_desktop_ui_config.dart';
 
 class DesktopHomePage extends StatefulWidget {
   const DesktopHomePage({Key? key}) : super(key: key);
@@ -58,6 +60,43 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    if (shouldUseKapiMacDesktopUi()) {
+      return _buildBlock(
+        child: KapiDesktopHomeView(
+          serverModel: gFFI.serverModel,
+          svcStopped: svcStopped,
+          systemError: systemError,
+          childKey: _childKey,
+          onOpenSettings: DesktopTabPage.onAddSetting,
+          onOpenSafetySettings: () =>
+              DesktopSettingPage.switch2page(SettingsTabKey.safety),
+          onRequestScreenRecording: () {
+            bind.mainIsCanScreenRecording(prompt: true);
+            launchUrl(Uri.parse(
+                'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'));
+            watchIsCanScreenRecording = true;
+          },
+          onRequestAccessibility: () {
+            bind.mainIsProcessTrusted(prompt: true);
+            watchIsProcessTrust = true;
+          },
+          onRequestInputMonitoring: () {
+            bind.mainIsCanInputMonitoring(prompt: true);
+            watchIsInputMonitoring = true;
+          },
+          onInstallDaemon: () {
+            bind.mainIsInstalledDaemon(prompt: true);
+          },
+          onIncomingOnlySizeChanged: () {
+            if (bind.isIncomingOnly() && isInHomePage()) {
+              Future.delayed(const Duration(milliseconds: 300), () {
+                if (mounted) _updateWindowSize();
+              });
+            }
+          },
+        ),
+      );
+    }
     final isIncomingOnly = bind.isIncomingOnly();
     return _buildBlock(
         child: Row(
