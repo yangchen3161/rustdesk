@@ -30,6 +30,7 @@ import 'package:window_size/window_size.dart' as window_size;
 
 import '../consts.dart';
 import 'common/widgets/overlay.dart';
+import 'mobile/android_session_keepalive.dart';
 import 'mobile/pages/file_manager_page.dart';
 import 'mobile/pages/remote_page.dart';
 import 'mobile/pages/view_camera_page.dart';
@@ -1187,6 +1188,12 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     int? reconnectTimeout,
     VoidCallback? onSubmit,
     int? submitTimeout}) {
+  if (isAndroid &&
+      AndroidSessionKeepalive.shouldEndOnMsgBox(
+          type: type, title: title, text: text, hasReconnect: reconnect != null)) {
+    unawaited(
+        AndroidSessionKeepalive.endSessionsForSessionId(sessionId.toString()));
+  }
   dialogManager.dismissAll();
   if (type.contains('insecure-connection')) {
     Future<void> closeSession() async {

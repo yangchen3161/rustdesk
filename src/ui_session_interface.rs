@@ -108,6 +108,7 @@ enum ConnectionState {
 pub struct ConnectionRoundState {
     round: u32,
     state: ConnectionState,
+    closed: bool,
 }
 
 impl ConnectionRoundState {
@@ -141,6 +142,18 @@ impl ConnectionRoundState {
     pub fn is_connected(&self) -> bool {
         matches!(self.state, ConnectionState::Connected)
     }
+
+    pub fn current_round(&self) -> u32 {
+        self.round
+    }
+
+    pub fn mark_closed(&mut self) {
+        self.closed = true;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
 }
 
 impl Default for ConnectionRoundState {
@@ -148,6 +161,7 @@ impl Default for ConnectionRoundState {
         Self {
             round: 0,
             state: ConnectionState::Connecting,
+            closed: false,
         }
     }
 }
@@ -1310,10 +1324,13 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn reconnect(&self, force_relay: bool) {
-        // 1. If current session is connecting, do not reconnect.
+        // 1. If current session is closed or connecting, do not reconnect.
         // 2. If the connection is established, send `Data::Close`.
         // 3. If the connection is disconnected, do nothing.
         let mut connection_round_state_lock = self.connection_round_state.lock().unwrap();
+        if connection_round_state_lock.is_closed() {
+            return;
+        }
         if self.thread.lock().unwrap().is_some() {
             match connection_round_state_lock.state {
                 ConnectionState::Connecting => return,
@@ -1326,16 +1343,13 @@ impl<T: InvokeUiSession> Session<T> {
 
         let cloned = self.clone();
 
-        // override only if true
-        if true == force_relay {
-            let mut lc = self.lc.write().unwrap();
-            lc.force_relay = true;
-            // An explicit retry-via-relay is a decision about this peer, not transport
-            // necessity: Relay-only ICE for this round like any force-always-relay session,
-            // and it is the one kind of relay that belongs in the peer's saved config.
-            lc.policy_relay = true;
-            lc.peer_relay = true;
-        }
+        // Update relay policy for this reconnect round; transient mobile first-frame
+        // recovery forces relay for that single round without persisting `peer_relay`,
+        // and a subsequent `force_relay == false` reconnect restores the persisted policy.
+        self.lc
+            .write()
+            .unwrap()
+            .apply_reconnect_relay_policy(force_relay);
         self.lc.write().unwrap().peer_info = None;
         self.reconnect_count.fetch_add(1, Ordering::SeqCst);
         let mut lock = self.thread.lock().unwrap();
@@ -1344,6 +1358,49 @@ impl<T: InvokeUiSession> Session<T> {
         *lock = Some(std::thread::spawn(move || {
             io_loop(cloned, round);
         }));
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn try_failover_wss_relay_from_round(&self, expected_round: u32) -> bool {
+        let mut connection_round_state_lock = self.connection_round_state.lock().unwrap();
+        if connection_round_state_lock.is_closed()
+            || connection_round_state_lock.is_round_gt(expected_round)
+        {
+            return false;
+        }
+        if self.thread.lock().unwrap().is_some()
+            && matches!(connection_round_state_lock.state, ConnectionState::Connecting)
+        {
+            return false;
+        }
+        {
+            let mut lc = self.lc.write().unwrap();
+            if lc.wss_relay_failover_tried {
+                return false;
+            }
+            lc.wss_relay_failover_tried = true;
+            lc.transient_wss_relay_failover = true;
+        }
+        if self.thread.lock().unwrap().is_some()
+            && matches!(connection_round_state_lock.state, ConnectionState::Connected)
+        {
+            self.send(Data::Close);
+        }
+        let round = connection_round_state_lock.new_round();
+        drop(connection_round_state_lock);
+
+        let cloned = self.clone();
+        self.lc
+            .write()
+            .unwrap()
+            .apply_reconnect_relay_policy(false);
+        self.lc.write().unwrap().peer_info = None;
+        self.reconnect_count.fetch_add(1, Ordering::SeqCst);
+        let mut lock = self.thread.lock().unwrap();
+        *lock = Some(std::thread::spawn(move || {
+            io_loop(cloned, round);
+        }));
+        true
     }
 
     #[cfg(not(feature = "flutter"))]
@@ -1426,7 +1483,12 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn close(&self) {
+        self.connection_round_state.lock().unwrap().mark_closed();
         self.send(Data::Close);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.connection_round_state.lock().unwrap().is_closed()
     }
 
     pub fn continue_insecure_connection(&self, continue_insecure: bool) {
@@ -1773,6 +1835,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn printer_request(&self, id: i32, path: String);
     fn handle_screenshot_resp(&self, sid: String, msg: String);
     fn handle_terminal_response(&self, response: TerminalResponse);
+    fn push_custom_event(&self, _name: &str, _fields: &[(&str, &str)]) {}
 }
 
 impl<T: InvokeUiSession> Deref for Session<T> {
@@ -1978,11 +2041,17 @@ impl<T: InvokeUiSession> Session<T> {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
+    if handler.is_closed() {
+        return;
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let (sender, receiver) = mpsc::unbounded_channel::<Data>();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
     *handler.sender.write().unwrap() = Some(sender.clone());
+    if handler.is_closed() {
+        return;
+    }
     let token = LocalConfig::get_option("access_token");
     let key = crate::get_key(false).await;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2080,8 +2149,16 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
         crate::port_forward::wait_for_tunnel_close_reasons().await;
         return;
     }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let (peer, session_id) = {
+        let lc = handler.lc.read().unwrap();
+        (lc.get_id().to_owned(), lc.session_id)
+    };
     let mut remote = Remote::new(handler, receiver, sender);
-    remote.io_loop(&key, &token, round).await;
+    let io = remote.io_loop(&key, &token, round);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let io = crate::client::reconnect_fast::mobile::track_session(&peer, session_id, round, io);
+    io.await;
     let _ = remote.sync_jobs_status_to_local().await;
 }
 

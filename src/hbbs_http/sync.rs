@@ -344,6 +344,10 @@ async fn handle_config_options(
     mut config_options: HashMap<String, String>,
 ) -> hbb_common::ResultType<()> {
     filter_config_options(&mut config_options);
+    // Serialize against mobile temporary STUN-only WebRTC ICE filtering so heartbeat
+    // strategy sync never snapshots a temporarily stripped list and overwrites TURN.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _mobile_ice_guard = crate::client::adaptive_connect::lock_mobile_ice_config().await;
     let mut options = Config::get_options();
     let default_settings = config::DEFAULT_SETTINGS.read().unwrap().clone();
     config_options

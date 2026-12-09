@@ -96,7 +96,14 @@ use crate::ui_session_interface::SessionPermissionConfig;
 
 pub use super::lang::*;
 
+pub(crate) mod adaptive_connect;
 mod login_method;
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(crate) mod reconnect_fast;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use reconnect_fast::mobile::RaceDelay;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+type RaceDelay<'a> = u64;
 
 #[cfg(not(target_os = "linux"))]
 mod audio_playback;
@@ -217,18 +224,43 @@ impl Drop for OffererGuard {
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+struct StopOnDrop(Option<oneshot::Sender<()>>);
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct BranchTiming {
+    signaling_ms: u64,
+    transport_ms: u64,
+    connect_relay_rtt_ms: Option<u32>,
+    relay_server: Option<String>,
+}
+
 /// Race WebRTC against the other transports, preferring P2P: `select_ok` would always pick the
 /// relay, whose TCP connect beats ICE + DTLS + SCTP by an order of magnitude. An `is_p2p` result
 /// wins outright; a relayed one — from either side, since `webrtc_fut` is a whole punch attempt
 /// that can also end in a relay — is held for `window_ms` to give the other side a chance.
 ///
 /// `others` must be non-empty (`select_ok` requires it).
-async fn race_transports_prefer_webrtc<'a, T: 'a>(
+async fn race_transports_prefer_webrtc<'a, 'w, T: 'a>(
     webrtc_fut: BoxFuture<'a, ResultType<T>>,
     others: Vec<BoxFuture<'a, ResultType<T>>>,
-    window_ms: u64,
+    #[cfg(any(target_os = "android", target_os = "ios"))] delay: impl Into<RaceDelay<'w>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))] window_ms: u64,
     is_p2p: impl Fn(&T) -> bool,
 ) -> ResultType<T> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let delay = delay.into();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let mut window_ms = delay.verified().await;
     let mut webrtc_fut = Some(webrtc_fut);
     let mut others_fut = Some(select_ok(others));
     let mut held: Option<T> = None;
@@ -264,6 +296,12 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
                         }
                     }
                     Err(e) => {
+                        // A typed rendezvous signature/key verification failure must fail closed
+                        // immediately instead of letting a sibling signaling leg fall back to
+                        // WSS or commit a held relay.
+                        if adaptive_connect::is_typed_rendezvous_auth_error(&e) {
+                            return Err(e);
+                        }
                         // Commit a held relay only when nothing direct is still racing; otherwise
                         // keep it and let the survivor (or the window) decide.
                         if others_fut.is_none() {
@@ -314,25 +352,40 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
                             others_fut = Some(select_ok(unfinished));
                         }
                     }
-                    Err(e) => match webrtc_err.take() {
-                        // Nothing more can win, but a parked relay is still a valid outcome — take
-                        // it before failing the connection.
-                        Some(we) => match held.take() {
-                            Some(conn) => return Ok(conn),
-                            None => {
-                                log::warn!("WebRTC leg also failed: {}", we);
-                                return Err(e);
-                            }
-                        },
-                        None if webrtc_fut.is_none() => match held.take() {
-                            Some(conn) => return Ok(conn),
-                            None => return Err(e),
-                        },
-                        None => others_err = Some(e),
-                    },
+                    Err(e) => {
+                        if adaptive_connect::is_typed_rendezvous_auth_error(&e) {
+                            return Err(e);
+                        }
+                        match webrtc_err.take() {
+                            // Nothing more can win, but a parked relay is still a valid outcome — take
+                            // it before failing the connection.
+                            Some(we) => match held.take() {
+                                Some(conn) => return Ok(conn),
+                                None => {
+                                    log::warn!("WebRTC leg also failed: {}", we);
+                                    return Err(e);
+                                }
+                            },
+                            None if webrtc_fut.is_none() => match held.take() {
+                                Some(conn) => return Ok(conn),
+                                None => return Err(e),
+                            },
+                            None => others_err = Some(e),
+                        }
+                    }
                 }
             }
             _ = &mut window, if window_started => {
+                // The outer race includes rendezvous negotiation. Its first relay may
+                // arrive on a different route long after this race was entered.
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if window_ms < delay.base_ms && delay.verified().await == delay.base_ms {
+                    let deadline = window.deadline()
+                        + Duration::from_millis(delay.base_ms - window_ms);
+                    window.as_mut().reset(deadline);
+                    window_ms = delay.base_ms;
+                    continue;
+                }
                 if let Some(conn) = held.take() {
                     return Ok(conn);
                 }
@@ -436,39 +489,121 @@ impl Client {
         (i32, String),
         bool,
     )> {
+        let total_start = Instant::now();
+        interface.get_lch().write().unwrap().last_connect_telemetry = None;
         if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {
             bail!("Incoming only mode");
         }
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
+            let conn = connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT)
+                .await?;
+            interface.get_lch().write().unwrap().last_connect_telemetry =
+                Some(adaptive_connect::ConnectStageTelemetry {
+                    round: 0,
+                    prep_ms: 0,
+                    signaling_ms: 0,
+                    transport_ms: total_start.elapsed().as_millis() as u64,
+                    auth_ms: None,
+                    first_frame_ms: None,
+                    mode: "direct_ip",
+                    transport: "TCP",
+                    direct: true,
+                    should_schedule_bg_p2p_probe: false,
+                    network_fp: None,
+                    connect_relay_rtt_ms: None,
+                    relay_server: None,
+                });
             return Ok((
-                (
-                    connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT)
-                        .await?,
-                    true,
-                    None,
-                    None,
-                    "TCP",
-                ),
+                (conn, true, None, None, "TCP"),
                 (0, "".to_owned()),
                 false,
             ));
         }
         // Allow connect to {domain}:{port}
         if hbb_common::is_domain_port_str(peer) {
+            let conn = connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?;
+            interface.get_lch().write().unwrap().last_connect_telemetry =
+                Some(adaptive_connect::ConnectStageTelemetry {
+                    round: 0,
+                    prep_ms: 0,
+                    signaling_ms: 0,
+                    transport_ms: total_start.elapsed().as_millis() as u64,
+                    auth_ms: None,
+                    first_frame_ms: None,
+                    mode: "direct_ip",
+                    transport: "TCP",
+                    direct: true,
+                    should_schedule_bg_p2p_probe: false,
+                    network_fp: None,
+                    connect_relay_rtt_ms: None,
+                    relay_server: None,
+                });
             return Ok((
-                (
-                    connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?,
-                    true,
-                    None,
-                    None,
-                    "TCP",
-                ),
+                (conn, true, None, None, "TCP"),
                 (0, "".to_owned()),
                 false,
             ));
         }
 
+        let relay_delay_ms = Self::relay_fallback_delay_ms();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let user_policy_relay = interface.is_policy_relay();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let attempt = reconnect_fast::mobile::Attempt::prepare_adaptive(
+            relay_delay_ms,
+            user_policy_relay,
+        )
+        .await;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let adaptive_plan = attempt.as_ref().map(|a| a.plan()).unwrap_or_else(|| {
+            adaptive_connect::plan_mobile_connect(
+                user_policy_relay,
+                None,
+                relay_delay_ms,
+                adaptive_connect::current_epoch_secs(),
+                false,
+            )
+        });
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let weak_network_turn_armed = attempt
+            .as_ref()
+            .map_or(false, |a| a.weak_network_turn_armed());
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let network_fp_key = attempt
+            .as_ref()
+            .and_then(|a| a.network_fp_key())
+            .map(str::to_owned);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let skip_direct_prep = interface.is_force_relay() || adaptive_plan.skip_direct_prep;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let skip_webrtc_direct =
+            user_policy_relay || adaptive_plan.mode == adaptive_connect::AdaptiveConnectMode::KnownRelayFastPath;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let effective_force_relay = skip_direct_prep;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let mode_label = adaptive_plan.mode.as_str();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let schedule_bg_probe = adaptive_plan.should_schedule_bg_p2p_probe && !interface.is_force_relay();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let skip_direct_prep = interface.is_force_relay();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let effective_force_relay = interface.is_force_relay();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let mode_label = if effective_force_relay {
+            "forced_relay"
+        } else {
+            "standard"
+        };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let schedule_bg_probe = false;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let network_fp_key: Option<String> = None;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let relay_delay_ms = RaceDelay {
+            base_ms: relay_delay_ms,
+            attempt: attempt.as_ref(),
+        };
         let other_server = interface.get_lch().read().unwrap().other_server.clone();
         let (peer, other_server, key, token) = if let Some((a, b, c)) = other_server.as_ref() {
             (a.as_ref(), b.as_ref(), c.as_ref(), "")
@@ -492,58 +627,103 @@ impl Client {
             }
         };
 
-        // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
-        // be used, so probing v6 reachability is wasted work on every such connection.
-        if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
-            crate::test_ipv6().await;
-        }
+        // Run IPv6 reachability+socket bind, UDP NAT socket setup, and WebRTC offerer setup
+        // concurrently when direct punching is enabled; under force-relay or the mobile
+        // known-relay 0ms fast path all direct prep branches resolve immediately in 0ms.
+        let want_ipv6 = crate::get_ipv6_punch_enabled() && !skip_direct_prep;
+        let want_udp = crate::get_udp_punch_enabled() && !skip_direct_prep;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let (want_webrtc, webrtc_relay_only, webrtc_allow_turn) =
+            Self::should_create_webrtc_offerer_mobile(
+                &interface,
+                skip_webrtc_direct,
+                weak_network_turn_armed,
+            );
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let (want_webrtc, webrtc_relay_only) = (
+            Self::should_create_webrtc_offerer(&interface),
+            interface.is_policy_relay(),
+        );
+        let effective_policy_relay = interface.is_policy_relay() || (skip_direct_prep && webrtc_relay_only);
 
         let (stop_udp_tx, stop_udp_rx) = oneshot::channel::<()>();
-        let udp =
-        // no need to care about multiple rendezvous servers case, since it is acutally not used any more.
-        // Shared state for UDP NAT test result
-        if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
-            if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
-                let udp_port = Arc::new(Mutex::new(0));
-                let up_cloned = udp_port.clone();
-                let socket_cloned = socket.clone();
-                let func = async move {
-                    allow_err!(test_udp_uat(socket_cloned, addr, up_cloned, stop_udp_rx).await);
-                };
-                tokio::spawn(func);
-                (Some(socket), Some(udp_port))
+        let rs_for_udp = rendezvous_server.as_str();
+        let ipv6_prep = async {
+            if want_ipv6 {
+                crate::test_ipv6().await;
+                crate::get_ipv6_socket().await
+            } else {
+                None
+            }
+        };
+        let udp_prep = async move {
+            // no need to care about multiple rendezvous servers case, since it is acutally not used any more.
+            // Shared state for UDP NAT test result
+            if want_udp {
+                if let Ok((socket, addr)) = new_direct_udp_for_unverified(rs_for_udp).await {
+                    let udp_port = Arc::new(Mutex::new(0));
+                    let up_cloned = udp_port.clone();
+                    let socket_cloned = socket.clone();
+                    let func = async move {
+                        allow_err!(test_udp_uat(socket_cloned, addr, up_cloned, stop_udp_rx).await);
+                    };
+                    tokio::spawn(func);
+                    (Some(socket), Some(udp_port))
+                } else {
+                    (None, None)
+                }
             } else {
                 (None, None)
             }
-        } else {
-            (None, None)
-        };
-        // Under force-relay a direct IPv6 path is not allowed, so don't bind the v6 socket;
-        // the controlled side likewise skips v6 when relaying.
-        let ipv6 = if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
-            crate::get_ipv6_socket().await
-        } else {
-            None
         };
         // WebRTC uses its own ICE sockets and does not depend on the legacy UDP punch socket.
         // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
         // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
-        let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface) {
-            crate::ensure_domestic_ice_servers();
-            // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
-            // latter is set for the classic paths, but ICE opens its own sockets and may
-            // still go direct - that is the only P2P path ws deployments have.
-            match WebRTCStream::new("", interface.is_policy_relay(), CONNECT_TIMEOUT).await {
-                Ok(stream) => Some(stream),
-                Err(err) => {
-                    log::warn!("webrtc offerer setup failed: {}", err);
-                    None
+        // Wrap in `OffererGuard` immediately inside the branch so cancelling `tokio::join!` while
+        // UDP/IPv6 prep is still running closes the PeerConnection with zero leak.
+        let webrtc_prep = async {
+            if want_webrtc {
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                let res = adaptive_connect::create_mobile_webrtc_stream(
+                    webrtc_allow_turn,
+                    webrtc_relay_only,
+                    CONNECT_TIMEOUT,
+                )
+                .await;
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                let res = {
+                    crate::ensure_domestic_ice_servers();
+                    // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket full
+                    // ICE still allows direct P2P.
+                    WebRTCStream::new("", webrtc_relay_only, CONNECT_TIMEOUT)
+                        .await
+                        .map(Some)
+                };
+                match res {
+                    Ok(Some(stream)) => Some(OffererGuard::new(stream)),
+                    Ok(None) => None,
+                    Err(err) => {
+                        log::warn!("webrtc offerer setup failed: {}", err);
+                        None
+                    }
                 }
+            } else {
+                None
             }
-        } else {
-            None
         };
+        let (ipv6, udp, webrtc_offerer) = tokio::join!(ipv6_prep, udp_prep, webrtc_prep);
+        let prep_ms = total_start.elapsed().as_millis() as u64;
         let has_webrtc_offerer = webrtc_offerer.is_some();
+        let prefer_wss_relay = {
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            {
+                std::mem::take(&mut interface.get_lch().write().unwrap().transient_wss_relay_failover)
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios", test)))]
+            {
+                false
+            }
+        };
         let fut = Self::_start_inner(
             peer.to_owned(),
             key.to_owned(),
@@ -557,45 +737,77 @@ impl Client {
             rendezvous_server.clone(),
             servers.clone(),
             contained,
+            relay_delay_ms,
+            effective_force_relay,
+            effective_policy_relay,
+            prefer_wss_relay,
         );
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
         // relay.
-        if interface.is_force_relay()
+        let (conn_res, meta, update_direct_failures, timing) = if effective_force_relay
             || (udp.0.is_none() && !has_webrtc_offerer)
             || !tcp_punch_allowed()
         {
-            return fut.await;
+            fut.await?
+        } else {
+            let preferred_fut = fut.boxed();
+            // This is deliberately a pure TCP punch request: its WebRTC argument must stay `None`.
+            // TCP punching closes the rendezvous socket before binding a new connection to the same
+            // local address; a WebRTC ICE bridge would retain that socket and break the port reuse.
+            // The preferred request retains its own socket for WebRTC signaling.
+            let fallback_fut = Self::_start_inner(
+                peer.to_owned(),
+                key.to_owned(),
+                token.to_owned(),
+                conn_type,
+                interface.clone(),
+                (None, None),
+                None,
+                None,
+                None,
+                rendezvous_server,
+                servers,
+                contained,
+                relay_delay_ms,
+                effective_force_relay,
+                effective_policy_relay,
+                prefer_wss_relay,
+            )
+            .boxed();
+            // Always prefer a direct P2P win over a relay fallback (even when WebRTC is off),
+            // so an instant TCP RST -> Relay never cancels an in-flight UDP/IPv6 punch.
+            race_transports_prefer_webrtc(
+                preferred_fut,
+                vec![fallback_fut],
+                relay_delay_ms,
+                |result| result.0 .1,
+            )
+            .await?
+        };
+        let direct = conn_res.1;
+        let transport_label = conn_res.4;
+        interface.get_lch().write().unwrap().last_connect_telemetry =
+            Some(adaptive_connect::ConnectStageTelemetry {
+                round: 0,
+                prep_ms,
+                signaling_ms: timing.signaling_ms,
+                transport_ms: timing.transport_ms,
+                auth_ms: None,
+                first_frame_ms: None,
+                mode: mode_label,
+                transport: transport_label,
+                direct,
+                should_schedule_bg_p2p_probe: schedule_bg_probe && !direct,
+                network_fp: network_fp_key,
+                connect_relay_rtt_ms: timing.connect_relay_rtt_ms,
+                relay_server: timing.relay_server,
+            });
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if let Some(attempt) = attempt {
+            attempt.record_connected(direct, timing.connect_relay_rtt_ms, user_policy_relay);
         }
-        let preferred_fut = fut.boxed();
-        // This is deliberately a pure TCP punch request: its WebRTC argument must stay `None`.
-        // TCP punching closes the rendezvous socket before binding a new connection to the same
-        // local address; a WebRTC ICE bridge would retain that socket and break the port reuse.
-        // The preferred request retains its own socket for WebRTC signaling.
-        let fallback_fut = Self::_start_inner(
-            peer.to_owned(),
-            key.to_owned(),
-            token.to_owned(),
-            conn_type,
-            interface,
-            (None, None),
-            None,
-            None,
-            None,
-            rendezvous_server,
-            servers,
-            contained,
-        )
-        .boxed();
-        // Always prefer a direct P2P win over a relay fallback (even when WebRTC is off),
-        // so an instant TCP RST -> Relay never cancels an in-flight UDP/IPv6 punch.
-        race_transports_prefer_webrtc(
-            preferred_fut,
-            vec![fallback_fut],
-            Self::relay_fallback_delay_ms(),
-            |result| result.0 .1,
-        )
-        .await
+        Ok((conn_res, meta, update_direct_failures))
     }
 
     fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {
@@ -608,6 +820,7 @@ impl Client {
     /// the proxy and with the real IP. Relay-by-policy without TURN rules it out too, since
     /// Relay-only ICE can then gather nothing. WebSocket does not: it tunnels only the signaling
     /// and relay legs, so the offer keeps full ICE and direct is exactly what it is there for.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn should_create_webrtc_offerer(interface: &impl Interface) -> bool {
         if !crate::get_webrtc_enabled() {
             return false;
@@ -619,6 +832,26 @@ impl Client {
             return false;
         }
         true
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn should_create_webrtc_offerer_mobile(
+        interface: &impl Interface,
+        skip_direct_prep: bool,
+        weak_network_turn_armed: bool,
+    ) -> (bool, bool, bool) {
+        if !crate::get_webrtc_enabled() || Config::is_proxy() {
+            return (false, false, false);
+        }
+        if interface.is_policy_relay() || skip_direct_prep {
+            let allow_turn = adaptive_connect::should_activate_turn_udp(
+                adaptive_connect::has_configured_turn_server(),
+                weak_network_turn_armed,
+                false,
+            );
+            return (allow_turn, true, allow_turn);
+        }
+        (true, false, weak_network_turn_armed)
     }
 
     /// Max ICE candidates buffered during the punch window before the answer is applied.
@@ -808,10 +1041,14 @@ impl Client {
         mut udp: (Option<Arc<UdpSocket>>, Option<Arc<Mutex<u16>>>),
         stop_udp_tx: Option<oneshot::Sender<()>>,
         mut ipv6: Option<(Arc<UdpSocket>, bytes::Bytes)>,
-        webrtc_offerer: Option<WebRTCStream>,
+        mut webrtc_offerer: Option<OffererGuard>,
         mut rendezvous_server: String,
         servers: Vec<String>,
         contained: bool,
+        relay_delay_ms: RaceDelay<'_>,
+        effective_force_relay: bool,
+        effective_policy_relay: bool,
+        prefer_wss_relay: bool,
     ) -> ResultType<(
         (
             Stream,
@@ -822,13 +1059,16 @@ impl Client {
         ),
         (i32, String),
         bool,
+        BranchTiming,
     )> {
-        // Wrap the offerer so any early return below (?/bail) or cancellation of this future by
-        // the outer select_ok closes its pc instead of leaking it in SESSIONS. Disarmed via
-        // into_inner() once the stream is adopted into a connection attempt.
-        let mut webrtc_offerer = webrtc_offerer.map(OffererGuard::new);
+        // `webrtc_offerer` arrives already wrapped in `OffererGuard` from `webrtc_prep`, so any
+        // early return below (?/bail) or cancellation closes its pc instead of leaking it in
+        // SESSIONS. Disarmed via into_inner() once the stream is adopted into a connection attempt.
+        let signaling_start = Instant::now();
         let mut start = Instant::now();
-        let mut socket = connect_tcp_happy_eyeballs(&*rendezvous_server, CONNECT_TIMEOUT).await;
+        let mut socket =
+            connect_tcp_with_mobile_wss_fallback(&*rendezvous_server, CONNECT_TIMEOUT, false, false)
+                .await;
         debug_assert!(!servers.contains(&rendezvous_server));
         let rtt = start.elapsed();
         log::debug!("TCP connection establishment time used: {:?}", rtt);
@@ -836,7 +1076,9 @@ impl Client {
             log::info!("try the other servers: {:?}", servers);
             for server in servers {
                 let server = check_port(server, RENDEZVOUS_PORT);
-                socket = connect_tcp_happy_eyeballs(&*server, CONNECT_TIMEOUT).await;
+                socket =
+                    connect_tcp_with_mobile_wss_fallback(&*server, CONNECT_TIMEOUT, false, false)
+                        .await;
                 if socket.is_ok() {
                     rendezvous_server = server;
                     break;
@@ -847,7 +1089,18 @@ impl Client {
             crate::refresh_rendezvous_server();
         }
         log::info!("rendezvous server: {}", rendezvous_server);
-        let mut socket = socket?;
+        let (mut socket, mut rendezvous_used_wss) = socket?;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let mobile_wss_fallback_url = adaptive_connect::wss_443_fallback_url(
+            &rendezvous_server,
+            false,
+            &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+            use_ws(),
+            Config::is_proxy(),
+        );
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let mut wss_failover_attempted = rendezvous_used_wss;
+        let mut punch_force_relay = effective_force_relay || rendezvous_used_wss;
         let mut my_addr = socket.local_addr();
         let mut signed_id_pk = Vec::new();
         let mut relay_server = "".to_owned();
@@ -857,11 +1110,6 @@ impl Client {
         let mut is_local = false;
         let mut feedback = 0;
         use hbb_common::protobuf::Enum;
-        let nat_type = if interface.is_force_relay() {
-            NatType::SYMMETRIC
-        } else {
-            NatType::from_i32(my_nat_type).unwrap_or(NatType::UNKNOWN_NAT)
-        };
 
         let switch_code = interface.get_switch_code();
         let legacy_secure = !key.is_empty() && (!token.is_empty() || !switch_code.is_empty());
@@ -871,31 +1119,154 @@ impl Client {
         let udp_nat_wait_from = Instant::now();
         let mut exchanged = false;
         if carries_offer {
-            // An offer puts both sides' ICE candidates, every interface address of both
-            // machines, on this socket, so it goes out only once the server's key exchange has
-            // encrypted it. When the server does not complete one, an hbbs from before the
-            // exchange, the offer is dropped and this becomes a punch without WebRTC, on a fresh
-            // socket since the failed exchange may have consumed a message on this one. Degrade
-            // to no WebRTC, never to WebRTC signalling in the clear.
-            match secure_tcp_required(&mut socket, &key).await {
-                Ok(()) => exchanged = true,
-                Err(err) => {
-                    log::warn!(
-                        "WebRTC signalling to {} cannot be encrypted, punching without WebRTC: {}",
-                        rendezvous_server,
-                        err
-                    );
-                    webrtc_offerer = None;
-                    socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await?;
-                    my_addr = socket.local_addr();
+            if !adaptive_connect::should_run_native_rendezvous_key_exchange(
+                use_ws(),
+                rendezvous_used_wss,
+            ) {
+                // Automatic mobile WSS-443 fallback is already TLS-encrypted; hbbs does not send
+                // a native KeyExchange frame over /ws/id.
+                exchanged = true;
+            } else {
+                // An offer puts both sides' ICE candidates, every interface address of both
+                // machines, on this socket, so it goes out only once the server's key exchange has
+                // encrypted it. When the server does not complete one, an hbbs from before the
+                // exchange, the offer is dropped and this becomes a punch without WebRTC, on a fresh
+                // socket since the failed exchange may have consumed a message on this one. Degrade
+                // to no WebRTC, never to WebRTC signalling in the clear.
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                let secure_res = if mobile_wss_fallback_url.is_some() {
+                    match timeout(
+                        adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS,
+                        secure_tcp_required(&mut socket, &key),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(anyhow!("rendezvous key exchange timed out")),
+                    }
+                } else {
+                    secure_tcp_required(&mut socket, &key).await
+                };
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                let secure_res = secure_tcp_required(&mut socket, &key).await;
+
+                match secure_res {
+                    Ok(()) => exchanged = true,
+                    Err(err) => {
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                        if !wss_failover_attempted
+                            && adaptive_connect::should_failover_to_wss_on_key_exchange_error(&err)
+                        {
+                            if let Some(ref wss) = mobile_wss_fallback_url {
+                                wss_failover_attempted = true;
+                                log::info!(
+                                    "Native rendezvous key exchange to {} failed ({}); trying WSS-443 fallback {}",
+                                    rendezvous_server,
+                                    err,
+                                    wss
+                                );
+                                if let Ok(ws_stream) =
+                                    connect_tcp(wss.as_str(), CONNECT_TIMEOUT).await
+                                {
+                                    socket = ws_stream;
+                                    rendezvous_used_wss = true;
+                                    punch_force_relay = true;
+                                    my_addr = socket.local_addr();
+                                    exchanged = true;
+                                }
+                            }
+                        }
+                        if !exchanged {
+                            if adaptive_connect::is_rendezvous_auth_error_msg(&format!("{:#}", err))
+                            {
+                                return Err(adaptive_connect::wrap_rendezvous_auth_error(err));
+                            }
+                            log::warn!(
+                                "WebRTC signalling to {} cannot be encrypted, punching without WebRTC: {}",
+                                rendezvous_server,
+                                err
+                            );
+                            webrtc_offerer = None;
+                            // Reconnect using native TCP only: never fall back to WSS-443 here
+                            // (a failed WSS failover above or a non-WSS-eligible error must not
+                            // dial /ws/id a second time).
+                            socket =
+                                connect_tcp_happy_eyeballs(&*rendezvous_server, CONNECT_TIMEOUT)
+                                    .await?;
+                            rendezvous_used_wss = false;
+                            punch_force_relay = effective_force_relay;
+                            my_addr = socket.local_addr();
+                        }
+                    }
                 }
             }
         }
-        if !exchanged && legacy_secure {
-            secure_tcp(&mut socket, &key)
+        if !exchanged
+            && legacy_secure
+            && adaptive_connect::should_run_native_rendezvous_key_exchange(
+                use_ws(),
+                rendezvous_used_wss,
+            )
+        {
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let legacy_res = if mobile_wss_fallback_url.is_some() {
+                match timeout(
+                    adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS,
+                    secure_tcp(&mut socket, &key),
+                )
                 .await
-                .map_err(|e| anyhow!("Failed to secure tcp: {}", e))?;
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow!("rendezvous key exchange timed out")),
+                }
+            } else {
+                secure_tcp(&mut socket, &key).await
+            };
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let legacy_res = secure_tcp(&mut socket, &key).await;
+
+            if let Err(e) = legacy_res {
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                let mut recovered_wss = false;
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                let recovered_wss = false;
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if !wss_failover_attempted
+                    && adaptive_connect::should_failover_to_wss_on_key_exchange_error(&e)
+                {
+                    if let Some(ref wss) = mobile_wss_fallback_url {
+                        wss_failover_attempted = true;
+                        log::info!(
+                            "Native secure_tcp to {} failed ({}); trying WSS-443 fallback {}",
+                            rendezvous_server,
+                            e,
+                            wss
+                        );
+                        if let Ok(ws_stream) = connect_tcp(wss.as_str(), CONNECT_TIMEOUT).await {
+                            socket = ws_stream;
+                            rendezvous_used_wss = true;
+                            punch_force_relay = true;
+                            my_addr = socket.local_addr();
+                            recovered_wss = true;
+                        }
+                    }
+                }
+                if !recovered_wss {
+                    if adaptive_connect::is_rendezvous_auth_error_msg(&format!("{:#}", e)) {
+                        return Err(adaptive_connect::wrap_rendezvous_auth_error(anyhow!(
+                            "Failed to secure tcp: {}",
+                            e
+                        )));
+                    }
+                    return Err(anyhow!("Failed to secure tcp: {}", e));
+                }
+            }
         }
+        let nat_type = if punch_force_relay {
+            NatType::SYMMETRIC
+        } else {
+            NatType::from_i32(my_nat_type).unwrap_or(NatType::UNKNOWN_NAT)
+        };
         // A token or switch code has always taken this socket straight to the punch without
         // waiting for the UDP NAT test. The WebRTC exchange does not replace that wait, it only
         // spends part of the same budget, so what is left of it is waited out here and a result
@@ -965,7 +1336,7 @@ impl Client {
             conn_type: conn_type.into(),
             version: crate::VERSION.to_owned(),
             udp_port: udp_nat_port as _,
-            force_relay: interface.is_force_relay(),
+            force_relay: punch_force_relay,
             socket_addr_v6: ipv6.1.unwrap_or_default(),
             switch_code,
             // The offer's envelope itself declares its ICE policy (`ice_policy: "all"` under
@@ -981,7 +1352,17 @@ impl Client {
             .unwrap_or_default();
         let mut webrtc_sdp_answer = String::new();
         let mut pending_webrtc_ice = Vec::<String>::new();
-        'punch_attempts: for i in 1..=3 {
+        #[cfg_attr(
+            not(any(target_os = "android", target_os = "ios")),
+            allow(unused_mut)
+        )]
+        let mut max_punch_attempts = 3usize;
+        let mut attempt_idx = 0usize;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let mut attempts_without_reply = 0usize;
+        'punch_attempts: while attempt_idx < max_punch_attempts {
+            attempt_idx += 1;
+            let i = attempt_idx;
             log::info!(
                 "#{} {} punch attempt with {}, id: {}",
                 i,
@@ -989,9 +1370,56 @@ impl Client {
                 my_addr,
                 peer
             );
-            socket.send(&msg_out).await?;
+            let send_res = socket.send(&msg_out).await;
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            send_res?;
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let mut got_any_reply = false;
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let mut send_or_early_eof = false;
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            if let Err(send_err) = send_res {
+                if !wss_failover_attempted
+                    && adaptive_connect::should_fallback_to_wss_after_signaling_failure(
+                        mobile_wss_fallback_url.is_some(),
+                        rendezvous_used_wss,
+                        true,
+                        attempts_without_reply + 1,
+                    )
+                {
+                    if let Some(ref wss) = mobile_wss_fallback_url {
+                        wss_failover_attempted = true;
+                        log::info!(
+                            "Native rendezvous send failed ({}); failing over to WSS-443 {}",
+                            send_err,
+                            wss
+                        );
+                        if let Ok(ws_stream) = connect_tcp(wss.as_str(), CONNECT_TIMEOUT).await {
+                            socket = ws_stream;
+                            rendezvous_used_wss = true;
+                            punch_force_relay = true;
+                            my_addr = socket.local_addr();
+                            if let Some(rendezvous_message::Union::PunchHoleRequest(ref mut req)) =
+                                msg_out.union
+                            {
+                                req.force_relay = true;
+                                req.nat_type = NatType::SYMMETRIC.into();
+                            }
+                            if i == max_punch_attempts {
+                                max_punch_attempts += 1;
+                            }
+                            continue 'punch_attempts;
+                        }
+                    }
+                }
+                return Err(send_err);
+            }
             // below timeout should not bigger than hbbs's connection timeout.
-            let attempt_deadline = Instant::now() + Duration::from_millis((i * 3000) as u64);
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let attempt_timeout_ms = adaptive_connect::mobile_punch_hole_attempt_timeout_ms(i);
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let attempt_timeout_ms = (i * 3000) as u64;
+            let attempt_deadline = Instant::now() + Duration::from_millis(attempt_timeout_ms);
             loop {
                 let remaining = attempt_deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -1003,8 +1431,18 @@ impl Client {
                 let Some(msg_in) =
                     crate::get_next_nonkeyexchange_msg(&mut socket, Some(timeout_ms)).await
                 else {
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    if attempt_deadline.saturating_duration_since(Instant::now())
+                        > Duration::from_millis(100)
+                    {
+                        send_or_early_eof = true;
+                    }
                     break;
                 };
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                {
+                    got_any_reply = true;
+                }
                 match msg_in.union {
                     Some(rendezvous_message::Union::PunchHoleResponse(ph)) => {
                         if ph.socket_addr.is_empty() {
@@ -1056,22 +1494,42 @@ impl Client {
                         }
                     }
                     Some(rendezvous_message::Union::RelayResponse(rr)) => {
+                        let signaling_ms = signaling_start.elapsed().as_millis() as u64;
                         log::info!(
                             "relay requested from peer, time used: {:?}, relay_server: {}",
                             start.elapsed(),
                             rr.relay_server
                         );
                         start = Instant::now();
+                        let transport_start = Instant::now();
                         let mut connect_futures = Vec::new();
                         let mut ipv6_fut = None;
                         if let Some(s) = ipv6.0 {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
                             if addr.port() > 0 {
                                 if s.connect(addr).await.is_ok() {
+                                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                                    let rr_ipv6_budget = if !effective_force_relay
+                                        && !rr.relay_server.is_empty()
+                                    {
+                                        let win = relay_delay_ms.verified().await;
+                                        adaptive_connect::mobile_udp_nat_connect_total_budget_ms(
+                                            win, true,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                    let rr_ipv6_budget: Option<u64> = None;
                                     ipv6_fut = Some(
                                         async move {
-                                            let (conn, kcp, typ) =
-                                                udp_nat_connect(s, "IPv6", CONNECT_TIMEOUT).await?;
+                                            let (conn, kcp, typ) = udp_nat_connect_with_budget(
+                                                s,
+                                                "IPv6",
+                                                CONNECT_TIMEOUT,
+                                                rr_ipv6_budget,
+                                            )
+                                            .await?;
                                             Ok((conn, kcp, typ, true))
                                         }
                                         .boxed(),
@@ -1139,16 +1597,19 @@ impl Client {
                             &key,
                             conn_type,
                             my_addr.is_ipv4(),
+                            rendezvous_used_wss || prefer_wss_relay,
                         );
                         connect_futures.push(
                             async move {
-                                let conn = fut.await?;
-                                Ok((
-                                    conn,
-                                    None,
-                                    if use_ws() { "WebSocket" } else { "Relay" },
-                                    false,
-                                ))
+                                let (conn, used_wss) = fut.await?;
+                                let label = if used_wss {
+                                    "WSS-443"
+                                } else if use_ws() {
+                                    "WebSocket"
+                                } else {
+                                    "Relay"
+                                };
+                                Ok((conn, None, label, false))
                             }
                             .boxed(),
                         );
@@ -1174,7 +1635,7 @@ impl Client {
                                 Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
                             }
                             .boxed();
-                            if interface.is_policy_relay() {
+                            if effective_policy_relay {
                                 // Relay-only WebRTC can use only TURN, so it has no P2P advantage
                                 // over the RustDesk relay. Take the first successful relay instead
                                 // of delaying an already-ready result for the preference window.
@@ -1189,18 +1650,18 @@ impl Client {
                                 race_transports_prefer_webrtc(
                                     webrtc_fut,
                                     connect_futures,
-                                    Self::relay_fallback_delay_ms(),
+                                    relay_delay_ms,
                                     |result| result.3,
                                 )
                                 .await
                             }
-                        } else if let Some(ipv6_direct) = ipv6_fut.take().filter(|_| !interface.is_policy_relay()) {
+                        } else if let Some(ipv6_direct) = ipv6_fut.take().filter(|_| !effective_policy_relay) {
                             // Prefer direct IPv6 UDP/KCP punch over a fast TCP relay connect so a
                             // nearby relay server never cancels an in-flight IPv6 P2P handshake.
                             race_transports_prefer_webrtc(
                                 ipv6_direct,
                                 connect_futures,
-                                Self::relay_fallback_delay_ms(),
+                                relay_delay_ms,
                                 |result| result.3,
                             )
                             .await
@@ -1219,14 +1680,50 @@ impl Client {
                         let (mut conn, kcp, mut typ, mut direct) = race_result?;
                         feedback = rr.feedback;
                         log::info!("{:?} used to establish {typ} connection", start.elapsed());
-                        let pk = match Self::secure_connection(
+                        let secure_start = Instant::now();
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                        let secure_res = if typ == "Relay"
+                            && adaptive_connect::wss_443_fallback_url(
+                                &relay_server_rr,
+                                true,
+                                &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                                use_ws(),
+                                Config::is_proxy(),
+                            )
+                            .is_some()
+                        {
+                            match timeout(
+                                adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS,
+                                Self::secure_connection(
+                                    &peer,
+                                    signed_id_pk.clone(),
+                                    &key,
+                                    &mut conn,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => Err(anyhow!("relay secure_connection timed out")),
+                            }
+                        } else {
+                            Self::secure_connection(
+                                &peer,
+                                signed_id_pk.clone(),
+                                &key,
+                                &mut conn,
+                            )
+                            .await
+                        };
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        let secure_res = Self::secure_connection(
                             &peer,
                             signed_id_pk.clone(),
                             &key,
                             &mut conn,
                         )
-                        .await
-                        {
+                        .await;
+                        let pk = match secure_res {
                             Ok(pk) => pk,
                             Err(e) if typ == "WebRTC" => {
                                 // WebRTC won the race but identity/DTLS binding failed. Fall back
@@ -1239,15 +1736,17 @@ impl Client {
                                     e
                                 );
                                 drop(webrtc_guard.take());
-                                let mut relay_conn = Self::request_relay(
+                                let (mut relay_conn, mut used_wss) = Self::request_relay(
                                     &peer,
-                                    relay_server_rr,
+                                    relay_server_rr.clone(),
                                     &rendezvous_server,
                                     !signed_id_pk.is_empty(),
                                     &key,
                                     &token,
                                     conn_type,
                                     &interface.get_switch_code(),
+                                    rendezvous_used_wss,
+                                    prefer_wss_relay,
                                 )
                                 .await
                                 .map_err(|relay_e| {
@@ -1257,23 +1756,171 @@ impl Client {
                                         relay_e
                                     )
                                 })?;
-                                let pk = Self::secure_connection(
+                                let relay_typ = if used_wss {
+                                    "WSS-443"
+                                } else if use_ws() {
+                                    "WebSocket"
+                                } else {
+                                    "Relay"
+                                };
+                                #[cfg(any(target_os = "android", target_os = "ios"))]
+                                let fallback_sec_res = if relay_typ == "Relay"
+                                    && adaptive_connect::wss_443_fallback_url(
+                                        &relay_server_rr,
+                                        true,
+                                        &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                                        use_ws(),
+                                        Config::is_proxy(),
+                                    )
+                                    .is_some()
+                                {
+                                    match timeout(
+                                        adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS,
+                                        Self::secure_connection(
+                                            &peer,
+                                            signed_id_pk.clone(),
+                                            &key,
+                                            &mut relay_conn,
+                                        ),
+                                    )
+                                    .await
+                                    {
+                                        Ok(res) => res,
+                                        Err(_) => {
+                                            Err(anyhow!("relay secure_connection timed out"))
+                                        }
+                                    }
+                                } else {
+                                    Self::secure_connection(
+                                        &peer,
+                                        signed_id_pk.clone(),
+                                        &key,
+                                        &mut relay_conn,
+                                    )
+                                    .await
+                                };
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                let fallback_sec_res = Self::secure_connection(
                                     &peer,
-                                    signed_id_pk,
+                                    signed_id_pk.clone(),
                                     &key,
                                     &mut relay_conn,
                                 )
-                                .await?;
+                                .await;
+                                let pk = match fallback_sec_res {
+                                    Ok(pk) => pk,
+                                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                                    Err(relay_sec_e)
+                                        if adaptive_connect::should_failover_relay_data_to_wss(
+                                            relay_typ,
+                                            &relay_server_rr,
+                                            &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                                            use_ws(),
+                                            Config::is_proxy(),
+                                            &format!("{:#}", relay_sec_e),
+                                        ) =>
+                                    {
+                                        log::info!(
+                                            "WebRTC fallback native relay handshake failed ({}); trying 1-shot WSS-443 /ws/relay failover",
+                                            relay_sec_e
+                                        );
+                                        let (mut ws_conn, ws_used) = Self::request_relay(
+                                            &peer,
+                                            relay_server_rr.clone(),
+                                            &rendezvous_server,
+                                            !signed_id_pk.is_empty(),
+                                            &key,
+                                            &token,
+                                            conn_type,
+                                            &interface.get_switch_code(),
+                                            rendezvous_used_wss,
+                                            true,
+                                        )
+                                        .await?;
+                                        let pk = Self::secure_connection(
+                                            &peer,
+                                            signed_id_pk,
+                                            &key,
+                                            &mut ws_conn,
+                                        )
+                                        .await?;
+                                        relay_conn = ws_conn;
+                                        used_wss = ws_used;
+                                        pk
+                                    }
+                                    Err(relay_sec_e) => return Err(relay_sec_e),
+                                };
                                 conn = relay_conn;
-                                typ = if use_ws() { "WebSocket" } else { "Relay" };
+                                typ = if used_wss {
+                                    "WSS-443"
+                                } else if use_ws() {
+                                    "WebSocket"
+                                } else {
+                                    "Relay"
+                                };
                                 // The transport is now a relay: the WebRTC win it replaced must
                                 // not carry its direct flag into the return, or the relay is
                                 // reported P2P and the outer race treats it as one.
                                 direct = false;
                                 pk
                             }
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
+                            Err(e)
+                                if adaptive_connect::should_failover_relay_data_to_wss(
+                                    typ,
+                                    &relay_server_rr,
+                                    &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                                    use_ws(),
+                                    Config::is_proxy(),
+                                    &format!("{:#}", e),
+                                ) =>
+                            {
+                                log::info!(
+                                    "Native TCP relay data handshake failed ({}); trying 1-shot WSS-443 /ws/relay failover",
+                                    e
+                                );
+                                let (mut ws_relay_conn, used_wss) = Self::request_relay(
+                                    &peer,
+                                    relay_server_rr.clone(),
+                                    &rendezvous_server,
+                                    !signed_id_pk.is_empty(),
+                                    &key,
+                                    &token,
+                                    conn_type,
+                                    &interface.get_switch_code(),
+                                    rendezvous_used_wss,
+                                    true,
+                                )
+                                .await
+                                .map_err(|relay_e| {
+                                    anyhow!(
+                                        "Relay secure failed ({}); WSS-443 relay failover also failed: {}",
+                                        e,
+                                        relay_e
+                                    )
+                                })?;
+                                let pk = Self::secure_connection(
+                                    &peer,
+                                    signed_id_pk,
+                                    &key,
+                                    &mut ws_relay_conn,
+                                )
+                                .await?;
+                                conn = ws_relay_conn;
+                                typ = if used_wss {
+                                    "WSS-443"
+                                } else if use_ws() {
+                                    "WebSocket"
+                                } else {
+                                    "Relay"
+                                };
+                                direct = false;
+                                pk
+                            }
                             Err(e) => return Err(e),
                         };
+                        let secure_rtt_ms =
+                            secure_start.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
                         // `direct` came from the winning future, which resolved it while the pc was
                         // definitely alive — the race needed it to pick a winner at all.
                         // Secured and WebRTC won: disarm so the returned conn keeps the pc alive.
@@ -1282,10 +1929,18 @@ impl Client {
                                 let _ = guard.into_inner();
                             }
                         }
+                        let transport_ms = transport_start.elapsed().as_millis() as u64;
                         return Ok((
                             (conn, direct, pk, kcp, typ),
                             (feedback, rendezvous_server),
                             false,
+                            BranchTiming {
+                                signaling_ms,
+                                transport_ms,
+                                connect_relay_rtt_ms: (!direct).then_some(secure_rtt_ms),
+                                relay_server: (!direct && !relay_server_rr.trim().is_empty())
+                                    .then_some(relay_server_rr),
+                            },
                         ));
                     }
                     Some(rendezvous_message::Union::IceCandidate(ice)) => {
@@ -1315,6 +1970,43 @@ impl Client {
                     }
                     _ => {
                         log::error!("Unexpected protobuf msg received: {:?}", msg_in);
+                    }
+                }
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            if !got_any_reply {
+                attempts_without_reply += 1;
+                if !wss_failover_attempted
+                    && adaptive_connect::should_fallback_to_wss_after_signaling_failure(
+                        mobile_wss_fallback_url.is_some(),
+                        rendezvous_used_wss,
+                        send_or_early_eof,
+                        attempts_without_reply,
+                    )
+                {
+                    if let Some(ref wss) = mobile_wss_fallback_url {
+                        wss_failover_attempted = true;
+                        log::info!(
+                            "Rendezvous TCP signaling got no reply (eof={}, attempts={}); failing over to WSS-443 {}",
+                            send_or_early_eof,
+                            attempts_without_reply,
+                            wss
+                        );
+                        if let Ok(ws_stream) = connect_tcp(wss.as_str(), CONNECT_TIMEOUT).await {
+                            socket = ws_stream;
+                            rendezvous_used_wss = true;
+                            punch_force_relay = true;
+                            my_addr = socket.local_addr();
+                            if let Some(rendezvous_message::Union::PunchHoleRequest(ref mut req)) =
+                                msg_out.union
+                            {
+                                req.force_relay = true;
+                                req.nat_type = NatType::SYMMETRIC.into();
+                            }
+                            if i == max_punch_attempts {
+                                max_punch_attempts += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -1376,6 +2068,7 @@ impl Client {
             }
             bail!("Failed to connect via rendezvous server");
         }
+        let signaling_ms = signaling_start.elapsed().as_millis() as u64;
         let time_used = start.elapsed().as_millis() as u64;
         log::info!(
             "{} ms used to {} punch hole, relay_server: {}, {}",
@@ -1388,32 +2081,45 @@ impl Client {
                 format!("nat_type: {:?}", peer_nat_type)
             }
         );
+        let transport_start = Instant::now();
+        let (conn, direct, pk, kcp, typ, connect_relay_rtt_ms) = Self::connect(
+            my_addr,
+            peer_addr,
+            &peer,
+            signed_id_pk,
+            &relay_server,
+            &rendezvous_server,
+            time_used,
+            peer_nat_type,
+            my_nat_type,
+            is_local,
+            &key,
+            &token,
+            conn_type,
+            interface,
+            udp.0,
+            ipv6.0,
+            webrtc_for_connect,
+            webrtc_bridge_stop,
+            allow_tcp_punch,
+            &punch_type,
+            relay_delay_ms,
+            punch_force_relay,
+            rendezvous_used_wss,
+            prefer_wss_relay,
+        )
+        .await?;
+        let transport_ms = transport_start.elapsed().as_millis() as u64;
         Ok((
-            Self::connect(
-                my_addr,
-                peer_addr,
-                &peer,
-                signed_id_pk,
-                &relay_server,
-                &rendezvous_server,
-                time_used,
-                peer_nat_type,
-                my_nat_type,
-                is_local,
-                &key,
-                &token,
-                conn_type,
-                interface,
-                udp.0,
-                ipv6.0,
-                webrtc_for_connect,
-                webrtc_bridge_stop,
-                allow_tcp_punch,
-                &punch_type,
-            )
-            .await?,
+            (conn, direct, pk, kcp, typ),
             (feedback, rendezvous_server),
             true,
+            BranchTiming {
+                signaling_ms,
+                transport_ms,
+                connect_relay_rtt_ms,
+                relay_server: (!direct && !relay_server.trim().is_empty()).then_some(relay_server),
+            },
         ))
     }
 
@@ -1439,12 +2145,17 @@ impl Client {
         webrtc_bridge_stop: Option<oneshot::Sender<()>>,
         allow_tcp_punch: bool,
         punch_type: &str,
+        relay_delay_ms: RaceDelay<'_>,
+        effective_force_relay: bool,
+        prefer_wss_rendezvous: bool,
+        prefer_wss_relay: bool,
     ) -> ResultType<(
         Stream,
         bool,
         Option<Vec<u8>>,
         Option<KcpStream>,
         &'static str,
+        Option<u32>,
     )> {
         // Guard the offerer for the whole of connect(): any early return — cancellation during the
         // awaits below, the relay override, or a secure_connection failure — closes its pc via the
@@ -1485,6 +2196,22 @@ impl Client {
                 connect_timeout = MIN;
             }
         }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let mobile_direct_window_ms = if !effective_force_relay && !relay_server.is_empty() {
+            let win = relay_delay_ms.verified().await;
+            connect_timeout =
+                adaptive_connect::mobile_direct_attempt_timeout_ms(connect_timeout, win, true);
+            Some(win)
+        } else {
+            None
+        };
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let udp_total_budget = adaptive_connect::mobile_udp_nat_connect_total_budget_ms(
+            connect_timeout,
+            mobile_direct_window_ms.is_some(),
+        );
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let udp_total_budget: Option<u64> = None;
         log::info!("peer address: {}, timeout: {}", peer, connect_timeout);
         let start = std::time::Instant::now();
 
@@ -1504,8 +2231,13 @@ impl Client {
         if let Some(udp_socket_nat) = udp_socket_nat {
             direct_futures.push(
                 async move {
-                    let (conn, kcp, typ) =
-                        udp_nat_connect(udp_socket_nat, "UDP", connect_timeout).await?;
+                    let (conn, kcp, typ) = udp_nat_connect_with_budget(
+                        udp_socket_nat,
+                        "UDP",
+                        connect_timeout,
+                        udp_total_budget,
+                    )
+                    .await?;
                     Ok((conn, kcp, typ, true))
                 }
                 .boxed(),
@@ -1514,8 +2246,13 @@ impl Client {
         if let Some(udp_socket_v6) = udp_socket_v6 {
             direct_futures.push(
                 async move {
-                    let (conn, kcp, typ) =
-                        udp_nat_connect(udp_socket_v6, "IPv6", connect_timeout).await?;
+                    let (conn, kcp, typ) = udp_nat_connect_with_budget(
+                        udp_socket_v6,
+                        "IPv6",
+                        connect_timeout,
+                        udp_total_budget,
+                    )
+                    .await?;
                     Ok((conn, kcp, typ, true))
                 }
                 .boxed(),
@@ -1533,6 +2270,14 @@ impl Client {
                 // so a viable P2P path is not abandoned before it can complete; TCP/UDP keep the
                 // tighter timeout, so a working direct connection still wins immediately, and the
                 // relay fallback only waits the extra time when direct attempts all failed.
+                // On mobile when a relay server is available, honor the adaptive race window
+                // (150ms ColdRelayFirst / 600ms KnownDirect) so direct-only paths cannot stall.
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                let webrtc_timeout = match mobile_direct_window_ms {
+                    Some(win) if win > 0 => connect_timeout.min(win),
+                    _ => connect_timeout.max(Self::relay_fallback_delay_ms()),
+                };
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 let webrtc_timeout = connect_timeout.max(Self::relay_fallback_delay_ms());
                 async move {
                     raced.wait_connected(webrtc_timeout).await?;
@@ -1551,7 +2296,7 @@ impl Client {
                 race_transports_prefer_webrtc(
                     webrtc_fut,
                     direct_futures,
-                    Self::relay_fallback_delay_ms(),
+                    relay_delay_ms,
                     |r| r.3,
                 )
                 .await
@@ -1574,10 +2319,10 @@ impl Client {
         // policy the pc was built with Relay-only ICE (TURN configured), which already honors
         // the relay requirement, and under ws-forced relay a direct full-ICE connection is the
         // preferred outcome, not a violation.
-        if (interface.is_force_relay() && typ != "WebRTC") || conn.is_err() {
+        if (effective_force_relay && typ != "WebRTC") || conn.is_err() {
             if !relay_server.is_empty() {
                 let switch_code = interface.get_switch_code();
-                conn = Self::request_relay(
+                match Self::request_relay(
                     peer_id,
                     relay_server.to_owned(),
                     rendezvous_server,
@@ -1586,15 +2331,34 @@ impl Client {
                     token,
                     conn_type,
                     &switch_code,
+                    prefer_wss_rendezvous,
+                    prefer_wss_relay,
                 )
-                .await;
-                if let Err(e) = conn {
-                    // this direct is mainly used by on_establish_connection_error, so we update it here before bail
-                    interface.update_direct(Some(false));
-                    bail!("Failed to connect via relay server: {}", e);
+                .await
+                {
+                    Ok((relay_conn, used_wss)) => {
+                        conn = Ok(relay_conn);
+                        typ = if used_wss {
+                            "WSS-443"
+                        } else if use_ws() {
+                            "WebSocket"
+                        } else {
+                            "Relay"
+                        };
+                        direct = false;
+                    }
+                    Err(e) => {
+                        // this direct is mainly used by on_establish_connection_error, so we update it here before bail
+                        interface.update_direct(Some(false));
+                        if adaptive_connect::is_typed_rendezvous_auth_error(&e) {
+                            return Err(adaptive_connect::wrap_rendezvous_auth_error(anyhow!(
+                                "Failed to connect via relay server: {}",
+                                e
+                            )));
+                        }
+                        bail!("Failed to connect via relay server: {}", e);
+                    }
                 }
-                typ = "Relay";
-                direct = false;
             } else {
                 bail!("Failed to make direct connection to remote desktop");
             }
@@ -1605,6 +2369,31 @@ impl Client {
             start.elapsed(),
             punch_type
         );
+        let secure_start = Instant::now();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let res = if typ == "Relay"
+            && adaptive_connect::wss_443_fallback_url(
+                relay_server,
+                true,
+                &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                use_ws(),
+                Config::is_proxy(),
+            )
+            .is_some()
+        {
+            match timeout(
+                adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS,
+                Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(anyhow!("relay secure_connection timed out")),
+            }
+        } else {
+            Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await
+        };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
@@ -1623,18 +2412,140 @@ impl Client {
                     token,
                     conn_type,
                     &interface.get_switch_code(),
+                    prefer_wss_rendezvous,
+                    prefer_wss_relay,
                 )
                 .await
                 {
-                    Ok(mut relay_conn) => {
-                        match Self::secure_connection(peer_id, signed_id_pk, key, &mut relay_conn)
-                            .await
+                    Ok((mut relay_conn, mut used_wss)) => {
+                        let relay_typ = if used_wss {
+                            "WSS-443"
+                        } else if use_ws() {
+                            "WebSocket"
+                        } else {
+                            "Relay"
+                        };
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                        let fallback_sec_res = if relay_typ == "Relay"
+                            && adaptive_connect::wss_443_fallback_url(
+                                relay_server,
+                                true,
+                                &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                                use_ws(),
+                                Config::is_proxy(),
+                            )
+                            .is_some()
                         {
+                            match timeout(
+                                adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS,
+                                Self::secure_connection(
+                                    peer_id,
+                                    signed_id_pk.clone(),
+                                    key,
+                                    &mut relay_conn,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => Err(anyhow!("relay secure_connection timed out")),
+                            }
+                        } else {
+                            Self::secure_connection(
+                                peer_id,
+                                signed_id_pk.clone(),
+                                key,
+                                &mut relay_conn,
+                            )
+                            .await
+                        };
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        let fallback_sec_res = Self::secure_connection(
+                            peer_id,
+                            signed_id_pk.clone(),
+                            key,
+                            &mut relay_conn,
+                        )
+                        .await;
+                        match fallback_sec_res {
                             Ok(pk) => {
                                 conn = relay_conn;
-                                typ = "Relay";
+                                typ = if used_wss {
+                                    "WSS-443"
+                                } else if use_ws() {
+                                    "WebSocket"
+                                } else {
+                                    "Relay"
+                                };
                                 direct = false;
                                 pk
+                            }
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
+                            Err(relay_sec_e)
+                                if adaptive_connect::should_failover_relay_data_to_wss(
+                                    relay_typ,
+                                    relay_server,
+                                    &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                                    use_ws(),
+                                    Config::is_proxy(),
+                                    &format!("{:#}", relay_sec_e),
+                                ) =>
+                            {
+                                log::info!(
+                                    "WebRTC fallback native relay handshake failed ({}); trying 1-shot WSS-443 /ws/relay failover",
+                                    relay_sec_e
+                                );
+                                match Self::request_relay(
+                                    peer_id,
+                                    relay_server.to_owned(),
+                                    rendezvous_server,
+                                    !signed_id_pk.is_empty(),
+                                    key,
+                                    token,
+                                    conn_type,
+                                    &interface.get_switch_code(),
+                                    prefer_wss_rendezvous,
+                                    true,
+                                )
+                                .await
+                                {
+                                    Ok((mut ws_conn, ws_used)) => {
+                                        match Self::secure_connection(
+                                            peer_id,
+                                            signed_id_pk,
+                                            key,
+                                            &mut ws_conn,
+                                        )
+                                        .await
+                                        {
+                                            Ok(pk) => {
+                                                used_wss = ws_used;
+                                                conn = ws_conn;
+                                                typ = if used_wss {
+                                                    "WSS-443"
+                                                } else if use_ws() {
+                                                    "WebSocket"
+                                                } else {
+                                                    "Relay"
+                                                };
+                                                direct = false;
+                                                pk
+                                            }
+                                            Err(ws_sec_e) => {
+                                                interface.update_direct(Some(false));
+                                                bail!(ws_sec_e);
+                                            }
+                                        }
+                                    }
+                                    Err(ws_relay_e) => {
+                                        interface.update_direct(Some(false));
+                                        bail!(
+                                            "WebRTC fallback relay secure failed ({}); WSS-443 relay failover also failed: {}",
+                                            relay_sec_e,
+                                            ws_relay_e
+                                        );
+                                    }
+                                }
                             }
                             Err(e) => {
                                 interface.update_direct(Some(false));
@@ -1652,6 +2563,72 @@ impl Client {
                     }
                 }
             }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            Err(e)
+                if adaptive_connect::should_failover_relay_data_to_wss(
+                    typ,
+                    relay_server,
+                    &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                    use_ws(),
+                    Config::is_proxy(),
+                    &format!("{:#}", e),
+                ) =>
+            {
+                log::info!(
+                    "Native TCP relay data handshake failed ({}); trying 1-shot WSS-443 /ws/relay failover",
+                    e
+                );
+                match Self::request_relay(
+                    peer_id,
+                    relay_server.to_owned(),
+                    rendezvous_server,
+                    !signed_id_pk.is_empty(),
+                    key,
+                    token,
+                    conn_type,
+                    &interface.get_switch_code(),
+                    prefer_wss_rendezvous,
+                    true,
+                )
+                .await
+                {
+                    Ok((mut ws_relay_conn, used_wss)) => {
+                        match Self::secure_connection(
+                            peer_id,
+                            signed_id_pk,
+                            key,
+                            &mut ws_relay_conn,
+                        )
+                        .await
+                        {
+                            Ok(pk) => {
+                                conn = ws_relay_conn;
+                                typ = if used_wss {
+                                    "WSS-443"
+                                } else if use_ws() {
+                                    "WebSocket"
+                                } else {
+                                    "Relay"
+                                };
+                                direct = false;
+                                pk
+                            }
+                            Err(e) => {
+                                interface.update_direct(Some(false));
+                                bail!(e);
+                            }
+                        }
+                    }
+                    Err(relay_e) => {
+                        interface.update_direct(Some(false));
+                        bail!(
+                            "Relay secure failed ({}); WSS-443 relay failover also failed: {}",
+                            e,
+                            relay_e
+                        );
+                    }
+                }
+            }
             Err(e) => {
                 // this direct is mainly used by on_establish_connection_error, so we update it here before bail
                 interface.update_direct(Some(direct));
@@ -1660,6 +2637,7 @@ impl Client {
                 bail!(e);
             }
         };
+        let secure_rtt_ms = secure_start.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
         if typ == "WebRTC" {
             // WebRTC through a TURN server (force_relay, or a TURN pair winning under All
             // policy) is relayed traffic; report the direct flag accordingly. An unknown answer
@@ -1673,7 +2651,7 @@ impl Client {
             }
         }
         log::debug!("{} punch secure_connection ok", punch_type);
-        Ok((conn, direct, pk, kcp, typ))
+        Ok((conn, direct, pk, kcp, typ, (!direct).then_some(secure_rtt_ms)))
     }
 
     /// Establish secure connection with the server.
@@ -1811,6 +2789,41 @@ impl Client {
         Ok(option_pk)
     }
 
+    async fn connect_relay_stream(
+        relay_server: &str,
+        ipv4: bool,
+        ms_timeout: u64,
+        prefer_wss: bool,
+    ) -> ResultType<(Stream, bool)> {
+        // The proxy's address family does not constrain the relay target.
+        let relay_server = check_port(relay_server, RELAY_PORT);
+        let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
+        let relay_target = ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy);
+        connect_tcp_with_mobile_wss_fallback(&relay_target, ms_timeout, true, prefer_wss)
+            .await
+            .with_context(|| "Failed to connect to relay server")
+    }
+
+    async fn finish_create_relay(
+        mut conn: Stream,
+        peer: &str,
+        uuid: String,
+        key: &str,
+        conn_type: ConnType,
+    ) -> ResultType<Stream> {
+        crate::common::check_relay_uuid(&uuid)?;
+        let mut msg_out = RendezvousMessage::new();
+        msg_out.set_request_relay(RequestRelay {
+            licence_key: key.to_owned(),
+            id: peer.to_owned(),
+            uuid,
+            conn_type: conn_type.into(),
+            ..Default::default()
+        });
+        conn.send(&msg_out).await?;
+        Ok(conn)
+    }
+
     /// Request a relay connection to the server.
     async fn request_relay(
         peer: &str,
@@ -1821,19 +2834,105 @@ impl Client {
         token: &str,
         conn_type: ConnType,
         switch_code: &str,
-    ) -> ResultType<Stream> {
+        prefer_wss_rendezvous: bool,
+        prefer_wss_relay: bool,
+    ) -> ResultType<(Stream, bool)> {
         let mut succeed = false;
         let mut uuid = "".to_owned();
         let mut ipv4 = true;
+        let mut preconnected_relay: Option<ResultType<(Stream, bool)>> = None;
+        let mut used_wss_for_rendezvous = prefer_wss_rendezvous;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let wss_fallback_available = adaptive_connect::wss_443_fallback_url(
+            rendezvous_server,
+            false,
+            &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+            use_ws(),
+            Config::is_proxy(),
+        )
+        .is_some();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let mut wss_failover_used = prefer_wss_rendezvous;
+        #[cfg_attr(
+            not(any(target_os = "android", target_os = "ios")),
+            allow(unused_mut)
+        )]
+        let mut max_attempts = 3usize;
+        let mut attempt_idx = 0usize;
 
-        for i in 1..=3 {
+        while attempt_idx < max_attempts {
+            attempt_idx += 1;
+            let i = attempt_idx;
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let attempt_timeout_ms =
+                adaptive_connect::mobile_request_relay_attempt_timeout_ms(i, CONNECT_TIMEOUT);
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let attempt_timeout_ms = CONNECT_TIMEOUT;
+
             // use different socket due to current hbbs implementation requiring different nat address for each attempt
-            let mut socket = connect_tcp_happy_eyeballs(rendezvous_server, CONNECT_TIMEOUT)
-                .await
-                .with_context(|| "Failed to connect to rendezvous server")?;
+            let (mut socket, attempt_used_wss) = match connect_tcp_with_mobile_wss_fallback(
+                rendezvous_server,
+                attempt_timeout_ms,
+                false,
+                used_wss_for_rendezvous,
+            )
+            .await
+            {
+                Ok((s, used_wss)) => {
+                    used_wss_for_rendezvous = used_wss_for_rendezvous || used_wss;
+                    (s, used_wss)
+                }
+                Err(err) => {
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    if i < max_attempts {
+                        continue;
+                    }
+                    return Err(err.context("Failed to connect to rendezvous server"));
+                }
+            };
 
-            if !key.is_empty() && (!token.is_empty() || !switch_code.is_empty()) {
-                secure_tcp(&mut socket, key).await?;
+            if !key.is_empty()
+                && (!token.is_empty() || !switch_code.is_empty())
+                && adaptive_connect::should_run_native_rendezvous_key_exchange(
+                    use_ws(),
+                    attempt_used_wss,
+                )
+            {
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                let sec_res = if wss_fallback_available {
+                    match timeout(attempt_timeout_ms, secure_tcp(&mut socket, key)).await {
+                        Ok(res) => res,
+                        Err(_) => Err(anyhow!("request_relay key exchange timed out")),
+                    }
+                } else {
+                    secure_tcp(&mut socket, key).await
+                };
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                let sec_res = secure_tcp(&mut socket, key).await;
+
+                if let Err(err) = sec_res {
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    if !attempt_used_wss
+                        && !wss_failover_used
+                        && wss_fallback_available
+                        && adaptive_connect::should_failover_to_wss_on_key_exchange_error(&err)
+                    {
+                        log::info!(
+                            "request_relay native secure_tcp failed ({}); failing over to WSS-443",
+                            err
+                        );
+                        wss_failover_used = true;
+                        used_wss_for_rendezvous = true;
+                        if i == max_attempts {
+                            max_attempts += 1;
+                        }
+                        continue;
+                    }
+                    if adaptive_connect::is_rendezvous_auth_error_msg(&format!("{:#}", err)) {
+                        return Err(adaptive_connect::wrap_rendezvous_auth_error(err));
+                    }
+                    return Err(err);
+                }
             }
 
             ipv4 = socket.local_addr().is_ipv4();
@@ -1856,24 +2955,122 @@ impl Client {
                 switch_code: switch_code.to_owned(),
                 ..Default::default()
             });
-            socket.send(&msg_out).await?;
+            if let Err(err) = socket.send(&msg_out).await {
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if !attempt_used_wss && !wss_failover_used && wss_fallback_available {
+                    log::info!(
+                        "request_relay native send failed ({}); failing over to WSS-443",
+                        err
+                    );
+                    wss_failover_used = true;
+                    used_wss_for_rendezvous = true;
+                    if i == max_attempts {
+                        max_attempts += 1;
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
 
-            if let Some(msg_in) =
-                crate::get_next_nonkeyexchange_msg(&mut socket, Some(CONNECT_TIMEOUT)).await
-            {
+            // Pre-connect the relay TCP/WSS stream to hbbr in parallel while waiting for
+            // hbbs RelayResponse; dropping the future cancels cleanly with zero leaked sockets.
+            let relay_prefer_wss = prefer_wss_relay || used_wss_for_rendezvous;
+            let mut preconnect_fut = Box::pin(Self::connect_relay_stream(
+                &relay_server,
+                ipv4,
+                attempt_timeout_ms,
+                relay_prefer_wss,
+            ));
+            let mut resp_fut = Box::pin(crate::get_next_nonkeyexchange_msg(
+                &mut socket,
+                Some(attempt_timeout_ms),
+            ));
+            let mut attempt_preconnected: Option<ResultType<(Stream, bool)>> = None;
+            let msg_in = loop {
+                tokio::select! {
+                    msg = &mut resp_fut => break msg,
+                    res = &mut preconnect_fut, if attempt_preconnected.is_none() => {
+                        attempt_preconnected = Some(res);
+                    }
+                }
+            };
+
+            if let Some(msg_in) = msg_in {
                 if let Some(rendezvous_message::Union::RelayResponse(rs)) = msg_in.union {
                     if !rs.refuse_reason.is_empty() {
                         bail!(rs.refuse_reason);
                     }
                     succeed = true;
+                    preconnected_relay = Some(match attempt_preconnected {
+                        Some(res) => res,
+                        None => preconnect_fut.await,
+                    });
                     break;
+                }
+            } else {
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if !attempt_used_wss && !wss_failover_used && wss_fallback_available {
+                    log::info!(
+                        "request_relay native TCP got no RelayResponse on attempt #{}; failing over to WSS-443",
+                        i
+                    );
+                    wss_failover_used = true;
+                    used_wss_for_rendezvous = true;
+                    if i == max_attempts {
+                        max_attempts += 1;
+                    }
                 }
             }
         }
         if !succeed {
             bail!("Timeout");
         }
-        Self::create_relay(peer, uuid, relay_server, key, conn_type, ipv4).await
+        let relay_prefer_wss = prefer_wss_relay || used_wss_for_rendezvous;
+        #[cfg_attr(
+            not(any(target_os = "android", target_os = "ios")),
+            allow(unused_mut)
+        )]
+        let (conn, mut used_wss) = match preconnected_relay {
+            Some(Ok(stream_pair)) => stream_pair,
+            _ => {
+                Self::connect_relay_stream(
+                    &relay_server,
+                    ipv4,
+                    CONNECT_TIMEOUT,
+                    relay_prefer_wss,
+                )
+                .await?
+            }
+        };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let conn = Self::finish_create_relay(conn, peer, uuid, key, conn_type).await?;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let conn = match Self::finish_create_relay(conn, peer, uuid.clone(), key, conn_type).await {
+            Ok(c) => c,
+            Err(err)
+                if !used_wss
+                    && !relay_prefer_wss
+                    && adaptive_connect::wss_443_fallback_url(
+                        &relay_server,
+                        true,
+                        &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                        use_ws(),
+                        Config::is_proxy(),
+                    )
+                    .is_some() =>
+            {
+                log::info!(
+                    "Native TCP relay write failed ({}); trying 1-shot WSS-443 /ws/relay",
+                    err
+                );
+                let (ws_conn, ws_used) =
+                    Self::connect_relay_stream(&relay_server, ipv4, CONNECT_TIMEOUT, true).await?;
+                used_wss = ws_used;
+                Self::finish_create_relay(ws_conn, peer, uuid, key, conn_type).await?
+            }
+            Err(err) => return Err(err),
+        };
+        Ok((conn, used_wss))
     }
 
     /// Create a relay connection to the server.
@@ -1884,25 +3081,490 @@ impl Client {
         key: &str,
         conn_type: ConnType,
         ipv4: bool,
-    ) -> ResultType<Stream> {
+        prefer_wss: bool,
+    ) -> ResultType<(Stream, bool)> {
         crate::common::check_relay_uuid(&uuid)?;
-        // The proxy's address family does not constrain the relay target.
-        let relay_server = check_port(relay_server, RELAY_PORT);
-        let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
-        let relay_target = ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy);
-        let mut conn = connect_tcp_happy_eyeballs(&relay_target, CONNECT_TIMEOUT)
-            .await
-            .with_context(|| "Failed to connect to relay server")?;
+        #[cfg_attr(
+            not(any(target_os = "android", target_os = "ios")),
+            allow(unused_mut)
+        )]
+        let (conn, mut used_wss) =
+            Self::connect_relay_stream(&relay_server, ipv4, CONNECT_TIMEOUT, prefer_wss).await?;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let conn = Self::finish_create_relay(conn, peer, uuid, key, conn_type).await?;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let conn = match Self::finish_create_relay(conn, peer, uuid.clone(), key, conn_type).await {
+            Ok(c) => c,
+            Err(err)
+                if !used_wss
+                    && !prefer_wss
+                    && adaptive_connect::wss_443_fallback_url(
+                        &relay_server,
+                        true,
+                        &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+                        use_ws(),
+                        Config::is_proxy(),
+                    )
+                    .is_some() =>
+            {
+                log::info!(
+                    "Native TCP create_relay write failed ({}); trying 1-shot WSS-443 /ws/relay",
+                    err
+                );
+                let (ws_conn, ws_used) =
+                    Self::connect_relay_stream(&relay_server, ipv4, CONNECT_TIMEOUT, true).await?;
+                used_wss = ws_used;
+                Self::finish_create_relay(ws_conn, peer, uuid, key, conn_type).await?
+            }
+            Err(err) => return Err(err),
+        };
+        Ok((conn, used_wss))
+    }
+
+    /// Mobile Phase 1 lightweight direct-only P2P transport probe.
+    ///
+    /// Strictly forbids relay/TURN fallback and never sends `LoginRequest`, so the remote host
+    /// incurs zero video encoder cost and shows no approval dialog. Parses foreign `@other-server`
+    /// peer credentials identically to foreground `Client::_start` (stripping `@server` and
+    /// clearing home tokens), races an offerless TCP-punch direct leg alongside WebRTC/UDP/IPv6
+    /// when TCP punch is enabled, and measures an apples-to-apples 1-RTT client `TestDelay` echo
+    /// before tearing down cleanly.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub(crate) async fn probe_direct_p2p_once(
+        peer: String,
+        key: String,
+        token: String,
+        other_server: Option<(String, String, String)>,
+        rendezvous_server: String,
+    ) -> Option<(u32, &'static str)> {
+        match timeout(
+            adaptive_connect::BG_P2P_PROBE_TIMEOUT_MS,
+            Self::probe_direct_p2p_inner(peer, key, token, other_server, rendezvous_server),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => None,
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    async fn probe_direct_p2p_inner(
+        peer: String,
+        key: String,
+        token: String,
+        other_server: Option<(String, String, String)>,
+        rendezvous_server: String,
+    ) -> Option<(u32, &'static str)> {
+        let (peer, key, token) = adaptive_connect::resolve_probe_peer_credentials(
+            &peer,
+            &key,
+            &token,
+            other_server.as_ref(),
+        );
+        if peer.is_empty()
+            || rendezvous_server.is_empty()
+            || hbb_common::is_ip_str(&peer)
+            || hbb_common::is_domain_port_str(&peer)
+            || Config::is_proxy()
+        {
+            return None;
+        }
+        let want_ipv6 = crate::get_ipv6_punch_enabled();
+        let want_udp = crate::get_udp_punch_enabled();
+        let want_webrtc = crate::get_webrtc_enabled();
+        let (stop_udp_tx, stop_udp_rx) = oneshot::channel::<()>();
+        let udp_stop_guard = StopOnDrop(Some(stop_udp_tx));
+        let rs_ref = rendezvous_server.as_str();
+        let (ipv6, udp, webrtc_offerer) = tokio::join!(
+            async {
+                if want_ipv6 {
+                    crate::test_ipv6().await;
+                    crate::get_ipv6_socket().await
+                } else {
+                    None
+                }
+            },
+            async move {
+                if want_udp {
+                    if let Ok((socket, addr)) = new_direct_udp_for_unverified(rs_ref).await {
+                        let udp_port = Arc::new(Mutex::new(0));
+                        let up_cloned = udp_port.clone();
+                        let socket_cloned = socket.clone();
+                        tokio::spawn(async move {
+                            allow_err!(
+                                test_udp_uat(socket_cloned, addr, up_cloned, stop_udp_rx).await
+                            );
+                        });
+                        (Some(socket), Some(udp_port))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                }
+            },
+            async {
+                if want_webrtc {
+                    // Direct-only probe: never allocate TURN ports, and guard the PeerConnection
+                    // immediately inside the join branch so cancellation cannot leak it.
+                    adaptive_connect::create_mobile_webrtc_stream(
+                        false,
+                        false,
+                        adaptive_connect::BG_P2P_PROBE_TIMEOUT_MS,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(OffererGuard::new)
+                } else {
+                    None
+                }
+            }
+        );
+        let has_webrtc_offerer = webrtc_offerer.is_some();
+        if ipv6.is_none() && udp.0.is_none() && !has_webrtc_offerer && !tcp_punch_allowed() {
+            return None;
+        }
+
+        let primary_fut = Self::probe_direct_p2p_leg(
+            peer.clone(),
+            key.clone(),
+            token.clone(),
+            rendezvous_server.clone(),
+            ipv6,
+            udp,
+            Some(udp_stop_guard),
+            webrtc_offerer,
+        )
+        .boxed();
+
+        // When WebRTC carries an SDP offer, that signaling socket cannot be closed for TCP port
+        // reuse (`request_allows_tcp_punch == false`). Race an offerless pure-TCP-punch direct
+        // leg alongside it (mirroring `Client::_start`) so a UDP-blocked but TCP-punchable peer
+        // is never falsely classified as `RelayOnly` for 6 hours.
+        if tcp_punch_allowed() && has_webrtc_offerer {
+            let tcp_leg_fut = Self::probe_direct_p2p_leg(
+                peer,
+                key,
+                token,
+                rendezvous_server,
+                None,
+                (None, None),
+                None,
+                None,
+            )
+            .boxed();
+            select_ok(vec![primary_fut, tcp_leg_fut])
+                .await
+                .ok()
+                .map(|(res, _)| res)
+        } else {
+            primary_fut.await.ok()
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    async fn probe_direct_p2p_leg(
+        peer: String,
+        key: String,
+        token: String,
+        rendezvous_server: String,
+        ipv6: Option<(Arc<UdpSocket>, bytes::Bytes)>,
+        mut udp: (Option<Arc<UdpSocket>>, Option<Arc<Mutex<u16>>>),
+        udp_stop_guard: Option<StopOnDrop>,
+        mut webrtc_offerer: Option<OffererGuard>,
+    ) -> ResultType<(u32, &'static str)> {
+        let start = Instant::now();
+        let mut socket = connect_tcp_happy_eyeballs(&rendezvous_server, 2_000).await?;
+        let rtt = start.elapsed();
+        let mut my_addr = socket.local_addr();
+        let my_nat_type = crate::get_nat_type(100).await;
+        use hbb_common::protobuf::Enum;
+        let nat_type = NatType::from_i32(my_nat_type).unwrap_or(NatType::UNKNOWN_NAT);
+        let legacy_secure = !key.is_empty() && !token.is_empty();
+        let carries_offer = webrtc_offerer.as_ref().and_then(|g| g.stream()).is_some();
+        let udp_nat_wait_from = Instant::now();
+        let mut exchanged = false;
+        if carries_offer {
+            match secure_tcp_required(&mut socket, &key).await {
+                Ok(()) => exchanged = true,
+                Err(_) => {
+                    webrtc_offerer = None;
+                    socket = connect_tcp_happy_eyeballs(&rendezvous_server, 2_000).await?;
+                    my_addr = socket.local_addr();
+                }
+            }
+        }
+        if !exchanged && legacy_secure {
+            secure_tcp(&mut socket, &key).await?;
+        }
+        if let Some(udp_port_arc) = udp.1.as_ref().filter(|_| !legacy_secure) {
+            let udp_nat_wait = if rtt < Self::TCP_RTT_PLAUSIBLE_MIN {
+                Self::UDP_NAT_TEST_GRACE
+            } else {
+                rtt / 2
+            };
+            while *udp_port_arc.lock().unwrap() == 0 && udp_nat_wait_from.elapsed() <= udp_nat_wait
+            {
+                hbb_common::sleep(0.001).await;
+            }
+        }
+        drop(udp_stop_guard);
+
+        let mut ipv6 = ipv6
+            .map(|(s, addr)| (Some(s), Some(addr)))
+            .unwrap_or((None, None));
+        let udp_nat_port = udp.1.map(|x| *x.lock().unwrap()).unwrap_or(0);
+        let webrtc_sdp_offer = webrtc_offerer
+            .as_ref()
+            .and_then(|g| g.stream())
+            .map(|s| s.local_endpoint().to_owned())
+            .unwrap_or_default();
+        let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
+        let webrtc_session_key = webrtc_offerer
+            .as_ref()
+            .and_then(|g| g.stream())
+            .map(|s| s.session_key().to_owned())
+            .unwrap_or_default();
+
         let mut msg_out = RendezvousMessage::new();
-        msg_out.set_request_relay(RequestRelay {
-            licence_key: key.to_owned(),
-            id: peer.to_owned(),
-            uuid,
-            conn_type: conn_type.into(),
+        msg_out.set_punch_hole_request(PunchHoleRequest {
+            id: peer.clone(),
+            token: token.clone(),
+            nat_type: nat_type.into(),
+            licence_key: key.clone(),
+            conn_type: ConnType::DEFAULT_CONN.into(),
+            version: crate::VERSION.to_owned(),
+            udp_port: udp_nat_port as _,
+            force_relay: false,
+            socket_addr_v6: ipv6.1.unwrap_or_default(),
+            webrtc_sdp_offer,
             ..Default::default()
         });
-        conn.send(&msg_out).await?;
-        Ok(conn)
+
+        let mut signed_id_pk = Vec::new();
+        let mut peer_addr = Config::get_any_listen_addr(true);
+        let mut webrtc_sdp_answer = String::new();
+        let mut pending_webrtc_ice = Vec::<String>::new();
+        let mut direct_ready = false;
+
+        'probe_punch: for i in 1usize..=2 {
+            socket.send(&msg_out).await?;
+            let deadline = Instant::now()
+                + Duration::from_millis(adaptive_connect::mobile_punch_hole_attempt_timeout_ms(i));
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let wait_ms = remaining.as_millis().clamp(1, u64::MAX as u128) as u64;
+                let Some(msg_in) =
+                    crate::get_next_nonkeyexchange_msg(&mut socket, Some(wait_ms)).await
+                else {
+                    break;
+                };
+                match msg_in.union {
+                    Some(rendezvous_message::Union::PunchHoleResponse(ph)) => {
+                        if ph.socket_addr.is_empty() {
+                            bail!("Direct probe punch hole failed");
+                        }
+                        signed_id_pk = ph.pk.into();
+                        peer_addr = AddrMangle::decode(&ph.socket_addr);
+                        webrtc_sdp_answer = ph.webrtc_sdp_answer;
+                        if let Some(s) = udp.0.take() {
+                            if udp_nat_port > 0 && ph.is_udp && s.connect(peer_addr).await.is_ok() {
+                                udp.0 = Some(s);
+                            }
+                        }
+                        if let Some(s) = ipv6.0.take() {
+                            if !ph.socket_addr_v6.is_empty() {
+                                let addr = AddrMangle::decode(&ph.socket_addr_v6);
+                                if addr.port() > 0 && s.connect(addr).await.is_ok() {
+                                    ipv6.0 = Some(s);
+                                }
+                            }
+                        }
+                        direct_ready = true;
+                        break 'probe_punch;
+                    }
+                    Some(rendezvous_message::Union::RelayResponse(rr)) => {
+                        // Direct-only probe: never dial rr.relay_server; only adopt direct
+                        // IPv6 or direct WebRTC if carried in the response.
+                        signed_id_pk = rr.pk().into();
+                        webrtc_sdp_answer = rr.webrtc_sdp_answer;
+                        if let Some(s) = ipv6.0.take() {
+                            if !rr.socket_addr_v6.is_empty() {
+                                let addr = AddrMangle::decode(&rr.socket_addr_v6);
+                                if addr.port() > 0 && s.connect(addr).await.is_ok() {
+                                    ipv6.0 = Some(s);
+                                }
+                            }
+                        }
+                        if webrtc_sdp_answer.is_empty() && ipv6.0.is_none() {
+                            bail!("Direct probe rejected relay-only response");
+                        }
+                        direct_ready = true;
+                        break 'probe_punch;
+                    }
+                    Some(rendezvous_message::Union::IceCandidate(ice)) => {
+                        if Self::is_expected_webrtc_ice_candidate(&ice, &webrtc_session_key) {
+                            if pending_webrtc_ice.len() >= Self::MAX_PENDING_WEBRTC_ICE {
+                                pending_webrtc_ice.remove(0);
+                            }
+                            pending_webrtc_ice.push(ice.candidate);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !direct_ready {
+            bail!("Direct probe received no rendezvous reply");
+        }
+
+        let mut bridge_guard = StopOnDrop(None);
+        let mut webrtc_guard = None;
+        if !webrtc_sdp_answer.is_empty() {
+            if let Some(guard) = webrtc_offerer.take() {
+                let setup_ok = if let Some(webrtc) = guard.stream() {
+                    if webrtc.set_remote_endpoint(&webrtc_sdp_answer).await.is_ok() {
+                        for c in pending_webrtc_ice.drain(..) {
+                            let _ = webrtc.add_remote_ice_candidate(&c).await;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if let Some(webrtc) = setup_ok.then(|| guard.into_inner()).flatten() {
+                    let session_key = webrtc.session_key().to_owned();
+                    let local_ice_rx = webrtc.take_local_ice_rx();
+                    bridge_guard = StopOnDrop(Some(Self::spawn_webrtc_ice_bridge(
+                        socket,
+                        local_ice_rx,
+                        webrtc.clone(),
+                        peer.clone(),
+                        session_key,
+                    )));
+                    webrtc_guard = Some(OffererGuard::new(webrtc));
+                } else {
+                    drop(socket);
+                }
+            } else {
+                drop(socket);
+            }
+        } else {
+            drop(socket);
+        }
+        drop(webrtc_offerer.take());
+
+        let direct_timeout = 3_000u64;
+        let mut direct_futures: Vec<
+            BoxFuture<'static, ResultType<(Stream, Option<KcpStream>, &'static str)>>,
+        > = Vec::new();
+        if allow_tcp_punch && peer_addr.port() > 0 {
+            direct_futures.push(
+                async move {
+                    let conn = connect_tcp_local(peer_addr, Some(my_addr), direct_timeout).await?;
+                    Ok((conn, None, "TCP"))
+                }
+                .boxed(),
+            );
+        }
+        if let Some(udp_socket_nat) = udp.0 {
+            direct_futures.push(
+                async move { udp_nat_connect(udp_socket_nat, "UDP", direct_timeout).await }.boxed(),
+            );
+        }
+        if let Some(udp_socket_v6) = ipv6.0 {
+            direct_futures.push(
+                async move { udp_nat_connect(udp_socket_v6, "IPv6", direct_timeout).await }.boxed(),
+            );
+        }
+        if let Some(stream) = webrtc_guard.as_ref().and_then(|g| g.stream()) {
+            let mut raced = stream.clone();
+            direct_futures.push(
+                async move {
+                    raced.wait_connected(direct_timeout).await?;
+                    if raced.is_relayed().await.unwrap_or(true) {
+                        bail!("WebRTC probe nominated TURN relay, not direct P2P");
+                    }
+                    Ok((Stream::WebRTC(raced), None, "WebRTC"))
+                }
+                .boxed(),
+            );
+        }
+        if direct_futures.is_empty() {
+            bail!("No direct transport candidates in probe leg");
+        }
+        let ((mut conn, _kcp, typ), _rest) = select_ok(direct_futures).await?;
+        drop(bridge_guard);
+        Self::secure_connection(&peer, signed_id_pk, &key, &mut conn).await?;
+        if typ == "WebRTC" && conn.webrtc_relayed().await.unwrap_or(true) {
+            bail!("WebRTC probe ended up relayed");
+        }
+        // Step 1: drain initial host Hash (confirms decrypted live direct channel without
+        // sending LoginRequest or starting any host encoder / approval UI).
+        let got_hash = match timeout(1_500, conn.next()).await {
+            Ok(Some(Ok(bytes))) => matches!(
+                Message::parse_from_bytes(&bytes).ok().and_then(|m| m.union),
+                Some(message::Union::Hash(_))
+            ),
+            _ => false,
+        };
+        if !got_hash {
+            bail!("Direct probe did not receive host Hash");
+        }
+        // Step 2: measure a true apples-to-apples 1-RTT wire round-trip using a client
+        // `TestDelay` echo (handled pre-auth by `Connection::on_message` as housekeeping,
+        // matching the exact `TestDelay` RTT metric measured on the active relay session).
+        let probe_nonce = (adaptive_connect::current_epoch_secs() as i64)
+            .wrapping_mul(1_000)
+            .wrapping_add(1);
+        let mut ping_msg = Message::new();
+        ping_msg.set_test_delay(TestDelay {
+            time: probe_nonce,
+            from_client: true,
+            ..Default::default()
+        });
+        let rtt_start = Instant::now();
+        timeout(1_500, conn.send(&ping_msg)).await??;
+        let mut echoed = false;
+        let echo_deadline = Instant::now() + Duration::from_millis(1_500);
+        loop {
+            let rem = echo_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let wait_ms = rem.as_millis().clamp(1, u64::MAX as u128) as u64;
+            match timeout(wait_ms, conn.next()).await {
+                Ok(Some(Ok(bytes))) => {
+                    if let Ok(msg) = Message::parse_from_bytes(&bytes) {
+                        if let Some(message::Union::TestDelay(td)) = msg.union {
+                            if td.from_client && td.time == probe_nonce {
+                                echoed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        let p2p_rtt_ms = rtt_start.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
+        let mut misc = Misc::new();
+        misc.set_close_reason(String::new());
+        let mut close_msg = Message::new();
+        close_msg.set_misc(misc);
+        let _ = timeout(300, conn.send(&close_msg)).await;
+        // Intentionally leave `webrtc_guard` armed so dropping it closes the probe pc cleanly.
+        if !echoed {
+            bail!("Direct probe TestDelay echo timed out");
+        }
+        Ok((p2p_rtt_ms, typ))
     }
 
     #[inline]
@@ -2908,6 +4570,13 @@ pub struct LoginConfigHandler {
     pub enable_trusted_devices: bool,
     pub record_state: bool,
     pub record_permission: bool,
+    pub(crate) last_connect_telemetry: Option<adaptive_connect::ConnectStageTelemetry>,
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    pub(crate) transient_recovery_relay: bool,
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    pub(crate) transient_wss_relay_failover: bool,
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    pub(crate) wss_relay_failover_tried: bool,
 }
 
 impl Deref for LoginConfigHandler {
@@ -2915,6 +4584,35 @@ impl Deref for LoginConfigHandler {
 
     fn deref(&self) -> &Self::Target {
         &self.config
+    }
+}
+
+// The mobile UI session ID can be reassigned while a marker write is queued.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn mobile_peer_flutter_option_value(id: &str, key: &str, value: String) -> Option<String> {
+    if key == "mobile-keepalive-temp-muted" {
+        if let Some(expected) = value.strip_prefix("clear:") {
+            return (expected == id).then(String::new);
+        }
+        if !value.is_empty() && value != id {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+#[cfg(test)]
+mod keepalive_marker_tests {
+    use super::mobile_peer_flutter_option_value;
+
+    #[test]
+    fn writes_belong_to_the_live_peer() {
+        let marker = "mobile-keepalive-temp-muted";
+        let received = |value: &str| mobile_peer_flutter_option_value("B", marker, value.to_owned());
+        assert_eq!(received("B").as_deref(), Some("B"));
+        assert_eq!(received("A"), None);
+        assert_eq!(received("clear:A"), None);
+        assert_eq!(received("clear:B").as_deref(), Some(""));
     }
 }
 
@@ -3034,6 +4732,13 @@ impl LoginConfigHandler {
         self.shared_password = shared_password;
         self.record_state = false;
         self.record_permission = true;
+        self.last_connect_telemetry = None;
+        #[cfg(any(target_os = "android", target_os = "ios", test))]
+        {
+            self.transient_recovery_relay = false;
+            self.transient_wss_relay_failover = false;
+            self.wss_relay_failover_tried = false;
+        }
 
         // `std::env::remove_var("IS_TERMINAL_ADMIN");` is called in `session_add_sync()` - `flutter_ffi.rs`.
         let is_terminal_admin = conn_type == ConnType::TERMINAL
@@ -3070,6 +4775,45 @@ impl LoginConfigHandler {
         } else {
             "".to_owned()
         }
+    }
+
+    /// Updates relay policy flags for `Session::reconnect(force_relay)`.
+    ///
+    /// - When `force_relay == true` and `transient_recovery_relay == true` (mobile first-frame
+    ///   self-recovery), forces relay for THIS round only without setting persisted `peer_relay`.
+    /// - When `force_relay == true` explicitly, sets `peer_relay = true` (persisted on peer info).
+    /// - When `force_relay == false`, recomputes `policy_relay` and `force_relay` from persisted
+    ///   `peer_relay`, proxy, and WS settings so an earlier transient recovery never pins the
+    ///   rest of the session to relay.
+    pub(crate) fn apply_reconnect_relay_policy(&mut self, force_relay: bool) {
+        #[cfg(any(target_os = "android", target_os = "ios", test))]
+        let transient_recovery = std::mem::take(&mut self.transient_recovery_relay);
+        #[cfg(not(any(target_os = "android", target_os = "ios", test)))]
+        let transient_recovery = false;
+
+        if force_relay {
+            self.force_relay = true;
+            self.policy_relay = true;
+            if !transient_recovery {
+                self.peer_relay = true;
+            }
+        } else {
+            self.policy_relay = self.peer_relay || Config::is_proxy();
+            self.force_relay = self.policy_relay || use_ws();
+        }
+    }
+
+    /// Whether this session's local configuration permits a silent reconnect for a mobile
+    /// adaptive P2P upgrade. Combined with `RoundAuthProof::is_silent_upgrade_eligible()` in
+    /// `io_loop.rs` so click-only/approval/2FA hosts always fail closed.
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    pub(crate) fn can_silent_adaptive_reconnect(&self) -> bool {
+        self.conn_type == ConnType::DEFAULT_CONN
+            && !self.force_relay
+            && !self.policy_relay
+            && !self.peer_relay
+            && !self.password.is_empty()
+            && !self.skips_saved_password()
     }
 
     /// Load [`PeerConfig`].
@@ -3189,6 +4933,15 @@ impl LoginConfigHandler {
     /// * `k` - key of option
     /// * `v` - value of option
     pub fn save_ui_flutter(&mut self, k: String, v: String) {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if k == adaptive_connect::ADAPTIVE_RECOVERY_RELAY_FLUTTER_KEY {
+            self.transient_recovery_relay = v == "1";
+            return;
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let Some(v) = mobile_peer_flutter_option_value(&self.id, &k, v) else {
+            return;
+        };
         let mut config = self.load_config();
         if v.is_empty() {
             config.ui_flutter.remove(&k);
@@ -3256,6 +5009,12 @@ impl LoginConfigHandler {
             .into();
         } else if name == "disable-audio" {
             config.disable_audio.v = !config.disable_audio.v;
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            if !config.disable_audio.v {
+                // Clear the temporary mute in the same saved and cached config.
+                // A later session option write can store this cache again.
+                config.ui_flutter.remove("mobile-keepalive-temp-muted");
+            }
             option.disable_audio = (if config.disable_audio.v {
                 BoolOption::Yes
             } else {
@@ -5800,6 +7559,21 @@ async fn test_udp_uat(
 }
 
 #[inline]
+async fn udp_nat_connect_with_budget(
+    socket: Arc<UdpSocket>,
+    typ: &'static str,
+    ms_timeout: u64,
+    total_budget_ms: Option<u64>,
+) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
+    match total_budget_ms {
+        Some(budget_ms) => timeout(budget_ms, udp_nat_connect(socket, typ, budget_ms))
+            .await
+            .map_err(|_| anyhow!("UDP {} punch timed out after {}ms", typ, budget_ms))?,
+        None => udp_nat_connect(socket, typ, ms_timeout).await,
+    }
+}
+
+#[inline]
 async fn udp_nat_connect(
     socket: Arc<UdpSocket>,
     typ: &'static str,
@@ -5959,6 +7733,69 @@ async fn connect_tcp_happy_eyeballs(target: &str, ms_timeout: u64) -> ResultType
     .await
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+async fn connect_tcp_with_mobile_wss_fallback(
+    target: &str,
+    ms_timeout: u64,
+    is_relay: bool,
+    prefer_wss: bool,
+) -> ResultType<(Stream, bool)> {
+    let wss_url = adaptive_connect::wss_443_fallback_url(
+        target,
+        is_relay,
+        &Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+        use_ws(),
+        Config::is_proxy(),
+    );
+    if prefer_wss {
+        if let Some(ref wss) = wss_url {
+            match connect_tcp(wss.as_str(), ms_timeout).await {
+                Ok(stream) => return Ok((stream, true)),
+                Err(err) => {
+                    log::debug!("Preferred WSS-443 connect to {} failed ({}), trying TCP", wss, err);
+                }
+            }
+        }
+    }
+    let tcp_timeout = if wss_url.is_some() && !prefer_wss {
+        ms_timeout.min(adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS)
+    } else {
+        ms_timeout
+    };
+    match connect_tcp_happy_eyeballs(target, tcp_timeout).await {
+        Ok(stream) => Ok((stream, false)),
+        Err(tcp_err) => {
+            if !prefer_wss {
+                if let Some(wss) = wss_url {
+                    log::info!(
+                        "Native TCP connect to {} failed ({}); trying WSS-443 fallback {}",
+                        target,
+                        tcp_err,
+                        wss
+                    );
+                    match connect_tcp(wss.as_str(), ms_timeout).await {
+                        Ok(ws_stream) => return Ok((ws_stream, true)),
+                        Err(ws_err) => {
+                            log::warn!("WSS-443 fallback {} also failed: {}", wss, ws_err);
+                        }
+                    }
+                }
+            }
+            Err(tcp_err)
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn connect_tcp_with_mobile_wss_fallback(
+    target: &str,
+    ms_timeout: u64,
+    _is_relay: bool,
+    _prefer_wss: bool,
+) -> ResultType<(Stream, bool)> {
+    Ok((connect_tcp_happy_eyeballs(target, ms_timeout).await?, false))
+}
+
 #[cfg(test)]
 mod webrtc_race_tests {
     use super::race_transports_prefer_webrtc;
@@ -6103,6 +7940,54 @@ mod webrtc_race_tests {
         .unwrap();
         assert_eq!(got, "relay");
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn rendezvous_auth_error_fails_closed_without_sibling_or_held_relay() {
+        let auth_err_after = |ms: u64, msg: &'static str| -> BoxFuture<'static, ResultType<&'static str>> {
+            async move {
+                sleep(Duration::from_millis(ms)).await;
+                Err(super::adaptive_connect::wrap_rendezvous_auth_error(anyhow!(msg)))
+            }
+            .boxed()
+        };
+
+        // Typed rendezvous auth error on preferred leg immediately cancels sibling leg.
+        let err = race_transports_prefer_webrtc(
+            auth_err_after(10, "Signature mismatch in key exchange"),
+            vec![ok_after(80, "sibling-wss-relay")],
+            60_000,
+            NOT_P2P,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Signature mismatch"));
+
+        // Typed rendezvous auth error on fallback leg drops already-held relay.
+        let err2 = race_transports_prefer_webrtc(
+            ok_after(5, "held-relay"),
+            vec![auth_err_after(
+                20,
+                "Handshake failed: invalid public key from rendezvous server",
+            )],
+            60_000,
+            NOT_P2P,
+        )
+        .await
+        .unwrap_err();
+        assert!(err2.to_string().contains("invalid public key"));
+
+        // Untyped transport/peer error containing "handshake failed" (e.g. PunchHoleResponse.other_failure)
+        // must NOT fail closed and must preserve a working held relay.
+        let got = race_transports_prefer_webrtc(
+            ok_after(5, "held-relay"),
+            vec![err_after(20, "relay handshake failed: timeout")],
+            60_000,
+            NOT_P2P,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, "held-relay");
     }
 
     #[tokio::test]

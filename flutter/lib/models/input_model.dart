@@ -535,6 +535,9 @@ class InputModel {
   // Local gate for clipboard-assisted input flows on mobile Wayland dialogs.
   // It should not block physical keyboard events.
   bool keyboardInputAllowed = true;
+  // Bounded guard active only during mobile silent P2P upgrade handoff; blocks
+  // physical/Bluetooth keyboard events as well so no keystrokes fire blindly.
+  bool adaptiveHandoffInputGuarded = false;
 
   bool get keyboardPerm => parent.target!.ffiModel.keyboard;
   String get id => parent.target?.id ?? '';
@@ -794,7 +797,31 @@ class InputModel {
     }
   }
 
+  void _clearLocalModifierOnKeyUp(LogicalKeyboardKey key) {
+    if (key == LogicalKeyboardKey.altLeft ||
+        key == LogicalKeyboardKey.altRight) {
+      alt = false;
+    } else if (key == LogicalKeyboardKey.controlLeft ||
+        key == LogicalKeyboardKey.controlRight) {
+      ctrl = false;
+    } else if (key == LogicalKeyboardKey.shiftRight ||
+        key == LogicalKeyboardKey.shiftLeft) {
+      shift = false;
+    } else if (key == LogicalKeyboardKey.metaLeft ||
+        key == LogicalKeyboardKey.metaRight ||
+        key == LogicalKeyboardKey.superKey) {
+      command = false;
+    }
+  }
+
   KeyEventResult handleRawKeyEvent(RawKeyEvent e) {
+    if (adaptiveHandoffInputGuarded) {
+      if (e is RawKeyUpEvent) {
+        _clearLocalModifierOnKeyUp(e.logicalKey);
+        toReleaseRawKeys.updateKeyUp(e.logicalKey, e);
+      }
+      return KeyEventResult.handled;
+    }
     if (_localFlutterShortcuts.tryDispatchRaw(e)) return KeyEventResult.handled;
     if (isViewOnly) {
       if (isWeb && !isInputSourceFlutter) return KeyEventResult.ignored;
@@ -891,6 +918,12 @@ class InputModel {
   }
 
   KeyEventResult handleKeyEvent(KeyEvent e) {
+    if (adaptiveHandoffInputGuarded) {
+      if (e is KeyUpEvent) {
+        handleKeyUpEventModifiers(e);
+      }
+      return KeyEventResult.handled;
+    }
     if (_localFlutterShortcuts.tryDispatch(e)) return KeyEventResult.handled;
     if (isViewOnly) {
       if (isWeb && !isInputSourceFlutter) return KeyEventResult.ignored;

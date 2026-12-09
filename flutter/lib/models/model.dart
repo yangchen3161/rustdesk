@@ -42,6 +42,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:vector_math/vector_math.dart' show Vector2;
 
 import '../common.dart';
+import '../mobile/mobile_adaptive_connect.dart';
+import '../mobile/mobile_power_keepalive.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
 import 'input_model.dart';
@@ -508,6 +510,11 @@ class FfiModel with ChangeNotifier {
         if (action is String) {
           parent.target?.shortcutModel.onTriggered(action);
         }
+      } else if (name == kAdaptiveConnectTimingEventName) {
+        parent.target?.qualityMonitorModel.updateConnectTimingStages(evt);
+        onAdaptiveConnectTimingStages?.call(evt);
+      } else if (name == kAdaptiveP2pUpgradeEventName) {
+        onAdaptiveP2pUpgradeReady?.call(evt);
       } else {
         debugPrint('Event is not handled in the fixed branch: $name');
       }
@@ -971,6 +978,7 @@ class FfiModel with ChangeNotifier {
         _peerCloseGuard.clearEstablished(mobileCloseGeneration);
         parent.target?.inputModel.setRelativeMouseMode(false);
         _cancelPendingMonitorRestore();
+        onSilentReconnectStarted?.call();
         bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
         clearPermissions();
         // Retry once more after the silent window so restart reconnect attempts
@@ -1202,9 +1210,13 @@ class FfiModel with ChangeNotifier {
         (title == "Connection Error" || type == "restarting");
     final showNoteEdit = noteAllowed && !hasRetry;
     if (showNoteEdit) {
+      final ffi = parent.target!;
+      final auditEpoch = ffi.mobileStartEpoch;
       await showConnEndAuditDialogCloseCanceled(
-          ffi: parent.target!, type: type, title: title, text: text);
-      closeConnection();
+          ffi: ffi, type: type, title: title, text: text);
+      if (ffi.mobileStartEpoch == auditEpoch) {
+        closeConnection();
+      }
     } else {
       VoidCallback? onSubmit;
       if (noteAllowed && hasRetry) {
@@ -1212,9 +1224,12 @@ class FfiModel with ChangeNotifier {
         onSubmit = () async {
           _timer?.cancel();
           _timer = null;
+          final auditEpoch = ffi.mobileStartEpoch;
           await showConnEndAuditDialogCloseCanceled(
               ffi: ffi, type: type, title: title, text: text);
-          closeConnection();
+          if (ffi.mobileStartEpoch == auditEpoch) {
+            closeConnection();
+          }
         };
       }
       msgBox(sessionId, type, title, text, link, dialogManager,
@@ -1245,6 +1260,11 @@ class FfiModel with ChangeNotifier {
   void cancelPendingRestoreTimer() {
     _pendingRestoreTimer?.cancel();
     _pendingRestoreTimer = null;
+  }
+
+  void cancelPendingReconnectTimer() {
+    _timer?.cancel();
+    _timer = null;
   }
 
   void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
@@ -1335,6 +1355,12 @@ class FfiModel with ChangeNotifier {
       clearWaitingForImage(dialogManager, sessionId);
       return;
     }
+    if (isFirstFrameDiagnosticActive?.call() == true) {
+      // Keep the 18s actionable diagnostic Retry/Cancel dialog intact until a
+      // real frame arrives or the user acts, while still poking the peer.
+      bind.sessionOnWaitingForImageDialogShow(sessionId: sessionId);
+      return;
+    }
     dialogManager.show(
       (setState, close, context) => CustomAlertDialog(
           title: null,
@@ -1377,6 +1403,7 @@ class FfiModel with ChangeNotifier {
       }
     });
     bind.sessionOnWaitingForImageDialogShow(sessionId: sessionId);
+    onWaitingForImageShown?.call(dialogManager, sessionId);
   }
 
   void showPrivacyFailedDialog(
@@ -1533,7 +1560,12 @@ class FfiModel with ChangeNotifier {
     // Recent peer is updated by handle_peer_info(ui_session_interface.rs) --> handle_peer_info(client.rs) --> save_config(client.rs)
     bind.mainLoadRecentPeers();
 
-    parent.target?.dialogManager.dismissAll();
+    if (isFirstFrameDiagnosticActive?.call() == true &&
+        !(parent.target?.imageModel.hasFrame ?? false)) {
+      clearWaitingForImage(parent.target?.dialogManager, sessionId);
+    } else {
+      parent.target?.dialogManager.dismissAll();
+    }
     _pi.version = evt['version'];
     // Note: Relative mouse mode is NOT auto-enabled on connect.
     // Users must manually enable it via toolbar or keyboard shortcut (Ctrl+Alt+Shift+M).
@@ -1903,11 +1935,13 @@ class FfiModel with ChangeNotifier {
                     pi.primaryDisplay >= pi.displays.length;
             final newDisplay =
                 isPeerPrimaryDisplayValid ? 0 : pi.primaryDisplay;
-            bind.sessionSwitchDisplay(
-              isDesktop: isDesktop,
-              sessionId: sessionId,
-              value: Int32List.fromList([newDisplay]),
-            );
+            if (pauseFollowedDisplay?.call(newDisplay) != true) {
+              bind.sessionSwitchDisplay(
+                isDesktop: isDesktop,
+                sessionId: sessionId,
+                value: Int32List.fromList([newDisplay]),
+              );
+            }
 
             if (_pi.isSupportMultiUiSession) {
               // If the peer supports multi-ui-session, no switch display message will be send back.
@@ -1959,6 +1993,15 @@ class FfiModel with ChangeNotifier {
         json.encode(_pi.platformAdditions);
   }
 
+  bool Function(int display)? pauseFollowedDisplay;
+  void Function(Map<String, dynamic> evt)? onAdaptiveConnectTimingStages;
+  void Function(Map<String, dynamic> evt)? onAdaptiveP2pUpgradeReady;
+  void Function(OverlayDialogManager dialogManager, SessionID sessionId)?
+      onWaitingForImageShown;
+  bool Function()? isFirstFrameDiagnosticActive;
+  VoidCallback? onSilentReconnectStarted;
+  void Function({bool? forceRelay})? onAuditDialogCanceledWhileClosed;
+
   handleFollowCurrentDisplay(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) async {
     if (evt['display_idx'] != null) {
@@ -1970,6 +2013,10 @@ class FfiModel with ChangeNotifier {
         CurrentDisplayState.find(peerId).value = _pi.currentDisplay;
       } catch (e) {
         //
+      }
+      if (pauseFollowedDisplay?.call(_pi.currentDisplay) == true) {
+        notifyListeners();
+        return;
       }
       bind.sessionSwitchDisplay(
         isDesktop: isDesktop,
@@ -2132,7 +2179,13 @@ class ImageModel with ChangeNotifier {
 
   late final SessionID sessionId;
 
+  static const Object _decodeEpochZoneKey = Object();
+
   bool _useTextureRender = false;
+  bool _inFrameLayoutNotify = false;
+  int _renderedFrameSeq = 0;
+  int _decodeEpoch = 0;
+  ui.Image? _lastNotifiedImage;
 
   WeakReference<FFI> parent;
 
@@ -2143,12 +2196,17 @@ class ImageModel with ChangeNotifier {
   }
 
   get useTextureRender => _useTextureRender;
+  int get renderedFrameSeq => _renderedFrameSeq;
+  void advanceDecodeEpoch() {
+    _decodeEpoch++;
+  }
 
   addCallbackOnFirstImage(Function(String) cb) => callbacksOnFirstImage.add(cb);
 
   clearImage() {
     _image = null;
     _hasTextureFrame = false;
+    _decodeEpoch++;
   }
 
   Future<void> onTextureFrame(int display, {required bool gpuTexture}) async {
@@ -2164,7 +2222,25 @@ class ImageModel with ChangeNotifier {
   }
 
   void notifyFrameLayoutChanged() {
-    notifyListeners();
+    _inFrameLayoutNotify = true;
+    try {
+      notifyListeners();
+    } finally {
+      _inFrameLayoutNotify = false;
+    }
+  }
+
+  @override
+  void notifyListeners() {
+    if (!_inFrameLayoutNotify) {
+      final hasNewDecodedImage =
+          _image != null && !identical(_image, _lastNotifiedImage);
+      if (_hasTextureFrame || hasNewDecodedImage) {
+        _renderedFrameSeq++;
+      }
+      _lastNotifiedImage = _image;
+    }
+    super.notifyListeners();
   }
 
   bool _webDecodingRgba = false;
@@ -2180,7 +2256,10 @@ class ImageModel with ChangeNotifier {
       while (_webRgbaList.isNotEmpty) {
         final rgba2 = _webRgbaList.last;
         _webRgbaList.clear();
-        await decodeAndUpdate(display, rgba2);
+        await runZoned(
+          () => decodeAndUpdate(display, rgba2),
+          zoneValues: {_decodeEpochZoneKey: _decodeEpoch},
+        );
       }
     } catch (e) {
       debugPrint('onRgba error: $e');
@@ -2191,7 +2270,10 @@ class ImageModel with ChangeNotifier {
   onRgba(int display, Uint8List rgba) async {
     final sw = Stopwatch()..start();
     try {
-      await decodeAndUpdate(display, rgba);
+      await runZoned(
+        () => decodeAndUpdate(display, rgba),
+        zoneValues: {_decodeEpochZoneKey: _decodeEpoch},
+      );
     } catch (e) {
       debugPrint('onRgba error: $e');
     } finally {
@@ -2246,7 +2328,13 @@ class ImageModel with ChangeNotifier {
   }
 
   bool _disposeIfStale(ui.Image? image, bool Function()? isCurrentSession) {
-    if (image == null || isCurrentSession == null) return false;
+    if (image == null) return false;
+    final decodeEpoch = Zone.current[_decodeEpochZoneKey];
+    if (decodeEpoch is int && decodeEpoch != _decodeEpoch) {
+      image.dispose();
+      return true;
+    }
+    if (isCurrentSession == null) return false;
     if (isCurrentSession()) return false;
     image.dispose();
     return true;
@@ -4371,6 +4459,8 @@ class QualityMonitorData {
   String? decodeMode;
   String? decodeMs;
   int? firstFrameConnectMs;
+  int? firstFrameConnectRound;
+  MobileConnectStageMetrics? connectStages;
   double? avgRenderMs;
   String? inputCoalesceLabel;
 }
@@ -4381,25 +4471,58 @@ class QualityMonitorModel with ChangeNotifier {
   QualityMonitorModel(this.parent);
   var _show = false;
   final _data = QualityMonitorData();
+  int? _currentStageRound;
   int _inputRawWindow = 0;
   int _inputSentWindow = 0;
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+  int? get currentStageRound => _currentStageRound;
 
   void resetSessionMetrics() {
     _data.decodeMode = null;
     _data.decodeMs = null;
     _data.firstFrameConnectMs = null;
+    _data.firstFrameConnectRound = null;
+    _data.connectStages = null;
     _data.avgRenderMs = null;
     _data.inputCoalesceLabel = null;
+    _currentStageRound = null;
     _inputRawWindow = 0;
     _inputSentWindow = 0;
   }
 
-  void recordFirstFrameConnectMs(int elapsedMs) {
+  void beginConnectRound({int? round}) {
+    _data.firstFrameConnectMs = null;
+    _data.firstFrameConnectRound = null;
+    if (round != null && round > 0) {
+      _currentStageRound = round;
+    }
+    if (_show) {
+      notifyListeners();
+    }
+  }
+
+  void updateConnectTimingStages(Map<String, dynamic> evt) {
+    final parsed = MobileConnectStageMetrics.tryParse(evt);
+    if (parsed == null) return;
+    if (parsed.round != null && parsed.round! > 0) {
+      if (_currentStageRound != null && _currentStageRound != parsed.round) {
+        _data.firstFrameConnectMs = null;
+        _data.firstFrameConnectRound = null;
+      }
+      _currentStageRound = parsed.round;
+    }
+    _data.connectStages = parsed;
+    if (_show) {
+      notifyListeners();
+    }
+  }
+
+  void recordFirstFrameConnectMs(int elapsedMs, {int? round}) {
     if (elapsedMs <= 0) return;
     _data.firstFrameConnectMs = elapsedMs;
+    _data.firstFrameConnectRound = round ?? _currentStageRound;
     if (_show) {
       notifyListeners();
     }
@@ -4432,7 +4555,7 @@ class QualityMonitorModel with ChangeNotifier {
     if (isWeb) return null;
     final ffiModel = parent.target?.ffiModel;
     if (ffiModel == null) return null;
-    return formatConnectionRoute(
+    return formatAdaptiveConnectionRoute(
       direct: ffiModel.direct,
       streamType: ffiModel.cachedPeerData.streamType,
     );
@@ -4603,6 +4726,9 @@ class FFI {
   var version = '';
   var connType = ConnType.defaultConn;
   var closed = false;
+  // Mobile reuses this FFI even after the replacement page has itself closed.
+  int _mobileStartEpoch = 0;
+  int get mobileStartEpoch => _mobileStartEpoch;
 
   /// dialogManager use late to ensure init after main page binding [globalKey]
   late final dialogManager = OverlayDialogManager();
@@ -4671,6 +4797,7 @@ class FFI {
   /// Mobile reuse FFI
   void mobileReset() {
     ffiModel.resetRestartReconnectState();
+    _mobileStartEpoch++;
     ffiModel.waitForFirstImage.value = true;
     ffiModel.isRefreshing = false;
     ffiModel.waitForImageDialogShow.value = true;
@@ -4890,6 +5017,7 @@ class FFI {
     // transitions (`EventToUI_Texture`) on a strict FIFO chain so `peer_info`,
     // `msgbox(waiting-for-image)`, and first-frame `Texture` events can never
     // interleave out of order across async awaits on Android or iOS.
+    final streamEpoch = _mobileStartEpoch;
     Future<void> controlEventChain = Future<void>.value();
     Future<void> dispatchMessage(EventToUI message) async {
       if (closed || attemptToken != _warmupAttemptToken) return;
@@ -4970,9 +5098,14 @@ class FFI {
         }
       }
     }
+    Future<void> dispatchQueued(EventToUI message) async {
+      if (isMobile && streamEpoch != _mobileStartEpoch) return;
+      await dispatchMessage(message);
+    }
 
     onMessage = (message) {
       if (closed) return;
+      if (isMobile && streamEpoch != _mobileStartEpoch) return;
       if (tabWindowId != null && !isToNewWindowNotified.value) {
         // Session is read to be moved to a new window.
         // Get the cached data and handle the cached data.
@@ -5000,7 +5133,7 @@ class FFI {
       }
       if (message is EventToUI_Event || message is EventToUI_Texture) {
         controlEventChain = controlEventChain
-            .then((_) => dispatchMessage(message))
+            .then((_) => dispatchQueued(message))
             .catchError((e, st) {
           debugPrint('Session event dispatch error: $e');
         });
@@ -5037,6 +5170,15 @@ class FFI {
     }
   }
 
+  void _clearClosedModels() {
+    ffiModel.clear();
+    canvasModel.clear();
+    inputModel.resetModifiers();
+    // Dispose relative mouse mode resources to ensure cursor is restored
+    inputModel.disposeRelativeMouseMode();
+    inputModel.disposeSideButtonTracking();
+  }
+
   void _applyPendingMonitorRestore() {
     final restore = ffiModel.pendingMonitorRestore;
     ffiModel._cancelPendingMonitorRestore();
@@ -5045,6 +5187,10 @@ class FFI {
     final displays = ffiModel.pi.displays;
     if ((restore == kAllDisplayValue && displays.isNotEmpty) ||
         (restore >= 0 && restore < displays.length)) {
+      if (ffiModel.pauseFollowedDisplay?.call(restore) == true) {
+        ffiModel.switchToNewDisplay(restore, sessionId, id);
+        return;
+      }
       openMonitorInTheSameTab(restore, this, ffiModel.pi,
           recordSelection: false, updateCursorPos: false);
     }
@@ -5106,6 +5252,17 @@ class FFI {
 
   /// Close the remote session.
   Future<void> close({bool closeSession = true}) async {
+    // A popped mobile page can reach this second close after another page
+    // attached to the same native session ID.
+    final keepalive = isMobile && connType == ConnType.defaultConn
+        ? MobilePowerKeepalive.instance
+        : null;
+    final closingEpoch = _mobileStartEpoch;
+    final restore = keepalive?.pendingDetachRestore(sessionId.toString());
+    if (restore != null) await restore;
+    bool hasLivePage() => closingEpoch != _mobileStartEpoch ||
+        keepalive?.hasLiveOwner(sessionId.toString()) == true;
+    if (hasLivePage()) return;
     closed = true;
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
@@ -5135,25 +5292,36 @@ class FFI {
           canvasModel.y,
           canvasModel.scale,
           ffiModel.pi.currentDisplay);
+      if (hasLivePage()) return;
     }
     if (isMobile) {
       if (closingToken != _warmupAttemptToken) return;
       await textureModel.onRemotePageDispose(closeSession);
       if (closingToken != _warmupAttemptToken) return;
     }
+    if (hasLivePage()) return;
     imageModel.callbacksOnFirstImage.clear();
     shortcutModel.clear();
+    if (isMobile) {
+      await imageModel.update(null);
+      if (hasLivePage()) return;
+      cursorModel.clear();
+      _clearClosedModels();
+      if (closeSession && !hasLivePage()) {
+        await bind.sessionClose(sessionId: sessionId);
+        if (hasLivePage()) return;
+      }
+      debugPrint('model $id closed');
+      id = '';
+      return;
+    }
     await imageModel.update(null);
     if (closingToken != _warmupAttemptToken) return;
     cursorModel.clear();
-    ffiModel.clear();
-    canvasModel.clear();
-    inputModel.resetModifiers();
-    // Dispose relative mouse mode resources to ensure cursor is restored
-    inputModel.disposeRelativeMouseMode();
-    inputModel.disposeSideButtonTracking();
-    if (closeSession) {
+    _clearClosedModels();
+    if (closeSession && !hasLivePage()) {
       await bind.sessionClose(sessionId: sessionId);
+      if (hasLivePage()) return;
     }
     if (closingToken != _warmupAttemptToken) return;
     debugPrint('model $id closed');

@@ -923,6 +923,10 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
+    fn push_custom_event(&self, name: &str, fields: &[(&str, &str)]) {
+        self.push_event(name, fields, &[]);
+    }
+
     fn set_fingerprint(&self, fingerprint: String) {
         self.push_event("fingerprint", &[("fingerprint", &fingerprint)], &[]);
     }
@@ -2523,56 +2527,54 @@ pub mod sessions {
     }
 
     pub fn session_switch_display(is_desktop: bool, session_id: SessionID, value: Vec<i32>) {
+        let single_display = if value.len() == 1 {
+            Some(value[0] as usize)
+        } else {
+            None
+        };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let displays_refresh = value.clone();
         for s in SESSIONS.read().unwrap().values() {
-            let mut write_lock = s.ui_handler.session_handlers.write().unwrap();
-            if let Some(h) = write_lock.get_mut(&session_id) {
+            {
+                let mut write_lock = s.ui_handler.session_handlers.write().unwrap();
+                let Some(h) = write_lock.get_mut(&session_id) else {
+                    continue;
+                };
                 h.displays = value.iter().map(|x| *x as usize).collect::<_>();
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                let displays_refresh = value.clone();
                 if value.len() == 1 {
-                    // Switch display.
-                    // This operation will also cause the peer to send a switch display message.
-                    // The switch display message will contain `SupportedResolutions`, which is useful when changing resolutions.
+                    // The peer's switch display message includes supported resolutions.
                     s.switch_display(value[0]);
-                    // Reset the valid flag of the display.
-                    s.next_rgba(value[0] as usize);
-
                     if !is_desktop {
                         s.capture_displays(vec![], vec![], value);
                     } else {
-                        // Check if other displays are needed.
-                        if value.len() == 1 {
-                            check_remove_unused_displays(
-                                Some(value[0] as _),
-                                &session_id,
-                                &s,
-                                &write_lock,
-                            );
-                        }
+                        check_remove_unused_displays(single_display, &session_id, &s, &write_lock);
                     }
                 } else {
-                    // Try capture all displays.
                     s.capture_displays(vec![], vec![], value);
                 }
-                // When switching display, we also need to send "Refresh display" message.
-                // On the controlled side:
-                // 1. If this display is not currently captured -> Refresh -> Message "Refresh display" is not required.
-                // One more key frame (first frame) will be sent because the refresh message.
-                // 2. If this display is currently captured -> Not refresh -> Message "Refresh display" is required.
-                // Without the message, the control side cannot see the latest display image.
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                {
-                    let is_support_multi_ui_session = crate::common::is_support_multi_ui_session(
-                        &s.ui_handler.peer_info.read().unwrap().version,
-                    );
-                    if is_support_multi_ui_session {
-                        for display in displays_refresh.iter() {
-                            s.refresh_video(*display);
-                        }
+            }
+            // Promoting a staged frame can notify UI handlers and take their read lock.
+            if let Some(display) = single_display {
+                s.next_rgba(display);
+            }
+            // When switching display, we also need to send "Refresh display" message.
+            // On the controlled side:
+            // 1. If this display is not currently captured -> Refresh -> Message "Refresh display" is not required.
+            // One more key frame (first frame) will be sent because the refresh message.
+            // 2. If this display is currently captured -> Not refresh -> Message "Refresh display" is required.
+            // Without the message, the control side cannot see the latest display image.
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let is_support_multi_ui_session = crate::common::is_support_multi_ui_session(
+                    &s.ui_handler.peer_info.read().unwrap().version,
+                );
+                if is_support_multi_ui_session {
+                    for display in displays_refresh.iter() {
+                        s.refresh_video(*display);
                     }
                 }
-                break;
             }
+            break;
         }
     }
 

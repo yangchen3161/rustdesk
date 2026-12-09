@@ -111,6 +111,7 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    adaptive_session: crate::client::adaptive_connect::MobileAdaptiveSessionState,
 }
 
 #[derive(Default)]
@@ -165,6 +166,7 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            adaptive_session: Default::default(),
         }
     }
 
@@ -244,6 +246,37 @@ impl<T: InvokeUiSession> Remote<T> {
                 };
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
+                self.init_adaptive_session_after_connect(
+                    direct,
+                    stream_type,
+                    key,
+                    token,
+                    &rendezvous_server,
+                    round,
+                );
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                let actual_relay_host: String = self
+                    .handler
+                    .lc
+                    .read()
+                    .unwrap()
+                    .last_connect_telemetry
+                    .as_ref()
+                    .and_then(|t| t.relay_server.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        let configured =
+                            hbb_common::config::Config::get_option(keys::OPTION_RELAY_SERVER);
+                        if configured.trim().is_empty() {
+                            rendezvous_server.clone()
+                        } else {
+                            configured
+                        }
+                    });
+                if self.handler.is_closed() {
+                    self.handle_disconnected(round);
+                    return;
+                }
                 if !is_secured
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
                     && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
@@ -255,6 +288,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.handle_disconnected(round);
                     return;
                 }
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                let keyless_relay_wait_start = Instant::now();
                 self.handler.update_direct(Some(direct));
                 if conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA {
                     self.handler
@@ -314,6 +349,18 @@ impl<T: InvokeUiSession> Remote<T> {
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
+                                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                                        if self.maybe_failover_silent_keyless_relay(
+                                            round,
+                                            conn_type,
+                                            stream_type,
+                                            is_secured,
+                                            received,
+                                            &actual_relay_host,
+                                            None,
+                                        ) {
+                                            break;
+                                        }
                                         self.handler.on_establish_connection_error(err.to_string());
                                         break;
                                     }
@@ -334,6 +381,18 @@ impl<T: InvokeUiSession> Remote<T> {
                                     log::info!("Restart remote device");
                                     self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
                                 } else {
+                                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                                    if self.maybe_failover_silent_keyless_relay(
+                                        round,
+                                        conn_type,
+                                        stream_type,
+                                        is_secured,
+                                        received,
+                                        &actual_relay_host,
+                                        None,
+                                    ) {
+                                        break;
+                                    }
                                     log::info!("Reset by the peer");
                                     self.handler.msgbox("error", "Connection Error", "Reset by the peer", "");
                                 }
@@ -488,8 +547,27 @@ impl<T: InvokeUiSession> Remote<T> {
                                 decode_ms,
                                 ..Default::default()
                             });
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
+                            if self.maybe_failover_silent_keyless_relay(
+                                round,
+                                conn_type,
+                                stream_type,
+                                is_secured,
+                                received,
+                                &actual_relay_host,
+                                Some(keyless_relay_wait_start.elapsed()),
+                            ) {
+                                break;
+                            }
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
+                            self.poll_mobile_adaptive_probe().await;
                         }
                     }
+                }
+                self.adaptive_session.cancel_probe();
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if peer_gone && !direct {
+                    self.mark_mobile_relay_stall_for_turn();
                 }
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
                 // Stop client audio server.
@@ -740,6 +818,341 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    fn init_adaptive_session_after_connect(
+        &mut self,
+        direct: bool,
+        stream_type: &'static str,
+        key: &str,
+        token: &str,
+        rendezvous_server: &str,
+        round: u32,
+    ) {
+        self.adaptive_session.cancel_probe();
+        self.adaptive_session.auth_start = Some(Instant::now());
+        self.adaptive_session.peer_info_at = None;
+        self.adaptive_session.first_frame_at = None;
+        self.adaptive_session.latest_relay_rtt_ms = None;
+        self.adaptive_session.relay_health = Default::default();
+        self.adaptive_session.auth_proof = Default::default();
+        self.adaptive_session.probe_started = false;
+        self.adaptive_session.probe_context = None;
+
+        let (mut telemetry, other_server) = {
+            let lc = self.handler.lc.read().unwrap();
+            (lc.last_connect_telemetry.clone(), lc.other_server.clone())
+        };
+        if let Some(ref mut t) = telemetry {
+            t.round = round;
+            t.transport = stream_type;
+            t.direct = direct;
+            log::info!(
+                "connect timing stages (round={}): prep={}ms sig={}ms tr={}ms mode={} transport={} direct={}",
+                t.round,
+                t.prep_ms,
+                t.signaling_ms,
+                t.transport_ms,
+                t.mode,
+                t.transport,
+                t.direct,
+            );
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            if !direct && t.should_schedule_bg_p2p_probe {
+                if let Some(ref network_fp) = t.network_fp {
+                    let cache_peer = self.handler.get_id();
+                    let (probe_peer, probe_key, probe_token) =
+                        crate::client::adaptive_connect::resolve_probe_peer_credentials(
+                            &cache_peer,
+                            key,
+                            token,
+                            other_server.as_ref(),
+                        );
+                    self.adaptive_session.probe_context =
+                        Some(crate::client::adaptive_connect::BackgroundProbeContext {
+                            cache_peer,
+                            peer: probe_peer,
+                            key: probe_key,
+                            token: probe_token,
+                            other_server,
+                            rendezvous_server: rendezvous_server.to_owned(),
+                            network_fp: network_fp.clone(),
+                            round,
+                        });
+                }
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let _ = (key, token, rendezvous_server, other_server);
+        } else {
+            let _ = (key, token, rendezvous_server, round, other_server);
+        }
+        self.adaptive_session.telemetry = telemetry;
+        self.emit_connect_timing_stages();
+    }
+
+    fn emit_connect_timing_stages(&self) {
+        let Some(ref telemetry) = self.adaptive_session.telemetry else {
+            return;
+        };
+        let fields = telemetry.event_fields();
+        let refs: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        self.handler
+            .push_custom_event("connect_timing_stages", &refs);
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn current_background_probe_guard(
+        &self,
+        has_verified_network: bool,
+    ) -> crate::client::adaptive_connect::BackgroundProbeGuard {
+        let lc = self.handler.lc.read().unwrap();
+        let (plan_allows_probe, connected_direct) = self
+            .adaptive_session
+            .telemetry
+            .as_ref()
+            .map_or((false, true), |t| (t.should_schedule_bg_p2p_probe, t.direct));
+        crate::client::adaptive_connect::BackgroundProbeGuard {
+            is_default_conn: lc.conn_type == ConnType::DEFAULT_CONN,
+            force_relay: lc.force_relay || lc.policy_relay || lc.peer_relay,
+            auto_login_eligible: lc.can_silent_adaptive_reconnect()
+                && self.adaptive_session.auth_proof.is_silent_upgrade_eligible(),
+            has_active_file_jobs: !self.read_jobs.is_empty() || !self.write_jobs.is_empty(),
+            has_active_voice_call: self.stop_voice_call_sender.is_some(),
+            plan_allows_probe,
+            connected_direct,
+            has_verified_network,
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn maybe_failover_silent_keyless_relay(
+        &self,
+        round: u32,
+        conn_type: ConnType,
+        stream_type: &str,
+        is_secured: bool,
+        received: bool,
+        actual_relay_host: &str,
+        silent_for: Option<Duration>,
+    ) -> bool {
+        if conn_type != ConnType::DEFAULT_CONN
+            || is_secured
+            || received
+            || stream_type != "Relay"
+            || self.handler.is_closed()
+            || self.handler.is_restarting_remote_device()
+        {
+            return false;
+        }
+        if let Some(elapsed) = silent_for {
+            if elapsed
+                < Duration::from_millis(client::adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS)
+            {
+                return false;
+            }
+        }
+        if client::adaptive_connect::wss_443_fallback_url(
+            actual_relay_host,
+            true,
+            &hbb_common::config::Config::get_option(keys::OPTION_ALLOW_WEBSOCKET),
+            hbb_common::config::use_ws(),
+            hbb_common::config::Config::is_proxy(),
+        )
+        .is_none()
+        {
+            return false;
+        }
+        if !self.handler.try_failover_wss_relay_from_round(round) {
+            return false;
+        }
+        log::info!(
+            "Keyless native TCP relay ({}) failed/stalled before first byte ({:?}); triggered 1-shot WSS-443 /ws/relay reconnect failover",
+            actual_relay_host,
+            silent_for
+        );
+        true
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    async fn poll_mobile_adaptive_probe(&mut self) {
+        if self.adaptive_session.ready_to_start_probe() {
+            let guard = self.current_background_probe_guard(true);
+            if guard.can_probe() {
+                if let Some(ctx) = self.adaptive_session.probe_context.clone() {
+                    self.adaptive_session.probe_started = true;
+                    let relay_rtt_ms = self.adaptive_session.effective_relay_rtt_ms();
+                    let (tx, rx) = hbb_common::tokio::sync::oneshot::channel();
+                    let handle = tokio::spawn(async move {
+                        let probe_res = Client::probe_direct_p2p_once(
+                            ctx.peer.clone(),
+                            ctx.key,
+                            ctx.token,
+                            ctx.other_server,
+                            ctx.rendezvous_server,
+                        )
+                        .await;
+                        let current_fp =
+                            crate::client::reconnect_fast::mobile::current_network_fp_key().await;
+                        if current_fp.as_deref() != Some(ctx.network_fp.as_str()) {
+                            return;
+                        }
+                        let (direct_rtt_ms, transport, qualified) = match probe_res {
+                            Some((p2p_rtt_ms, typ)) => {
+                                let ok = crate::client::adaptive_connect::passes_p2p_rtt_quality_gate(
+                                    p2p_rtt_ms,
+                                    relay_rtt_ms,
+                                );
+                                (Some(p2p_rtt_ms), typ, ok)
+                            }
+                            None => (None, "", false),
+                        };
+                        crate::client::reconnect_fast::mobile::record_probe_outcome(
+                            ctx.cache_peer.clone(),
+                            ctx.network_fp.clone(),
+                            qualified,
+                            direct_rtt_ms,
+                            relay_rtt_ms,
+                        );
+                        let _ = tx.send(crate::client::adaptive_connect::BackgroundProbeOutcome {
+                            peer: ctx.cache_peer,
+                            network_fp: ctx.network_fp,
+                            direct_rtt_ms,
+                            relay_rtt_ms,
+                            transport,
+                            qualified_for_upgrade: qualified,
+                            round: ctx.round,
+                        });
+                    });
+                    self.adaptive_session.probe_handle = Some(handle);
+                    self.adaptive_session.probe_rx = Some(rx);
+                }
+            }
+        }
+
+        let outcome = match self.adaptive_session.probe_rx.as_mut() {
+            Some(rx) => match rx.try_recv() {
+                Ok(out) => Some(out),
+                Err(hbb_common::tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+                Err(hbb_common::tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    self.adaptive_session.probe_rx = None;
+                    self.adaptive_session.probe_handle = None;
+                    None
+                }
+            },
+            None => None,
+        };
+        if let Some(outcome) = outcome {
+            self.adaptive_session.probe_rx = None;
+            self.adaptive_session.probe_handle = None;
+            let round_matches = self
+                .adaptive_session
+                .probe_context
+                .as_ref()
+                .is_some_and(|c| c.round == outcome.round);
+            let shared_round_active = {
+                let state = self.handler.connection_round_state.lock().unwrap();
+                state.is_connected() && state.current_round() == outcome.round
+            };
+            if outcome.qualified_for_upgrade
+                && round_matches
+                && shared_round_active
+                && self.is_connected
+                && self.first_frame
+            {
+                // Re-verify the live physical network fingerprint AND shared session round right
+                // before emitting the Phase 2 handoff trigger so neither a Wi-Fi -> cellular
+                // switch nor a concurrent reconnect round can trigger a stale handoff.
+                let current_fp =
+                    crate::client::reconnect_fast::mobile::current_network_fp_key().await;
+                let still_active_round = {
+                    let state = self.handler.connection_round_state.lock().unwrap();
+                    state.is_connected() && state.current_round() == outcome.round
+                };
+                let network_unchanged =
+                    current_fp.as_deref() == Some(outcome.network_fp.as_str());
+                if still_active_round
+                    && self
+                        .current_background_probe_guard(current_fp.is_some())
+                        .can_upgrade(network_unchanged)
+                {
+                    let direct_rtt = outcome.direct_rtt_ms.unwrap_or(0).to_string();
+                    let relay_rtt = outcome.relay_rtt_ms.unwrap_or(0).to_string();
+                    let round_str = outcome.round.to_string();
+                    log::info!(
+                        "Adaptive P2P upgrade ready for {} via {} (p2p={}ms vs relay={}ms, round={})",
+                        outcome.peer,
+                        outcome.transport,
+                        direct_rtt,
+                        relay_rtt,
+                        round_str
+                    );
+                    self.handler.push_custom_event(
+                        "adaptive_p2p_upgrade_ready",
+                        &[
+                            ("peer", &outcome.peer),
+                            ("direct_rtt_ms", &direct_rtt),
+                            ("relay_rtt_ms", &relay_rtt),
+                            ("transport", outcome.transport),
+                            ("round", &round_str),
+                        ],
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn observe_mobile_relay_delay(&mut self, rtt_ms: u32) {
+        let is_relay = self
+            .adaptive_session
+            .telemetry
+            .as_ref()
+            .is_some_and(|t| !t.direct);
+        if !is_relay {
+            return;
+        }
+        if rtt_ms > 0 {
+            self.adaptive_session.latest_relay_rtt_ms = Some(rtt_ms);
+        }
+        if self.adaptive_session.relay_health.observe_rtt(rtt_ms)
+            && crate::client::adaptive_connect::has_configured_turn_server()
+        {
+            if let Some(fp) = self
+                .adaptive_session
+                .telemetry
+                .as_ref()
+                .and_then(|t| t.network_fp.clone())
+            {
+                log::info!(
+                    "Sustained high relay RTT ({}ms); arming weak-network TURN-UDP for next recovery",
+                    rtt_ms
+                );
+                crate::client::reconnect_fast::mobile::mark_turn_preferred(
+                    self.handler.get_id(),
+                    fp,
+                );
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn mark_mobile_relay_stall_for_turn(&mut self) {
+        if self.adaptive_session.relay_health.observe_relay_stall()
+            && crate::client::adaptive_connect::has_configured_turn_server()
+        {
+            if let Some(fp) = self
+                .adaptive_session
+                .telemetry
+                .as_ref()
+                .and_then(|t| t.network_fp.clone())
+            {
+                log::info!("Relay stall detected; arming weak-network TURN-UDP for next recovery");
+                crate::client::reconnect_fast::mobile::mark_turn_preferred(
+                    self.handler.get_id(),
+                    fp,
+                );
+            }
+        }
+    }
+
     async fn send_close_reason(&mut self, peer: &mut Stream, reason: &str) {
         if self.sent_close_reason {
             return;
@@ -835,6 +1248,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 return false;
             }
             Data::Login((os_username, os_password, password, remember)) => {
+                self.adaptive_session.auth_proof.mark_interactive_auth();
                 self.handler
                     .handle_login_from_ui(
                         os_username,
@@ -872,6 +1286,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::Message(msg) => {
+                if matches!(msg.union.as_ref(), Some(message::Union::Auth2fa(_))) {
+                    self.adaptive_session.auth_proof.mark_interactive_auth();
+                }
                 let msg = self.trusted_device.outgoing(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
                 // round's queue before the round has logged in; it is dropped here, on the round
@@ -1780,6 +2197,26 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(message::Union::VideoFrame(vf)) => {
                     if !self.first_frame {
                         self.first_frame = true;
+                        if let Some((first_frame_ms, total_ms)) =
+                            self.adaptive_session.on_first_frame()
+                        {
+                            if let Some(ref telemetry) = self.adaptive_session.telemetry {
+                                log::info!(
+                                    "connect timing first_frame (round={}): prep={}ms sig={}ms tr={}ms auth={}ms first_frame={}ms total={}ms mode={} transport={} direct={}",
+                                    telemetry.round,
+                                    telemetry.prep_ms,
+                                    telemetry.signaling_ms,
+                                    telemetry.transport_ms,
+                                    telemetry.auth_ms.unwrap_or(0),
+                                    first_frame_ms,
+                                    total_ms,
+                                    telemetry.mode,
+                                    telemetry.transport,
+                                    telemetry.direct,
+                                );
+                            }
+                            self.emit_connect_timing_stages();
+                        }
                         self.handler.close_success();
                         self.handler.adapt_size();
                         self.send_toggle_virtual_display_msg(peer).await;
@@ -1822,6 +2259,16 @@ impl<T: InvokeUiSession> Remote<T> {
                     {
                         return false;
                     }
+                    let auto_pw_sent = {
+                        let lc = self.handler.lc.read().unwrap();
+                        lc.conn_type == ConnType::DEFAULT_CONN
+                            && !lc.is_terminal_admin
+                            && !lc.password.is_empty()
+                            && !lc.skips_saved_password()
+                    };
+                    self.adaptive_session
+                        .auth_proof
+                        .mark_auto_password_sent(auto_pw_sent);
                 }
                 Some(message::Union::LoginResponse(lr)) => match self
                     .trusted_device
@@ -1830,6 +2277,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     .union
                 {
                     Some(login_response::Union::Error(err)) => {
+                        self.adaptive_session.auth_proof.mark_login_error();
                         if !self.handler.handle_login_error(&err) {
                             return false;
                         }
@@ -1902,6 +2350,21 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
 
                         self.is_connected = true;
+                        if let Some(auth_ms) = self.adaptive_session.on_peer_info(&peer_version) {
+                            if let Some(ref telemetry) = self.adaptive_session.telemetry {
+                                log::info!(
+                                    "connect timing complete (round={}): prep={}ms sig={}ms tr={}ms auth={}ms mode={} transport={}",
+                                    telemetry.round,
+                                    telemetry.prep_ms,
+                                    telemetry.signaling_ms,
+                                    telemetry.transport_ms,
+                                    auth_ms,
+                                    telemetry.mode,
+                                    telemetry.transport,
+                                );
+                            }
+                            self.emit_connect_timing_stages();
+                        }
                     }
                     _ => {}
                 },
@@ -2570,6 +3033,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    if !t.from_client && t.last_delay > 0 {
+                        self.observe_mobile_relay_delay(t.last_delay);
+                    }
                     self.handler.handle_test_delay(t, peer).await;
                 }
                 Some(message::Union::AudioFrame(frame)) => {

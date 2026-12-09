@@ -16,6 +16,8 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
 
 import '../../common.dart';
+import '../../mobile/android_session_keepalive.dart';
+import '../../mobile/mobile_adaptive_connect.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import 'address_book.dart';
@@ -1635,8 +1637,20 @@ Future<bool> desktopTryShowTabAuditDialogCloseCancelled(
 //  false: go on
 Future<bool> showConnEndAuditDialogCloseCanceled(
     {required FFI ffi, String? type, String? title, String? text}) async {
+  if (isAndroid &&
+      AndroidSessionKeepalive.shouldEndOnAuditDialog(type: type, title: title)) {
+    unawaited(AndroidSessionKeepalive.endSessionsForSessionId(
+        ffi.sessionId.toString()));
+  }
+  final openingStartEpoch = ffi.mobileStartEpoch;
   final res = await _showConnEndAuditDialogCloseCanceled(
       ffi: ffi, type: type, title: title, text: text);
+  if (ffi.mobileStartEpoch != openingStartEpoch) {
+    // A newer mobile session took over while this audit dialog was open (and
+    // may have called `dismissAll()`). Treat as close-canceled so callers
+    // (`showRelayHintDialog`, `clientClose`) never pop the newer session Home.
+    return true;
+  }
   if (res == true) {
     return true;
   }
@@ -1693,13 +1707,17 @@ Future<bool?> _showConnEndAuditDialogCloseCanceled({
   }
 
   final controller = TextEditingController();
+  final initialAuditGuid = bind.sessionGetAuditGuid(sessionId: ffi.sessionId);
+  final openingStartEpoch = ffi.mobileStartEpoch;
   bool askForNote =
       mainGetLocalBoolOptionSync(kOptionAllowAskForNoteAtEndOfConnection);
   final isOptFixed = isOptionFixed(kOptionAllowAskForNoteAtEndOfConnection);
   bool isInProgress = false;
+  bool handledClosedReconnect = false;
 
-  return await ffi.dialogManager.show<bool>((setState, close, context) {
+  final res = await ffi.dialogManager.show<bool>((setState, close, context) {
     cancel() {
+      if (isInProgress || handledClosedReconnect) return;
       close(true);
     }
 
@@ -1710,8 +1728,11 @@ Future<bool?> _showConnEndAuditDialogCloseCanceled({
       });
       var text = controller.text;
       if (text.isNotEmpty) {
-        await updateAuditNoteByGuid(
-                bind.sessionGetAuditGuid(sessionId: ffi.sessionId), text)
+        final auditGuid = resolvePreservedAuditGuid(
+          initialGuid: initialAuditGuid,
+          liveGuid: bind.sessionGetAuditGuid(sessionId: ffi.sessionId),
+        );
+        await updateAuditNoteByGuid(auditGuid, text)
             .timeout(const Duration(seconds: 6), onTimeout: () {
           debugPrint('updateAuditNoteByGuid timeout after 6s');
         });
@@ -1724,6 +1745,8 @@ Future<bool?> _showConnEndAuditDialogCloseCanceled({
     }
 
     submit() async {
+      if (isInProgress || handledClosedReconnect) return;
+      handledClosedReconnect = true;
       await set();
       close(false);
     }
@@ -1732,17 +1755,51 @@ Future<bool?> _showConnEndAuditDialogCloseCanceled({
       dialogButton('OK', onPressed: isInProgress ? null : submit)
     ];
     if (type == 'relay-hint' || type == 'relay-hint2') {
-      buttons.add(dialogButton('Retry', onPressed: () async {
-        await set();
-        close(true);
-        ffi.ffiModel.reconnect(ffi.dialogManager, ffi.sessionId, false);
-      }));
+      buttons.add(dialogButton(
+        'Retry',
+        onPressed: isInProgress
+            ? null
+            : () async {
+                if (isInProgress || handledClosedReconnect) return;
+                handledClosedReconnect = true;
+                await set();
+                close(true);
+                if (ffi.mobileStartEpoch != openingStartEpoch) {
+                  return;
+                }
+                if (ffi.closed &&
+                    ffi.ffiModel.onAuditDialogCanceledWhileClosed != null) {
+                  ffi.ffiModel.onAuditDialogCanceledWhileClosed!(
+                      forceRelay: false);
+                } else {
+                  ffi.ffiModel
+                      .reconnect(ffi.dialogManager, ffi.sessionId, false);
+                }
+              },
+      ));
       if (type == 'relay-hint2') {
-        buttons.add(dialogButton('Connect via relay', onPressed: () async {
-          await set();
-          close(true);
-          ffi.ffiModel.reconnect(ffi.dialogManager, ffi.sessionId, true);
-        }));
+        buttons.add(dialogButton(
+          'Connect via relay',
+          onPressed: isInProgress
+              ? null
+              : () async {
+                  if (isInProgress || handledClosedReconnect) return;
+                  handledClosedReconnect = true;
+                  await set();
+                  close(true);
+                  if (ffi.mobileStartEpoch != openingStartEpoch) {
+                    return;
+                  }
+                  if (ffi.closed &&
+                      ffi.ffiModel.onAuditDialogCanceledWhileClosed != null) {
+                    ffi.ffiModel.onAuditDialogCanceledWhileClosed!(
+                        forceRelay: true);
+                  } else {
+                    ffi.ffiModel
+                        .reconnect(ffi.dialogManager, ffi.sessionId, true);
+                  }
+                },
+        ));
       }
     }
     if (closedByControlling) {
@@ -1813,7 +1870,15 @@ Future<bool?> _showConnEndAuditDialogCloseCanceled({
       onSubmit: submit,
       onCancel: cancel,
     );
-  });
+  }, tag: connEndAuditDialogTag(ffi.sessionId));
+  if (res == true &&
+      !handledClosedReconnect &&
+      ffi.mobileStartEpoch == openingStartEpoch &&
+      ffi.closed &&
+      (type == null || type == 'relay-hint' || type == 'relay-hint2')) {
+    ffi.ffiModel.onAuditDialogCanceledWhileClosed?.call();
+  }
+  return res;
 }
 
 void showConfirmSwitchSidesDialog(

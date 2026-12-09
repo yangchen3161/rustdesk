@@ -182,7 +182,7 @@ pub fn get_option<T: AsRef<str>>(key: T) -> String {
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        Config::get_option(key.as_ref())
+        crate::client::adaptive_connect::get_mobile_option_serialized(key.as_ref())
     }
 }
 
@@ -335,6 +335,11 @@ pub fn set_peer_flutter_option(id: String, name: String, value: String) {
 pub fn set_peer_option(id: String, name: String, value: String) {
     let mut c = PeerConfig::load(&id);
     if value.is_empty() {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if name == "disable-audio" {
+            // Session toggles persist this preference in its dedicated field.
+            c.disable_audio.v = false;
+        }
         c.options.remove(&name);
     } else {
         c.options.insert(name, value);
@@ -351,7 +356,7 @@ pub fn get_options() -> String {
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
-            Config::get_options()
+            crate::client::adaptive_connect::get_mobile_options_serialized()
         }
     };
     let mut m = serde_json::Map::new();
@@ -433,7 +438,7 @@ pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()>
         *OPTIONS.lock().unwrap() = m;
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    crate::trusted_devices::config::set_options(m)?;
+    crate::client::adaptive_connect::try_set_mobile_options_serialized(m)?;
     Ok(())
 }
 
@@ -444,15 +449,17 @@ pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()>
         hbb_common::bail!("Invalid trusted-device expiration period");
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let mut options = ipc::get_options();
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let mut options = Config::get_options();
-    if value.is_empty() {
-        options.remove(&key);
-    } else {
-        options.insert(key, value);
+    {
+        let mut options = ipc::get_options();
+        if value.is_empty() {
+            options.remove(&key);
+        } else {
+            options.insert(key, value);
+        }
+        try_set_options(options)
     }
-    try_set_options(options)
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    crate::client::adaptive_connect::try_set_mobile_auth_option_serialized(key, value)
 }
 
 #[inline]
@@ -504,7 +511,7 @@ pub fn set_option(key: String, value: String) {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         let _nat = crate::CheckTestNatType::new();
-        Config::set_option(key, value);
+        crate::client::adaptive_connect::set_mobile_option_serialized(key, value);
     }
 }
 

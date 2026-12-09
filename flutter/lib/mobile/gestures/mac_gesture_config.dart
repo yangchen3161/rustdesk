@@ -775,34 +775,43 @@ Future<void> ensureMobileDefaultAudioMuted() async {
 
 /// Applies the one-time default mute to a peer session on first connection
 /// after upgrading, while allowing the user to manually unmute afterwards.
-Future<void> ensureSessionPeerDefaultAudioMuted({
+Future<bool> ensureSessionPeerDefaultAudioMuted({
   required String peerId,
   required bool currentlyMuted,
+  required bool Function() isStillActive,
+  required bool Function() verifyMuted,
   required Future<void> Function() toggleDisableAudio,
 }) async {
   final id = peerId.trim();
-  if (id.isEmpty) return;
+  if (id.isEmpty || !isStillActive()) return false;
   try {
     await ensureMobileDefaultAudioMuted();
+    if (!isStillActive()) return false;
     final migratedCsv =
         bind.mainGetLocalOption(key: kOptionMacAudioMigratedPeers);
-    if (parseMigratedAudioPeerIds(migratedCsv).contains(id)) return;
+    if (parseMigratedAudioPeerIds(migratedCsv).contains(id)) return true;
     final currentDefault =
         bind.mainGetUserDefaultOption(key: kOptionDisableAudio);
-    await bind.mainSetLocalOption(
-      key: kOptionMacAudioMigratedPeers,
-      value: addMigratedAudioPeerId(migratedCsv, id),
-    );
     if (shouldMigratePeerToDefaultMute(
       peerId: id,
       migratedPeersCsv: migratedCsv,
       currentUserDefault: currentDefault,
       currentlyMuted: currentlyMuted,
     )) {
+      if (!isStillActive()) return false;
       await toggleDisableAudio();
     }
+    if (!isStillActive() || (currentDefault == 'Y' && !verifyMuted())) {
+      return false;
+    }
+    final migrated = bind.mainGetLocalOption(key: kOptionMacAudioMigratedPeers);
+    await bind.mainSetLocalOption(
+      key: kOptionMacAudioMigratedPeers,
+      value: addMigratedAudioPeerId(migrated, id),
+    );
+    return isStillActive();
   } catch (_) {
-    // Ignore when native FFI bridge is unavailable.
+    return false;
   }
 }
 
