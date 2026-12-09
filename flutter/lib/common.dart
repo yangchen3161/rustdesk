@@ -46,6 +46,7 @@ import 'package:flutter_hbb/native/win32.dart'
 import 'package:flutter_hbb/native/common.dart'
     if (dart.library.html) 'package:flutter_hbb/web/common.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
+import 'mobile/mobile_peer_close_policy.dart';
 
 final globalKey = GlobalKey<NavigatorState>();
 final navigationBarKey = GlobalKey();
@@ -1226,6 +1227,17 @@ void msgBox(SessionID sessionId, String type, String title, String text,
       ),
       tag: '$sessionId-$type-$title-$text-$link',
     );
+    return;
+  }
+
+  if (MobilePeerCloseScope.tryInterceptMsgBox(
+    type: type,
+    title: title,
+    text: text,
+    link: link,
+    hasRetry: reconnect != null,
+    hasCustomSubmit: onSubmit != null,
+  )) {
     return;
   }
 

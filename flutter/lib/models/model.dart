@@ -31,6 +31,7 @@ import 'package:flutter_hbb/models/terminal_model.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
+import 'package:flutter_hbb/mobile/mobile_peer_close_policy.dart';
 import 'package:tuple/tuple.dart';
 import 'package:image/image.dart' as img2;
 import 'package:flutter_svg/flutter_svg.dart';
@@ -137,6 +138,14 @@ class FfiModel with ChangeNotifier {
   bool isRefreshing = false;
 
   Timer? timerScreenshot;
+  final MobilePeerCloseGuard _peerCloseGuard = MobilePeerCloseGuard.shared;
+
+  int beginMobilePeerCloseSession() => _peerCloseGuard.beginSession();
+  int get currentMobileCloseGeneration => _peerCloseGuard.activeGeneration;
+  bool isCurrentMobileCloseGeneration(int generation) =>
+      _peerCloseGuard.isCurrentGeneration(generation);
+  bool isMobileCloseSessionLive(int generation) =>
+      _peerCloseGuard.isSessionLive(generation);
 
   Rect? get rect => _rect;
   bool get isOriginalResolutionSet =>
@@ -331,11 +340,32 @@ class FfiModel with ChangeNotifier {
   }
 
   // todo: why called by two position
-  StreamEventHandler startEventListener(SessionID sessionId, String peerId) {
+  StreamEventHandler startEventListener(SessionID sessionId, String peerId,
+      {int? mobileCloseGeneration}) {
     return (evt) async {
+      if (mobileCloseGeneration != null &&
+          !_peerCloseGuard.isCurrentGeneration(mobileCloseGeneration)) {
+        return;
+      }
       var name = evt['name'];
+      if (mobileCloseGeneration != null) {
+        if (name == 'connection_ready' ||
+            (name == 'msgbox' &&
+                isPreAuthChallengeMsgBoxType(evt['type']?.toString()))) {
+          _peerCloseGuard.clearEstablished(mobileCloseGeneration);
+        } else if (name == 'peer_info' ||
+            (name == 'msgbox' &&
+                isPostAuthEarlyReturnNotice(
+                  type: evt['type']?.toString(),
+                  title: evt['title']?.toString(),
+                  text: evt['text']?.toString(),
+                ))) {
+          _peerCloseGuard.markEstablished(mobileCloseGeneration);
+        }
+      }
       if (name == 'msgbox') {
-        handleMsgBox(evt, sessionId, peerId);
+        handleMsgBox(evt, sessionId, peerId,
+            mobileCloseGeneration: mobileCloseGeneration);
       } else if (name == 'toast') {
         handleToast(evt, sessionId, peerId);
       } else if (name == 'set_multiple_windows_session') {
@@ -889,7 +919,8 @@ class FfiModel with ChangeNotifier {
   }
 
   /// Handle the message box event based on [evt] and [id].
-  handleMsgBox(Map<String, dynamic> evt, SessionID sessionId, String peerId) {
+  handleMsgBox(Map<String, dynamic> evt, SessionID sessionId, String peerId,
+      {int? mobileCloseGeneration}) {
     if (parent.target == null) return;
     final dialogManager = parent.target!.dialogManager;
     final type = evt['type'];
@@ -902,6 +933,7 @@ class FfiModel with ChangeNotifier {
     // device reaches the same type from a path this change does not touch.
     if (isAndroid &&
         _androidDocumentPickerActive &&
+        !isPeerManualDisconnectReason(text?.toString()) &&
         (title == 'Connection Error' ||
             (type == 'restarting-show' && title == 'Connecting...'))) {
       _androidDocumentPickerInterruptedConnection = true;
@@ -936,6 +968,7 @@ class FfiModel with ChangeNotifier {
       // title/text for legacy UI and translation reuse; Flutter keeps the last
       // frame briefly, then shows the Connecting overlay.
       if (_restartReconnectDelayTimer == null) {
+        _peerCloseGuard.clearEstablished(mobileCloseGeneration);
         parent.target?.inputModel.setRelativeMouseMode(false);
         _cancelPendingMonitorRestore();
         bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
@@ -976,7 +1009,35 @@ class FfiModel with ChangeNotifier {
       if (!hasRetry) {
         hasRetry = shouldAutoRetryOnOffline(type, title, text);
       }
-      showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
+      if (isAndroid && isPeerManualDisconnectReason(text?.toString())) {
+        _androidDocumentPickerInterruptedConnection = false;
+      }
+      if (isMobile && mobileCloseGeneration != null) {
+        MobilePeerCloseScope.runWithMsgBoxIntercept(
+          ({
+            required String type,
+            required String title,
+            required String text,
+            required String link,
+            required bool hasRetry,
+            required bool hasCustomSubmit,
+          }) =>
+              _tryHandleMobilePeerManualDisconnect(
+            mobileCloseGeneration: mobileCloseGeneration,
+            type: type,
+            title: title,
+            text: text,
+            link: link,
+            hasRetry: hasRetry,
+            hasCustomSubmit: hasCustomSubmit,
+            dialogManager: dialogManager,
+          ),
+          () => showMsgBox(
+              sessionId, type, title, text, link, hasRetry, dialogManager),
+        );
+      } else {
+        showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
+      }
     }
   }
 
@@ -1032,6 +1093,72 @@ class FfiModel with ChangeNotifier {
       }
     }
     return false;
+  }
+
+  bool _tryHandleMobilePeerManualDisconnect({
+    required int mobileCloseGeneration,
+    required String type,
+    required String title,
+    required String text,
+    required String link,
+    required bool hasRetry,
+    required bool hasCustomSubmit,
+    required OverlayDialogManager dialogManager,
+  }) {
+    if (!shouldAutoCloseOnPeerManualDisconnect(
+      isMobilePlatform: isMobile,
+      isEstablishedSession:
+          _peerCloseGuard.isEstablished(mobileCloseGeneration),
+      type: type,
+      title: title,
+      text: text,
+      link: link,
+      hasRetry: hasRetry,
+      allowAuditNote: hasCustomSubmit,
+    )) {
+      return false;
+    }
+    final ffi = parent.target;
+    dispatchMobilePeerManualClose(
+      guard: _peerCloseGuard,
+      generation: mobileCloseGeneration,
+      isSessionAlreadyClosed: ffi == null || ffi.closed,
+      reasonText: text,
+      cancelTimersAndResetState: () {
+        _timer?.cancel();
+        _timer = null;
+        resetRestartReconnectState();
+        _cancelPendingMonitorRestore();
+        waitForImageTimer?.cancel();
+        waitForImageTimer = null;
+        _reconnects = 1;
+        _offlineReconnectStartTime = null;
+        _androidDocumentPickerInterruptedConnection = false;
+      },
+      releaseRelativeMouse: () {
+        ffi?.inputModel.setRelativeMouseMode(false);
+      },
+      dismissDialogs: dialogManager.dismissAll,
+      closeConnectionPage: () {
+        if (ffi == null ||
+            ffi.closed ||
+            !_peerCloseGuard.isCurrentGeneration(mobileCloseGeneration)) {
+          return;
+        }
+        final context = globalKey.currentContext;
+        if (context != null) {
+          ffi.chatModel.hideChatOverlay();
+          Navigator.popUntil(context, ModalRoute.withName('/'));
+          stateGlobal.isInMainPage = true;
+          unawaited(SystemChrome.setEnabledSystemUIMode(
+            SystemUiMode.manual,
+            overlays: SystemUiOverlay.values,
+          ));
+        }
+      },
+      notifyUser: (reason) => showToast(translate(reason)),
+    );
+    return true;
   }
 
   handleToast(Map<String, dynamic> evt, SessionID sessionId, String peerId) {
@@ -1133,6 +1260,9 @@ class FfiModel with ChangeNotifier {
     parent.target?.imageModel.clearImage();
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
+    if (isMobile) {
+      _peerCloseGuard.clearEstablished(currentMobileCloseGeneration);
+    }
     dialogManager.dismissAll();
     dialogManager.showLoading(translate('Connecting...'),
         onCancel: closeConnection);
@@ -1260,7 +1390,15 @@ class FfiModel with ChangeNotifier {
     // There are display changes on the remote side,
     // which will cause some messages to refresh the canvas and dismiss dialogs.
     // So we add a delay here to ensure the dialog is displayed.
+    final scheduledGeneration =
+        isMobile ? currentMobileCloseGeneration : null;
     Future.delayed(Duration(milliseconds: 3000), () {
+      if (scheduledGeneration != null &&
+          (!_peerCloseGuard.isSessionLive(scheduledGeneration) ||
+              parent.target == null ||
+              parent.target!.closed)) {
+        return;
+      }
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
     });
   }
@@ -4424,6 +4562,7 @@ class FFI {
     ffiModel.waitForImageTimer = null;
     imageModel.clearImage();
     qualityMonitorModel.resetSessionMetrics();
+    ffiModel.beginMobilePeerCloseSession();
   }
 
   /// Start with the given [id]. Only transfer file if [isFileTransfer], only view camera if [isViewCamera], only port forward if [isPortForward].
@@ -4622,7 +4761,10 @@ class FFI {
       return;
     }
 
-    final cb = ffiModel.startEventListener(sessionId, id);
+    final mobileCloseGeneration =
+        isMobile ? ffiModel.currentMobileCloseGeneration : null;
+    final cb = ffiModel.startEventListener(sessionId, id,
+        mobileCloseGeneration: mobileCloseGeneration);
 
     imageModel.updateUserTextureRender();
     final hasGpuTextureRender = bind.mainHasGpuTextureRender();
@@ -4636,6 +4778,12 @@ class FFI {
     Future<void> dispatchMessage(EventToUI message) async {
       if (closed || attemptToken != _warmupAttemptToken) return;
       if (message is EventToUI_Event) {
+        if (shouldDropStaleMobileStreamEvent(
+          guard: MobilePeerCloseGuard.shared,
+          generation: mobileCloseGeneration,
+        )) {
+          return;
+        }
         if (message.field0 == "close") {
           if (attemptToken != null) {
             unawaited(MobileConnectWarmup.instance
