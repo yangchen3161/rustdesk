@@ -20,6 +20,32 @@ String Function(String)? kapiTranslateOverride;
 String kapiTranslate(String key) =>
     kapiTranslateOverride != null ? kapiTranslateOverride!(key) : translate(key);
 
+/// Default macOS brand name displayed across the KapiDesk shell, window
+/// titles, and macOS permission prompts when Rust's runtime `APP_NAME` is
+/// still the upstream `RustDesk` default.
+const String kKapiMacDefaultBrandName = 'KapiDesk';
+
+/// Resolves the macOS display brand name. Keeps explicit third-party custom
+/// client names intact while upgrading the default `RustDesk` string to
+/// `KapiDesk` so in-app UI matches the macOS `CFBundleDisplayName` and TCC
+/// System Settings entries.
+String resolveKapiMacBrandName(String? runtimeAppName) {
+  final trimmed = runtimeAppName?.trim() ?? '';
+  if (trimmed.isEmpty || trimmed.toLowerCase() == 'rustdesk') {
+    return kKapiMacDefaultBrandName;
+  }
+  return trimmed;
+}
+
+/// Replaces literal upstream `RustDesk` mentions inside localized prompts
+/// (e.g., macOS Screen Recording / Accessibility / Input Monitoring banners)
+/// with the active macOS display brand name.
+String kapiBrandizeText(String text, {String? brandName}) {
+  final resolved = resolveKapiMacBrandName(brandName);
+  if (resolved.toLowerCase() == 'rustdesk') return text;
+  return text.replaceAll('RustDesk', resolved);
+}
+
 /// Collapsed mini-pill window size for the macOS incoming connection card
 /// (28px tab bar + compact 56px pill + vertical breathing room).
 const Size kKapiCmCollapsedWindowSize = Size(300, 96);

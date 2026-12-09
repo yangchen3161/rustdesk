@@ -253,8 +253,16 @@ class _KapiConnectionCardState extends State<KapiConnectionCard>
         setState(() => _elapsedSeconds += 1);
       }
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
       gFFI.serverModel.tabController.onSelected?.call(client.id.toString());
+      if (isMacOS) {
+        try {
+          final brand = resolveKapiMacBrandName(bind.mainGetAppNameSync());
+          await windowManager.setTitle('${client.peerId} - $brand');
+        } catch (_) {
+          // Ignore if window title API is unavailable in tests or teardown.
+        }
+      }
     });
   }
 

@@ -47,6 +47,23 @@ void main() {
       expect(shouldUseKapiMacDesktopUi(), isFalse);
     });
 
+    test('resolves KapiDesk display brand and rewrites RustDesk prompts', () {
+      expect(resolveKapiMacBrandName(null), 'KapiDesk');
+      expect(resolveKapiMacBrandName(''), 'KapiDesk');
+      expect(resolveKapiMacBrandName('RustDesk'), 'KapiDesk');
+      expect(resolveKapiMacBrandName('rustdesk'), 'KapiDesk');
+      expect(resolveKapiMacBrandName('AcmeDesk'), 'AcmeDesk');
+
+      expect(
+        kapiBrandizeText('请给予 RustDesk "屏幕录制" 权限。'),
+        '请给予 KapiDesk "屏幕录制" 权限。',
+      );
+      expect(
+        kapiBrandizeText('Grant RustDesk "Accessibility"', brandName: 'AcmeDesk'),
+        'Grant AcmeDesk "Accessibility"',
+      );
+    });
+
     testWidgets('resolves Light and Dark palettes from Theme brightness',
         (tester) async {
       late KapiDesktopPalette lightPalette;
@@ -193,6 +210,8 @@ void main() {
       addTearDown(idController.dispose);
 
       var permTriggered = false;
+      var accTriggered = false;
+      var inputTriggered = false;
       var updateTriggered = false;
       var changelogTriggered = false;
       var updateDismissed = false;
@@ -221,9 +240,19 @@ void main() {
             ),
             missingPermissions: [
               KapiMissingPermissionItem(
-                label: 'Screen Capture required',
+                label: 'Screen Capture required for KapiDesk',
                 actionLabel: 'Configure',
                 onAction: () => permTriggered = true,
+              ),
+              KapiMissingPermissionItem(
+                label: 'Accessibility required for KapiDesk',
+                actionLabel: 'Configure',
+                onAction: () => accTriggered = true,
+              ),
+              KapiMissingPermissionItem(
+                label: 'Input Monitoring required for KapiDesk',
+                actionLabel: 'Configure',
+                onAction: () => inputTriggered = true,
               ),
             ],
             idController: idController,
@@ -240,7 +269,11 @@ void main() {
       );
 
       expect(find.text('Security Alert'), findsOneWidget);
-      expect(find.text('Screen Capture required'), findsOneWidget);
+      expect(find.text('Screen Capture required for KapiDesk'), findsOneWidget);
+      expect(find.text('Accessibility required for KapiDesk'), findsOneWidget);
+      expect(
+          find.text('Input Monitoring required for KapiDesk'), findsOneWidget);
+      expect(find.byKey(const Key('kapi_home_permissions_card')), findsOneWidget);
       expect(find.byKey(const Key('kapi_home_update_strip')), findsOneWidget);
       final badgeRect =
           tester.getRect(find.byKey(const Key('kapi_home_header_status_badge')));
@@ -248,6 +281,12 @@ void main() {
 
       await tester.tap(find.byKey(const Key('kapi_home_alert_action_btn')));
       expect(permTriggered, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_home_alert_action_btn_1')));
+      expect(accTriggered, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_home_alert_action_btn_2')));
+      expect(inputTriggered, isTrue);
 
       await tester.tap(find.byKey(const Key('kapi_home_update_action_btn')));
       expect(updateTriggered, isTrue);

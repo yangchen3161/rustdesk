@@ -125,6 +125,11 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   bool _registeredIdController = false;
   bool _registeredTextController = false;
   String _lastIncomingOnlySignature = '';
+  bool _canScreenRecording = true;
+  bool _isProcessTrusted = true;
+  bool _canInputMonitoring = true;
+  bool _daemonInstalled = true;
+  bool _permissionsInitialized = false;
 
   @override
   void initState() {
@@ -140,7 +145,16 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
       _registeredIdController = true;
     }
     windowManager.addListener(this);
+    _refreshPermissions(forceAll: true, notify: false);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (isMacOS) {
+        try {
+          await windowManager
+              .setTitle(resolveKapiMacBrandName(bind.mainGetAppNameSync()));
+        } catch (_) {
+          // Ignore if window title API is unavailable in tests or teardown.
+        }
+      }
       final lastRemoteId = await bind.mainGetLastRemoteId();
       if (mounted &&
           _idController.text.isEmpty &&
@@ -155,6 +169,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     });
     _statusTimer = periodic_immediate(const Duration(seconds: 1), () async {
       await _pollConnectStatus();
+      _refreshPermissions(forceAll: false, notify: true);
     });
   }
 
@@ -201,9 +216,48 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   }
 
   @override
+  void onWindowFocus() {
+    super.onWindowFocus();
+    _refreshPermissions(forceAll: true, notify: true);
+  }
+
+  @override
   void onWindowClose() {
     super.onWindowClose();
     bind.mainOnMainWindowClose();
+  }
+
+  void _refreshPermissions({required bool forceAll, required bool notify}) {
+    if (!isMacOS || (notify && !mounted)) return;
+    final prevScreen = _canScreenRecording;
+    final prevAcc = _isProcessTrusted;
+    final prevInput = _canInputMonitoring;
+    final prevDaemon = _daemonInstalled;
+
+    final needInit = !_permissionsInitialized;
+    if (needInit || forceAll || !_canScreenRecording) {
+      _canScreenRecording = bind.mainIsCanScreenRecording(prompt: false);
+    }
+    if (needInit || forceAll || !_isProcessTrusted) {
+      _isProcessTrusted = bind.mainIsProcessTrusted(prompt: false);
+    }
+    if (needInit || forceAll || !_canInputMonitoring) {
+      _canInputMonitoring = bind.mainIsCanInputMonitoring(prompt: false);
+    }
+    if (needInit || forceAll || !_daemonInstalled) {
+      _daemonInstalled = !bind.mainIsInstalled() ||
+          bind.mainIsInstalledDaemon(prompt: false);
+    }
+    _permissionsInitialized = true;
+
+    final changed = prevScreen != _canScreenRecording ||
+        prevAcc != _isProcessTrusted ||
+        prevInput != _canInputMonitoring ||
+        prevDaemon != _daemonInstalled;
+    if (notify && changed && mounted) {
+      setState(() {});
+      widget.onIncomingOnlySizeChanged?.call();
+    }
   }
 
   Future<void> _pollConnectStatus() async {
@@ -244,9 +298,13 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     }
     final isToUpdate = (isWindows || isMacOS) && bind.mainIsInstalled();
     final newVersion = bind.mainGetNewVersion();
-    final appName = bind.mainGetAppNameSync();
+    final rawAppName = bind.mainGetAppNameSync();
+    final brandName = resolveKapiMacBrandName(rawAppName);
     return KapiHomeUpdateNotice(
-      label: '${kapiTranslate("new-version-of-{$appName}-tip")} ($newVersion).',
+      label: kapiBrandizeText(
+        '${kapiTranslate("new-version-of-{$rawAppName}-tip")} ($newVersion).',
+        brandName: brandName,
+      ),
       actionLabel: kapiTranslate(isToUpdate ? 'Update' : 'Download'),
       onAction: () async {
         if (isToUpdate) {
@@ -271,40 +329,53 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   }
 
   List<KapiMissingPermissionItem> _collectMissingPermissions(
-      bool isOutgoingOnly) {
+      bool isOutgoingOnly, String brandName) {
     if (!isMacOS) return const [];
+    if (!_permissionsInitialized) {
+      _refreshPermissions(forceAll: true, notify: false);
+    }
     final hideHelpCards =
         bind.mainGetBuildinOption(key: kOptionHideHelpCards) == 'Y';
     final items = <KapiMissingPermissionItem>[];
-    if (!hideHelpCards &&
-        !isOutgoingOnly &&
-        !bind.mainIsCanScreenRecording(prompt: false)) {
+    if (!hideHelpCards && !isOutgoingOnly && !_canScreenRecording) {
       items.add(KapiMissingPermissionItem(
-        label: kapiTranslate('config_screen'),
+        label: kapiBrandizeText(
+          kapiTranslate('config_screen'),
+          brandName: brandName,
+        ),
         actionLabel: kapiTranslate('Configure'),
         onAction: widget.onRequestScreenRecording,
       ));
-    } else if (!hideHelpCards &&
-        !isOutgoingOnly &&
-        !bind.mainIsProcessTrusted(prompt: false)) {
+    }
+    if (!hideHelpCards && !isOutgoingOnly && !_isProcessTrusted) {
       items.add(KapiMissingPermissionItem(
-        label: kapiTranslate('config_acc'),
+        label: kapiBrandizeText(
+          kapiTranslate('config_acc'),
+          brandName: brandName,
+        ),
         actionLabel: kapiTranslate('Configure'),
         onAction: widget.onRequestAccessibility,
       ));
-    } else if (!hideHelpCards &&
-        !bind.mainIsCanInputMonitoring(prompt: false)) {
+    }
+    if (!hideHelpCards && !_canInputMonitoring) {
       items.add(KapiMissingPermissionItem(
-        label: kapiTranslate('config_input'),
+        label: kapiBrandizeText(
+          kapiTranslate('config_input'),
+          brandName: brandName,
+        ),
         actionLabel: kapiTranslate('Configure'),
         onAction: widget.onRequestInputMonitoring,
       ));
-    } else if (!isOutgoingOnly &&
+    }
+    if (!isOutgoingOnly &&
         !widget.svcStopped.value &&
         bind.mainIsInstalled() &&
-        !bind.mainIsInstalledDaemon(prompt: false)) {
+        !_daemonInstalled) {
       items.add(KapiMissingPermissionItem(
-        label: kapiTranslate('install_daemon_tip'),
+        label: kapiBrandizeText(
+          kapiTranslate('install_daemon_tip'),
+          brandName: brandName,
+        ),
         actionLabel: kapiTranslate('Install'),
         onAction: widget.onInstallDaemon,
       ));
@@ -331,8 +402,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     final isIncomingOnly = bind.isIncomingOnly();
     final isOutgoingOnly = bind.isOutgoingOnly();
     final disableSettings = bind.isDisableSettings();
-    final resolvedAppName = bind.mainGetAppNameSync().trim();
-    final brandName = resolvedAppName.isEmpty ? 'KapiDesk' : resolvedAppName;
+    final brandName = resolveKapiMacBrandName(bind.mainGetAppNameSync());
 
     return ChangeNotifierProvider<ServerModel>.value(
       value: widget.serverModel,
@@ -347,7 +417,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
             final svcStatus = stateGlobal.svcStatus.value;
             final updateNotice = _buildUpdateNotice(stateGlobal.updateUrl.value);
             final missingPermissions =
-                _collectMissingPermissions(isOutgoingOnly);
+                _collectMissingPermissions(isOutgoingOnly, brandName);
             if (isIncomingOnly) {
               final permSig = missingPermissions.map((e) => e.label).join('|');
               final signature =
@@ -548,15 +618,7 @@ class KapiDesktopHomeContent extends StatelessWidget {
                             label: systemError,
                           ),
                         if (missingPermissions.isNotEmpty)
-                          _buildAlertStrip(
-                            p: p,
-                            color: p.amber,
-                            bg: p.amberSoft,
-                            border: p.amberBorder,
-                            label: missingPermissions.first.label,
-                            actionLabel: missingPermissions.first.actionLabel,
-                            onAction: missingPermissions.first.onAction,
-                          ),
+                          _buildPermissionsCard(p, missingPermissions),
                         _buildLocalHostCard(p),
                         const SizedBox(height: 10),
                         Row(
@@ -625,15 +687,7 @@ class KapiDesktopHomeContent extends StatelessWidget {
                             label: systemError,
                           ),
                         if (missingPermissions.isNotEmpty)
-                          _buildAlertStrip(
-                            p: p,
-                            color: p.amber,
-                            bg: p.amberSoft,
-                            border: p.amberBorder,
-                            label: missingPermissions.first.label,
-                            actionLabel: missingPermissions.first.actionLabel,
-                            onAction: missingPermissions.first.onAction,
-                          ),
+                          _buildPermissionsCard(p, missingPermissions),
                         _buildTopSection(p),
                         const SizedBox(height: 14),
                         Expanded(child: _buildPeersCard(p)),
@@ -913,6 +967,73 @@ class KapiDesktopHomeContent extends StatelessWidget {
               child: Icon(Icons.close_rounded, size: 14, color: p.accentText),
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPermissionsCard(
+    KapiDesktopPalette p,
+    List<KapiMissingPermissionItem> items,
+  ) {
+    return Container(
+      key: const Key('kapi_home_permissions_card'),
+      margin: const EdgeInsets.only(bottom: 12),
+      decoration: BoxDecoration(
+        color: p.amberSoft,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: p.amberBorder),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var i = 0; i < items.length; i++) ...[
+            if (i > 0) Divider(height: 1, color: p.amberBorder),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              child: Row(
+                children: [
+                  Icon(Icons.warning_amber_rounded, size: 16, color: p.amber),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      items[i].label,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        color: p.amber,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  SizedBox(
+                    height: 26,
+                    child: ElevatedButton(
+                      key: i == 0
+                          ? const Key('kapi_home_alert_action_btn')
+                          : Key('kapi_home_alert_action_btn_$i'),
+                      onPressed: items[i].onAction,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: p.accent,
+                        foregroundColor: Colors.white,
+                        elevation: 0,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                      ),
+                      child: Text(
+                        items[i].actionLabel,
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );

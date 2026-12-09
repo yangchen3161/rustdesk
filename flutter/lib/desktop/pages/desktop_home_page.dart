@@ -78,10 +78,14 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           },
           onRequestAccessibility: () {
             bind.mainIsProcessTrusted(prompt: true);
+            launchUrl(Uri.parse(
+                'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'));
             watchIsProcessTrust = true;
           },
           onRequestInputMonitoring: () {
             bind.mainIsCanInputMonitoring(prompt: true);
+            launchUrl(Uri.parse(
+                'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent'));
             watchIsInputMonitoring = true;
           },
           onInstallDaemon: () {
