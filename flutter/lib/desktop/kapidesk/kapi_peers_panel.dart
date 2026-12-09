@@ -4,10 +4,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
+import 'package:flutter_hbb/common/widgets/kapi_device_manage_dialogs.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
+import 'package:flutter_hbb/models/kapi_account_trust.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -20,10 +22,12 @@ enum KapiPeerTabKind { myDevices, shared, recent, favorites, lan }
 enum KapiPeerCardAction {
   connect,
   fileTransfer,
+  shareDevice,
   toggleFavorite,
   addToMyDevices,
   rename,
   forgetPassword,
+  unbindDevice,
   remove,
 }
 
@@ -36,6 +40,8 @@ class KapiPeerEntry {
   final bool isSelf;
   final bool isFavorite;
   final bool canAddToMyDevices;
+  final bool canShare;
+  final bool canUnbind;
   final bool canRename;
   final bool canRemove;
   final bool hasSavedPassword;
@@ -50,6 +56,8 @@ class KapiPeerEntry {
     this.isSelf = false,
     this.isFavorite = false,
     this.canAddToMyDevices = false,
+    this.canShare = false,
+    this.canUnbind = false,
     this.canRename = false,
     this.canRemove = false,
     this.hasSavedPassword = false,
@@ -572,9 +580,11 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
               ? (isZh ? '本机' : 'This Mac')
               : (peer.ownedByMe
                   ? (isZh ? '同账号免密' : 'Passwordless')
-                  : (peer.tags.isNotEmpty
-                      ? peer.tags.first.toString()
-                      : (isZh ? '云端同步' : 'Cloud')));
+                  : (peer.passwordlessScope == 'shared'
+                      ? (isZh ? '共享免密' : 'Direct')
+                      : (peer.tags.isNotEmpty
+                          ? peer.tags.first.toString()
+                          : (isZh ? '云端同步' : 'Cloud'))));
           return KapiPeerEntry(
             peer: peer,
             sourceTab: PeerTabIndex.ab,
@@ -583,6 +593,8 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             isSelf: isSelf,
             isFavorite: _favoriteIds.contains(peer.id),
             canAddToMyDevices: false,
+            canShare: isLoggedIn && peer.ownedByMe,
+            canUnbind: isLoggedIn && peer.ownedByMe,
             canRename: personalAb.canWrite(),
             canRemove: personalAb.canWrite(),
             hasSavedPassword: peer.hash.isNotEmpty,
@@ -595,13 +607,16 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         for (final ab in gFFI.abModel.addressbooks.values) {
           if (ab.isPersonal()) continue;
           final owner = (ab.sharedProfile()?.owner ?? '').trim();
-          final tag = owner.isNotEmpty
+          final baseTag = owner.isNotEmpty
               ? (isZh ? '来自 $owner' : 'From $owner')
               : ab.name();
           final defaultPw = _extractSharedPassword(ab);
           for (final peer in ab.peers) {
             if (!seen.add(peer.id)) continue;
             final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
+            final tag = peer.passwordlessScope == 'shared'
+                ? (isZh ? '$baseTag · 免密' : '$baseTag · Direct')
+                : baseTag;
             result.add(KapiPeerEntry(
               peer: peer,
               sourceTab: PeerTabIndex.ab,
@@ -803,6 +818,43 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         break;
       case KapiPeerCardAction.fileTransfer:
         await _connectEntry(entry, isFileTransfer: true);
+        break;
+      case KapiPeerCardAction.shareDevice:
+        await showKapiShareDeviceDialog(
+          context,
+          peer: peer,
+          isZh: _isZhUi,
+        );
+        break;
+      case KapiPeerCardAction.unbindDevice:
+        var isSelfPeer = entry.isSelf;
+        if (!isSelfPeer) {
+          try {
+            final myId = trimID(await bind.mainGetMyId());
+            if (myId.isNotEmpty && myId == trimID(peer.id)) {
+              isSelfPeer = true;
+            }
+          } catch (_) {}
+        }
+        if (!mounted) break;
+        final unbound = await showKapiUnbindDeviceDialog(
+          context,
+          peer: peer,
+          isSelf: isSelfPeer,
+          isZh: _isZhUi,
+          onUnbound: () async {
+            if (isSelfPeer) {
+              await clearKapiAccountTrust();
+            }
+            await gFFI.userModel.refreshCurrentUser(refreshOtherModels: false);
+            await gFFI.abModel
+                .pullAllBooksForCurrentSession(force: true, quiet: true);
+            await gFFI.groupModel.pull(force: true, quiet: true);
+          },
+        );
+        if (unbound) {
+          showToast(_isZhUi ? '已解绑设备' : 'Device unbound');
+        }
         break;
       case KapiPeerCardAction.toggleFavorite:
         final favs = (await bind.mainGetFav()).toList();
@@ -1470,23 +1522,29 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                       ),
                       if (entry.tag.isNotEmpty) ...[
                         const SizedBox(width: 5),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 1,
-                          ),
-                          decoration: BoxDecoration(
-                            color: p.accentSoft,
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Text(
-                            entry.tag,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w600,
-                              color: p.accentText,
+                        Flexible(
+                          flex: 0,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 112),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 1,
+                              ),
+                              decoration: BoxDecoration(
+                                color: p.accentSoft,
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                entry.tag,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w600,
+                                  color: p.accentText,
+                                ),
+                              ),
                             ),
                           ),
                         ),
@@ -1625,6 +1683,11 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
         KapiPeerCardAction.fileTransfer,
         isZh ? '传输文件' : kapiTranslate('Transfer file'),
       ),
+      if (entry.canShare)
+        item(
+          KapiPeerCardAction.shareDevice,
+          isZh ? '共享给同事' : 'Share with colleague',
+        ),
       if (entry.canAddToMyDevices)
         item(
           KapiPeerCardAction.addToMyDevices,
@@ -1643,14 +1706,19 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
           KapiPeerCardAction.forgetPassword,
           isZh ? '忘记密码' : kapiTranslate('Forget Password'),
         ),
-      if (entry.canRemove) ...[
-        const PopupMenuDivider(height: 8),
+      if (entry.canUnbind || entry.canRemove) const PopupMenuDivider(height: 8),
+      if (entry.canUnbind)
+        item(
+          KapiPeerCardAction.unbindDevice,
+          isZh ? '解绑设备' : 'Unbind device',
+          color: p.danger,
+        ),
+      if (entry.canRemove)
         item(
           KapiPeerCardAction.remove,
           isZh ? '移除' : kapiTranslate('Remove'),
           color: p.danger,
         ),
-      ],
     ];
   }
 }
