@@ -171,10 +171,21 @@ pub fn refresh_options() {
 
 #[inline]
 pub fn get_option<T: AsRef<str>>(key: T) -> String {
+    let key_str = key.as_ref();
+    if crate::kapi_privacy_guard::is_auto_unlock_secret_option(key_str) {
+        return "".to_owned();
+    }
+    if crate::kapi_privacy_guard::is_privacy_guard_status_option(key_str) {
+        return if crate::kapi_privacy_guard::has_auto_unlock_password() {
+            "Y".to_owned()
+        } else {
+            "".to_owned()
+        };
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let map = OPTIONS.lock().unwrap();
-        if let Some(v) = map.get(key.as_ref()) {
+        if let Some(v) = map.get(key_str) {
             v.to_owned()
         } else {
             "".to_owned()
@@ -182,7 +193,7 @@ pub fn get_option<T: AsRef<str>>(key: T) -> String {
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        crate::client::adaptive_connect::get_mobile_option_serialized(key.as_ref())
+        crate::client::adaptive_connect::get_mobile_option_serialized(key_str)
     }
 }
 
@@ -432,6 +443,9 @@ pub fn get_options() -> String {
     };
     let mut m = serde_json::Map::new();
     for (k, v) in options.iter() {
+        if crate::kapi_privacy_guard::is_non_persisted_privacy_option(k) {
+            continue;
+        }
         m.insert(k.into(), v.to_owned().into());
     }
     serde_json::to_string(&m).unwrap_or_default()
@@ -497,7 +511,10 @@ pub fn set_options(m: HashMap<String, String>) {
     hbb_common::allow_err!(try_set_options(m));
 }
 
-pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()> {
+pub fn try_set_options(mut m: HashMap<String, String>) -> hbb_common::ResultType<()> {
+    // Secret / status keys for Keychain auto-unlock must never be persisted to Config::options.
+    m.remove(crate::kapi_privacy_guard::OPTION_KAPI_AUTO_UNLOCK_PASSWORD);
+    m.remove(crate::kapi_privacy_guard::OPTION_KAPI_AUTO_UNLOCK_PASSWORD_SET);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         if !crate::trusted_devices::config::changes_authentication(&m) {
@@ -539,6 +556,36 @@ pub fn is_kapi_account_trust_option(key: &str) -> bool {
         || key == crate::kapi_account_trust::OPTION_ALLOW_SHARED_ACCOUNT_CONNECT
 }
 
+pub fn is_kapi_privacy_guard_option(key: &str) -> bool {
+    crate::kapi_privacy_guard::is_privacy_guard_config_option(key)
+        || crate::kapi_privacy_guard::is_non_persisted_privacy_option(key)
+}
+
+pub fn set_kapi_privacy_guard_option(key: String, value: String) -> hbb_common::ResultType<()> {
+    if crate::kapi_privacy_guard::is_privacy_guard_status_option(&key) {
+        hbb_common::bail!("Option '{}' is read-only", key);
+    }
+    if crate::kapi_privacy_guard::is_auto_unlock_secret_option(&key) {
+        if value.is_empty() {
+            crate::kapi_privacy_guard::clear_auto_unlock_password()?;
+            // Clearing the Keychain password also disables auto-unlock cleanly.
+            return set_kapi_trust_option(
+                crate::kapi_privacy_guard::OPTION_KAPI_AUTO_UNLOCK_ENABLED.to_owned(),
+                String::new(),
+            );
+        }
+        return crate::kapi_privacy_guard::verify_and_store_auto_unlock_password(&value);
+    }
+    crate::kapi_privacy_guard::validate_privacy_guard_toggle_value(&key, &value)?;
+    if key == crate::kapi_privacy_guard::OPTION_KAPI_AUTO_UNLOCK_ENABLED
+        && value == "Y"
+        && !crate::kapi_privacy_guard::has_auto_unlock_password()
+    {
+        hbb_common::bail!("Auto-unlock password not configured");
+    }
+    set_kapi_trust_option(key, value)
+}
+
 pub fn set_kapi_trust_option(key: String, value: String) -> hbb_common::ResultType<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -552,6 +599,10 @@ pub fn set_kapi_trust_option(key: String, value: String) -> hbb_common::ResultTy
 
 #[inline]
 pub fn set_option(key: String, value: String) {
+    if is_kapi_privacy_guard_option(&key) {
+        hbb_common::allow_err!(set_kapi_privacy_guard_option(key, value));
+        return;
+    }
     if is_kapi_account_trust_option(&key) {
         hbb_common::allow_err!(set_kapi_trust_option(key, value));
         return;

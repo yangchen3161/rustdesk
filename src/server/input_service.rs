@@ -1556,20 +1556,23 @@ pub async fn lock_screen() {
             handle_key(&key_event);
         });
     } else if #[cfg(target_os = "macos")] {
-        // CGSession -suspend not real lock screen, it is user switch
-        std::thread::spawn(|| {
-            let mut key_event = KeyEvent::new();
+        // Prefer native SACLockScreenImmediate (works reliably even with EventTap /
+        // Privacy Mode active), falling back to Cmd+Ctrl+Q only if unavailable.
+        if !crate::kapi_privacy_guard::lock_screen_native() {
+            std::thread::spawn(|| {
+                let mut key_event = KeyEvent::new();
 
-            key_event.set_chr('q' as _);
-            key_event.modifiers.push(ControlKey::Meta.into());
-            key_event.modifiers.push(ControlKey::Control.into());
-            key_event.mode = KeyboardMode::Legacy.into();
+                key_event.set_chr('q' as _);
+                key_event.modifiers.push(ControlKey::Meta.into());
+                key_event.modifiers.push(ControlKey::Control.into());
+                key_event.mode = KeyboardMode::Legacy.into();
 
-            key_event.down = true;
-            handle_key(&key_event);
-            key_event.down = false;
-            handle_key(&key_event);
-        });
+                key_event.down = true;
+                handle_key(&key_event);
+                key_event.down = false;
+                handle_key(&key_event);
+            });
+        }
     } else {
     crate::platform::lock_screen();
     }

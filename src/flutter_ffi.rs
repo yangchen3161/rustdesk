@@ -1023,6 +1023,9 @@ pub fn main_get_error() -> String {
 }
 
 pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result<()> {
+    if is_kapi_privacy_guard_option(&key) {
+        return set_kapi_privacy_guard_option(key, value);
+    }
     if is_kapi_account_trust_option(&key) {
         return set_kapi_trust_option(key, value);
     }
@@ -1102,6 +1105,20 @@ pub fn main_get_options_sync() -> SyncReturn<String> {
 
 pub fn main_set_options(json: String) -> hbb_common::anyhow::Result<()> {
     let mut map: HashMap<String, String> = serde_json::from_str(&json).unwrap_or(HashMap::new());
+    crate::kapi_privacy_guard::scrub_auto_unlock_secret_options(&mut map);
+    // Preserve live Privacy Guard toggles across bulk option writes instead of
+    // allowing callers to overwrite or silently clear them.
+    for key in [
+        crate::kapi_privacy_guard::OPTION_KAPI_PRIVACY_GUARD,
+        crate::kapi_privacy_guard::OPTION_KAPI_AUTO_UNLOCK_ENABLED,
+    ] {
+        let current = config::Config::get_option(key);
+        if current.is_empty() {
+            map.remove(key);
+        } else {
+            map.insert(key.to_owned(), current);
+        }
+    }
     #[cfg(target_os = "android")]
     {
         let allow_perm_change_in_accept_window = config::option2bool(

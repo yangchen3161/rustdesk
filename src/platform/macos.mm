@@ -1,10 +1,17 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#import <OpenDirectory/OpenDirectory.h>
+#import <Security/Security.h>
 #include <Security/Authorization.h>
 #include <Security/AuthorizationTags.h>
 
 #include <CoreGraphics/CoreGraphics.h>
+#include <atomic>
+#include <dlfcn.h>
+#include <string.h>
+#include <unistd.h>
 #include <vector>
 #include <map>
 #include <set>
@@ -321,6 +328,10 @@ static uint64_t g_lastReconfigTimestamp = 0;
 // Flag indicating whether a delayed blackout reapplication is already scheduled.
 // Prevents multiple concurrent delayed tasks from being created.
 static bool g_blackoutReapplicationScheduled = false;
+
+// Monotonic epoch incremented on privacy mode start/stop so deferred main-queue
+// callbacks (such as Lock Screen EventTap retry) ignore stale generations.
+static uint64_t g_privacyModeEpoch = 0;
 
 // Use CFStringRef (UUID) as key instead of CGDirectDisplayID for stability across reconnections
 // CGDirectDisplayID can change when displays are reconnected, but UUID remains stable
@@ -736,6 +747,38 @@ static bool SetupEventTapOnMainThread() {
     return success;
 }
 
+static bool SetupEventTapOnMainThread();
+extern "C" bool MacIsScreenLocked();
+
+// Schedules bounded main-queue retries to attach CGEventTap when privacy mode
+// was activated while macOS Lock Screen Secure Event Input temporarily blocked
+// CGEventTapCreate. Always called on main thread; uses try_to_lock for safety.
+static void ScheduleEventTapRetryOnMainThread(uint64_t epoch, uint32_t remainingAttempts) {
+    if (remainingAttempts == 0) {
+        NSLog(@"MacSetPrivacyMode: Deferred CGEventTap retry limit reached");
+        return;
+    }
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
+        dispatch_get_main_queue(),
+        ^{
+            std::unique_lock<std::mutex> lock(g_privacyModeMutex, std::try_to_lock);
+            if (!lock.owns_lock()) {
+                ScheduleEventTapRetryOnMainThread(epoch, remainingAttempts);
+                return;
+            }
+            if (!g_privacyModeActive || g_privacyModeEpoch != epoch || g_eventTap != NULL) {
+                return;
+            }
+            if (SetupEventTapOnMainThread()) {
+                NSLog(@"MacSetPrivacyMode: Deferred CGEventTap attached after unlock");
+            } else {
+                lock.unlock();
+                ScheduleEventTapRetryOnMainThread(epoch, remainingAttempts - 1);
+            }
+        });
+}
+
 // Helper function to tear down EventTap on the main thread
 static void TeardownEventTapOnMainThread() {
     void (^teardownBlock)(void) = ^{
@@ -794,6 +837,7 @@ static bool TurnOffPrivacyModeInternal() {
     // Clean up
     g_originalGammas.clear();
     g_privacyModeActive = false;
+    g_privacyModeEpoch++;
     g_privacyModeShutdownRequested = false;
     g_lastReconfigTimestamp = 0;
     g_blackoutReapplicationScheduled = false;
@@ -802,19 +846,21 @@ static bool TurnOffPrivacyModeInternal() {
 }
 
 extern "C" bool MacSetPrivacyMode(bool on) {
-    if (!on && ![NSThread isMainThread]) {
-        {
+    // Always execute both enable and disable on the main queue BEFORE acquiring
+    // g_privacyModeMutex so main-thread callbacks (RunBlackoutMonitor,
+    // DisplayReconfigurationCallback, ScheduleAsyncPrivacyModeShutdown) can never
+    // AB-BA deadlock against a background thread holding g_privacyModeMutex and
+    // calling dispatch_sync(main_queue).
+    if (![NSThread isMainThread]) {
+        if (!on) {
             std::lock_guard<std::mutex> lock(g_privacyModeMutex);
             if (!g_privacyModeActive) {
                 return true;
             }
         }
-        // The blackout monitor, the reconfiguration callback and the deferred shutdown lock
-        // g_privacyModeMutex on the main thread, so the teardown must not wait for the main
-        // queue while holding the mutex. Turn privacy mode off on the main queue instead.
-        __block bool result = true;
+        __block bool result = false;
         dispatch_sync(dispatch_get_main_queue(), ^{
-            result = MacSetPrivacyMode(false);
+            result = MacSetPrivacyMode(on);
         });
         return result;
     }
@@ -825,9 +871,18 @@ extern "C" bool MacSetPrivacyMode(bool on) {
             return true;
         }
         
-        // 1. Input Blocking - set up EventTap on main thread
-        if (!SetupEventTapOnMainThread()) {
-            return false;
+        // 1. Input Blocking - set up EventTap on main thread.
+        // At macOS Lock Screen (Secure Event Input), CGEventTapCreate may temporarily
+        // return NULL; allow continuing with Gamma blackout ONLY when the screen is
+        // actually locked, and lazily attach EventTap once unlocked. On an unlocked
+        // desktop, missing Accessibility permission must fail honestly.
+        bool tapReady = SetupEventTapOnMainThread();
+        if (!tapReady) {
+            if (!MacIsScreenLocked()) {
+                NSLog(@"MacSetPrivacyMode: CGEventTap failed on unlocked desktop; aborting privacy mode");
+                return false;
+            }
+            NSLog(@"MacSetPrivacyMode: CGEventTap unavailable at Lock Screen (Secure Input); continuing with Gamma blackout and deferred EventTap retry");
         }
 
         // 2. Register display reconfiguration callback to handle hot-plug events
@@ -902,9 +957,10 @@ extern "C" bool MacSetPrivacyMode(bool on) {
             }
         }
         
-        // Return false if any display failed to blackout - privacy mode requires ALL displays to be blacked out
-        if (blackoutAttemptCount > 0 && blackoutSuccessCount < blackoutAttemptCount) {
-            NSLog(@"MacSetPrivacyMode: Failed to blackout all displays (%u/%u succeeded)", blackoutSuccessCount, blackoutAttemptCount);
+        // Fail closed unless EVERY online display (and at least one display) was
+        // genuinely blacked out. Never report active privacy mode with 0 blackouts.
+        if (count == 0 || blackoutAttemptCount != count || blackoutSuccessCount != count) {
+            NSLog(@"MacSetPrivacyMode: Failed to blackout all online displays (%u/%u succeeded, count=%u)", blackoutSuccessCount, blackoutAttemptCount, count);
             // Clean up: unregister callback and disable event tap since we're failing
             CGDisplayRemoveReconfigurationCallback(DisplayReconfigurationCallback, NULL);
             TeardownEventTapOnMainThread();
@@ -919,9 +975,349 @@ extern "C" bool MacSetPrivacyMode(bool on) {
         }
         
         g_privacyModeActive = true;
+        g_privacyModeEpoch++;
+        // Monitor and reapply blackout across async ColorSync / display-wake gamma resets.
+        ScheduleDelayedBlackoutReapplication("after privacy mode enabled");
+        if (!tapReady) {
+            ScheduleEventTapRetryOnMainThread(g_privacyModeEpoch, 120);
+        }
         return true;
 
     } else {
         return TurnOffPrivacyModeInternal();
+    }
+}
+
+extern "C" uint64_t MacGetPrivacyModeEpoch() {
+    std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+    return g_privacyModeActive ? g_privacyModeEpoch : 0;
+}
+
+static NSString *const kKapiAutoUnlockKeychainService = @"work.kapi.kapidesk.auto-unlock";
+
+static void ZeroizeBuffer(void *buf, size_t len) {
+    if (buf == NULL || len == 0) return;
+    volatile uint8_t *p = static_cast<volatile uint8_t *>(buf);
+    for (size_t i = 0; i < len; i++) {
+        p[i] = 0;
+    }
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+}
+
+extern "C" bool MacWakeDisplay() {
+    IOPMAssertionID assertionID = 0;
+    IOReturn ret = IOPMAssertionDeclareUserActivity(
+        CFSTR("KapiDesk Privacy Guard Display Wake"),
+        kIOPMUserActiveLocal,
+        &assertionID);
+    if (ret == kIOReturnSuccess) {
+        if (assertionID != 0) {
+            IOPMAssertionRelease(assertionID);
+        }
+        return true;
+    }
+    return false;
+}
+
+extern "C" bool MacIsScreenLocked() {
+    @autoreleasepool {
+        CFDictionaryRef sessionDict = CGSessionCopyCurrentDictionary();
+        if (sessionDict == NULL) {
+            return false;
+        }
+        NSDictionary *dict = (NSDictionary *)sessionDict;
+        NSNumber *locked = dict[@"CGSSessionScreenIsLocked"];
+        bool isLocked = [locked boolValue];
+        CFRelease(sessionDict);
+        return isLocked;
+    }
+}
+
+extern "C" bool MacLockScreenImmediate() {
+    static void (*lockFn)(void) = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *handle = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_LAZY);
+        if (handle != NULL) {
+            lockFn = (void (*)(void))dlsym(handle, "SACLockScreenImmediate");
+        }
+    });
+    if (lockFn == NULL) {
+        return false;
+    }
+    lockFn();
+    return true;
+}
+
+// Verifies password against the current local macOS user via OpenDirectory before
+// saving exclusively in the user's local macOS Login Keychain.
+// Returns: 0 = ok, 1 = invalid input, 2 = wrong password, 3 = keychain write failed, 4 = OD error.
+extern "C" int32_t MacVerifyAndStoreAutoUnlockPassword(const char *passwordUtf8) {
+    @autoreleasepool {
+        if (passwordUtf8 == NULL || passwordUtf8[0] == '\0') {
+            return 1;
+        }
+        NSString *username = NSUserName();
+        if (username == nil || username.length == 0) {
+            return 4;
+        }
+        size_t rawLen = strlen(passwordUtf8);
+        NSString *pwd = [[[NSString alloc] initWithBytes:passwordUtf8
+                                                  length:rawLen
+                                                encoding:NSUTF8StringEncoding] autorelease];
+        if (pwd == nil || pwd.length == 0) {
+            return 1;
+        }
+
+        NSError *odErr = nil;
+        ODNode *node = [ODNode nodeWithSession:[ODSession defaultSession]
+                                          name:@"/Local/Default"
+                                         error:&odErr];
+        if (node == nil) {
+            return 4;
+        }
+        ODRecord *record = [node recordWithRecordType:kODRecordTypeUsers
+                                                 name:username
+                                           attributes:nil
+                                                error:&odErr];
+        if (record == nil) {
+            return 4;
+        }
+        BOOL verified = [record verifyPassword:pwd error:&odErr];
+        if (!verified) {
+            return 2;
+        }
+
+        NSMutableData *secretData = [[NSMutableData alloc] initWithBytes:passwordUtf8 length:rawLen];
+        if (secretData == nil || secretData.length == 0) {
+            [secretData release];
+            return 1;
+        }
+        NSDictionary *query = @{
+            (id)kSecClass: (id)kSecClassGenericPassword,
+            (id)kSecAttrService: kKapiAutoUnlockKeychainService,
+            (id)kSecAttrAccount: username,
+        };
+        NSDictionary *attrs = @{
+            (id)kSecValueData: secretData,
+            (id)kSecAttrAccessible: (id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        };
+        OSStatus status = SecItemUpdate((CFDictionaryRef)query,
+                                        (CFDictionaryRef)attrs);
+        if (status == errSecItemNotFound) {
+            NSMutableDictionary *addQuery = [[query mutableCopy] autorelease];
+            [addQuery addEntriesFromDictionary:attrs];
+            status = SecItemAdd((CFDictionaryRef)addQuery, NULL);
+        }
+        ZeroizeBuffer(secretData.mutableBytes, secretData.length);
+        [secretData release];
+        return (status == errSecSuccess) ? 0 : 3;
+    }
+}
+
+extern "C" bool MacClearAutoUnlockPassword() {
+    @autoreleasepool {
+        NSString *username = NSUserName();
+        if (username == nil || username.length == 0) {
+            return false;
+        }
+        NSDictionary *query = @{
+            (id)kSecClass: (id)kSecClassGenericPassword,
+            (id)kSecAttrService: kKapiAutoUnlockKeychainService,
+            (id)kSecAttrAccount: username,
+        };
+        OSStatus status = SecItemDelete((CFDictionaryRef)query);
+        return status == errSecSuccess || status == errSecItemNotFound;
+    }
+}
+
+extern "C" bool MacHasAutoUnlockPassword() {
+    @autoreleasepool {
+        NSString *username = NSUserName();
+        if (username == nil || username.length == 0) {
+            return false;
+        }
+        NSDictionary *query = @{
+            (id)kSecClass: (id)kSecClassGenericPassword,
+            (id)kSecAttrService: kKapiAutoUnlockKeychainService,
+            (id)kSecAttrAccount: username,
+            (id)kSecReturnAttributes: @YES,
+            (id)kSecMatchLimit: (id)kSecMatchLimitOne,
+            (id)kSecUseAuthenticationUI: (id)kSecUseAuthenticationUIFail,
+        };
+        CFTypeRef result = NULL;
+        OSStatus status = SecItemCopyMatching((CFDictionaryRef)query, &result);
+        if (result != NULL) {
+            CFRelease(result);
+        }
+        return status == errSecSuccess;
+    }
+}
+
+static bool IsAutoUnlockStillSafe(uint64_t expectedEpoch) {
+    if (expectedEpoch == 0 || !MacIsScreenLocked()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+    return g_privacyModeActive && g_privacyModeEpoch == expectedEpoch;
+}
+
+static void PostKapiTaggedKey(CGEventSourceRef src, CGKeyCode keyCode, CGEventFlags flags, bool keyDown) {
+    CGEventRef ev = CGEventCreateKeyboardEvent(src, keyCode, keyDown);
+    if (ev == NULL) return;
+    CGEventSetFlags(ev, flags);
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, ENIGO_INPUT_EXTRA_VALUE);
+    CGEventPost(kCGHIDEventTap, ev);
+    CFRelease(ev);
+}
+
+static void PostKapiTaggedUnicodeUnits(CGEventSourceRef src, const UniChar *units, UniCharCount count) {
+    CGEventRef down = CGEventCreateKeyboardEvent(src, 0, true);
+    if (down != NULL) {
+        CGEventSetFlags(down, 0);
+        CGEventKeyboardSetUnicodeString(down, count, units);
+        CGEventSetIntegerValueField(down, kCGEventSourceUserData, ENIGO_INPUT_EXTRA_VALUE);
+        CGEventPost(kCGHIDEventTap, down);
+        CFRelease(down);
+    }
+    CGEventRef up = CGEventCreateKeyboardEvent(src, 0, false);
+    if (up != NULL) {
+        CGEventSetFlags(up, 0);
+        CGEventKeyboardSetUnicodeString(up, count, units);
+        CGEventSetIntegerValueField(up, kCGEventSourceUserData, ENIGO_INPUT_EXTRA_VALUE);
+        CGEventPost(kCGHIDEventTap, up);
+        CFRelease(up);
+    }
+}
+
+extern "C" bool MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch) {
+    @autoreleasepool {
+        if (!IsAutoUnlockStillSafe(expectedEpoch)) {
+            return false;
+        }
+        NSString *username = NSUserName();
+        if (username == nil || username.length == 0) {
+            return false;
+        }
+        NSDictionary *query = @{
+            (id)kSecClass: (id)kSecClassGenericPassword,
+            (id)kSecAttrService: kKapiAutoUnlockKeychainService,
+            (id)kSecAttrAccount: username,
+            (id)kSecReturnData: @YES,
+            (id)kSecMatchLimit: (id)kSecMatchLimitOne,
+            (id)kSecUseAuthenticationUI: (id)kSecUseAuthenticationUIFail,
+        };
+        CFTypeRef rawResult = NULL;
+        OSStatus status = SecItemCopyMatching((CFDictionaryRef)query, &rawResult);
+        if (status != errSecSuccess || rawResult == NULL) {
+            if (rawResult != NULL) {
+                CFRelease(rawResult);
+            }
+            return false;
+        }
+        CFDataRef secretRef = (CFDataRef)rawResult;
+        CFIndex byteLen = CFDataGetLength(secretRef);
+        if (byteLen <= 0) {
+            CFRelease(secretRef);
+            return false;
+        }
+        std::vector<uint8_t> utf8Buf((size_t)byteLen);
+        CFDataGetBytes(secretRef, CFRangeMake(0, byteLen), utf8Buf.data());
+        CFRelease(secretRef);
+
+        CFStringRef cfPwd = CFStringCreateWithBytes(
+            kCFAllocatorDefault,
+            utf8Buf.data(),
+            (CFIndex)utf8Buf.size(),
+            kCFStringEncodingUTF8,
+            false);
+        ZeroizeBuffer(utf8Buf.data(), utf8Buf.size());
+        if (cfPwd == NULL) {
+            return false;
+        }
+        CFIndex charCount = CFStringGetLength(cfPwd);
+        std::vector<UniChar> chars((size_t)(charCount > 0 ? charCount : 0));
+        if (charCount > 0) {
+            CFStringGetCharacters(cfPwd, CFRangeMake(0, charCount), chars.data());
+        }
+        CFRelease(cfPwd);
+        if (chars.empty()) {
+            return false;
+        }
+
+        // Wake the display and wait briefly for Lock Screen input field readiness.
+        MacWakeDisplay();
+        usleep(350000);
+
+        if (!IsAutoUnlockStillSafe(expectedEpoch)) {
+            ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
+            return false;
+        }
+
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        if (src == NULL) {
+            ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
+            return false;
+        }
+
+        // Clear any stray partial characters in the Lock Screen password field (Cmd+A, Backspace),
+        // re-verifying Lock Screen + active Privacy Guard epoch before each step.
+        if (!IsAutoUnlockStillSafe(expectedEpoch)) {
+            CFRelease(src);
+            ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
+            return false;
+        }
+        PostKapiTaggedKey(src, 0x00 /* kVK_ANSI_A */, kCGEventFlagMaskCommand, true);
+        PostKapiTaggedKey(src, 0x00 /* kVK_ANSI_A */, kCGEventFlagMaskCommand, false);
+        usleep(15000);
+
+        if (!IsAutoUnlockStillSafe(expectedEpoch)) {
+            CFRelease(src);
+            ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
+            return false;
+        }
+        PostKapiTaggedKey(src, 0x33 /* kVK_Delete */, 0, true);
+        PostKapiTaggedKey(src, 0x33 /* kVK_Delete */, 0, false);
+        usleep(20000);
+
+        for (size_t i = 0; i < chars.size(); i++) {
+            if (!IsAutoUnlockStillSafe(expectedEpoch)) {
+                CFRelease(src);
+                ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
+                return false;
+            }
+            UniChar ch = chars[i];
+            if (ch >= 0xD800 && ch <= 0xDBFF && (i + 1) < chars.size()) {
+                UniChar next = chars[i + 1];
+                if (next >= 0xDC00 && next <= 0xDFFF) {
+                    UniChar pair[2] = { ch, next };
+                    PostKapiTaggedUnicodeUnits(src, pair, 2);
+                    i++;
+                    usleep(12000);
+                    continue;
+                }
+            }
+            PostKapiTaggedUnicodeUnits(src, &ch, 1);
+            usleep(12000);
+        }
+        ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
+
+        usleep(20000);
+        if (!IsAutoUnlockStillSafe(expectedEpoch)) {
+            CFRelease(src);
+            return false;
+        }
+        PostKapiTaggedKey(src, 0x24 /* kVK_Return */, 0, true);
+        PostKapiTaggedKey(src, 0x24 /* kVK_Return */, 0, false);
+        CFRelease(src);
+
+        // Re-enforce Gamma blackout across the Lock Screen -> Aqua Desktop ColorSync transition.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+            if (g_privacyModeActive && g_privacyModeEpoch == expectedEpoch) {
+                ScheduleDelayedBlackoutReapplication("after auto-unlock transition");
+            }
+        });
+        return true;
     }
 }

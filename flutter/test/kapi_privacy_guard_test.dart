@@ -1,0 +1,297 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common/widgets/dialog.dart';
+import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
+import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/models/kapi_privacy_guard.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class _TranslateFakeBinding extends Fake implements RustdeskImpl {
+  @override
+  String translate({required String name, required String locale, hint}) {
+    const zh = {
+      'Password Required': '需要密码',
+      'verify_rustdesk_password_tip': '验证 RustDesk 密码',
+      'Password': '密码',
+      'Enter your password': '请输入密码',
+      'Remember password': '记住密码',
+      'Wrong Password': '密码错误',
+      'Empty Password': '密码不能为空',
+      'Cancel': '取消',
+      'OK': '确认',
+    };
+    return zh[name] ?? name;
+  }
+
+  @override
+  String mainGetLocalOption({required String key, hint}) => '';
+}
+
+void main() {
+  setUpAll(() {
+    platformFFI.setBindingForTesting(_TranslateFakeBinding());
+  });
+
+  group('KapiPrivacyGuard model & settings card', () {
+    testWidgets(
+        'enables Privacy Guard, verifies macOS password in Keychain, skips Keychain reads when hidden, and clears cleanly',
+        (tester) async {
+      final options = <String, String>{};
+      var keychainHasPassword = false;
+      var keychainReads = 0;
+      String? storedPassword;
+
+      final bindings = KapiPrivacyGuardBindings(
+        getOptionSync: (key) {
+          if (key == kOptionKapiAutoUnlockPasswordSet) {
+            keychainReads++;
+            return keychainHasPassword ? 'Y' : '';
+          }
+          if (key == kOptionKapiAutoUnlockPassword) {
+            return '';
+          }
+          return options[key] ?? '';
+        },
+        setOption: (key, value) async {
+          if (key == kOptionKapiAutoUnlockPassword) {
+            if (value.isEmpty) {
+              keychainHasPassword = false;
+              storedPassword = null;
+              options[kOptionKapiAutoUnlockEnabled] = '';
+              return;
+            }
+            if (value != 'correct-mac-pw') {
+              throw Exception('Invalid macOS login password');
+            }
+            keychainHasPassword = true;
+            storedPassword = value;
+            return;
+          }
+          if (key == kOptionKapiAutoUnlockEnabled &&
+              value == 'Y' &&
+              !keychainHasPassword) {
+            throw Exception('Auto-unlock password not configured');
+          }
+          options[key] = value;
+        },
+      );
+
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) => SingleChildScrollView(
+              child: KapiPrivacyGuardCard(
+                isZh: true,
+                locked: false,
+                showAutoUnlockControls: true,
+                bindings: bindings,
+                onChanged: () => setState(() {}),
+              ),
+            ),
+          ),
+        ),
+      ));
+
+      // Initially Privacy Guard is off -> auto-unlock controls hidden and zero Keychain reads.
+      expect(find.byKey(const Key('desktop_safety_privacy_guard')),
+          findsOneWidget);
+      expect(find.byKey(const Key('desktop_safety_auto_unlock')), findsNothing);
+      expect(keychainReads, 0);
+
+      // Enable Privacy Guard -> auto-unlock toggle and unconfigured status appear.
+      await tester.tap(find.byKey(const Key('desktop_safety_privacy_guard')));
+      await tester.pumpAndSettle();
+      expect(options[kOptionKapiPrivacyGuard], 'Y');
+      expect(
+          find.byKey(const Key('desktop_safety_auto_unlock')), findsOneWidget);
+      expect(find.text('未配置本机密码'), findsOneWidget);
+
+      // Enabling auto-unlock without Keychain password opens setup dialog immediately.
+      await tester.tap(find.byKey(const Key('desktop_safety_auto_unlock')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('kapi_auto_unlock_password_dialog')),
+          findsOneWidget);
+
+      // Wrong password shows inline error and keeps dialog open without saving.
+      await tester.enterText(
+          find.byKey(const Key('kapi_auto_unlock_password_input')), 'wrong-pw');
+      await tester.tap(find.byKey(const Key('kapi_auto_unlock_password_save_btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('Mac 登录密码不正确，请重新输入'), findsOneWidget);
+      expect(keychainHasPassword, isFalse);
+
+      // Correct password verifies, saves to Keychain, closes dialog, and turns ON auto-unlock.
+      await tester.enterText(
+          find.byKey(const Key('kapi_auto_unlock_password_input')),
+          'correct-mac-pw');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('kapi_auto_unlock_password_dialog')),
+          findsNothing);
+      expect(keychainHasPassword, isTrue);
+      expect(storedPassword, 'correct-mac-pw');
+      expect(options[kOptionKapiAutoUnlockEnabled], 'Y');
+      expect(find.text('已存入本机钥匙串'), findsOneWidget);
+
+      // Clearing removes Keychain password and disables auto-unlock cleanly.
+      await tester
+          .tap(find.byKey(const Key('desktop_safety_auto_unlock_clear_btn')));
+      await tester.pumpAndSettle();
+      expect(keychainHasPassword, isFalse);
+      expect(storedPassword, isNull);
+      expect(options[kOptionKapiAutoUnlockEnabled], '');
+      expect(find.text('未配置本机密码'), findsOneWidget);
+    });
+
+    testWidgets('KapiPrivacyGuardCard disables all interactive controls when locked',
+        (tester) async {
+      var setCalls = 0;
+      final bindings = KapiPrivacyGuardBindings(
+        getOptionSync: (key) => 'Y',
+        setOption: (_, __) async => setCalls++,
+      );
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: KapiPrivacyGuardCard(
+            isZh: true,
+            locked: true,
+            showAutoUnlockControls: true,
+            bindings: bindings,
+          ),
+        ),
+      ));
+      await tester.tap(find.byKey(const Key('desktop_safety_privacy_guard')));
+      await tester.tap(find.byKey(const Key('desktop_safety_auto_unlock')));
+      await tester.tap(find.byKey(const Key('desktop_safety_auto_unlock_config_btn')));
+      await tester.tap(find.byKey(const Key('desktop_safety_auto_unlock_clear_btn')));
+      await tester.pumpAndSettle();
+      expect(setCalls, 0);
+      expect(find.byKey(const Key('kapi_auto_unlock_password_dialog')),
+          findsNothing);
+    });
+
+    test('formatKapiAutoUnlockError maps native error codes and non-password errors cleanly',
+        () {
+      expect(
+        formatKapiAutoUnlockError(Exception('Invalid macOS login password'),
+            isZh: true),
+        'Mac 登录密码不正确，请重新输入',
+      );
+      expect(
+        formatKapiAutoUnlockError(Exception('Invalid macOS login password'),
+            isZh: false),
+        'Incorrect macOS login password',
+      );
+      expect(
+        formatKapiAutoUnlockError(
+            Exception('Failed to store password in macOS Keychain'),
+            isZh: true),
+        '写入本机钥匙串失败，请检查系统权限',
+      );
+      expect(
+        formatKapiAutoUnlockError(
+            Exception('The host is unavailable; security settings were not changed'),
+            isZh: true,
+            isPasswordVerification: false),
+        '服务暂不可用，设置未生效',
+      );
+      expect(
+        formatKapiAutoUnlockError(
+            Exception('unexpected ipc error'),
+            isZh: true,
+            isPasswordVerification: false),
+        '设置更新失败，请重试',
+      );
+    });
+  });
+
+  group('Seamless password prompt UX', () {
+    test('defaults remember password to true and formats inline wrong-password errors without RustDesk leaks',
+        () {
+      expect(kKapiDefaultRememberPassword, isTrue);
+      expect(
+        resolveKapiWrongPasswordError(
+          'Wrong Password',
+          'Do you want to enter again?',
+          translateFn: (k) => k == 'Wrong Password' ? '密码错误' : k,
+          brandName: 'KapiDesk',
+        ),
+        '密码错误',
+      );
+      expect(
+        resolveKapiWrongPasswordError(
+          'Verify RustDesk Password',
+          '',
+          translateFn: (k) => k,
+          brandName: 'KapiDesk',
+        ),
+        'Verify KapiDesk Password',
+      );
+    });
+
+    testWidgets(
+        'KapiConnectPasswordDialog shows inline wrong-password error, retains focus across first keystroke, submits once with remember=true, and disposes cleanly on external unmount',
+        (tester) async {
+      final submissions = <(String, bool)>[];
+
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: buildKapiConnectPasswordAlertDialog(
+            requirePassword: true,
+            initialPasswordError: '密码错误',
+            brandName: 'KapiDesk',
+            onCancel: () {},
+            onSubmit: ({
+              required String osUsername,
+              required String osPassword,
+              required String password,
+              required bool rememberPassword,
+            }) {
+              submissions.add((password, rememberPassword));
+            },
+          ),
+        ),
+      ));
+      await tester.pump(const Duration(milliseconds: 80));
+
+      // Shows branded prompt (no RustDesk leak) + inline wrong-password error + Remember checked by default.
+      expect(find.text('验证 KapiDesk 密码'), findsOneWidget);
+      expect(find.text('密码错误'), findsOneWidget);
+      final checkbox = tester.widget<CheckboxListTile>(
+          find.byType(CheckboxListTile));
+      expect(checkbox.value, isTrue);
+
+      // Submitting empty shows inline error without calling onSubmit.
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(find.text('密码不能为空'), findsOneWidget);
+      expect(submissions, isEmpty);
+
+      // Typing first character clears inline error WITHOUT losing focus (FocusScopeNode stays intact).
+      final textFieldFinder = find.byType(TextField);
+      await tester.tap(textFieldFinder);
+      await tester.pump();
+      await tester.enterText(textFieldFinder, 'a');
+      await tester.pump();
+      expect(find.text('密码不能为空'), findsNothing);
+      final editable =
+          tester.widget<EditableText>(find.byType(EditableText));
+      expect(editable.focusNode.hasFocus, isTrue);
+
+      // Full password + Done + Enter submits exactly ONCE (one-shot guard prevents duplicate submit).
+      await tester.enterText(textFieldFinder, 'secret-123');
+      await tester.pump();
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(submissions, [('secret-123', true)]);
+
+      // External unmount disposes controllers and notifiers with zero errors.
+      await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+  });
+}

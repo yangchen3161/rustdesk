@@ -518,10 +518,27 @@ pub fn core_main() -> Option<CoreMainAction> {
             }
             if crate::platform::is_installed() && is_root() {
                 if args.len() == 2 {
-                    let options = crate::ipc::get_options();
-                    println!("{}", options.get(&args[1]).unwrap_or(&"".to_owned()));
+                    if crate::kapi_privacy_guard::is_auto_unlock_secret_option(&args[1]) {
+                        println!("");
+                    } else if crate::kapi_privacy_guard::is_privacy_guard_status_option(&args[1]) {
+                        println!(
+                            "{}",
+                            if crate::kapi_privacy_guard::has_auto_unlock_password() {
+                                "Y"
+                            } else {
+                                ""
+                            }
+                        );
+                    } else {
+                        let options = crate::ipc::get_options();
+                        println!("{}", options.get(&args[1]).unwrap_or(&"".to_owned()));
+                    }
                 } else if args.len() == 3 {
-                    crate::ipc::set_option(&args[1], &args[2]);
+                    if crate::kapi_privacy_guard::is_non_persisted_privacy_option(&args[1]) {
+                        println!("Option '{}' cannot be set via CLI --option!", args[1]);
+                    } else {
+                        crate::ipc::set_option(&args[1], &args[2]);
+                    }
                 }
             } else {
                 println!("Installation and administrative privileges required!");

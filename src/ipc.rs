@@ -1080,10 +1080,12 @@ async fn handle(data: Data, stream: &mut Connection) {
         },
         Data::Options(value) => match value {
             None => {
-                let v = Config::get_options();
+                let mut v = Config::get_options();
+                crate::kapi_privacy_guard::scrub_auto_unlock_secret_options(&mut v);
                 allow_err!(stream.send(&Data::Options(Some(v))).await);
             }
-            Some(value) => {
+            Some(mut value) => {
+                crate::kapi_privacy_guard::scrub_auto_unlock_secret_options(&mut value);
                 let _chk = CheckIfRestart::new();
                 let _nat = CheckTestNatType::new();
                 if let Some(v) = value.get("privacy-mode-impl-key") {
@@ -2035,6 +2037,9 @@ pub async fn get_option_async(key: &str) -> String {
 }
 
 pub fn set_option(key: &str, value: &str) {
+    if crate::kapi_privacy_guard::is_non_persisted_privacy_option(key) {
+        return;
+    }
     let mut options = get_options();
     if value.is_empty() {
         options.remove(key);
@@ -2045,7 +2050,8 @@ pub fn set_option(key: &str, value: &str) {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub async fn set_options(value: HashMap<String, String>) -> ResultType<()> {
+pub async fn set_options(mut value: HashMap<String, String>) -> ResultType<()> {
+    crate::kapi_privacy_guard::scrub_auto_unlock_secret_options(&mut value);
     let _nat = CheckTestNatType::new();
     let affected = crate::trusted_devices::config::changes_authentication(&value);
     let connection = connect(1000, "").await;
@@ -2080,6 +2086,9 @@ pub async fn update_option_strict(
     key: String,
     value: String,
 ) -> ResultType<HashMap<String, String>> {
+    if crate::kapi_privacy_guard::is_non_persisted_privacy_option(&key) {
+        bail!("Option '{}' cannot be persisted in configuration", key);
+    }
     let _nat = CheckTestNatType::new();
     let Ok(mut c) = connect(1000, "").await else {
         bail!("The host is unavailable; security settings were not changed");

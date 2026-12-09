@@ -45,6 +45,7 @@ pub mod mobile_video;
 use common::*;
 mod auth_2fa;
 pub(crate) mod kapi_account_trust;
+pub(crate) mod kapi_privacy_guard;
 mod trusted_devices;
 #[cfg(not(target_os = "ios"))]
 mod clipboard;

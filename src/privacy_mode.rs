@@ -61,6 +61,12 @@ pub trait PrivacyMode: Sync + Send {
 
     fn pre_conn_id(&self) -> i32;
 
+    /// Atomically transfers active privacy mode ownership from `old_conn_id` to
+    /// `new_conn_id` during a verified same-session reconnect without lifting blackout.
+    fn transfer_conn_id(&mut self, _old_conn_id: i32, _new_conn_id: i32) -> bool {
+        false
+    }
+
     fn get_impl_key(&self) -> &str;
 
     #[inline]
@@ -211,6 +217,17 @@ fn get_supported_impl(impl_key: &str) -> String {
         cur_impl = DEFAULT_PRIVACY_MODE_IMPL.to_owned();
     }
     cur_impl
+}
+
+pub fn turn_on_privacy_transfer_conn_id(old_conn_id: i32, new_conn_id: i32) -> bool {
+    if old_conn_id == INVALID_PRIVACY_MODE_CONN_ID || new_conn_id == INVALID_PRIVACY_MODE_CONN_ID {
+        return false;
+    }
+    let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
+    if let Some(privacy_mode) = privacy_mode_lock.as_mut() {
+        return privacy_mode.transfer_conn_id(old_conn_id, new_conn_id);
+    }
+    false
 }
 
 pub async fn turn_on_privacy(impl_key: &str, conn_id: i32) -> Option<ResultType<bool>> {

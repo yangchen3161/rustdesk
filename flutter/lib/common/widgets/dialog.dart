@@ -496,6 +496,7 @@ class DialogTextField extends StatelessWidget {
   final String title;
   final String? hintText;
   final bool obscureText;
+  final bool autoFocus;
   final String? errorText;
   final String? helperText;
   final Widget? prefixIcon;
@@ -503,6 +504,8 @@ class DialogTextField extends StatelessWidget {
   final TextEditingController controller;
   final FocusNode? focusNode;
   final TextInputType? keyboardType;
+  final TextInputAction? textInputAction;
+  final ValueChanged<String>? onSubmitted;
   final List<TextInputFormatter>? inputFormatters;
   final int? maxLength;
 
@@ -515,12 +518,15 @@ class DialogTextField extends StatelessWidget {
       {Key? key,
       this.focusNode,
       this.obscureText = false,
+      this.autoFocus = true,
       this.errorText,
       this.helperText,
       this.prefixIcon,
       this.suffixIcon,
       this.hintText,
       this.keyboardType,
+      this.textInputAction,
+      this.onSubmitted,
       this.inputFormatters,
       this.maxLength,
       required this.title,
@@ -545,9 +551,11 @@ class DialogTextField extends StatelessWidget {
                 ),
                 controller: controller,
                 focusNode: focusNode,
-                autofocus: true,
+                autofocus: autoFocus,
                 obscureText: obscureText,
                 keyboardType: keyboardType,
+                textInputAction: textInputAction,
+                onSubmitted: onSubmitted,
                 inputFormatters: inputFormatters,
                 maxLength: maxLength,
               ),
@@ -822,6 +830,8 @@ class PasswordWidget extends StatefulWidget {
     this.errorText,
     this.title,
     this.maxLength,
+    this.textInputAction,
+    this.onSubmitted,
   }) : super(key: key);
 
   final TextEditingController controller;
@@ -831,6 +841,8 @@ class PasswordWidget extends StatefulWidget {
   final String? errorText;
   final String? title;
   final int? maxLength;
+  final TextInputAction? textInputAction;
+  final ValueChanged<String>? onSubmitted;
 
   @override
   State<PasswordWidget> createState() => _PasswordWidgetState();
@@ -891,43 +903,55 @@ class _PasswordWidgetState extends State<PasswordWidget> {
         },
       ),
       obscureText: !_passwordVisible,
+      autoFocus: widget.autoFocus,
       errorText: widget.errorText,
       focusNode: _focusNode,
       maxLength: widget.maxLength,
+      textInputAction: widget.textInputAction,
+      onSubmitted: widget.onSubmitted,
     );
   }
 }
 
+/// Formats the inline error displayed when a password attempt fails, avoiding
+/// any intermediate "Wrong Password -> Click Retry" modal bounce.
+@visibleForTesting
+String resolveKapiWrongPasswordError(
+  dynamic title,
+  dynamic text, {
+  String Function(String)? translateFn,
+  String? brandName,
+}) {
+  final tr = translateFn ?? translate;
+  final rawTitle = (title ?? '').toString().trim();
+  if (rawTitle.isNotEmpty) {
+    return kapiBrandizePrompt(tr(rawTitle), brandName: brandName);
+  }
+  final rawText = (text ?? '').toString().trim();
+  if (rawText.isNotEmpty) {
+    return kapiBrandizePrompt(tr(rawText), brandName: brandName);
+  }
+  return tr('Wrong Password');
+}
+
+/// Default state for the "Remember password" checkbox in connection prompts.
+/// Defaults to `true` so entering a password once remembers it locally and syncs
+/// to Personal AB (eliminating repeated prompts) while remaining user-toggleable.
+const bool kKapiDefaultRememberPassword = true;
+
 void wrongPasswordDialog(SessionID sessionId,
     OverlayDialogManager dialogManager, type, title, text) {
-  dialogManager.dismissAll();
-  dialogManager.show((setState, close, context) {
-    cancel() {
-      close();
-      closeConnection();
-    }
-
-    submit() {
-      enterPasswordDialog(sessionId, dialogManager);
-    }
-
-    return CustomAlertDialog(
-        title: null,
-        content: msgboxContent(type, title, text),
-        onSubmit: submit,
-        onCancel: cancel,
-        actions: [
-          dialogButton(
-            'Cancel',
-            onPressed: cancel,
-            isOutline: true,
-          ),
-          dialogButton(
-            'Retry',
-            onPressed: submit,
-          ),
-        ]);
-  });
+  final inlineError = resolveKapiWrongPasswordError(
+    title,
+    text,
+    brandName: bind.mainGetAppNameSync(),
+  );
+  _connectDialog(
+    sessionId,
+    dialogManager,
+    requirePassword: true,
+    initialPasswordError: inlineError,
+  );
 }
 
 void enterPasswordDialog(
@@ -935,7 +959,7 @@ void enterPasswordDialog(
   await _connectDialog(
     sessionId,
     dialogManager,
-    passwordController: TextEditingController(),
+    requirePassword: true,
   );
 }
 
@@ -945,8 +969,7 @@ void enterUserLoginDialog(SessionID sessionId,
   await _connectDialog(
     sessionId,
     dialogManager,
-    osUsernameController: TextEditingController(),
-    osPasswordController: TextEditingController(),
+    requireOsAccount: true,
     osAccountDescTip: osAccountDescTip,
     waitForAccept: waitForAccept,
   );
@@ -957,9 +980,8 @@ void enterUserLoginAndPasswordDialog(SessionID sessionId,
   await _connectDialog(
     sessionId,
     dialogManager,
-    osUsernameController: TextEditingController(),
-    osPasswordController: TextEditingController(),
-    passwordController: TextEditingController(),
+    requireOsAccount: true,
+    requirePassword: true,
     osAccountDescTip: osAccountDescTip,
   );
 }
@@ -967,193 +989,345 @@ void enterUserLoginAndPasswordDialog(SessionID sessionId,
 _connectDialog(
   SessionID sessionId,
   OverlayDialogManager dialogManager, {
-  TextEditingController? osUsernameController,
-  TextEditingController? osPasswordController,
-  TextEditingController? passwordController,
+  bool requireOsAccount = false,
+  bool requirePassword = false,
   String? osAccountDescTip,
   bool waitForAccept = false,
+  String? initialPasswordError,
 }) async {
-  final errUsername = ''.obs;
-  var rememberPassword = false;
-  if (passwordController != null) {
-    rememberPassword =
-        await bind.sessionGetRemember(sessionId: sessionId) ?? false;
-  }
-  if (osUsernameController != null) {
-    osUsernameController.addListener(() {
-      if (errUsername.value.isNotEmpty) {
-        errUsername.value = '';
-      }
-    });
-  }
-
   dialogManager.dismissAll();
   dialogManager.show((setState, close, context) {
-    cancel() {
-      close();
-      closeConnection();
-    }
-
-    submit() {
-      if (osUsernameController != null) {
-        if (osUsernameController.text.trim().isEmpty) {
-          errUsername.value = translate('Empty Username');
-          setState(() {});
-          return;
+    return buildKapiConnectPasswordAlertDialog(
+      requireOsAccount: requireOsAccount,
+      requirePassword: requirePassword,
+      osAccountDescTip: osAccountDescTip,
+      initialPasswordError: initialPasswordError,
+      brandName: bind.mainGetAppNameSync(),
+      onCancel: () {
+        close();
+        closeConnection();
+      },
+      onSubmit: ({
+        required String osUsername,
+        required String osPassword,
+        required String password,
+        required bool rememberPassword,
+      }) {
+        gFFI.login(
+          osUsername,
+          osPassword,
+          sessionId,
+          password,
+          rememberPassword,
+        );
+        close();
+        if (waitForAccept) {
+          showWaitAcceptDialog(
+              sessionId,
+              'wait-remote-accept-nook',
+              'Prompt',
+              'Please wait for the remote side to accept your session request...',
+              dialogManager);
+        } else {
+          dialogManager.showLoading(translate('Logging in...'),
+              onCancel: closeConnection);
         }
-      }
-      final osUsername = osUsernameController?.text.trim() ?? '';
-      final osPassword = osPasswordController?.text.trim() ?? '';
-      final password = passwordController?.text.trim() ?? '';
-      if (passwordController != null && password.isEmpty) return;
-      gFFI.login(
-        osUsername,
-        osPassword,
-        sessionId,
-        password,
-        rememberPassword,
-      );
-      close();
-      if (waitForAccept) {
-        showWaitAcceptDialog(
-            sessionId,
-            'wait-remote-accept-nook',
-            'Prompt',
-            'Please wait for the remote side to accept your session request...',
-            dialogManager);
-      } else {
-        dialogManager.showLoading(translate('Logging in...'),
-            onCancel: closeConnection);
+      },
+    );
+  });
+}
+
+/// Builds the [CustomAlertDialog] used for connection password/OS-account prompts.
+/// Delegates mutable controllers and inline error state to [_KapiConnectPasswordBody]
+/// so inline error clears never rebuild [CustomAlertDialog] (preserving its
+/// [FocusScopeNode] and mobile keyboard) and external `dismissAll()` disposes cleanly.
+@visibleForTesting
+CustomAlertDialog buildKapiConnectPasswordAlertDialog({
+  bool requireOsAccount = false,
+  bool requirePassword = false,
+  String? osAccountDescTip,
+  String? initialPasswordError,
+  String? brandName,
+  String Function(String)? translateFn,
+  required VoidCallback onCancel,
+  required void Function({
+    required String osUsername,
+    required String osPassword,
+    required String password,
+    required bool rememberPassword,
+  }) onSubmit,
+}) {
+  final tr = translateFn ?? translate;
+  final bodyKey = GlobalKey<_KapiConnectPasswordBodyState>();
+  void triggerSubmit() => bodyKey.currentState?.submit();
+
+  return CustomAlertDialog(
+    title: Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Icon(Icons.password_rounded, color: MyTheme.accent),
+        Text(tr('Password Required')).paddingOnly(left: 10),
+      ],
+    ),
+    content: _KapiConnectPasswordBody(
+      key: bodyKey,
+      requireOsAccount: requireOsAccount,
+      requirePassword: requirePassword,
+      osAccountDescTip: osAccountDescTip,
+      initialPasswordError: initialPasswordError,
+      brandName: brandName,
+      translateFn: translateFn,
+      onSubmit: onSubmit,
+    ),
+    actions: [
+      dialogButton(
+        'Cancel',
+        icon: const Icon(Icons.close_rounded),
+        onPressed: onCancel,
+        isOutline: true,
+      ),
+      dialogButton(
+        'OK',
+        icon: const Icon(Icons.done_rounded),
+        onPressed: triggerSubmit,
+      ),
+    ],
+    onSubmit: triggerSubmit,
+    onCancel: onCancel,
+  );
+}
+
+class _KapiConnectPasswordBody extends StatefulWidget {
+  final bool requireOsAccount;
+  final bool requirePassword;
+  final String? osAccountDescTip;
+  final String? initialPasswordError;
+  final String? brandName;
+  final String Function(String)? translateFn;
+  final void Function({
+    required String osUsername,
+    required String osPassword,
+    required String password,
+    required bool rememberPassword,
+  }) onSubmit;
+
+  const _KapiConnectPasswordBody({
+    Key? key,
+    this.requireOsAccount = false,
+    this.requirePassword = false,
+    this.osAccountDescTip,
+    this.initialPasswordError,
+    this.brandName,
+    this.translateFn,
+    required this.onSubmit,
+  }) : super(key: key);
+
+  @override
+  State<_KapiConnectPasswordBody> createState() =>
+      _KapiConnectPasswordBodyState();
+}
+
+class _KapiConnectPasswordBodyState extends State<_KapiConnectPasswordBody> {
+  TextEditingController? _osUsernameController;
+  TextEditingController? _osPasswordController;
+  TextEditingController? _passwordController;
+  late final ValueNotifier<String> _errUsername;
+  late final ValueNotifier<String> _errPassword;
+  late final ValueNotifier<bool> _rememberPassword;
+  String _lastOsUsernameText = '';
+  String _lastPasswordText = '';
+  bool _submitted = false;
+
+  String _tr(String key) =>
+      widget.translateFn != null ? widget.translateFn!(key) : translate(key);
+
+  @override
+  void initState() {
+    super.initState();
+    _errUsername = ValueNotifier<String>('');
+    _errPassword =
+        ValueNotifier<String>((widget.initialPasswordError ?? '').trim());
+    _rememberPassword = ValueNotifier<bool>(kKapiDefaultRememberPassword);
+
+    if (widget.requireOsAccount) {
+      _osUsernameController = TextEditingController();
+      _osPasswordController = TextEditingController();
+      _lastOsUsernameText = _osUsernameController!.text;
+      _osUsernameController!.addListener(_clearUsernameError);
+    }
+    if (widget.requirePassword) {
+      _passwordController = TextEditingController();
+      _lastPasswordText = _passwordController!.text;
+      _passwordController!.addListener(_clearPasswordError);
+    }
+  }
+
+  void _clearUsernameError() {
+    final text = _osUsernameController?.text ?? '';
+    if (text == _lastOsUsernameText) return;
+    _lastOsUsernameText = text;
+    if (_errUsername.value.isNotEmpty) {
+      _errUsername.value = '';
+    }
+  }
+
+  void _clearPasswordError() {
+    final text = _passwordController?.text ?? '';
+    if (text == _lastPasswordText) return;
+    _lastPasswordText = text;
+    if (_errPassword.value.isNotEmpty) {
+      _errPassword.value = '';
+    }
+  }
+
+  @override
+  void dispose() {
+    _osUsernameController?.removeListener(_clearUsernameError);
+    _passwordController?.removeListener(_clearPasswordError);
+    _osUsernameController?.dispose();
+    _osPasswordController?.dispose();
+    _passwordController?.dispose();
+    _errUsername.dispose();
+    _errPassword.dispose();
+    _rememberPassword.dispose();
+    super.dispose();
+  }
+
+  void submit() {
+    if (_submitted || !mounted) return;
+    if (_osUsernameController != null) {
+      if (_osUsernameController!.text.trim().isEmpty) {
+        _errUsername.value = _tr('Empty Username');
+        return;
       }
     }
-
-    descWidget(String text) {
-      return Column(
-        children: [
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Text(
-              text,
-              maxLines: 3,
-              softWrap: true,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 16),
-            ),
-          ),
-          Container(
-            height: 8,
-          ),
-        ],
-      );
+    final osUsername = _osUsernameController?.text.trim() ?? '';
+    final osPassword = _osPasswordController?.text.trim() ?? '';
+    final password = _passwordController?.text.trim() ?? '';
+    if (_passwordController != null && password.isEmpty) {
+      _errPassword.value = _tr('Empty Password');
+      return;
     }
+    _submitted = true;
+    widget.onSubmit(
+      osUsername: osUsername,
+      osPassword: osPassword,
+      password: password,
+      rememberPassword: _rememberPassword.value,
+    );
+  }
 
-    rememberWidget(
-      String desc,
-      bool remember,
-      ValueChanged<bool?>? onChanged,
-    ) {
-      return CheckboxListTile(
-        contentPadding: const EdgeInsets.all(0),
-        dense: true,
-        controlAffinity: ListTileControlAffinity.leading,
-        title: Text(desc),
-        value: remember,
-        onChanged: onChanged,
-      );
-    }
-
-    osAccountWidget() {
-      if (osUsernameController == null || osPasswordController == null) {
-        return Offstage();
-      }
-      return Column(
-        children: [
-          if (osAccountDescTip != null) descWidget(translate(osAccountDescTip)),
-          DialogTextField(
-            title: translate(DialogTextField.kUsernameTitle),
-            controller: osUsernameController,
-            prefixIcon: DialogTextField.kUsernameIcon,
-            errorText: null,
+  Widget _descWidget(String text) {
+    return Column(
+      children: [
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Text(
+            text,
+            maxLines: 3,
+            softWrap: true,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 16),
           ),
-          if (errUsername.value.isNotEmpty)
-            Align(
+        ),
+        const SizedBox(height: 8),
+      ],
+    );
+  }
+
+  Widget _osAccountWidget(BuildContext context) {
+    if (_osUsernameController == null || _osPasswordController == null) {
+      return const Offstage();
+    }
+    return Column(
+      children: [
+        if (widget.osAccountDescTip != null)
+          _descWidget(_tr(widget.osAccountDescTip!)),
+        DialogTextField(
+          title: _tr(DialogTextField.kUsernameTitle),
+          controller: _osUsernameController!,
+          prefixIcon: DialogTextField.kUsernameIcon,
+          errorText: null,
+          textInputAction: TextInputAction.next,
+        ),
+        ValueListenableBuilder<String>(
+          valueListenable: _errUsername,
+          builder: (ctx, err, _) {
+            if (err.isEmpty) return const SizedBox.shrink();
+            return Align(
               alignment: Alignment.centerLeft,
               child: SelectableText(
-                errUsername.value,
+                err,
                 style: TextStyle(
-                  color: Theme.of(context).colorScheme.error,
+                  color: Theme.of(ctx).colorScheme.error,
                   fontSize: 12,
                 ),
                 textAlign: TextAlign.left,
               ).paddingOnly(left: 12, bottom: 2),
-            ),
-          PasswordWidget(
-            controller: osPasswordController,
-            autoFocus: false,
-          ),
-        ],
-      );
-    }
+            );
+          },
+        ),
+        PasswordWidget(
+          controller: _osPasswordController!,
+          autoFocus: false,
+          textInputAction: _passwordController == null
+              ? TextInputAction.done
+              : TextInputAction.next,
+          onSubmitted: _passwordController == null ? (_) => submit() : null,
+        ),
+      ],
+    );
+  }
 
-    passwdWidget() {
-      if (passwordController == null) {
-        return Offstage();
-      }
-      return Column(
-        children: [
-          descWidget(kapiBrandizePrompt(
-            translate('verify_rustdesk_password_tip'),
-            brandName: bind.mainGetAppNameSync(),
-          )),
-          PasswordWidget(
-            controller: passwordController,
-            autoFocus: osUsernameController == null,
+  Widget _passwdWidget() {
+    if (_passwordController == null) {
+      return const Offstage();
+    }
+    return Column(
+      children: [
+        _descWidget(kapiBrandizePrompt(
+          _tr('verify_rustdesk_password_tip'),
+          brandName: widget.brandName,
+        )),
+        ValueListenableBuilder<String>(
+          valueListenable: _errPassword,
+          builder: (_, err, __) => PasswordWidget(
+            controller: _passwordController!,
+            autoFocus: _osUsernameController == null,
+            errorText: err.isNotEmpty ? err : null,
+            textInputAction: TextInputAction.done,
+            onSubmitted: (_) => submit(),
           ),
-          rememberWidget(
-            translate('Remember password'),
-            rememberPassword,
-            (v) {
+        ),
+        ValueListenableBuilder<bool>(
+          valueListenable: _rememberPassword,
+          builder: (_, remember, __) => CheckboxListTile(
+            contentPadding: const EdgeInsets.all(0),
+            dense: true,
+            controlAffinity: ListTileControlAffinity.leading,
+            title: Text(_tr('Remember password')),
+            value: remember,
+            onChanged: (v) {
               if (v != null) {
-                setState(() => rememberPassword = v);
+                _rememberPassword.value = v;
               }
             },
           ),
-        ],
-      );
-    }
-
-    return CustomAlertDialog(
-      title: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(Icons.password_rounded, color: MyTheme.accent),
-          Text(translate('Password Required')).paddingOnly(left: 10),
-        ],
-      ),
-      content: Column(mainAxisSize: MainAxisSize.min, children: [
-        osAccountWidget(),
-        osUsernameController == null || passwordController == null
-            ? Offstage()
-            : Container(height: 12),
-        passwdWidget(),
-      ]),
-      actions: [
-        dialogButton(
-          'Cancel',
-          icon: Icon(Icons.close_rounded),
-          onPressed: cancel,
-          isOutline: true,
-        ),
-        dialogButton(
-          'OK',
-          icon: Icon(Icons.done_rounded),
-          onPressed: submit,
         ),
       ],
-      onSubmit: submit,
-      onCancel: cancel,
     );
-  });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      _osAccountWidget(context),
+      _osUsernameController == null || _passwordController == null
+          ? const Offstage()
+          : const SizedBox(height: 12),
+      _passwdWidget(),
+    ]);
+  }
 }
 
 void showWaitUacDialog(

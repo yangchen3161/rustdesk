@@ -39,7 +39,8 @@ pub fn changes_authentication(options: &HashMap<String, String>) -> bool {
     authentication_changed(&old, &new) || days(&old) != days(&new)
 }
 
-pub async fn update_options(options: HashMap<String, String>) -> ResultType<()> {
+pub async fn update_options(mut options: HashMap<String, String>) -> ResultType<()> {
+    crate::kapi_privacy_guard::scrub_auto_unlock_secret_options(&mut options);
     let old = Config::get_options();
     let new = config::effective_options(options.clone());
     let revoke = authentication_changed(&old, &new);
