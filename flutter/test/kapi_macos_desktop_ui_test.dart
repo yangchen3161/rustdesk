@@ -10,6 +10,7 @@ import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_peers_panel.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_server_card.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_sso_login.dart';
+import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
@@ -1518,7 +1519,8 @@ void main() {
   });
 
   group('KapiDesktopPeersPanel', () {
-    test('computes segmented tabs for unlogged vs logged-in states', () {
+    test('computes converged segmented tabs for unlogged vs logged-in states',
+        () {
       expect(
         computeKapiPeerTabs(
           isLoggedIn: false,
@@ -1528,7 +1530,6 @@ void main() {
         ),
         const [
           KapiPeerTabKind.recent,
-          KapiPeerTabKind.favorites,
           KapiPeerTabKind.lan,
         ],
       );
@@ -1543,8 +1544,6 @@ void main() {
           KapiPeerTabKind.myDevices,
           KapiPeerTabKind.shared,
           KapiPeerTabKind.recent,
-          KapiPeerTabKind.favorites,
-          KapiPeerTabKind.lan,
         ],
       );
       expect(
@@ -1554,7 +1553,16 @@ void main() {
           abEnabled: true,
           groupEnabled: true,
         ),
-        const [KapiPeerTabKind.recent, KapiPeerTabKind.favorites],
+        const [KapiPeerTabKind.recent],
+      );
+      expect(
+        computeKapiPeerTabs(
+          isLoggedIn: true,
+          discoveryEnabled: true,
+          abEnabled: false,
+          groupEnabled: false,
+        ),
+        const [KapiPeerTabKind.recent, KapiPeerTabKind.lan],
       );
     });
 
@@ -1923,6 +1931,39 @@ void main() {
       final darkOnlineDeco = darkOnlineDot.decoration as BoxDecoration;
       expect(darkOnlineDeco.color, const Color(0xFF22C55E));
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'KapiCollapsibleSection hides advanced security controls until tapped',
+        (tester) async {
+      var expanded = false;
+      await tester.pumpWidget(
+        _wrapTheme(
+          StatefulBuilder(
+            builder: (context, setState) => KapiCollapsibleSection(
+              toggleKey: const Key('desktop_safety_advanced_toggle'),
+              contentKey: const Key('desktop_safety_advanced_content'),
+              title: '高级安全设置',
+              expanded: expanded,
+              onToggle: () => setState(() => expanded = !expanded),
+              children: const [Text('2FA'), Text('IP Whitelist')],
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('高级安全设置'), findsOneWidget);
+      expect(find.byKey(const Key('desktop_safety_advanced_content')),
+          findsNothing);
+      expect(find.text('2FA'), findsNothing);
+
+      await tester.tap(find.byKey(const Key('desktop_safety_advanced_toggle')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('desktop_safety_advanced_content')),
+          findsOneWidget);
+      expect(find.text('2FA'), findsOneWidget);
+      expect(find.text('IP Whitelist'), findsOneWidget);
     });
   });
 }

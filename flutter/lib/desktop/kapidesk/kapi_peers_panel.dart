@@ -125,10 +125,14 @@ bool resolveKapiPeerOnline({
   return peer.online;
 }
 
-/// Computes the ordered list of visible segmented tabs for the KapiDesk macOS
-/// device panel. Logged-in users see `我的设备` and `共享设备` first, followed by
-/// `最近会话`, `收藏`, and `局域网`. Unlogged users stay strictly anonymous with
-/// `最近会话`, `收藏`, and `局域网`.
+/// Computes the ordered list of visible segmented tabs for the KapiDesk desktop
+/// device panel.
+///
+/// - Logged-in users see a compact 3-tab structure (`我的设备`, `共享设备`,
+///   `最近`), where favorites pin to the top of each list and `最近` merges
+///   local favorites, recent sessions, and LAN discovery.
+/// - Unlogged users see `最近` (with favorites pinned first) and `局域网`
+///   (when discovery is enabled).
 List<KapiPeerTabKind> computeKapiPeerTabs({
   required bool isLoggedIn,
   required bool discoveryEnabled,
@@ -139,9 +143,13 @@ List<KapiPeerTabKind> computeKapiPeerTabs({
   if (isLoggedIn) {
     if (abEnabled) tabs.add(KapiPeerTabKind.myDevices);
     if (abEnabled || groupEnabled) tabs.add(KapiPeerTabKind.shared);
+    tabs.add(KapiPeerTabKind.recent);
+    if (tabs.length == 1 && discoveryEnabled) {
+      tabs.add(KapiPeerTabKind.lan);
+    }
+    return tabs;
   }
   tabs.add(KapiPeerTabKind.recent);
-  tabs.add(KapiPeerTabKind.favorites);
   if (discoveryEnabled) tabs.add(KapiPeerTabKind.lan);
   return tabs;
 }
@@ -172,7 +180,7 @@ String kapiPeerTabLabel(KapiPeerTabKind kind, {required bool isZh}) {
     case KapiPeerTabKind.shared:
       return isZh ? '共享设备' : 'Shared';
     case KapiPeerTabKind.recent:
-      return isZh ? '最近会话' : 'Recent';
+      return isZh ? '最近' : 'Recent';
     case KapiPeerTabKind.favorites:
       return isZh ? '收藏' : 'Favorites';
     case KapiPeerTabKind.lan:
@@ -373,9 +381,16 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   }
 
   void _loadTabData(KapiPeerTabKind tab, {required bool forceCloud}) {
+    final discoveryEnabled =
+        bind.mainGetLocalOption(key: 'disable-discovery-panel') != 'Y';
     switch (tab) {
       case KapiPeerTabKind.recent:
+        bind.mainLoadFavPeers();
         bind.mainLoadRecentPeers();
+        if (gFFI.userModel.isLogin && discoveryEnabled) {
+          bind.mainLoadLanPeers();
+          bind.mainDiscover();
+        }
         break;
       case KapiPeerTabKind.favorites:
         bind.mainLoadFavPeers();
@@ -488,6 +503,9 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             final aSelf = myCleanId.isNotEmpty && trimID(a.id) == myCleanId;
             final bSelf = myCleanId.isNotEmpty && trimID(b.id) == myCleanId;
             if (aSelf != bSelf) return aSelf ? -1 : 1;
+            final aFav = _favoriteIds.contains(a.id);
+            final bFav = _favoriteIds.contains(b.id);
+            if (aFav != bFav) return aFav ? -1 : 1;
             if (a.ownedByMe != b.ownedByMe) return a.ownedByMe ? -1 : 1;
             return 0;
           });
@@ -566,28 +584,73 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
                 !personalIds.contains(peer.id),
           ));
         }
+        result.sort((a, b) {
+          if (a.isFavorite != b.isFavorite) return a.isFavorite ? -1 : 1;
+          return 0;
+        });
         return result;
 
       case KapiPeerTabKind.recent:
-        return gFFI.recentPeersModel.peers.map((peer) {
+        final discoveryEnabled =
+            bind.mainGetLocalOption(key: 'disable-discovery-panel') != 'Y';
+        final merged = <KapiPeerEntry>[];
+        final seen = <String>{};
+        for (final peer in gFFI.favoritePeersModel.peers) {
+          if (!seen.add(peer.id)) continue;
           final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
-          return KapiPeerEntry(
+          merged.add(KapiPeerEntry(
             peer: peer,
-            sourceTab: PeerTabIndex.recent,
-            tag: _favoriteIds.contains(peer.id)
-                ? (isZh ? '已收藏' : 'Favorite')
-                : '',
+            sourceTab: PeerTabIndex.fav,
+            tag: isZh ? '收藏' : 'Favorite',
             online: isOnlineFor(peer, isSelf),
             isSelf: isSelf,
-            isFavorite: _favoriteIds.contains(peer.id),
+            isFavorite: true,
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
                 personalAb.canWrite() &&
                 !personalIds.contains(peer.id),
             canRename: true,
             canRemove: true,
-          );
-        }).toList(growable: false);
+          ));
+        }
+        for (final peer in gFFI.recentPeersModel.peers) {
+          if (!seen.add(peer.id)) continue;
+          final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
+          final isFav = _favoriteIds.contains(peer.id);
+          merged.add(KapiPeerEntry(
+            peer: peer,
+            sourceTab: PeerTabIndex.recent,
+            tag: isFav ? (isZh ? '收藏' : 'Favorite') : '',
+            online: isOnlineFor(peer, isSelf),
+            isSelf: isSelf,
+            isFavorite: isFav,
+            canAddToMyDevices: isLoggedIn &&
+                personalAb != null &&
+                personalAb.canWrite() &&
+                !personalIds.contains(peer.id),
+            canRename: true,
+            canRemove: true,
+          ));
+        }
+        if (isLoggedIn && discoveryEnabled) {
+          for (final peer in gFFI.lanPeersModel.peers) {
+            if (!seen.add(peer.id)) continue;
+            final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
+            merged.add(KapiPeerEntry(
+              peer: peer,
+              sourceTab: PeerTabIndex.lan,
+              tag: isZh ? '局域网' : 'LAN',
+              online: isOnlineFor(peer, isSelf),
+              isSelf: isSelf,
+              isFavorite: _favoriteIds.contains(peer.id),
+              canAddToMyDevices: personalAb != null &&
+                  personalAb.canWrite() &&
+                  !personalIds.contains(peer.id),
+              canRemove: true,
+            ));
+          }
+        }
+        return merged;
 
       case KapiPeerTabKind.favorites:
         return gFFI.favoritePeersModel.peers.map((peer) {

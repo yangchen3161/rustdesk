@@ -1026,11 +1026,13 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
   @override
   bool get wantKeepAlive => true;
   bool locked = bind.mainIsInstalled();
+  bool _advancedExpanded = false;
   final scrollController = ScrollController();
 
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    final isZh = translate('Login') == '登录';
     return SingleChildScrollView(
         controller: scrollController,
         child: Column(
@@ -1042,13 +1044,24 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             preventMouseKeyBuilder(
               block: locked,
               child: Column(children: [
-                permissions(context),
-                password(context),
                 kapiPasswordlessAccess(context),
-                _Card(title: '2FA', children: [tfa()]),
-                if (!isChangeIdDisabled())
-                  _Card(title: 'ID', children: [changeId()]),
-                more(context),
+                password(context),
+                KapiCollapsibleSection(
+                  toggleKey: const Key('desktop_safety_advanced_toggle'),
+                  contentKey: const Key('desktop_safety_advanced_content'),
+                  title: isZh ? '高级安全设置' : 'Advanced Security',
+                  expanded: _advancedExpanded,
+                  onToggle: () {
+                    setState(() => _advancedExpanded = !_advancedExpanded);
+                  },
+                  children: [
+                    permissions(context),
+                    _Card(title: '2FA', children: [tfa()]),
+                    if (!isChangeIdDisabled())
+                      _Card(title: 'ID', children: [changeId()]),
+                    more(context),
+                  ],
+                ),
               ]),
             ),
           ],
@@ -2766,6 +2779,83 @@ Widget _Card(
       ),
     ],
   );
+}
+
+/// Clean collapsible container used to keep advanced security controls out of
+/// the primary desktop Security Settings view while preserving full access.
+class KapiCollapsibleSection extends StatelessWidget {
+  final Key? toggleKey;
+  final Key? contentKey;
+  final String title;
+  final bool expanded;
+  final VoidCallback onToggle;
+  final List<Widget> children;
+
+  const KapiCollapsibleSection({
+    super.key,
+    this.toggleKey,
+    this.contentKey,
+    required this.title,
+    required this.expanded,
+    required this.onToggle,
+    required this.children,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Flexible(
+              child: SizedBox(
+                width: _kCardFixedWidth,
+                child: Card(
+                  child: InkWell(
+                    key: toggleKey,
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: onToggle,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: _kContentHMargin,
+                        vertical: 12,
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              title,
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                          Icon(
+                            expanded
+                                ? Icons.keyboard_arrow_up_rounded
+                                : Icons.keyboard_arrow_down_rounded,
+                            size: 20,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ).marginOnly(left: _kCardLeftMargin, top: 15),
+              ),
+            ),
+          ],
+        ),
+        if (expanded)
+          Column(
+            key: contentKey,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: children,
+          ),
+      ],
+    );
+  }
 }
 
 // ignore: non_constant_identifier_names

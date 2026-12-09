@@ -448,7 +448,9 @@ void main() {
       await tester.pumpAndSettle();
       final list = tester.widget<MobileHomeSectionsList>(
           find.byType(MobileHomeSectionsList));
-      expect(list.sections.favorites.map((entry) => entry.peer.id), ['starred']);
+      expect(list.sections.favorites, isEmpty);
+      expect(list.sections.shared.map((entry) => entry.peer.id), ['starred']);
+      expect(list.sections.shared.single.isFavorite, isTrue);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 

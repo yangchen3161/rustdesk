@@ -454,7 +454,17 @@ MobileHomeSections buildMobileHomeSections({
     for (final peer in lanPeers) peer.id: PeerTabIndex.lan,
     for (final peer in favPeers) peer.id: PeerTabIndex.fav,
   };
-  MobileHomePeerEntry entryFor(Peer accountPeer, PeerTabIndex tab) {
+  final allFavoriteIds = <String>{
+    ...favIds,
+    for (final id in accountFavoriteIds)
+      if (id.isNotEmpty) id,
+  };
+
+  MobileHomePeerEntry entryFor(
+    Peer accountPeer,
+    PeerTabIndex tab, {
+    required bool isFav,
+  }) {
     final id = accountPeer.id;
     final local = localById[id];
     final peer = local?.peer ?? accountPeer;
@@ -476,7 +486,7 @@ MobileHomeSections buildMobileHomeSections({
     }
     return MobileHomePeerEntry(
       peer: display,
-      isFavorite: tab == PeerTabIndex.fav,
+      isFavorite: isFav,
       isLan: lanIds.contains(id),
       online: onlineById[id] ?? peer.online,
       sourceTab: liveTabs[id] ?? local?.sourceTab ?? tab,
@@ -490,56 +500,63 @@ MobileHomeSections buildMobileHomeSections({
     );
   }
 
-  MobileHomePeerEntry withAccountDetails(MobileHomePeerEntry entry) {
-    final id = entry.peer.id;
-    if (!personalById.containsKey(id) && !sharedById.containsKey(id)) {
-      return entry;
-    }
-    return entryFor(entry.peer, entry.sourceTab);
-  }
-
-  final seen = {...favIds};
-  final pinned = favorites.map(withAccountDetails).toList();
-  // Rust only materializes favorites with a local PeerConfig or LAN record.
-  for (final id in accountFavoriteIds) {
-    final peer = personalById[id] ?? sharedById[id]?.peer;
-    if (peer != null && seen.add(id)) {
-      pinned.add(entryFor(peer, PeerTabIndex.fav));
-    }
-  }
-  final discovered = [
-    for (final entry in lanDiscovered)
-      if (seen.add(entry.peer.id)) withAccountDetails(entry),
-  ];
+  // Signed-in mode converges from 5 stacked sections into 3 focused groups:
+  // 1) 我的设备 (starred -> passwordless owned -> remaining personal)
+  // 2) 共享设备 (starred -> remaining shared/team)
+  // 3) 最近连接 (remaining local starred -> recent -> LAN-only, with LAN badge)
+  final seen = <String>{};
   final syncedPersonal = <MobileHomePeerEntry>[];
   for (final peer in personalById.values) {
     if (!seen.add(peer.id)) continue;
     final tab = personalAbById.containsKey(peer.id)
         ? PeerTabIndex.ab
         : PeerTabIndex.group;
-    syncedPersonal.add(entryFor(peer, tab));
+    syncedPersonal.add(entryFor(
+      peer,
+      tab,
+      isFav: allFavoriteIds.contains(peer.id),
+    ));
   }
   syncedPersonal.sort((a, b) {
+    if (a.isFavorite != b.isFavorite) return a.isFavorite ? -1 : 1;
     if (a.peer.ownedByMe != b.peer.ownedByMe) {
       return a.peer.ownedByMe ? -1 : 1;
     }
     return 0;
   });
+
   final shared = <MobileHomePeerEntry>[];
   for (final input in sharedById.values) {
     if (!seen.add(input.peer.id)) continue;
     final tab = sharedAbIds.contains(input.peer.id)
         ? PeerTabIndex.ab
         : PeerTabIndex.group;
-    shared.add(entryFor(input.peer, tab));
+    shared.add(entryFor(
+      input.peer,
+      tab,
+      isFav: allFavoriteIds.contains(input.peer.id),
+    ));
   }
+  shared.sort((a, b) {
+    if (a.isFavorite != b.isFavorite) return a.isFavorite ? -1 : 1;
+    return 0;
+  });
+
+  final remainingRecent = <MobileHomePeerEntry>[
+    for (final entry in favorites)
+      if (seen.add(entry.peer.id)) entry,
+    for (final entry in recent)
+      if (seen.add(entry.peer.id)) entry,
+    for (final entry in lanDiscovered)
+      if (seen.add(entry.peer.id)) entry,
+  ];
 
   return MobileHomeSections(
-    favorites: pinned,
-    lanDiscovered: discovered,
+    favorites: const [],
+    lanDiscovered: const [],
     syncedPersonal: syncedPersonal,
     shared: shared,
-    recent: recent.where((entry) => !seen.contains(entry.peer.id)).toList(),
+    recent: remainingRecent,
   );
 }
 
@@ -694,7 +711,7 @@ class MobileHomeSectionsList extends StatelessWidget {
           count: sections.lanDiscovered.length,
         ));
         for (final entry in sections.lanDiscovered) {
-          children.add(_buildCard(context, entry, isZh));
+          children.add(_buildCard(context, entry, isZh, showLanBadge: false));
         }
       }
 
@@ -819,7 +836,11 @@ class MobileHomeSectionsList extends StatelessWidget {
   }
 
   Widget _buildCard(
-      BuildContext context, MobileHomePeerEntry entry, bool isZh) {
+    BuildContext context,
+    MobileHomePeerEntry entry,
+    bool isZh, {
+    bool showLanBadge = true,
+  }) {
     final peer = entry.peer;
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
@@ -899,7 +920,7 @@ class MobileHomeSectionsList extends StatelessWidget {
                               ),
                             ),
                           ),
-                          if (entry.isLan && entry.isFavorite) ...[
+                          if (showLanBadge && entry.isLan) ...[
                             const SizedBox(width: 6),
                             Container(
                               key: Key('mobile_peer_lan_badge_${peer.id}'),

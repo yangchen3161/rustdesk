@@ -92,7 +92,8 @@ void main() {
   });
 
   group('synced mobile Home peers', () {
-    test('deduplicates five sections and keeps account details on local cards',
+    test(
+        'converges signed-in devices into 3 sections while pinning favorites and preserving account/LAN metadata',
         () {
       final favorite =
           _makePeer('fav', username: '', hostname: '', platform: '');
@@ -114,7 +115,9 @@ void main() {
             sharedPassword: 'test-only',
           ),
           MobileSharedPeerInput(peer: _makePeer('team'), ownerLabel: 'First'),
-          MobileSharedPeerInput(peer: _makePeer('team'), ownerLabel: 'Second',
+          MobileSharedPeerInput(
+              peer: _makePeer('team'),
+              ownerLabel: 'Second',
               sharedPassword: 'second-book'),
           MobileSharedPeerInput(peer: _makePeer('team'), ownerLabel: 'Third'),
           MobileSharedPeerInput(peer: _makePeer('mine')),
@@ -137,26 +140,23 @@ void main() {
         currentUserName: 'alex',
         onlineOverrides: const {'own-group': true},
       );
+      expect(sections.favorites, isEmpty);
+      expect(sections.lanDiscovered, isEmpty);
       expect(sections.allPeerIds, [
-        'fav', 'lan', 'mine', 'own-group', 'team', 'other-group',
-        'group-only', 'recent',
+        'mine',
+        'lan',
+        'own-group',
+        'fav',
+        'team',
+        'other-group',
+        'group-only',
+        'recent',
       ]);
-      final pinned = sections.favorites.single;
-      expect(pinned.peer.id, 'fav');
-      expect(pinned.isLan, isTrue);
-      expect(pinned.isShared, isTrue);
-      expect(pinned.isAccountOnly, isFalse);
-      expect(pinned.ownerLabel, 'Taylor');
-      expect(pinned.sharedPassword, 'test-only');
-      expect(pinned.online, isTrue);
-      expect(pinned.peer.alias, 'Studio');
-      expect(pinned.peer.username, 'user');
-      expect(pinned.peer.hostname, 'host');
-      expect(pinned.peer.platform, 'Windows');
-      expect(favorite.alias, isEmpty);
 
-      final lan = sections.lanDiscovered.single;
+      final lan = sections.syncedPersonal[1];
+      expect(lan.peer.id, 'lan');
       expect(lan.isSyncedPersonal, isTrue);
+      expect(lan.isLan, isTrue);
       expect(lan.isAccountOnly, isFalse);
       expect(lan.sourceTab, PeerTabIndex.lan);
       expect(lan.isShared, isTrue);
@@ -165,24 +165,41 @@ void main() {
       expect(lan.peer.alias, 'Local label');
       expect(lan.online, isTrue);
       expect(sections.syncedPersonal.map((e) => e.peer.id),
-          ['mine', 'own-group']);
+          ['mine', 'lan', 'own-group']);
       expect(sections.syncedPersonal.last.sourceTab, PeerTabIndex.group);
       expect(sections.syncedPersonal.last.online, isTrue);
+
+      final pinnedShared = sections.shared.first;
+      expect(pinnedShared.peer.id, 'fav');
+      expect(pinnedShared.isFavorite, isTrue);
+      expect(pinnedShared.isLan, isTrue);
+      expect(pinnedShared.isShared, isTrue);
+      expect(pinnedShared.isAccountOnly, isFalse);
+      expect(pinnedShared.ownerLabel, 'Taylor');
+      expect(pinnedShared.sharedPassword, 'test-only');
+      expect(pinnedShared.online, isTrue);
+      expect(pinnedShared.peer.alias, 'Studio');
+      expect(pinnedShared.peer.username, 'user');
+      expect(pinnedShared.peer.hostname, 'host');
+      expect(pinnedShared.peer.platform, 'Windows');
+      expect(favorite.alias, isEmpty);
+
       expect(sections.shared.map((e) => e.peer.id),
-          ['team', 'other-group', 'group-only']);
-      expect(sections.shared.first.ownerLabel, 'Second');
-      expect(sections.shared.first.sharedPassword, 'second-book');
-      expect(sections.shared.first.isAccountOnly, isFalse);
-      expect(sections.shared.first.sourceTab, PeerTabIndex.recent);
+          ['fav', 'team', 'other-group', 'group-only']);
+      expect(sections.shared[1].ownerLabel, 'Second');
+      expect(sections.shared[1].sharedPassword, 'second-book');
+      expect(sections.shared[1].isAccountOnly, isFalse);
+      expect(sections.shared[1].sourceTab, PeerTabIndex.recent);
       expect(sections.shared.last.isAccountOnly, isTrue);
-      expect(sections.shared.first.online, isTrue);
-      expect(sections.shared[1].ownerLabel, 'sam');
+      expect(sections.shared[1].online, isTrue);
+      expect(sections.shared[2].ownerLabel, 'sam');
       expect(sections.shared.last.ownerLabel, 'Operations');
       expect(sections.shared.last.sharedPassword, isEmpty);
       expect(sections.recent.single.peer.id, 'recent');
     });
 
-    test('favorites an account device before its first connection', () {
+    test('favorites an account device in-place before its first connection',
+        () {
       MobileHomeSections build(List<String> favorites) =>
           buildMobileHomeSections(
             favPeers: const [],
@@ -199,13 +216,14 @@ void main() {
           );
       final pinned = build(['shared', 'stale']);
       expect(pinned.allPeerIds, ['shared']);
-      expect(pinned.favorites.single.isFavorite, isTrue);
-      expect(pinned.favorites.single.isAccountOnly, isTrue);
-      expect(pinned.favorites.single.sharedPassword, 'test-only');
-      expect(pinned.shared, isEmpty);
+      expect(pinned.favorites, isEmpty);
+      expect(pinned.shared.single.isFavorite, isTrue);
+      expect(pinned.shared.single.isAccountOnly, isTrue);
+      expect(pinned.shared.single.sharedPassword, 'test-only');
       final unpinned = build([]);
       expect(unpinned.isEmpty, isFalse);
       expect(unpinned.favorites, isEmpty);
+      expect(unpinned.shared.single.isFavorite, isFalse);
       expect(unpinned.shared.single.ownerLabel, 'Team');
     });
   });
@@ -357,7 +375,10 @@ void main() {
       expect(find.text('来自 Studio'), findsOneWidget);
       expect(pinBadge, findsOneWidget);
       expect(find.byKey(const Key('mobile_peer_lan_badge_pin')), findsOneWidget);
-      final ys = ['favorites', 'lan', 'synced_personal', 'shared', 'recent']
+      expect(find.byKey(const Key('mobile_peer_lan_badge_lan')), findsOneWidget);
+      expect(header('favorites'), findsNothing);
+      expect(header('lan'), findsNothing);
+      final ys = ['synced_personal', 'shared', 'recent']
           .map((s) => tester.getTopLeft(header(s)).dy)
           .toList();
       for (var i = 1; i < ys.length; i++) {
