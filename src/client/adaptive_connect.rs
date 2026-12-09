@@ -34,10 +34,11 @@ pub(crate) const ADAPTIVE_RECOVERY_RELAY_FLUTTER_KEY: &str = "mobile-adaptive-re
 pub(crate) const MOBILE_ICE_SERVERS_BACKUP_KEY: &str = "mobile-full-ice-servers-backup";
 pub(crate) const MAX_ADAPTIVE_ROUTE_RECORDS: usize = 32;
 pub(crate) const ADAPTIVE_ROUTE_TTL_SECS: u64 = 24 * 60 * 60;
-pub(crate) const RELAY_ONLY_PROBE_COOLDOWN_SECS: u64 = 6 * 60 * 60;
+pub(crate) const RELAY_ONLY_PROBE_COOLDOWN_SECS: u64 = 15 * 60;
+pub(crate) const RELAY_ONLY_PROBE_COOLDOWN_MAX_SECS: u64 = 60 * 60;
 
 pub(crate) const COLD_RELAY_FIRST_MS: u64 = 150;
-pub(crate) const FAST_DIRECT_WINDOW_MS: u64 = 600;
+pub(crate) const FAST_DIRECT_WINDOW_MS: u64 = 1_200;
 pub(crate) const P2P_RTT_QUALITY_MARGIN_MS: u32 = 15;
 pub(crate) const BG_P2P_PROBE_STABILIZE_DELAY: Duration = Duration::from_secs(1);
 pub(crate) const BG_P2P_PROBE_TIMEOUT_MS: u64 = 4_500;
@@ -78,7 +79,7 @@ pub(crate) fn mobile_request_relay_attempt_timeout_ms(
 }
 
 /// Bounds a mobile direct TCP/UDP/IPv6/WebRTC punch attempt to the adaptive window
-/// (`150ms` in `ColdRelayFirst`, `600ms` in `KnownDirect`) whenever a relay server is
+/// (`150ms` in `ColdRelayFirst`, `1200ms` in `KnownDirect`) whenever a relay server is
 /// available, so a silently-dropped peer IP never stalls 4.5s before falling back.
 #[inline]
 pub(crate) fn mobile_direct_attempt_timeout_ms(
@@ -147,7 +148,7 @@ pub(crate) fn should_run_native_rendezvous_key_exchange(
 }
 
 /// Bounds the combined `punch_udp` + `KcpStream::connect` budget on mobile when an
-/// adaptive race window (`150ms` / `600ms`) applies with a relay server available, so
+/// adaptive race window (`150ms` / `1200ms`) applies with a relay server available, so
 /// `punch_udp`'s internal 3-second deadline cannot outrun the adaptive fallback budget.
 #[inline]
 pub(crate) fn mobile_udp_nat_connect_total_budget_ms(
@@ -273,6 +274,18 @@ pub(crate) enum AdaptiveRoute {
     RelayOnly,
 }
 
+/// Capped exponential backoff for consecutive failed direct P2P probes on the same
+/// `(peer, network)`: 15m -> 30m -> 60m (capped), avoiding 6-hour over-locking after
+/// a single transient failure while still limiting background probes on persistently
+/// relay-only firewalls.
+#[inline]
+pub(crate) fn relay_only_probe_cooldown_secs(consecutive_failures: u8) -> u64 {
+    let shift = consecutive_failures.saturating_sub(1).min(2) as u32;
+    RELAY_ONLY_PROBE_COOLDOWN_SECS
+        .saturating_mul(1u64 << shift)
+        .min(RELAY_ONLY_PROBE_COOLDOWN_MAX_SECS)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AdaptiveRouteRecord {
     pub peer: String,
@@ -282,6 +295,8 @@ pub(crate) struct AdaptiveRouteRecord {
     pub direct_rtt_ms: Option<u32>,
     pub updated_epoch_secs: u64,
     pub probe_cooldown_until_secs: u64,
+    #[serde(default)]
+    pub consecutive_relay_only_probes: u8,
 }
 
 impl AdaptiveRouteRecord {
@@ -381,6 +396,7 @@ impl AdaptiveRouteCache {
                 direct_rtt_ms,
                 updated_epoch_secs: now_epoch_secs,
                 probe_cooldown_until_secs: 0,
+                consecutive_relay_only_probes: 0,
             },
             now_epoch_secs,
         );
@@ -394,6 +410,13 @@ impl AdaptiveRouteCache {
         direct_rtt_ms: Option<u32>,
         now_epoch_secs: u64,
     ) {
+        let prior_failures = self
+            .get(peer, network_fp, now_epoch_secs)
+            .filter(|r| r.route == AdaptiveRoute::RelayOnly)
+            .map(|r| r.consecutive_relay_only_probes)
+            .unwrap_or(0);
+        let consecutive_failures = prior_failures.saturating_add(1).max(1);
+        let cooldown_secs = relay_only_probe_cooldown_secs(consecutive_failures);
         self.upsert(
             AdaptiveRouteRecord {
                 peer: peer.to_owned(),
@@ -402,8 +425,8 @@ impl AdaptiveRouteCache {
                 relay_rtt_ms,
                 direct_rtt_ms,
                 updated_epoch_secs: now_epoch_secs,
-                probe_cooldown_until_secs: now_epoch_secs
-                    .saturating_add(RELAY_ONLY_PROBE_COOLDOWN_SECS),
+                probe_cooldown_until_secs: now_epoch_secs.saturating_add(cooldown_secs),
+                consecutive_relay_only_probes: consecutive_failures,
             },
             now_epoch_secs,
         );
@@ -443,7 +466,7 @@ pub(crate) struct AdaptiveConnectPlan {
 /// - Explicit `force_relay` ALWAYS takes `ForcedRelay` with `should_schedule_bg_p2p_probe = false`
 ///   and never overwrites auto route memory.
 /// - Known `RelayOnly` on the current verified network skips all direct prep (0ms fast relay).
-/// - Known `Direct` on the current verified network gives P2P a bounded 600ms race window.
+/// - Known `Direct` on the current verified network gives P2P a bounded 1200ms race window.
 /// - Cold / unknown network (or after network switch) uses 150ms Relay-first and schedules
 ///   a Phase 1 background P2P probe if the verified network lands on relay.
 pub(crate) fn plan_mobile_connect(
@@ -475,7 +498,7 @@ pub(crate) fn plan_mobile_connect(
                     mode: AdaptiveConnectMode::KnownDirect,
                     skip_direct_prep: false,
                     relay_delay_ms: base_delay_ms.min(FAST_DIRECT_WINDOW_MS),
-                    // If KnownDirect misses its 600ms window and falls back to relay,
+                    // If KnownDirect misses its 1200ms window and falls back to relay,
                     // allow Phase 1 probe to verify whether direct is still viable or
                     // should transition to RelayOnly + cooldown.
                     should_schedule_bg_p2p_probe: true,

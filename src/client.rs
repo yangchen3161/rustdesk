@@ -2283,10 +2283,12 @@ impl Client {
                 // tighter timeout, so a working direct connection still wins immediately, and the
                 // relay fallback only waits the extra time when direct attempts all failed.
                 // On mobile when a relay server is available, honor the adaptive race window
-                // (150ms ColdRelayFirst / 600ms KnownDirect) so direct-only paths cannot stall.
+                // (150ms ColdRelayFirst / 1200ms KnownDirect) directly so direct-only paths cannot
+                // stall while `KnownDirect` still gets the full WebRTC ICE+DTLS budget even when
+                // raw TCP/UDP `connect_timeout` was clamped to `MIN` (1000ms) for local/SYMMETRIC.
                 #[cfg(any(target_os = "android", target_os = "ios"))]
                 let webrtc_timeout = match mobile_direct_window_ms {
-                    Some(win) if win > 0 => connect_timeout.min(win),
+                    Some(win) if win > 0 => win,
                     _ => connect_timeout.max(Self::relay_fallback_delay_ms()),
                 };
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -3254,7 +3256,7 @@ impl Client {
         // When WebRTC carries an SDP offer, that signaling socket cannot be closed for TCP port
         // reuse (`request_allows_tcp_punch == false`). Race an offerless pure-TCP-punch direct
         // leg alongside it (mirroring `Client::_start`) so a UDP-blocked but TCP-punchable peer
-        // is never falsely classified as `RelayOnly` for 6 hours.
+        // is never falsely classified as `RelayOnly` during probe cooldown.
         if tcp_punch_allowed() && has_webrtc_offerer {
             let tcp_leg_fut = Self::probe_direct_p2p_leg(
                 peer,

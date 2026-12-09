@@ -1223,7 +1223,7 @@ mod tests {
         assert_eq!(switched.relay_delay_ms, COLD_RELAY_FIRST_MS);
         assert!(switched.should_schedule_bg_p2p_probe);
 
-        // 3. Known Direct -> 600ms P2P race window.
+        // 3. Known Direct -> 1200ms P2P race window for WebRTC ICE + DTLS.
         cache.record_direct("mac1", &wifi_fp, Some(12), Some(38), t0 + 100);
         let direct = plan_mobile_connect(
             false,
@@ -1428,14 +1428,96 @@ mod tests {
             150
         );
         assert_eq!(
+            mobile_direct_attempt_timeout_ms(4_500, FAST_DIRECT_WINDOW_MS, true),
+            1_200
+        );
+        assert_eq!(
             mobile_direct_attempt_timeout_ms(1_000, FAST_DIRECT_WINDOW_MS, true),
-            600
+            1_000
         );
         assert_eq!(
             mobile_direct_attempt_timeout_ms(18_000, COLD_RELAY_FIRST_MS, false),
             18_000
         );
         assert_eq!(mobile_direct_attempt_timeout_ms(100, FAST_DIRECT_WINDOW_MS, true), 100);
+    }
+
+    #[test]
+    fn relay_only_probe_cooldown_uses_capped_backoff_and_resets_on_direct() {
+        use crate::client::adaptive_connect::{
+            plan_mobile_connect, relay_only_probe_cooldown_secs, AdaptiveConnectMode,
+            AdaptiveRouteCache, RELAY_ONLY_PROBE_COOLDOWN_MAX_SECS,
+            RELAY_ONLY_PROBE_COOLDOWN_SECS,
+        };
+
+        assert_eq!(RELAY_ONLY_PROBE_COOLDOWN_SECS, 15 * 60);
+        assert_eq!(RELAY_ONLY_PROBE_COOLDOWN_MAX_SECS, 60 * 60);
+        assert_eq!(relay_only_probe_cooldown_secs(1), 15 * 60);
+        assert_eq!(relay_only_probe_cooldown_secs(2), 30 * 60);
+        assert_eq!(relay_only_probe_cooldown_secs(3), 60 * 60);
+        assert_eq!(relay_only_probe_cooldown_secs(10), 60 * 60);
+
+        let fp = route().to_key_string().unwrap();
+        let t0 = 1_700_000_000u64;
+        let mut cache = AdaptiveRouteCache::default();
+
+        // 1st failed probe -> 15m cooldown (not 6h!)
+        cache.record_relay_only("mac1", &fp, Some(48), None, t0);
+        let r1 = cache.get("mac1", &fp, t0).unwrap();
+        assert_eq!(r1.consecutive_relay_only_probes, 1);
+        assert_eq!(r1.probe_cooldown_until_secs, t0 + 15 * 60);
+        assert!(
+            !plan_mobile_connect(false, cache.get("mac1", &fp, t0 + 14 * 60), BASE, t0 + 14 * 60, true)
+                .should_schedule_bg_p2p_probe
+        );
+        assert!(
+            plan_mobile_connect(false, cache.get("mac1", &fp, t0 + 15 * 60 + 1), BASE, t0 + 15 * 60 + 1, true)
+                .should_schedule_bg_p2p_probe
+        );
+
+        // 2nd consecutive failed probe -> 30m cooldown
+        let t1 = t0 + 15 * 60 + 1;
+        cache.record_relay_only("mac1", &fp, Some(48), None, t1);
+        let r2 = cache.get("mac1", &fp, t1).unwrap();
+        assert_eq!(r2.consecutive_relay_only_probes, 2);
+        assert_eq!(r2.probe_cooldown_until_secs, t1 + 30 * 60);
+
+        // 3rd & 4th consecutive failed probes -> capped at 60m
+        let t2 = t1 + 30 * 60 + 1;
+        cache.record_relay_only("mac1", &fp, Some(48), None, t2);
+        let r3 = cache.get("mac1", &fp, t2).unwrap();
+        assert_eq!(r3.consecutive_relay_only_probes, 3);
+        assert_eq!(r3.probe_cooldown_until_secs, t2 + 60 * 60);
+
+        let t3 = t2 + 60 * 60 + 1;
+        cache.record_relay_only("mac1", &fp, Some(48), None, t3);
+        let r4 = cache.get("mac1", &fp, t3).unwrap();
+        assert_eq!(r4.consecutive_relay_only_probes, 4);
+        assert_eq!(r4.probe_cooldown_until_secs, t3 + 60 * 60);
+
+        // Direct success resets consecutive failure counter so next single failure starts at 15m.
+        let t4 = t3 + 10;
+        cache.record_direct("mac1", &fp, Some(18), Some(48), t4);
+        let rd = cache.get("mac1", &fp, t4).unwrap();
+        assert_eq!(rd.consecutive_relay_only_probes, 0);
+        let plan_direct = plan_mobile_connect(false, Some(rd), BASE, t4, true);
+        assert_eq!(plan_direct.mode, AdaptiveConnectMode::KnownDirect);
+        assert_eq!(plan_direct.relay_delay_ms, 1_200);
+
+        let t5 = t4 + 60;
+        cache.record_relay_only("mac1", &fp, Some(48), None, t5);
+        let r_reset = cache.get("mac1", &fp, t5).unwrap();
+        assert_eq!(r_reset.consecutive_relay_only_probes, 1);
+        assert_eq!(r_reset.probe_cooldown_until_secs, t5 + 15 * 60);
+
+        // Legacy JSON without `consecutive_relay_only_probes` deserializes cleanly.
+        let legacy_json = format!(
+            r#"{{"records":[{{"peer":"legacy","network_fp":"{fp}","route":"RelayOnly","relay_rtt_ms":40,"direct_rtt_ms":null,"updated_epoch_secs":{t0},"probe_cooldown_until_secs":{}}}]}}"#,
+            t0 + 900
+        );
+        let legacy_cache = AdaptiveRouteCache::from_json(&legacy_json);
+        let rec = legacy_cache.get("legacy", &fp, t0).unwrap();
+        assert_eq!(rec.consecutive_relay_only_probes, 0);
     }
 
     #[test]

@@ -310,6 +310,7 @@ impl RendezvousMediator {
     }
 
     pub async fn start_all() {
+        crate::ensure_domestic_ice_servers();
         crate::test_nat_type();
         if config::is_outgoing_only() {
             loop {
@@ -1104,8 +1105,7 @@ impl RendezvousMediator {
         // The controller's force_relay alone does not say whether ICE must be Relay-only; its
         // offer envelope does. `ice_policy: "all"` means the relay was forced by the transport
         // (ws), so answer with full ICE and let a direct pair form.
-        let webrtc_relay_only =
-            ph.force_relay && !WebRTCStream::endpoint_declares_all_ice(&ph.webrtc_sdp_offer);
+        let webrtc_relay_only = should_use_relay_only_ice_for_punch_hole(&ph);
         // No enable-webrtc check here: it is LocalConfig, which the UI process writes and never
         // syncs over IPC, so this (server) process would read the private-server default of "N"
         // and refuse to answer in exactly the self-hosted deployments the transport is for.
@@ -1389,6 +1389,17 @@ impl RendezvousMediator {
         }
         Ok(())
     }
+}
+
+/// Decide whether an incoming `PunchHole` WebRTC answerer should restrict ICE to
+/// Relay-only (TURN) candidates.
+///
+/// Even when either side is behind `NatType::SYMMETRIC`, full ICE (`false`) remains
+/// active so both peers gather LAN `host` and `srflx` candidates and can form direct
+/// WebRTC P2P pairs whenever reachable.
+#[inline]
+fn should_use_relay_only_ice_for_punch_hole(ph: &PunchHole) -> bool {
+    ph.force_relay && !WebRTCStream::endpoint_declares_all_ice(&ph.webrtc_sdp_offer)
 }
 
 fn get_direct_port() -> i32 {
@@ -1959,5 +1970,85 @@ mod tests {
             "refreshed-relay.example",
             past_again
         ));
+    }
+
+    #[tokio::test]
+    async fn symmetric_nat_punch_hole_keeps_full_ice_and_gathers_lan_host_candidates() {
+        use hbb_common::rendezvous_proto::{NatType, PunchHole};
+        use hbb_common::webrtc::WebRTCStream;
+
+        let offer_stream = WebRTCStream::new("", false, 5_000)
+            .await
+            .expect("full-ICE WebRTC offerer must initialize");
+        let offer_endpoint = offer_stream.local_endpoint().to_owned();
+        assert!(
+            WebRTCStream::endpoint_declares_all_ice(&offer_endpoint),
+            "full-ICE offer must advertise ice_policy=all"
+        );
+
+        // Even with NatType::SYMMETRIC (normal connect or transport-level force_relay with
+        // ice_policy=all), the answerer stays in full ICE so LAN host candidates are gathered.
+        let ph_sym = PunchHole {
+            nat_type: NatType::SYMMETRIC.into(),
+            force_relay: false,
+            webrtc_sdp_offer: offer_endpoint.clone(),
+            ..Default::default()
+        };
+        assert!(!super::should_use_relay_only_ice_for_punch_hole(&ph_sym));
+
+        let ph_sym_ws = PunchHole {
+            nat_type: NatType::SYMMETRIC.into(),
+            force_relay: true,
+            webrtc_sdp_offer: offer_endpoint.clone(),
+            ..Default::default()
+        };
+        assert!(!super::should_use_relay_only_ice_for_punch_hole(&ph_sym_ws));
+
+        // Explicit policy-relay offer (relay_only=true, no ice_policy=all) restricts to Relay-only.
+        let ph_policy_relay = PunchHole {
+            nat_type: NatType::SYMMETRIC.into(),
+            force_relay: true,
+            webrtc_sdp_offer: "webrtc://e30=".to_owned(),
+            ..Default::default()
+        };
+        assert!(super::should_use_relay_only_ice_for_punch_hole(
+            &ph_policy_relay
+        ));
+
+        // Confirm ICE actually gathers at least one local `typ host` candidate for LAN P2P.
+        let mut local_ice_rx = offer_stream
+            .take_local_ice_rx()
+            .expect("offerer must expose local ICE candidate stream");
+        let mut saw_host_candidate = false;
+        let mut gathered = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, local_ice_rx.recv()).await {
+                Ok(Some(candidate_json)) => {
+                    let is_host = serde_json::from_str::<serde_json::Value>(&candidate_json)
+                        .ok()
+                        .and_then(|v| v.get("candidate")?.as_str().map(str::to_owned))
+                        .map(|cand| {
+                            cand.split_whitespace()
+                                .collect::<Vec<_>>()
+                                .windows(2)
+                                .any(|w| w == ["typ", "host"])
+                        })
+                        .unwrap_or(false);
+                    gathered.push(candidate_json);
+                    if is_host {
+                        saw_host_candidate = true;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        offer_stream.close().await;
+        assert!(
+            saw_host_candidate,
+            "full-ICE WebRTC stream must gather at least one LAN `typ host` candidate (gathered: {gathered:?})"
+        );
     }
 }
