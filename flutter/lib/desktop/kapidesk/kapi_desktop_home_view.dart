@@ -780,7 +780,7 @@ class KapiDesktopHomeContent extends StatelessWidget {
       ),
       child: Row(
         children: [
-          Flexible(
+          Expanded(
             child: Text(
               isOutgoingOnly
                   ? kapiTranslate('Control Remote Desktop')
@@ -796,42 +796,43 @@ class KapiDesktopHomeContent extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           if (!isOutgoingOnly)
-            Flexible(
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: ready ? p.greenSoft : p.amberSoft,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 6,
-                        height: 6,
-                        decoration: BoxDecoration(
-                          color: _statusDotColor(p),
-                          shape: BoxShape.circle,
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: isIncomingOnly ? 140 : 240,
+              ),
+              child: Container(
+                key: const Key('kapi_home_header_status_badge'),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                decoration: BoxDecoration(
+                  color: ready ? p.greenSoft : p.amberSoft,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: _statusDotColor(p),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        _statusLabel(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: ready ? p.green : p.amber,
                         ),
                       ),
-                      const SizedBox(width: 5),
-                      Flexible(
-                        child: Text(
-                          _statusLabel(),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: ready ? p.green : p.amber,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -1200,73 +1201,86 @@ class KapiDesktopHomeContent extends StatelessWidget {
               PopupMenuButton<KapiConnectRequest>(
                 key: const Key('kapi_home_connect_mode_btn'),
                 tooltip: kapiTranslate('Connect'),
+                color: p.surface,
+                surfaceTintColor: Colors.transparent,
+                elevation: 6,
+                padding: EdgeInsets.zero,
+                offset: const Offset(0, 38),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  side: BorderSide(color: p.border),
+                ),
                 onSelected: (request) {
                   final id = idController.id.trim();
                   if (id.isNotEmpty) onConnect(id, request);
                 },
                 itemBuilder: (_) => [
-                  PopupMenuItem(
+                  _buildConnectMenuItem(
+                    p,
                     value: const KapiConnectRequest(KapiConnectMode.fileTransfer),
-                    child: Text(kapiTranslate('Transfer file')),
+                    label: kapiTranslate('Transfer file'),
                   ),
-                  PopupMenuItem(
+                  _buildConnectMenuItem(
+                    p,
                     value: const KapiConnectRequest(KapiConnectMode.camera),
-                    child: Text(kapiTranslate('View camera')),
+                    label: kapiTranslate('View camera'),
                   ),
-                  PopupMenuItem(
+                  _buildConnectMenuItem(
+                    p,
                     value: const KapiConnectRequest(KapiConnectMode.terminal),
-                    child: Text('${kapiTranslate('Terminal')} (beta)'),
+                    label: '${kapiTranslate('Terminal')} (beta)',
                   ),
-                  PopupMenuItem(
+                  _buildConnectMenuItem(
+                    p,
                     value: const KapiConnectRequest(KapiConnectMode.tcpTunneling),
-                    child: Text(kapiTranslate('TCP tunneling')),
+                    label: kapiTranslate('TCP tunneling'),
                   ),
-                  const PopupMenuDivider(),
-                  PopupMenuItem(
+                  const PopupMenuDivider(height: 8),
+                  _buildConnectMenuItem(
+                    p,
                     key: const Key('kapi_home_request_approval_remote'),
                     value: const KapiConnectRequest(
                       KapiConnectMode.remote,
                       requestApproval: true,
                     ),
-                    child: Text(
-                      '${kapiTranslate('Request approval')} · ${kapiTranslate('Connect')}',
-                    ),
+                    label:
+                        '${kapiTranslate('Request approval')} · ${kapiTranslate('Connect')}',
                   ),
-                  PopupMenuItem(
+                  _buildConnectMenuItem(
+                    p,
                     value: const KapiConnectRequest(
                       KapiConnectMode.fileTransfer,
                       requestApproval: true,
                     ),
-                    child: Text(
-                      '${kapiTranslate('Request approval')} · ${kapiTranslate('Transfer file')}',
-                    ),
+                    label:
+                        '${kapiTranslate('Request approval')} · ${kapiTranslate('Transfer file')}',
                   ),
-                  PopupMenuItem(
+                  _buildConnectMenuItem(
+                    p,
                     value: const KapiConnectRequest(
                       KapiConnectMode.camera,
                       requestApproval: true,
                     ),
-                    child: Text(
-                      '${kapiTranslate('Request approval')} · ${kapiTranslate('View camera')}',
-                    ),
+                    label:
+                        '${kapiTranslate('Request approval')} · ${kapiTranslate('View camera')}',
                   ),
-                  PopupMenuItem(
+                  _buildConnectMenuItem(
+                    p,
                     value: const KapiConnectRequest(
                       KapiConnectMode.terminal,
                       requestApproval: true,
                     ),
-                    child: Text(
-                      '${kapiTranslate('Request approval')} · ${kapiTranslate('Terminal')}',
-                    ),
+                    label:
+                        '${kapiTranslate('Request approval')} · ${kapiTranslate('Terminal')}',
                   ),
-                  PopupMenuItem(
+                  _buildConnectMenuItem(
+                    p,
                     value: const KapiConnectRequest(
                       KapiConnectMode.tcpTunneling,
                       requestApproval: true,
                     ),
-                    child: Text(
-                      '${kapiTranslate('Request approval')} · ${kapiTranslate('TCP tunneling')}',
-                    ),
+                    label:
+                        '${kapiTranslate('Request approval')} · ${kapiTranslate('TCP tunneling')}',
                   ),
                 ],
                 child: Container(
@@ -1287,6 +1301,24 @@ class KapiDesktopHomeContent extends StatelessWidget {
             ],
           ),
         ],
+      ),
+    );
+  }
+
+  PopupMenuItem<KapiConnectRequest> _buildConnectMenuItem(
+    KapiDesktopPalette p, {
+    Key? key,
+    required KapiConnectRequest value,
+    required String label,
+  }) {
+    return PopupMenuItem<KapiConnectRequest>(
+      key: key,
+      value: value,
+      height: 30,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Text(
+        label,
+        style: TextStyle(fontSize: 12.5, color: p.textPrimary),
       ),
     );
   }

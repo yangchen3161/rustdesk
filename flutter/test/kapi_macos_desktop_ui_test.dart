@@ -242,6 +242,9 @@ void main() {
       expect(find.text('Security Alert'), findsOneWidget);
       expect(find.text('Screen Capture required'), findsOneWidget);
       expect(find.byKey(const Key('kapi_home_update_strip')), findsOneWidget);
+      final badgeRect =
+          tester.getRect(find.byKey(const Key('kapi_home_header_status_badge')));
+      expect(badgeRect.right, closeTo(800 - 16, 1.0));
 
       await tester.tap(find.byKey(const Key('kapi_home_alert_action_btn')));
       expect(permTriggered, isTrue);
