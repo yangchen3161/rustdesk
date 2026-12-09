@@ -1755,6 +1755,15 @@ Future<void> showMacActionDrawer({
                       unawaited(shortcuts.spotlight());
                     },
                   ),
+                  if (peerPlatform == kPeerPlatformMacOS)
+                    _GridBtnSpec(
+                      icon: Icons.dock_rounded,
+                      label: '程序坞',
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        unawaited(shortcuts.toggleDock());
+                      },
+                    ),
                 ]),
                 const SizedBox(height: 14),
                 _sectionTitle('编辑与导航'),
