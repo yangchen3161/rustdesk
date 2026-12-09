@@ -46,6 +46,18 @@ void _disableAndroidSoftKeyboard({bool? isKeyboardVisible}) {
   }
 }
 
+Future<void> closeMobileRemoteSession(SessionID sid,
+    {required bool lockOnClose}) async {
+  if (lockOnClose) {
+    try {
+      await bind.sessionLockScreen(sessionId: sid);
+      // Give the outgoing lock-screen key event time to flush before teardown.
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+    } catch (_) {}
+  }
+  await bind.sessionClose(sessionId: sid);
+}
+
 bool handleMobileLocalKeyEvent(KeyEvent event,
     {required bool remoteFocused, required InputModel inputModel}) {
   if (event is KeyUpEvent && inputModel.isViewOnly) {
@@ -122,6 +134,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   InputModel get inputModel => gFFI.inputModel;
   SessionID get sessionId => gFFI.sessionId;
+  late final int? _attemptToken;
 
   final TextEditingController _textController =
       TextEditingController(text: initText);
@@ -159,7 +172,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _physicalFocusNode.requestFocus();
     HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
     gFFI.inputModel.listenToMouse(true);
-    gFFI.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+    _attemptToken = gFFI.warmupAttemptToken;
+    if (_attemptToken == null) {
+      gFFI.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+    }
     keyboardSubscription =
         keyboardVisibilityController.onChange.listen(onSoftKeyboardChanged);
     gFFI.chatModel
@@ -227,6 +243,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (_orientationLock != MacOrientationLock.system) {
       unawaited(applyMacOrientationLock(MacOrientationLock.system));
     }
+    final ownsNativeSession = gFFI.isNativeAttemptRegistered(_attemptToken);
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
     // after several awaits (canvas save, image update, the `enable_soft_keyboard`
     // platform call), so if the app is backgrounded while this page is disposing,
@@ -240,21 +257,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         gFFI.ffiModel.keyboard &&
         !gFFI.ffiModel.viewOnly &&
         !gFFI.ffiModel.isPeerAndroid &&
+        ownsNativeSession &&
         bind.sessionGetToggleOptionSync(
             sessionId: sid, arg: 'lock-after-session-end');
-    if (shouldAutoLockOnClose) {
-      unawaited(() async {
-        try {
-          await bind.sessionLockScreen(sessionId: sid);
-          // Give the outgoing lock-screen key event a short window to flush
-          // before closing the transport; otherwise the remote server's active
-          // video stream can hit a write error and call `on_close(..., false)`.
-          await Future<void>.delayed(const Duration(milliseconds: 180));
-        } catch (_) {}
-        await bind.sessionClose(sessionId: sid);
-      }());
-    } else {
-      unawaited(bind.sessionClose(sessionId: sid));
+    if (ownsNativeSession) {
+      unawaited(gFFI.closeRegisteredNativeSession(
+          _attemptToken,
+          () => closeMobileRemoteSession(sid,
+              lockOnClose: shouldAutoLockOnClose)));
     }
     // https://github.com/flutter/flutter/issues/64935
     super.dispose();
@@ -268,7 +278,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
     _waylandKeyboardGateWorker?.dispose();
     inputModel.keyboardInputAllowed = true;
-    await gFFI.close(closeSession: !shouldAutoLockOnClose);
+    await gFFI.closeAttempt(
+        closeSession: !shouldAutoLockOnClose, attemptToken: _attemptToken);
     _timer?.cancel();
     _iosKeyboardWorkaroundTimer?.cancel();
     gFFI.dialogManager.dismissAll();

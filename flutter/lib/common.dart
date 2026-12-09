@@ -1182,6 +1182,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     String link, OverlayDialogManager dialogManager,
     {bool? hasCancel,
     ReconnectHandle? reconnect,
+    VoidCallback? onRetry,
     int? reconnectTimeout,
     VoidCallback? onSubmit,
     int? submitTimeout}) {
@@ -1281,7 +1282,9 @@ void msgBox(SessionID sessionId, String type, String title, String text,
           dialogManager.dismissAll();
         }));
   }
-  if (reconnect != null &&
+  if (onRetry != null) {
+    buttons.insert(0, dialogButton('Reconnect', onPressed: onRetry));
+  } else if (reconnect != null &&
       title == "Connection Error" &&
       reconnectTimeout != null) {
     // `enabled` is used to disable the dialog button once the button is clicked.
