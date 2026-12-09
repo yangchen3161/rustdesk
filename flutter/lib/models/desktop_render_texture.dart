@@ -266,7 +266,6 @@ class TextureModel {
   void commitPendingMobileGpuTexture(int display) {
     final texture = _mobileRenderTexture;
     if (texture == null ||
-        texture._display != display ||
         texture._handle == 0 ||
         texture._textureId == mobileTextureId.value) return;
     setMobileTextureId(texture._textureId);

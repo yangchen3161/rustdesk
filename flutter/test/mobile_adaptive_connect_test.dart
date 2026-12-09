@@ -14,7 +14,8 @@ import 'package:flutter_hbb/common/widgets/remote_input.dart'
     show RawKeyFocusScope;
 import 'package:flutter_hbb/consts.dart'
     show kMsgboxTextWaitingForImage, kOptionAllowAskForNoteAtEndOfConnection;
-import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl, UuidValue;
+import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
+import 'package:uuid/uuid.dart';
 import 'package:flutter_hbb/mobile/mobile_adaptive_connect.dart';
 import 'package:flutter_hbb/mobile/mobile_power_keepalive.dart';
 import 'package:flutter_hbb/models/model.dart';

@@ -25,7 +25,8 @@ class MacTouchGestureSurface extends StatefulWidget {
   State<MacTouchGestureSurface> createState() => _MacTouchGestureSurfaceState();
 }
 
-class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface> {
+class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface>
+    with WidgetsBindingObserver {
   late final MacTouchGestureController _controller;
   late final FfiMacGestureActionSink _sink;
   String? _hintMessage;
@@ -37,6 +38,7 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _sink = FfiMacGestureActionSink(
       widget.ffi,
       onHint: _handleStatusHint,
@@ -48,6 +50,13 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface> {
       peerPlatformProvider: () => widget.ffi.ffiModel.pi.platform,
       feedback: MacTouchFeedbackBus.instance,
     );
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) {
+      _controller.handleLifecycleInactive();
+    }
   }
 
   void _handleStatusHint(String? message, {bool transient = true}) {
@@ -65,6 +74,7 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _hintTimer?.cancel();
     _controller.dispose();
     MacTouchFeedbackBus.instance.resetAll();

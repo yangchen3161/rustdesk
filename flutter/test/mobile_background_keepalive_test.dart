@@ -5,7 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' as common;
 import 'package:flutter_hbb/consts.dart'
     show kMsgboxTextWaitingForImage, kOptionAllowAskForNoteAtEndOfConnection, kOptionTouchMode;
-import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/generated_bridge.dart' hide Display;
 import 'package:flutter_hbb/mobile/mobile_background_keepalive.dart';
 import 'package:flutter_hbb/mobile/mobile_network_readiness.dart';
 import 'package:flutter_hbb/models/chat_model.dart';

@@ -5,7 +5,8 @@ import 'package:flutter_hbb/common.dart' as common;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common/shared_state.dart' show CurrentDisplayState;
 import 'package:flutter_hbb/generated_bridge.dart'
-    show RustdeskImpl, UuidValue, EventToUI;
+    show RustdeskImpl, EventToUI;
+import 'package:uuid/uuid.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart'
     show shouldMigratePeerToDefaultMute, ensureSessionPeerDefaultAudioMuted;

@@ -11,7 +11,8 @@ import 'package:flutter_hbb/common.dart' as common;
 import 'package:flutter_hbb/common/widgets/remote_input.dart';
 import 'package:flutter_hbb/consts.dart'
     show kOptionAllowAskForNoteAtEndOfConnection, kOptionTouchMode;
-import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/generated_bridge.dart' hide Display;
+import 'package:uuid/uuid.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_virtual_mouse_overlay.dart';

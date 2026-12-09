@@ -174,6 +174,7 @@ final RegExp _nonRetryableResumeErrorPattern = RegExp(
   r'not allowed|approval|wait-remote-accept|refused by the peer|'
   r'\boffline\b|not[ _-]?found|does not exist|peer[ _-]?not[ _-]?exist|'
   r'\bid[ _-]?(?:does[ _-])?not[ _-]?exist\b|'
+  r'closed manually by (?:the peer|web console)|'
   r'on-uac|on-foreground-elevated|wait-uac|elevation-error',
   caseSensitive: false,
 );

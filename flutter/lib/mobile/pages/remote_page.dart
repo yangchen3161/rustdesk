@@ -609,6 +609,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       gFFI.imageModel.advanceDecodeEpoch();
       _adaptiveP2pUpgrade?.onReconnectStarted();
     };
+    model.onDialogOrErrorShown = () {
+      if (!isStillActive()) return;
+      _adaptiveP2pUpgrade?.onDialogOrErrorShown();
+      _firstFrameRecovery?.onAuthOrPermissionPrompted();
+    };
     _adaptiveImageListener = () {
       if (!isStillActive()) return;
       if (gFFI.imageModel.hasFrame) {

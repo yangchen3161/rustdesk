@@ -181,6 +181,15 @@ class MacTouchFeedbackBus extends ChangeNotifier {
       _activeRightToken != null ||
       _queuedRightTokens.any((token) => !token.teardown);
 
+  Future<void> _queueForSink(
+      MacGestureActionSink? sink, Future<void> Function() action) {
+    if (sink is FfiMacGestureActionSink &&
+        sink.runtimeType == FfiMacGestureActionSink) {
+      return sink.runSerializedWithIme(() => queueLeftInput(action));
+    }
+    return queueLeftInput(action);
+  }
+
   bool acquireLeftHold(MacLeftHolder holder, MacGestureActionSink? sink,
       {Offset? dragOrigin}) {
     if (_activeHoldTokens.containsKey(holder)) return false;
@@ -199,7 +208,7 @@ class MacTouchFeedbackBus extends ChangeNotifier {
             !_input.isBusy)) {
       unawaited(_joinNativeLeft(token));
     } else {
-      unawaited(queueLeftInput(() => _enterLeftToken(token)));
+      unawaited(_queueForSink(sink, () => _enterLeftToken(token)));
     }
     notifyListeners();
     return first;
@@ -241,7 +250,7 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     if (cancelUnstarted && !token.enteredNative) token.canceled = true;
     final last = _activeHoldTokens.isEmpty;
     if (last) unawaited(_activeMovingSink?.flushCursorMoves());
-    unawaited(queueLeftInput(() => _exitLeftToken(token, sink)));
+    unawaited(_queueForSink(sink, () => _exitLeftToken(token, sink)));
     notifyListeners();
     return last;
   }
@@ -253,7 +262,7 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     if (token.pressEpoch == _nativeLeft?.pressEpoch) {
       _maybeFastReleaseNativeLeft(sink);
     }
-    unawaited(queueLeftInput(() => _exitLeftToken(token, sink)));
+    unawaited(_queueForSink(sink, () => _exitLeftToken(token, sink)));
     notifyListeners();
     return _activeHoldTokens.isEmpty;
   }
@@ -273,7 +282,7 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     }
     _maybeFastReleaseNativeLeft(sink, teardownHolder: holder);
     if (active != null) {
-      unawaited(queueLeftInput(() => _exitLeftToken(active, sink)));
+      unawaited(_queueForSink(sink, () => _exitLeftToken(active, sink)));
       notifyListeners();
     }
   }

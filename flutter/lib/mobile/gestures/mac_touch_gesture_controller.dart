@@ -441,8 +441,15 @@ class MacTouchGestureController {
         dragOrigin: origin);
   }
 
-  Future<bool> _moveDirectCursor(Offset position) =>
-      _leftHold.queueLeftInput(() => sink.moveCursorToLocal(position));
+  Future<bool> _moveDirectCursor(Offset position) {
+    // Route directly through sink so mobile IME serializes the move on
+    // ime.queue (outer) before PointerUp's runTapSequence, avoiding any
+    // _leftHold._input -> ime.queue lock-order inversion.
+    if (sink is FfiMacGestureActionSink) {
+      return sink.moveCursorToLocal(position);
+    }
+    return _leftHold.queueLeftInput(() => sink.moveCursorToLocal(position));
+  }
 
   void _onSingleFingerUp(_ActivePointer track, PointerUpEvent event) {
     _cancelLongPressTimer();
@@ -899,6 +906,17 @@ class MacTouchGestureController {
             interrupted && _effectivePreset == MacGesturePreset.directTouchScroll,
       );
     }
+  }
+
+  void handleLifecycleInactive() {
+    stopFling();
+    _pointers.clear();
+    if (_leftButtonHeld) {
+      _leftButtonHeld = false;
+    }
+    _leftHold.forceReleaseLeftHold(MacLeftHolder.canvasDrag, sink);
+    sink.showStatusHint(null);
+    _resetGestureCycle();
   }
 
   void _resetGestureCycle() {

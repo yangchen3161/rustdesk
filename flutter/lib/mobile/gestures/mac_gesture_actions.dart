@@ -356,6 +356,12 @@ class MacPerFrameInputCoalescer {
 class FfiMacGestureActionSink implements MacGestureActionSink {
   final FFI ffi;
   final void Function(String? message, {bool transient})? onHint;
+
+  /// Serializes remote pointer sequences with the mobile IME FIFO queue so
+  /// all pointer/hold/tap paths share the single lock order:
+  /// `ime.queue` (outer) -> `MacTouchFeedbackBus._input` (inner).
+  Future<void> runSerializedWithIme(Future<void> Function() action) =>
+      ffi.inputModel.runRemotePointerSequence(action);
   late final MacPerFrameInputCoalescer _coalescer;
 
   FfiMacGestureActionSink(this.ffi, {this.onHint}) {

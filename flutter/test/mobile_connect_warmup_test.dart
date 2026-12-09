@@ -3,7 +3,8 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart' as app;
-import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/generated_bridge.dart' hide Display;
+import 'package:uuid/uuid.dart';
 import 'package:flutter_hbb/mobile/pages/remote_page.dart'
     show closeMobileRemoteSession;
 import 'package:flutter_hbb/models/model.dart' show FFI;

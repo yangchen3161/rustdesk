@@ -1126,6 +1126,14 @@ impl Client {
                 // Automatic mobile WSS-443 fallback is already TLS-encrypted; hbbs does not send
                 // a native KeyExchange frame over /ws/id.
                 exchanged = true;
+            } else if key.is_empty() {
+                // Keyless rendezvous server: cannot encrypt WebRTC signalling via KeyExchange,
+                // so degrade gracefully to an offer-less punch without failing the connection.
+                log::warn!(
+                    "WebRTC signalling to {} has no rendezvous key configured, punching without WebRTC",
+                    rendezvous_server
+                );
+                webrtc_offerer = None;
             } else {
                 // An offer puts both sides' ICE candidates, every interface address of both
                 // machines, on this socket, so it goes out only once the server's key exchange has
@@ -1177,7 +1185,11 @@ impl Client {
                             }
                         }
                         if !exchanged {
-                            if adaptive_connect::is_rendezvous_auth_error_msg(&format!("{:#}", err))
+                            if !key.is_empty()
+                                && adaptive_connect::is_rendezvous_auth_error_msg(&format!(
+                                    "{:#}",
+                                    err
+                                ))
                             {
                                 return Err(adaptive_connect::wrap_rendezvous_auth_error(err));
                             }

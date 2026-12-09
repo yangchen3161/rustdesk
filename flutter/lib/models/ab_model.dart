@@ -125,13 +125,16 @@ class AbModel {
     final pulled = await pullAb(
         force: force ? ForcePullAb.listAndCurrent : null, quiet: quiet);
     if (!isCurrentUserToken(startToken) || !listInitialized) return;
+    // If the forced list refresh hit a transient 503/network error, keep cached
+    // personal/shared books intact instead of cascading pull errors across all books.
+    if (force && _listPullError.value.isNotEmpty && pulled.isEmpty) return;
     var personalRefreshed = false;
     for (final book in addressbooks.values.toList()) {
       if (bind.isDisableAb()) return;
       if (!pulled.contains(book.name()) && (force || !book.initialized)) {
-        await book.pullAb(quiet: quiet);
+        final refreshed = await book.pullAb(quiet: quiet);
         if (!isCurrentUserToken(startToken) || bind.isDisableAb()) return;
-        if (book.isPersonal() && book.initialized) personalRefreshed = true;
+        if (book.isPersonal() && refreshed) personalRefreshed = true;
       }
     }
     if (personalRefreshed) await _saveCache();
@@ -876,12 +879,14 @@ class AbModel {
   Future<void> pullNonLegacyAfterChange({String? name}) async {
     if (name == null) {
       if (current.name() != _legacyAddressBookName) {
-        return await current.pullAb(quiet: true);
+        await current.pullAb(quiet: true);
+        return;
       }
     } else if (name != _legacyAddressBookName) {
       final ab = addressbooks[name];
       if (ab != null) {
-        return await ab.pullAb(quiet: true);
+        await ab.pullAb(quiet: true);
+        return;
       }
     }
   }
@@ -976,39 +981,43 @@ abstract class BaseAb {
     return name() == _legacyAddressBookName;
   }
 
-  Future<void> pullAb({quiet = false}) async {
+  Future<bool> pullAb({quiet = false}) async {
     final startToken = bind.mainGetLocalOption(key: 'access_token');
-    if (startToken.isEmpty || bind.isDisableAb()) return;
+    if (startToken.isEmpty || bind.isDisableAb()) return false;
     while (_activePull != null) {
       final active = _activePull!;
       if (identical(active.book, this) && active.token == startToken) {
-        return active.done;
+        await active.done;
+        return initialized;
       }
       await active.done;
-      if (!isCurrentUserToken(startToken) || bind.isDisableAb()) return;
+      if (!isCurrentUserToken(startToken) || bind.isDisableAb()) return false;
     }
     final done = Completer<void>();
     _activePull = (book: this, token: startToken, done: done.future);
     try {
-      await _pullForSession(startToken, quiet: quiet);
+      return await _pullForSession(startToken, quiet: quiet);
     } finally {
       _activePull = null;
       done.complete();
     }
   }
 
-  Future<void> _pullForSession(String startToken, {required bool quiet}) async {
+  Future<bool> _pullForSession(String startToken, {required bool quiet}) async {
     if (!quiet) {
       abLoading.value = true;
       pullError.value = "";
     }
-    initialized = false;
     debugPrint("pull ab \"${name()}\"");
     try {
       final success = await pullAbImpl(startToken, quiet: quiet);
-      if (isCurrentUserToken(startToken)) initialized = success;
+      if (isCurrentUserToken(startToken) && success) {
+        initialized = true;
+      }
+      return success;
     } catch (e) {
       debugPrint("Error occurred while pulling address book: $e");
+      return false;
     } finally {
       abLoading.value = false;
     }

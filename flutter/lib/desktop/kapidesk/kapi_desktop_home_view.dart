@@ -1712,8 +1712,11 @@ class _KapiRemoteIdAutocompleteFieldState
     final p = widget.palette;
     if (widget.idController.text.isNotEmpty &&
         _effectiveController.text.isEmpty) {
-      updateTextAndPreserveSelection(
-          _effectiveController, widget.idController.text);
+      final pendingText = widget.idController.text;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _effectiveController.text.isNotEmpty) return;
+        updateTextAndPreserveSelection(_effectiveController, pendingText);
+      });
     }
     return CompositedTransformTarget(
       link: _layerLink,

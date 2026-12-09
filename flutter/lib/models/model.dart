@@ -990,16 +990,21 @@ class FfiModel with ChangeNotifier {
     }
 
     if (type == 're-input-password') {
+      onDialogOrErrorShown?.call();
       wrongPasswordDialog(sessionId, dialogManager, type, title, text);
     } else if (type == 'input-2fa') {
+      onDialogOrErrorShown?.call();
       enter2FaDialog(sessionId, dialogManager);
     } else if (type == 'input-password') {
+      onDialogOrErrorShown?.call();
       enterPasswordDialog(sessionId, dialogManager);
     } else if (type == 'terminal-admin-login' ||
         type == 'terminal-admin-login-request-approval') {
+      onDialogOrErrorShown?.call();
       enterUserLoginDialog(sessionId, dialogManager, 'terminal-admin-login-tip',
           waitForAccept: type == 'terminal-admin-login-request-approval');
     } else if (type == 'terminal-admin-login-password') {
+      onDialogOrErrorShown?.call();
       enterUserLoginAndPasswordDialog(
           sessionId, dialogManager, 'terminal-admin-login-tip');
     } else if (type == 'restarting') {
@@ -1208,7 +1213,13 @@ class FfiModel with ChangeNotifier {
           kMsgboxTextWaitingForImage);
     } else {
       waitForImageDialogShow.value = true;
-      if (hadPendingAttempt && !keepNetworkWait) {
+      final netSnap = MobileNetworkReadiness.instance.snapshot.value;
+      final hasActiveUnvalidatedNetwork =
+          keepNetworkWait && netSnap.localReachable && netSnap.interfaceType != 'none';
+      if (hadPendingAttempt && (!keepNetworkWait || hasActiveUnvalidatedNetwork)) {
+        // When offline (interfaceType == 'none'), keep waiting for network;
+        // when an active interface exists but Android NET_CAPABILITY_VALIDATED
+        // stayed false (e.g. Pixel/AOSP/intranet), dispatch a probe on 4s escalation.
         _dispatchSilentResumeReconnect(sessionId);
       }
       dialogManager.showLoading(translate('Connecting...'),
@@ -1365,6 +1376,7 @@ class FfiModel with ChangeNotifier {
         _timer?.cancel();
         _timer = null;
         resetRestartReconnectState();
+        clearSilentResumeReconnect(leavingSession: true);
         _cancelPendingMonitorRestore();
         waitForImageTimer?.cancel();
         waitForImageTimer = null;
@@ -1433,6 +1445,7 @@ class FfiModel with ChangeNotifier {
   showMsgBox(SessionID sessionId, String type, String title, String text,
       String link, bool hasRetry, OverlayDialogManager dialogManager,
       {bool? hasCancel, VoidCallback? onRetry}) async {
+    onDialogOrErrorShown?.call();
     final noteAllowed = onRetry == null &&
         parent.target != null &&
         allowAskForNoteAtEndOfConnection(parent.target, false) &&
@@ -1525,6 +1538,7 @@ class FfiModel with ChangeNotifier {
       String text,
       OverlayDialogManager dialogManager,
       String peerId) async {
+    onDialogOrErrorShown?.call();
     var hint = "\n\n${translate('relay_hint_tip')}";
     if (text.contains("10054") || text.contains("104")) {
       hint = "";
@@ -2258,6 +2272,7 @@ class FfiModel with ChangeNotifier {
       onWaitingForImageShown;
   bool Function()? isFirstFrameDiagnosticActive;
   VoidCallback? onSilentReconnectStarted;
+  VoidCallback? onDialogOrErrorShown;
   void Function({bool? forceRelay})? onAuditDialogCanceledWhileClosed;
 
   handleFollowCurrentDisplay(
