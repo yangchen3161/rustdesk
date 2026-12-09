@@ -7,6 +7,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_server_card.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
@@ -361,6 +363,41 @@ class ConnectionManagerState extends State<ConnectionManager>
 }
 
 Widget buildConnectionCard(Client client) {
+  if (shouldUseKapiMacDesktopUi()) {
+    return KapiConnectionCard(
+      key: ValueKey(client.id),
+      client: client,
+      onCheckClick: (cb) => checkClickTime(client.id, cb),
+      onOpenChat: () {
+        if (client.type_() == ClientType.file) {
+          gFFI.chatModel.toggleCMFilePage();
+        } else {
+          gFFI.chatModel.toggleCMChatPage(MessageKey(client.peerId, client.id));
+        }
+      },
+      onSwitchPermission: (name, enabled) {
+        bind.cmSwitchPermission(
+            connId: client.id, name: name, enabled: enabled);
+      },
+      onDisconnect: () => bind.cmCloseConnection(connId: client.id),
+      onAccept: (ctx) => Provider.of<ServerModel>(ctx, listen: false)
+          .sendLoginResponse(client, true),
+      onElevate: (ctx) {
+        Provider.of<ServerModel>(ctx, listen: false).setShowElevation(false);
+        bind.cmElevatePortable(connId: client.id);
+      },
+      onCloseDisconnected: () async {
+        await bind.cmRemoveDisconnectedConnection(connId: client.id);
+        if (await bind.cmGetClientsLength() == 0) {
+          windowManager.close();
+        }
+      },
+      onSwitchBack: () => bind.cmSwitchBack(connId: client.id),
+      onHandleVoiceCall: (accept) =>
+          bind.cmHandleIncomingVoiceCall(id: client.id, accept: accept),
+      onCloseVoiceCall: () => bind.cmCloseVoiceCall(id: client.id),
+    );
+  }
   return Consumer<ServerModel>(
     builder: (context, value, child) => Column(
       mainAxisAlignment: MainAxisAlignment.start,

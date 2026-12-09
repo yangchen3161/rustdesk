@@ -1,0 +1,1035 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common/formatter/id_formatter.dart';
+import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_home_view.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_server_card.dart';
+import 'package:flutter_hbb/models/peer_model.dart';
+import 'package:flutter_hbb/models/state_model.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+Widget _wrapTheme(
+  Widget child, {
+  Brightness brightness = Brightness.light,
+  Size size = const Size(800, 600),
+}) {
+  return MaterialApp(
+    themeAnimationDuration: Duration.zero,
+    theme: ThemeData(brightness: brightness),
+    home: Scaffold(
+      body: SizedBox(
+        width: size.width,
+        height: size.height,
+        child: child,
+      ),
+    ),
+  );
+}
+
+void main() {
+  setUp(() {
+    kapiTranslateOverride = (key) => key;
+  });
+
+  tearDown(() {
+    kapiMacDesktopUiOverride = null;
+    kapiTranslateOverride = null;
+  });
+
+  group('KapiDesktopUiConfig', () {
+    test('supports explicit feature-flag override', () {
+      kapiMacDesktopUiOverride = true;
+      expect(shouldUseKapiMacDesktopUi(), isTrue);
+      kapiMacDesktopUiOverride = false;
+      expect(shouldUseKapiMacDesktopUi(), isFalse);
+    });
+
+    testWidgets('resolves Light and Dark palettes from Theme brightness',
+        (tester) async {
+      late KapiDesktopPalette lightPalette;
+      late KapiDesktopPalette darkPalette;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          themeAnimationDuration: Duration.zero,
+          theme: ThemeData(brightness: Brightness.light),
+          home: Builder(builder: (ctx) {
+            lightPalette = KapiDesktopPalette.of(ctx);
+            return const SizedBox();
+          }),
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          themeAnimationDuration: Duration.zero,
+          theme: ThemeData(brightness: Brightness.dark),
+          home: Builder(builder: (ctx) {
+            darkPalette = KapiDesktopPalette.of(ctx);
+            return const SizedBox();
+          }),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(lightPalette.windowBg, KapiDesktopPalette.light.windowBg);
+      expect(darkPalette.windowBg, KapiDesktopPalette.dark.windowBg);
+      expect(lightPalette.surface, isNot(equals(darkPalette.surface)));
+    });
+  });
+
+  group('KapiDesktopHomeContent', () {
+    testWidgets(
+        'renders main window in Light and Dark themes, copies password, and supports Request approval',
+        (tester) async {
+      final idController = IDTextEditingController();
+      addTearDown(idController.dispose);
+
+      var copiedId = false;
+      var copiedPwd = false;
+      var toggledPwd = false;
+      var refreshedPwd = false;
+      var openedSettings = false;
+      var openedSafety = false;
+      String? connectedId;
+      KapiConnectRequest? connectedReq;
+
+      Widget buildHome({
+        Brightness brightness = Brightness.light,
+        bool passwordVisible = false,
+      }) {
+        return _wrapTheme(
+          KapiDesktopHomeContent(
+            brandName: 'CustomDesk',
+            serverId: '360 934 354',
+            password: 'ab12cd',
+            showOneTimePassword: true,
+            passwordVisible: passwordVisible,
+            isIncomingOnly: false,
+            isOutgoingOnly: false,
+            disableSettings: false,
+            serviceStopped: false,
+            serviceStatus: SvcStatus.ready,
+            systemError: '',
+            missingPermissions: const [],
+            peersSection: const Center(child: Text('EmbeddedPeerTabPage')),
+            idController: idController,
+            onCopyId: () => copiedId = true,
+            onCopyPassword: () => copiedPwd = true,
+            onTogglePasswordVisible: () => toggledPwd = true,
+            onRefreshPassword: () => refreshedPwd = true,
+            onOpenSettings: () => openedSettings = true,
+            onOpenSafetySettings: () => openedSafety = true,
+            onStartService: () {},
+            onConnect: (id, req) {
+              connectedId = id;
+              connectedReq = req;
+            },
+          ),
+          brightness: brightness,
+        );
+      }
+
+      await tester.pumpWidget(buildHome(passwordVisible: false));
+      expect(find.text('CustomDesk'), findsOneWidget);
+      expect(find.text('360 934 354'), findsOneWidget);
+      expect(find.text('••••••'), findsOneWidget);
+      expect(find.text('EmbeddedPeerTabPage'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('kapi_home_copy_id_btn')));
+      expect(copiedId, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_home_copy_pwd_btn')));
+      expect(copiedPwd, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_home_toggle_pwd_btn')));
+      expect(toggledPwd, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_home_refresh_pwd_btn')));
+      expect(refreshedPwd, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_home_edit_pwd_btn')));
+      expect(openedSafety, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_home_sidebar_settings_btn')));
+      expect(openedSettings, isTrue);
+
+      // Empty remote ID connect is a no-op.
+      await tester.tap(find.byKey(const Key('kapi_home_connect_btn')));
+      expect(connectedId, isNull);
+
+      await tester.enterText(
+        find.byKey(const Key('kapi_home_remote_id_input')),
+        '1205241953',
+      );
+      await tester.tap(find.byKey(const Key('kapi_home_connect_btn')));
+      expect(connectedId, '1205241953');
+      expect(connectedReq?.mode, KapiConnectMode.remote);
+      expect(connectedReq?.requestApproval, isFalse);
+
+      // Request approval mode in dropdown passes requestApproval=true.
+      await tester.tap(find.byKey(const Key('kapi_home_connect_mode_btn')));
+      await tester.pumpAndSettle();
+      await tester
+          .tap(find.byKey(const Key('kapi_home_request_approval_remote')));
+      await tester.pumpAndSettle();
+      expect(connectedId, '1205241953');
+      expect(connectedReq?.mode, KapiConnectMode.remote);
+      expect(connectedReq?.requestApproval, isTrue);
+
+      // Revealed password + Dark theme renders cleanly with zero overflow.
+      await tester.pumpWidget(
+        buildHome(brightness: Brightness.dark, passwordVisible: true),
+      );
+      expect(find.text('ab12cd'), findsOneWidget);
+    });
+
+    testWidgets(
+        'renders preset password warning, update banner, and missing permission banner',
+        (tester) async {
+      final idController = IDTextEditingController();
+      addTearDown(idController.dispose);
+
+      var permTriggered = false;
+      var updateTriggered = false;
+      var changelogTriggered = false;
+      var updateDismissed = false;
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopHomeContent(
+            serverId: '360 934 354',
+            password: '-',
+            showOneTimePassword: false,
+            passwordVisible: false,
+            isIncomingOnly: false,
+            isOutgoingOnly: false,
+            disableSettings: false,
+            serviceStopped: false,
+            serviceStatus: SvcStatus.ready,
+            systemError: '',
+            presetPasswordWarning: const Text('Security Alert'),
+            updateNotice: KapiHomeUpdateNotice(
+              label: 'New version 1.6.0',
+              actionLabel: 'Update',
+              onAction: () => updateTriggered = true,
+              changelogLabel: 'Changelog',
+              onOpenChangelog: () => changelogTriggered = true,
+              onDismiss: () => updateDismissed = true,
+            ),
+            missingPermissions: [
+              KapiMissingPermissionItem(
+                label: 'Screen Capture required',
+                actionLabel: 'Configure',
+                onAction: () => permTriggered = true,
+              ),
+            ],
+            idController: idController,
+            onCopyId: () {},
+            onCopyPassword: () {},
+            onTogglePasswordVisible: () {},
+            onRefreshPassword: () {},
+            onOpenSettings: () {},
+            onOpenSafetySettings: () {},
+            onStartService: () {},
+            onConnect: (_, __) {},
+          ),
+        ),
+      );
+
+      expect(find.text('Security Alert'), findsOneWidget);
+      expect(find.text('Screen Capture required'), findsOneWidget);
+      expect(find.byKey(const Key('kapi_home_update_strip')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('kapi_home_alert_action_btn')));
+      expect(permTriggered, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_home_update_action_btn')));
+      expect(updateTriggered, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_home_update_changelog_btn')));
+      expect(changelogTriggered, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_home_update_dismiss_btn')));
+      expect(updateDismissed, isTrue);
+    });
+
+    testWidgets(
+        'handles compact 280px incoming-only (long status text) and outgoing-only layouts without overflow',
+        (tester) async {
+      final idController = IDTextEditingController();
+      addTearDown(idController.dispose);
+      var quitTapped = false;
+
+      kapiTranslateOverride = (key) {
+        if (key == 'not_ready_status') {
+          return 'Not ready. Please check your connection';
+        }
+        return key;
+      };
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopHomeContent(
+            serverId: '360 934 354',
+            password: 'secret',
+            showOneTimePassword: true,
+            passwordVisible: false,
+            isIncomingOnly: true,
+            isOutgoingOnly: false,
+            disableSettings: true,
+            serviceStopped: false,
+            serviceStatus: SvcStatus.notReady,
+            systemError: '',
+            missingPermissions: const [],
+            idController: idController,
+            onCopyId: () {},
+            onCopyPassword: () {},
+            onTogglePasswordVisible: () {},
+            onRefreshPassword: () {},
+            onOpenSettings: () {},
+            onOpenSafetySettings: () {},
+            onStartService: () {},
+            onQuitIncomingOnly: () => quitTapped = true,
+            onConnect: (_, __) {},
+          ),
+          size: const Size(280, 420),
+        ),
+      );
+
+      expect(find.byKey(const Key('kapi_home_remote_id_input')), findsNothing);
+      expect(find.byKey(const Key('kapi_home_more_btn')), findsNothing);
+      await tester.tap(find.byKey(const Key('kapi_home_quit_btn')));
+      expect(quitTapped, isTrue);
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopHomeContent(
+            serverId: '',
+            password: '',
+            showOneTimePassword: false,
+            passwordVisible: false,
+            isIncomingOnly: false,
+            isOutgoingOnly: true,
+            disableSettings: false,
+            serviceStopped: false,
+            serviceStatus: SvcStatus.ready,
+            systemError: '',
+            missingPermissions: const [],
+            idController: idController,
+            onCopyId: () {},
+            onCopyPassword: () {},
+            onTogglePasswordVisible: () {},
+            onRefreshPassword: () {},
+            onOpenSettings: () {},
+            onOpenSafetySettings: () {},
+            onStartService: () {},
+            onConnect: (_, __) {},
+          ),
+        ),
+      );
+
+      expect(find.byKey(const Key('kapi_home_server_id')), findsNothing);
+      expect(find.byKey(const Key('kapi_home_remote_id_input')), findsOneWidget);
+    });
+
+    testWidgets(
+        'autocompletes saved peers by name/alias/id and fills selected peer ID',
+        (tester) async {
+      final idController = IDTextEditingController();
+      addTearDown(idController.dispose);
+      String? connectedId;
+
+      final savedPeers = [
+        Peer(
+          id: '1205241953',
+          username: 'miyongpeng',
+          hostname: 'MacBook-Pro',
+          alias: 'Studio Mac',
+          platform: 'macOS',
+          tags: [],
+          hash: '',
+          password: '',
+          forceAlwaysRelay: false,
+          rdpPort: '',
+          rdpUsername: '',
+          loginName: '',
+          device_group_name: '',
+          note: '',
+        )..online = true,
+        Peer(
+          id: '987654321',
+          username: 'ci',
+          hostname: 'Build-Mini',
+          alias: '',
+          platform: 'macOS',
+          tags: [],
+          hash: '',
+          password: '',
+          forceAlwaysRelay: false,
+          rdpPort: '',
+          rdpUsername: '',
+          loginName: '',
+          device_group_name: '',
+          note: '',
+        ),
+      ];
+
+      expect(filterKapiAutocompletePeers(savedPeers, 'studio').single.id,
+          '1205241953');
+      expect(filterKapiAutocompletePeers(savedPeers, '120 524').single.id,
+          '1205241953');
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopHomeContent(
+            serverId: '360 934 354',
+            password: 'ab12cd',
+            showOneTimePassword: true,
+            passwordVisible: false,
+            isIncomingOnly: false,
+            isOutgoingOnly: false,
+            disableSettings: false,
+            serviceStopped: false,
+            serviceStatus: SvcStatus.ready,
+            systemError: '',
+            missingPermissions: const [],
+            autocompletePeers: savedPeers,
+            idController: idController,
+            onCopyId: () {},
+            onCopyPassword: () {},
+            onTogglePasswordVisible: () {},
+            onRefreshPassword: () {},
+            onOpenSettings: () {},
+            onOpenSafetySettings: () {},
+            onStartService: () {},
+            onConnect: (id, _) => connectedId = id,
+          ),
+        ),
+      );
+
+      await tester.tap(find.byKey(const Key('kapi_home_remote_id_input')));
+      await tester.enterText(
+          find.byKey(const Key('kapi_home_remote_id_input')), 'Studio');
+      await tester.pumpAndSettle();
+
+      final optionFinder =
+          find.byKey(const Key('kapi_home_autocomplete_1205241953'));
+      expect(optionFinder, findsOneWidget);
+      await tester.tap(optionFinder);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('kapi_home_connect_btn')));
+      expect(connectedId, '1205241953');
+    });
+
+    testWidgets(
+        'refreshes open autocomplete dropdown when new peers arrive asynchronously without re-editing',
+        (tester) async {
+      final idController = IDTextEditingController();
+      final editingController = TextEditingController();
+      final focusNode = FocusNode();
+      addTearDown(idController.dispose);
+      addTearDown(editingController.dispose);
+      addTearDown(focusNode.dispose);
+      String? connectedId;
+      final queriedBatches = <List<String>>[];
+      var parentEscCount = 0;
+
+      Peer makePeer(String id, String alias, {bool online = false}) => Peer(
+            id: id,
+            username: '',
+            hostname: '',
+            alias: alias,
+            platform: 'macOS',
+            tags: [],
+            hash: '',
+            password: '',
+            forceAlwaysRelay: false,
+            rdpPort: '',
+            rdpUsername: '',
+            loginName: '',
+            device_group_name: '',
+            note: '',
+          )..online = online;
+
+      final studioPc = makePeer('111222333', 'Studio PC');
+      final studioMacOffline = makePeer('1205241953', 'Studio Mac');
+      final studioMacOnline =
+          makePeer('1205241953', 'Studio Mac', online: true);
+
+      Widget buildWithPeers(List<Peer> peers) => _wrapTheme(
+            Focus(
+              skipTraversal: true,
+              canRequestFocus: false,
+              onKeyEvent: (_, event) {
+                if (event is KeyDownEvent &&
+                    event.logicalKey == LogicalKeyboardKey.escape) {
+                  parentEscCount++;
+                  return KeyEventResult.handled;
+                }
+                return KeyEventResult.ignored;
+              },
+              child: KapiDesktopHomeContent(
+                serverId: '360 934 354',
+                password: 'ab12cd',
+                showOneTimePassword: true,
+                passwordVisible: false,
+                isIncomingOnly: false,
+                isOutgoingOnly: false,
+                disableSettings: false,
+                serviceStopped: false,
+                serviceStatus: SvcStatus.ready,
+                systemError: '',
+                missingPermissions: const [],
+                autocompletePeers: peers,
+                onAutocompleteMatches: (matches) =>
+                    queriedBatches.add(matches.map((p) => p.id).toList()),
+                idController: idController,
+                idEditingController: editingController,
+                idFocusNode: focusNode,
+                onCopyId: () {},
+                onCopyPassword: () {},
+                onTogglePasswordVisible: () {},
+                onRefreshPassword: () {},
+                onOpenSettings: () {},
+                onOpenSafetySettings: () {},
+                onStartService: () {},
+                onConnect: (id, _) => connectedId = id,
+              ),
+            ),
+          );
+
+      // Initially only Recent's Studio PC is loaded.
+      await tester.pumpWidget(buildWithPeers([studioPc]));
+      await tester.tap(find.byKey(const Key('kapi_home_remote_id_input')));
+      await tester.enterText(
+          find.byKey(const Key('kapi_home_remote_id_input')), 'Studio');
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('kapi_home_autocomplete_111222333')),
+          findsOneWidget);
+      expect(find.byKey(const Key('kapi_home_autocomplete_1205241953')),
+          findsNothing);
+      expect(queriedBatches, [
+        ['111222333'],
+      ]);
+
+      // Address-book sync delivers Studio Mac while 'Studio' is still open ->
+      // dropdown refreshes AND triggers online query for the updated match set.
+      await tester.pumpWidget(buildWithPeers([studioPc, studioMacOffline]));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('kapi_home_autocomplete_111222333')),
+          findsOneWidget);
+      expect(find.byKey(const Key('kapi_home_autocomplete_1205241953')),
+          findsOneWidget);
+      expect(queriedBatches, [
+        ['111222333'],
+        ['111222333', '1205241953'],
+      ]);
+
+      // Online status flip alone does NOT re-trigger duplicate online query.
+      await tester.pumpWidget(buildWithPeers([studioPc, studioMacOnline]));
+      await tester.pumpAndSettle();
+      expect(queriedBatches.length, 2);
+
+      // Pressing Escape dismisses suggestions (consumed) while keeping query & focus.
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('kapi_home_autocomplete_1205241953')),
+          findsNothing);
+      expect(editingController.text, 'Studio');
+      expect(focusNode.hasFocus, isTrue);
+      expect(parentEscCount, 0);
+
+      // Pressing Escape again while suggestions are hidden propagates to parent.
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(parentEscCount, 1);
+
+      // A later user edit matching the same IDs still reaches onAutocompleteMatches
+      // (so AllPeersLoader.queryOnlines's 5s throttle can refresh online state).
+      await tester.enterText(
+          find.byKey(const Key('kapi_home_remote_id_input')), 'Studio ');
+      await tester.pumpAndSettle();
+      expect(queriedBatches.length, 3);
+      expect(queriedBatches.last, ['111222333', '1205241953']);
+      await tester
+          .tap(find.byKey(const Key('kapi_home_autocomplete_1205241953')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('kapi_home_connect_btn')));
+      expect(connectedId, '1205241953');
+    });
+  });
+
+  group('KapiConnectionCardContent & collapse eligibility', () {
+    List<KapiCmPermissionItem> samplePermissions() => const [
+          KapiCmPermissionItem(
+            name: 'keyboard',
+            label: 'Keyboard',
+            tooltip: 'Enable keyboard/mouse',
+            icon: Icons.keyboard_outlined,
+            enabled: true,
+          ),
+          KapiCmPermissionItem(
+            name: 'clipboard',
+            label: 'Clipboard',
+            tooltip: 'Enable clipboard',
+            icon: Icons.content_paste_outlined,
+            enabled: true,
+          ),
+          KapiCmPermissionItem(
+            name: 'restart',
+            label: 'Restart',
+            tooltip: 'Enable remote restart',
+            icon: Icons.restart_alt_rounded,
+            enabled: false,
+          ),
+        ];
+
+    test('canCollapseKapiCmCard rejects stale/chat/multi-client/disposed states',
+        () {
+      expect(
+        canCollapseKapiCmCard(
+          mounted: true,
+          sameClient: true,
+          authorized: true,
+          disconnected: false,
+          isShowCMSidePage: false,
+          inVoiceCall: false,
+          incomingVoiceCall: false,
+          clientCount: 1,
+        ),
+        isTrue,
+      );
+      // Chat opened during 120ms checkClickTime delay -> refuse collapse.
+      expect(
+        canCollapseKapiCmCard(
+          mounted: true,
+          sameClient: true,
+          authorized: true,
+          disconnected: false,
+          isShowCMSidePage: true,
+          inVoiceCall: false,
+          incomingVoiceCall: false,
+          clientCount: 1,
+        ),
+        isFalse,
+      );
+      // Disposed, swapped client, multi-client, or voice call -> refuse collapse.
+      expect(
+        canCollapseKapiCmCard(
+          mounted: false,
+          sameClient: true,
+          authorized: true,
+          disconnected: false,
+          isShowCMSidePage: false,
+          inVoiceCall: false,
+          incomingVoiceCall: false,
+          clientCount: 1,
+        ),
+        isFalse,
+      );
+      expect(
+        canCollapseKapiCmCard(
+          mounted: true,
+          sameClient: false,
+          authorized: true,
+          disconnected: false,
+          isShowCMSidePage: false,
+          inVoiceCall: false,
+          incomingVoiceCall: false,
+          clientCount: 1,
+        ),
+        isFalse,
+      );
+      expect(
+        canCollapseKapiCmCard(
+          mounted: true,
+          sameClient: true,
+          authorized: true,
+          disconnected: false,
+          isShowCMSidePage: false,
+          inVoiceCall: false,
+          incomingVoiceCall: false,
+          clientCount: 2,
+        ),
+        isFalse,
+      );
+    });
+
+    test(
+        'KapiCmWindowSizeController reconciles back to 700x490 when chat opens mid-collapse resize',
+        () async {
+      final appliedSizes = <Size>[];
+      final firstResizeGate = Completer<void>();
+      var chatOpen = false;
+      var callIndex = 0;
+
+      final controller = KapiCmWindowSizeController(
+        resize: (size) async {
+          appliedSizes.add(size);
+          if (callIndex++ == 0) {
+            await firstResizeGate.future;
+          }
+        },
+      );
+
+      // Start collapsing to 300x96 while chat is not yet marked open.
+      final collapseFuture = controller.setCollapsed(
+        true,
+        canCollapseNow: () => !chatOpen,
+        isChatOpenNow: () => chatOpen,
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(appliedSizes, [kKapiCmCollapsedWindowSize]);
+
+      // While 300x96 resize is in flight, incoming message finishes opening chat.
+      chatOpen = true;
+      firstResizeGate.complete();
+      await collapseFuture;
+
+      // Post-await reconciliation immediately restores 700x490 open-chat size.
+      expect(
+        appliedSizes,
+        [kKapiCmCollapsedWindowSize, kConnectionManagerWindowSizeOpenChat],
+      );
+      expect(controller.collapsed, isFalse);
+      expect(controller.windowNeedsRestore, isFalse);
+    });
+
+    test(
+        'KapiCmWindowSizeController serializes reconcileWhenNotCollapsible strictly after in-flight collapse',
+        () async {
+      final appliedSizes = <Size>[];
+      final firstResizeGate = Completer<void>();
+      var chatOpen = false;
+      var callIndex = 0;
+
+      final controller = KapiCmWindowSizeController(
+        resize: (size) async {
+          appliedSizes.add(size);
+          if (callIndex++ == 0) {
+            await firstResizeGate.future;
+          }
+        },
+      );
+
+      final collapseFuture = controller.setCollapsed(
+        true,
+        canCollapseNow: () => !chatOpen,
+        isChatOpenNow: () => chatOpen,
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      // Chat opens and build triggers reconcileWhenNotCollapsible while 300x96 is still running.
+      chatOpen = true;
+      final reconcileFuture = controller.reconcileWhenNotCollapsible(
+        isChatOpenNow: () => chatOpen,
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      // Before first resize finishes, only the initial 300x96 has started.
+      expect(appliedSizes, [kKapiCmCollapsedWindowSize]);
+
+      firstResizeGate.complete();
+      await Future.wait([collapseFuture, reconcileFuture]);
+
+      // Reconciled 700x490 strictly lands LAST after 300x96 finishes.
+      expect(
+        appliedSizes,
+        [kKapiCmCollapsedWindowSize, kConnectionManagerWindowSizeOpenChat],
+      );
+      expect(controller.collapsed, isFalse);
+      expect(controller.windowNeedsRestore, isFalse);
+    });
+
+    test(
+        'KapiCmWindowSizeController repairs window to 700x490 when local Chat click overlaps in-flight collapse',
+        () async {
+      final appliedSizes = <Size>[];
+      final collapseResizeGate = Completer<void>();
+      var chatOpen = false;
+      var callIndex = 0;
+
+      final controller = KapiCmWindowSizeController(
+        resize: (size) async {
+          appliedSizes.add(size);
+          if (callIndex++ == 0) {
+            await collapseResizeGate.future;
+          }
+        },
+      );
+
+      // 1. User clicks Collapse -> 300x96 resize starts and is in flight.
+      final collapseFuture = controller.setCollapsed(
+        true,
+        canCollapseNow: () => !chatOpen,
+        isChatOpenNow: () => chatOpen,
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(appliedSizes, [kKapiCmCollapsedWindowSize]);
+
+      // 2. User clicks Chat locally while incoming message is opening chat.
+      controller.markChatOpening();
+      expect(controller.collapsed, isFalse);
+      expect(controller.windowNeedsRestore, isTrue);
+
+      // 3. Incoming chat resize finishes and marks chat open BEFORE 300x96 finishes.
+      chatOpen = true;
+      collapseResizeGate.complete();
+      await collapseFuture;
+
+      // 4. Post-await reconciliation was NOT skipped and restores 700x490 last.
+      expect(
+        appliedSizes,
+        [kKapiCmCollapsedWindowSize, kConnectionManagerWindowSizeOpenChat],
+      );
+      expect(controller.collapsed, isFalse);
+      expect(controller.windowNeedsRestore, isFalse);
+    });
+
+    testWidgets(
+        'renders authorized card, toggles permission, handles unread badge, collapse & disconnect',
+        (tester) async {
+      String? toggledPerm;
+      bool? toggledValue;
+      var collapseToggled = false;
+      var chatOpened = false;
+      var disconnected = false;
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiConnectionCardContent(
+            peerName: 'Miyongpeng',
+            peerId: '1205241953',
+            authorized: true,
+            disconnected: false,
+            collapsed: false,
+            canCollapse: true,
+            sessionTypeTag: null,
+            durationText: '00:00:05',
+            avatarWidget: null,
+            showChatButton: true,
+            isFileTransferChat: false,
+            unreadChatCount: 2,
+            showPermissions: true,
+            canModifyPermissions: true,
+            permissions: samplePermissions(),
+            showAccept: false,
+            showElevation: false,
+            onToggleCollapsed: () => collapseToggled = true,
+            onOpenChat: () => chatOpened = true,
+            onTogglePermission: (name, enabled) {
+              toggledPerm = name;
+              toggledValue = enabled;
+            },
+            onDisconnect: () => disconnected = true,
+            onAccept: () {},
+            onAcceptAndElevate: () {},
+            onElevate: () {},
+            onCloseDisconnected: () {},
+          ),
+          size: const Size(300, 462),
+        ),
+      );
+
+      expect(find.text('Miyongpeng'), findsOneWidget);
+      expect(find.text('1205241953'), findsOneWidget);
+      expect(find.text('2 / 3'), findsOneWidget);
+      expect(find.byKey(const Key('kapi_cm_chat_unread_dot')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('kapi_cm_perm_restart')));
+      expect(toggledPerm, 'restart');
+      expect(toggledValue, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_cm_chat_btn')));
+      expect(chatOpened, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_cm_collapse_btn')));
+      expect(collapseToggled, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_cm_disconnect_btn')));
+      expect(disconnected, isTrue);
+    });
+
+    testWidgets('renders collapsed mini-pill without overflow and expands/disconnects',
+        (tester) async {
+      var expanded = false;
+      var disconnected = false;
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiConnectionCardContent(
+            peerName: 'Miyongpeng',
+            peerId: '1205241953',
+            authorized: true,
+            disconnected: false,
+            collapsed: true,
+            canCollapse: true,
+            sessionTypeTag: null,
+            durationText: '00:12:34',
+            avatarWidget: null,
+            showChatButton: true,
+            isFileTransferChat: false,
+            showPermissions: true,
+            canModifyPermissions: true,
+            permissions: samplePermissions(),
+            showAccept: false,
+            showElevation: false,
+            onToggleCollapsed: () => expanded = true,
+            onOpenChat: () {},
+            onTogglePermission: (_, __) {},
+            onDisconnect: () => disconnected = true,
+            onAccept: () {},
+            onAcceptAndElevate: () {},
+            onElevate: () {},
+            onCloseDisconnected: () {},
+          ),
+          brightness: Brightness.dark,
+          size: const Size(300, 68),
+        ),
+      );
+
+      expect(find.byKey(const Key('kapi_cm_collapsed_pill')), findsOneWidget);
+      expect(find.text('00:12:34'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('kapi_cm_expand_btn')));
+      expect(expanded, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_cm_mini_disconnect_btn')));
+      expect(disconnected, isTrue);
+    });
+
+    testWidgets(
+        'respects read-only permissions, unauth accept/cancel, voice call, and disconnected close',
+        (tester) async {
+      var permTapped = false;
+      var accepted = false;
+      var acceptedElevate = false;
+      var closed = false;
+      var voiceAccepted = false;
+      var voiceStopped = false;
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiConnectionCardContent(
+            peerName: 'Guest',
+            peerId: '998877665',
+            authorized: false,
+            disconnected: false,
+            collapsed: false,
+            canCollapse: false,
+            sessionTypeTag: null,
+            durationText: '00:00:00',
+            avatarWidget: null,
+            showChatButton: false,
+            isFileTransferChat: false,
+            showPermissions: true,
+            canModifyPermissions: false,
+            permissions: samplePermissions(),
+            showAccept: true,
+            showElevation: true,
+            onToggleCollapsed: () {},
+            onOpenChat: () {},
+            onTogglePermission: (_, __) => permTapped = true,
+            onDisconnect: () {},
+            onAccept: () => accepted = true,
+            onAcceptAndElevate: () => acceptedElevate = true,
+            onElevate: () {},
+            onCloseDisconnected: () {},
+          ),
+          size: const Size(300, 462),
+        ),
+      );
+
+      await tester.tap(find.byKey(const Key('kapi_cm_perm_keyboard')));
+      expect(permTapped, isFalse);
+
+      await tester.tap(find.byKey(const Key('kapi_cm_accept_btn')));
+      expect(accepted, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_cm_accept_elevate_btn')));
+      expect(acceptedElevate, isTrue);
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiConnectionCardContent(
+            peerName: 'Caller',
+            peerId: '998877665',
+            authorized: true,
+            disconnected: false,
+            collapsed: false,
+            canCollapse: false,
+            sessionTypeTag: null,
+            durationText: '00:01:02',
+            avatarWidget: null,
+            showChatButton: true,
+            isFileTransferChat: false,
+            showPermissions: true,
+            canModifyPermissions: true,
+            permissions: samplePermissions(),
+            showAccept: false,
+            showElevation: false,
+            incomingVoiceCall: true,
+            inVoiceCall: true,
+            onToggleCollapsed: () {},
+            onOpenChat: () {},
+            onTogglePermission: (_, __) {},
+            onDisconnect: () {},
+            onAccept: () {},
+            onAcceptAndElevate: () {},
+            onElevate: () {},
+            onCloseDisconnected: () {},
+            onAcceptVoiceCall: () => voiceAccepted = true,
+            onCloseVoiceCall: () => voiceStopped = true,
+          ),
+          size: const Size(300, 462),
+        ),
+      );
+
+      await tester.tap(find.byKey(const Key('kapi_cm_voice_accept_btn')));
+      expect(voiceAccepted, isTrue);
+      await tester.tap(find.byKey(const Key('kapi_cm_voice_stop_btn')));
+      expect(voiceStopped, isTrue);
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiConnectionCardContent(
+            peerName: 'Guest',
+            peerId: '998877665',
+            authorized: true,
+            disconnected: true,
+            collapsed: false,
+            canCollapse: false,
+            sessionTypeTag: null,
+            durationText: '00:01:02',
+            avatarWidget: null,
+            showChatButton: true,
+            isFileTransferChat: false,
+            showPermissions: false,
+            canModifyPermissions: true,
+            permissions: const [],
+            showAccept: false,
+            showElevation: false,
+            onToggleCollapsed: () {},
+            onOpenChat: () {},
+            onTogglePermission: (_, __) {},
+            onDisconnect: () {},
+            onAccept: () {},
+            onAcceptAndElevate: () {},
+            onElevate: () {},
+            onCloseDisconnected: () => closed = true,
+          ),
+          size: const Size(300, 462),
+        ),
+      );
+
+      await tester.tap(find.byKey(const Key('kapi_cm_close_btn')));
+      expect(closed, isTrue);
+    });
+  });
+}
