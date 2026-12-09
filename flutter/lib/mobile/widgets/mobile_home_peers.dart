@@ -2184,11 +2184,11 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
           now.difference(lastSync) > const Duration(seconds: 5)) {
         _lastAccountSync = now;
         _loadAllPeers(force: true);
+        unawaited(maybeRefreshKapiAccountTrust(
+          refreshUser: () =>
+              gFFI.userModel.refreshCurrentUser(refreshOtherModels: false),
+        ));
       }
-      unawaited(maybeRefreshKapiAccountTrust(
-        refreshUser: () =>
-            gFFI.userModel.refreshCurrentUser(refreshOtherModels: false),
-      ));
     }
   }
 

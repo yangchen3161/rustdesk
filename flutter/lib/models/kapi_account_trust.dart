@@ -172,7 +172,11 @@ Future<void> maybeRefreshKapiAccountTrust({
     return;
   }
   _lastKapiAccountTrustRefreshAt = currentNow;
-  await refreshUser();
+  try {
+    await refreshUser();
+  } catch (e) {
+    debugPrint('maybeRefreshKapiAccountTrust ignored: $e');
+  }
 }
 
 /// Reconciles desktop daemon `kapi-account-trust` state once IPC options are
