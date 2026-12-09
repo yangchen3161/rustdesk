@@ -44,12 +44,15 @@ class _PasswordSyncBinding extends Fake implements RustdeskImpl {
   Map<String, String> peerAliasById = {};
   final List<_RecordedHttpRequest> requests = [];
   final List<(String, String)> commonSetCalls = [];
+  final List<String> forgottenPasswordIds = [];
+  final Map<String, String> localFlutterOptions = {};
   Future<String?> Function(_RecordedHttpRequest req)? onHttpStatus;
   final Map<String, _RecordedHttpRequest> _lastRequestByUrl = {};
 
   void resetTracking() {
     requests.clear();
     commonSetCalls.clear();
+    forgottenPasswordIds.clear();
     _lastRequestByUrl.clear();
     abSaves = 0;
   }
@@ -71,8 +74,21 @@ class _PasswordSyncBinding extends Fake implements RustdeskImpl {
   String currentAbNameOption = '';
 
   @override
-  String getLocalFlutterOption({required String k, dynamic hint}) =>
-      k == kOptionCurrentAbName ? currentAbNameOption : '';
+  String getLocalFlutterOption({required String k, dynamic hint}) {
+    if (k == kOptionCurrentAbName) return currentAbNameOption;
+    return localFlutterOptions[k] ?? '';
+  }
+
+  @override
+  Future<void> setLocalFlutterOption(
+      {required String k, required String v, dynamic hint}) async {
+    localFlutterOptions[k] = v;
+  }
+
+  @override
+  Future<void> mainForgetPassword({required String id, dynamic hint}) async {
+    forgottenPasswordIds.add(id);
+  }
 
   @override
   String mainGetLocalOption({required String key, dynamic hint}) {
@@ -169,6 +185,7 @@ void main() {
     binding.token = 'sync-session-token';
     binding.abCache = '';
     binding.currentAbNameOption = '';
+    binding.localFlutterOptions.clear();
     binding.favorites = [];
     binding.recentPeersForAb = [];
     binding.peerSyncJsonById = {};
@@ -582,6 +599,253 @@ void main() {
               .hash,
           'remote-window-hash-99');
       expect(binding.abSaves, greaterThanOrEqualTo(1));
+    });
+  });
+
+  group('Cross-account local peer migration isolation', () {
+    test(
+        'migrates anonymous -> Account A and Account A -> Account A re-login, but skips Account A -> logout -> Account B',
+        () async {
+      final cloudPeersByToken = <String, List<Map<String, dynamic>>>{
+        'tok-alice-1': [],
+        'tok-alice-2': [],
+        'tok-bob-1': [],
+      };
+      binding.onHttpStatus = (req) async {
+        final curTok = binding.token;
+        switch (req.uri.path) {
+          case '/api/ab/personal':
+            return _jsonReply({'guid': 'personal-$curTok'});
+          case '/api/ab/settings':
+            return _jsonReply({'max_peer_one_ab': 20});
+          case '/api/ab/shared/profiles':
+            return _pageReply([]);
+          case '/api/ab/peers':
+            return _pageReply(cloudPeersByToken[curTok] ?? const []);
+          case '/api/ab/peer/add/personal-tok-alice-1':
+          case '/api/ab/peer/add/personal-tok-alice-2':
+          case '/api/ab/peer/add/personal-tok-bob-1':
+            final payload = jsonDecode(req.body!) as Map<String, dynamic>;
+            cloudPeersByToken[curTok]!.add(payload);
+            return _okEmptyReply();
+          default:
+            return _jsonReply([]);
+        }
+      };
+
+      // 1. Anonymous pre-login -> Account A (alice) first login: SHOULD migrate.
+      binding.token = 'tok-alice-1';
+      gFFI.userModel.userName.value = 'alice';
+      binding.recentPeersForAb = [
+        {
+          'id': 'alice-prelogin',
+          'alias': 'Alice Prelogin',
+          'hash': 'alice-prelogin-hash',
+        },
+      ];
+      await gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: true);
+      expect(
+          binding.requests
+              .where((r) => r.method == 'POST' && r.uri.path.contains('/peer/add/'))
+              .map((r) => (jsonDecode(r.body!) as Map)['id'])
+              .toList(),
+          ['alice-prelogin']);
+      expect(binding.localFlutterOptions[kOptionLastPersonalAbOwner],
+          'https://ab.test|alice');
+
+      // 2. Account A logs out -> last owner MUST persist across reset().
+      await gFFI.abModel.reset();
+      expect(binding.localFlutterOptions[kOptionLastPersonalAbOwner],
+          'https://ab.test|alice');
+      binding.resetTracking();
+
+      // 3. Same Account A (alice) re-logs in with another local peer -> SHOULD migrate.
+      binding.token = 'tok-alice-2';
+      gFFI.userModel.userName.value = 'alice';
+      cloudPeersByToken['tok-alice-2'] = [
+        {
+          'id': 'alice-prelogin',
+          'alias': 'Alice Prelogin',
+          'hash': 'alice-prelogin-hash',
+        },
+      ];
+      binding.recentPeersForAb = [
+        {
+          'id': 'alice-prelogin',
+          'alias': 'Alice Prelogin',
+          'hash': 'alice-prelogin-hash',
+        },
+        {
+          'id': 'alice-relogin',
+          'alias': 'Alice Relogin',
+          'hash': 'alice-relogin-hash',
+        },
+      ];
+      await gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: true);
+      expect(
+          binding.requests
+              .where((r) => r.method == 'POST' && r.uri.path.contains('/peer/add/'))
+              .map((r) => (jsonDecode(r.body!) as Map)['id'])
+              .toList(),
+          ['alice-relogin']);
+      expect(binding.localFlutterOptions[kOptionLastPersonalAbOwner],
+          'https://ab.test|alice');
+
+      // 4. Account A logs out and Account B (bob) logs in on same device:
+      // MUST NOT upload Alice's leftover local peers/hashes into Bob's Personal AB!
+      await gFFI.abModel.reset();
+      binding.resetTracking();
+      binding.token = 'tok-bob-1';
+      gFFI.userModel.userName.value = 'bob';
+      await gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: true);
+
+      expect(
+          binding.requests
+              .where((r) => r.method == 'POST' && r.uri.path.contains('/peer/add/')),
+          isEmpty);
+      expect(cloudPeersByToken['tok-bob-1'], isEmpty);
+      expect(gFFI.abModel.addressbooks['My address book']!.peers, isEmpty);
+      // Owner is now updated to Bob once Bob's Personal AB pull succeeded.
+      expect(binding.localFlutterOptions[kOptionLastPersonalAbOwner],
+          'https://ab.test|bob');
+
+      // 5. Explicit password save by Account B still works normally.
+      final saved = await gFFI.abModel
+          .changePersonalHashPassword('bob-explicit-peer', 'bob-explicit-hash');
+      expect(saved, isTrue);
+      expect(
+          cloudPeersByToken['tok-bob-1']!.map((e) => e['id']).toList(),
+          ['bob-explicit-peer']);
+    });
+  });
+
+  group('Cloud Forget Password sync to local', () {
+    test(
+        'calls mainForgetPassword when cloud hash transitions non-empty -> empty, but not empty -> empty',
+        () async {
+      var cloudPeers = <Map<String, dynamic>>[
+        {'id': 'peer-forgotten', 'hash': 'cloud-hash-v1'},
+        {'id': 'peer-never-had', 'hash': ''},
+        {'id': 'peer-kept', 'hash': 'kept-hash'},
+      ];
+      gFFI.recentPeersModel.peers = [
+        Peer.fromJson({'id': 'peer-forgotten', 'hash': 'cloud-hash-v1'}),
+        Peer.fromJson({'id': 'peer-never-had', 'hash': 'local-only-hash'}),
+        Peer.fromJson({'id': 'peer-kept', 'hash': 'kept-hash'}),
+      ];
+      gFFI.favoritePeersModel.peers = [
+        Peer.fromJson({'id': 'peer-forgotten', 'hash': 'cloud-hash-v1'}),
+        Peer.fromJson({'id': 'peer-never-had', 'hash': 'local-only-hash'}),
+      ];
+
+      binding.onHttpStatus = (req) async {
+        switch (req.uri.path) {
+          case '/api/ab/personal':
+            return _jsonReply({'guid': 'personal-guid'});
+          case '/api/ab/settings':
+            return _jsonReply({'max_peer_one_ab': 20});
+          case '/api/ab/shared/profiles':
+            return _pageReply([]);
+          case '/api/ab/peers':
+            return _pageReply(cloudPeers);
+          default:
+            return _jsonReply([]);
+        }
+      };
+
+      // Initial pull populates previous cloud hashes.
+      await gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: true);
+      expect(binding.forgottenPasswordIds, isEmpty);
+      binding.resetTracking();
+
+      // Device A forgets peer-forgotten's password (hash becomes "").
+      // peer-never-had remains empty -> empty, peer-kept stays non-empty.
+      cloudPeers = [
+        {'id': 'peer-forgotten', 'hash': ''},
+        {'id': 'peer-never-had', 'hash': ''},
+        {'id': 'peer-kept', 'hash': 'kept-hash'},
+      ];
+      await gFFI.abModel.pullAb(force: ForcePullAb.current, quiet: true);
+
+      expect(binding.forgottenPasswordIds, ['peer-forgotten']);
+      expect(
+          gFFI.recentPeersModel.peers
+              .singleWhere((p) => p.id == 'peer-forgotten')
+              .hash,
+          isEmpty);
+      expect(
+          gFFI.favoritePeersModel.peers
+              .singleWhere((p) => p.id == 'peer-forgotten')
+              .hash,
+          isEmpty);
+      // peer-never-had had no prior cloud hash -> local hash preserved!
+      expect(
+          gFFI.recentPeersModel.peers
+              .singleWhere((p) => p.id == 'peer-never-had')
+              .hash,
+          'local-only-hash');
+      expect(
+          gFFI.favoritePeersModel.peers
+              .singleWhere((p) => p.id == 'peer-never-had')
+              .hash,
+          'local-only-hash');
+      // peer-kept remains intact.
+      expect(
+          gFFI.recentPeersModel.peers
+              .singleWhere((p) => p.id == 'peer-kept')
+              .hash,
+          'kept-hash');
+    });
+
+    test('LegacyAb pull also forgets local password on non-empty -> empty transition',
+        () async {
+      final legacyAb = LegacyAb();
+      gFFI.recentPeersModel.peers = [
+        Peer.fromJson({'id': 'legacy-forgotten', 'hash': 'legacy-hash-1'}),
+        Peer.fromJson({'id': 'legacy-empty', 'hash': 'local-keep'}),
+      ];
+      var legacyPeers = [
+        {'id': 'legacy-forgotten', 'hash': 'legacy-hash-1'},
+        {'id': 'legacy-empty', 'hash': ''},
+      ];
+      binding.onHttpStatus = (req) async => _jsonReply({
+            'licensed_devices': 10,
+            'data': jsonEncode({'peers': legacyPeers, 'tags': []}),
+          });
+
+      expect(await legacyAb.pullAb(quiet: true), isTrue);
+      expect(binding.forgottenPasswordIds, isEmpty);
+
+      legacyPeers = [
+        {'id': 'legacy-forgotten', 'hash': ''},
+        {'id': 'legacy-empty', 'hash': ''},
+      ];
+      expect(await legacyAb.pullAb(quiet: true), isTrue);
+      expect(binding.forgottenPasswordIds, ['legacy-forgotten']);
+      expect(
+          gFFI.recentPeersModel.peers
+              .singleWhere((p) => p.id == 'legacy-forgotten')
+              .hash,
+          isEmpty);
+      expect(
+          gFFI.recentPeersModel.peers
+              .singleWhere((p) => p.id == 'legacy-empty')
+              .hash,
+          'local-keep');
+    });
+
+    test('forgetting a peer not present in Personal AB does not enroll it',
+        () async {
+      final ab = Ab(
+        AbProfile('personal-guid', 'My address book', 'alice', null, 1, null),
+        true,
+      );
+      binding.onHttpStatus = (req) async => _okEmptyReply();
+
+      final ok = await ab.changePersonalHashPassword('not-in-ab', '');
+      expect(ok, isTrue);
+      expect(binding.requests, isEmpty);
+      expect(ab.peers, isEmpty);
     });
   });
 }

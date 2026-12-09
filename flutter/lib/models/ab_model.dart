@@ -75,7 +75,7 @@ class AbModel {
   String _booksSessionKey = '';
   String _listSessionKey = '';
   String _migratedPreLoginSessionKey = '';
-  bool _migratingPreLoginPeers = false;
+  Future<void>? _pendingPreLoginMigration;
   bool get listInitialized => _listSessionKey.isNotEmpty &&
       _listSessionKey == gFFI.userModel.sessionKey;
   var _maxPeerOneAb = 0;
@@ -287,7 +287,8 @@ class AbModel {
       }
     }
     if (gFFI.userModel.sessionKey != sessionKey) return pulled;
-    final personalAb = addressbooks[_personalAddressBookName];
+    final personalAb = addressbooks[_personalAddressBookName] ??
+        addressbooks[_legacyAddressBookName];
     if (personalAb != null && personalAb.initialized) {
       await _migratePreLoginPeersIfNeeded(startToken, sessionKey);
       if (gFFI.userModel.sessionKey != sessionKey) return pulled;
@@ -643,11 +644,47 @@ class AbModel {
 
 // #endregion
 
+  Future<String> _currentPersonalAbOwnerKey() async {
+    final userName = gFFI.userModel.userName.value.trim().toLowerCase();
+    if (userName.isEmpty) return '';
+    var apiServer = '';
+    try {
+      apiServer = (await bind.mainGetApiServer()).trim().toLowerCase();
+    } catch (_) {}
+    while (apiServer.endsWith('/')) {
+      apiServer = apiServer.substring(0, apiServer.length - 1);
+    }
+    return '$apiServer|$userName';
+  }
+
+  String _getLastPersonalAbOwner() {
+    try {
+      return bind.getLocalFlutterOption(k: kOptionLastPersonalAbOwner).trim();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  Future<void> _setLastPersonalAbOwner(String owner) async {
+    if (owner.isEmpty) return;
+    try {
+      await bind.setLocalFlutterOption(
+          k: kOptionLastPersonalAbOwner, v: owner);
+    } catch (_) {
+      // Ignore on web/test bindings that do not implement setLocalFlutterOption.
+    }
+  }
+
   Future<void> _migratePreLoginPeersIfNeeded(
       String startToken, String sessionKey) async {
-    if (sessionKey.isEmpty ||
-        _migratedPreLoginSessionKey == sessionKey ||
-        _migratingPreLoginPeers) {
+    while (_pendingPreLoginMigration != null) {
+      await _pendingPreLoginMigration;
+      if (!isCurrentUserToken(startToken) ||
+          gFFI.userModel.sessionKey != sessionKey) {
+        return;
+      }
+    }
+    if (sessionKey.isEmpty || _migratedPreLoginSessionKey == sessionKey) {
       return;
     }
     if (!isCurrentUserToken(startToken) ||
@@ -659,11 +696,41 @@ class AbModel {
       return;
     }
     final personalAb = addressbooks[_personalAddressBookName];
-    if (personalAb is! Ab || !personalAb.personal || !personalAb.initialized) {
+    final legacyAb = addressbooks[_legacyAddressBookName];
+    final hasInitializedPersonal =
+        personalAb is Ab && personalAb.personal && personalAb.initialized;
+    final hasInitializedLegacy = legacyAb != null && legacyAb.initialized;
+    if (!hasInitializedPersonal && !hasInitializedLegacy) {
       return;
     }
-    _migratingPreLoginPeers = true;
+    final done = Completer<void>();
+    _pendingPreLoginMigration = done.future;
     try {
+      final currentOwner = await _currentPersonalAbOwnerKey();
+      if (currentOwner.isEmpty ||
+          !isCurrentUserToken(startToken) ||
+          gFFI.userModel.sessionKey != sessionKey) {
+        return;
+      }
+      final lastOwner = _getLastPersonalAbOwner();
+      if (!hasInitializedPersonal) {
+        await _setLastPersonalAbOwner(currentOwner);
+        _migratedPreLoginSessionKey = sessionKey;
+        return;
+      }
+      if (lastOwner.isNotEmpty && lastOwner != currentOwner) {
+        // Switched accounts on the same device: skip automatic migration so the
+        // previous account's leftover local peers/hashes are not uploaded here.
+        await _setLastPersonalAbOwner(currentOwner);
+        _migratedPreLoginSessionKey = sessionKey;
+        return;
+      }
+      // Anonymous pre-login -> first login, or same user re-logging in.
+      await _setLastPersonalAbOwner(currentOwner);
+      if (!isCurrentUserToken(startToken) ||
+          gFFI.userModel.sessionKey != sessionKey) {
+        return;
+      }
       final candidates = await _collectPreLoginLocalPeers();
       if (!isCurrentUserToken(startToken) ||
           gFFI.userModel.sessionKey != sessionKey) {
@@ -718,7 +785,8 @@ class AbModel {
         await _saveCache();
       }
     } finally {
-      _migratingPreLoginPeers = false;
+      _pendingPreLoginMigration = null;
+      done.complete();
     }
   }
 
@@ -1357,11 +1425,20 @@ class LegacyAb extends BaseAb {
             licensedDevices = json['licensed_devices'];
             // ignore: empty_catches
           } catch (e) {}
+          final prevNonEmptyHashes = <String, String>{
+            for (final existing in peers)
+              if (existing.id.isNotEmpty && existing.hash.isNotEmpty)
+                existing.id: existing.hash,
+          };
           final data = jsonDecode(json['data']);
           if (data != null) {
             _deserialize(data);
           }
-          await _syncPulledPersonalAbPeersToLocal(peers, startToken);
+          await _syncPulledPersonalAbPeersToLocal(
+            peers,
+            startToken,
+            prevNonEmptyHashes: prevNonEmptyHashes,
+          );
           ret = true;
         }
       }
@@ -1548,7 +1625,7 @@ class LegacyAb extends BaseAb {
         it.first.hash = hash;
         changed = true;
       }
-    } else if (!isFull()) {
+    } else if (hash.isNotEmpty && !isFull()) {
       final localPeer = await _loadLocalPeerMetadata(id, hash: hash);
       localPeer.hash = hash;
       peers.add(localPeer);
@@ -1752,9 +1829,18 @@ class Ab extends BaseAb {
     final tagsFetched = await _fetchTags(tmpTags, startToken, quiet: quiet);
     if (!isCurrentUserToken(startToken)) return false;
     if (peersFetched) {
+      final prevNonEmptyHashes = <String, String>{
+        for (final existing in peers)
+          if (existing.id.isNotEmpty && existing.hash.isNotEmpty)
+            existing.id: existing.hash,
+      };
       peers.value = tmpPeers;
       if (personal) {
-        await _syncPulledPersonalAbPeersToLocal(tmpPeers, startToken);
+        await _syncPulledPersonalAbPeersToLocal(
+          tmpPeers,
+          startToken,
+          prevNonEmptyHashes: prevNonEmptyHashes,
+        );
       }
     }
     if (tagsFetched) {
@@ -2053,6 +2139,9 @@ class Ab extends BaseAb {
     if (!personal) return false;
     final existing = peers.firstWhereOrNull((e) => e.id == id);
     if (existing == null) {
+      if (hash.isEmpty) {
+        return true;
+      }
       final localPeer = await _loadLocalPeerMetadata(id, hash: hash);
       localPeer.hash = hash;
       final payload = _buildPersonalAbAddPayload(localPeer, hashOverride: hash);
@@ -2555,27 +2644,50 @@ Map<String, dynamic> _buildPersonalAbAddPayload(Peer peer,
 }
 
 Future<void> _syncPulledPersonalAbPeersToLocal(
-    List<Peer> pulledPeers, String startToken) async {
+  List<Peer> pulledPeers,
+  String startToken, {
+  Map<String, String> prevNonEmptyHashes = const {},
+}) async {
   for (final p in pulledPeers) {
     if (!isCurrentUserToken(startToken)) return;
-    if (p.id.isEmpty || p.hash.isEmpty) continue;
-    try {
-      await bind.mainSetCommon(
-        key: kCommonSyncPeerHashPassword,
-        value: jsonEncode({'id': p.id, 'hash': p.hash}),
-      );
-    } catch (_) {
-      // Ignore on web/test bindings that do not implement mainSetCommon.
-    }
-    if (Get.isRegistered<FFI>()) {
-      for (final localPeer in gFFI.recentPeersModel.peers) {
-        if (localPeer.id == p.id) {
-          localPeer.hash = p.hash;
+    if (p.id.isEmpty) continue;
+    if (p.hash.isNotEmpty) {
+      try {
+        await bind.mainSetCommon(
+          key: kCommonSyncPeerHashPassword,
+          value: jsonEncode({'id': p.id, 'hash': p.hash}),
+        );
+      } catch (_) {
+        // Ignore on web/test bindings that do not implement mainSetCommon.
+      }
+      if (Get.isRegistered<FFI>()) {
+        for (final localPeer in gFFI.recentPeersModel.peers) {
+          if (localPeer.id == p.id) {
+            localPeer.hash = p.hash;
+          }
+        }
+        for (final favPeer in gFFI.favoritePeersModel.peers) {
+          if (favPeer.id == p.id) {
+            favPeer.hash = p.hash;
+          }
         }
       }
-      for (final favPeer in gFFI.favoritePeersModel.peers) {
-        if (favPeer.id == p.id) {
-          favPeer.hash = p.hash;
+    } else if (prevNonEmptyHashes.containsKey(p.id)) {
+      try {
+        await bind.mainForgetPassword(id: p.id);
+      } catch (_) {
+        // Ignore on web/test bindings that do not implement mainForgetPassword.
+      }
+      if (Get.isRegistered<FFI>()) {
+        for (final localPeer in gFFI.recentPeersModel.peers) {
+          if (localPeer.id == p.id) {
+            localPeer.hash = '';
+          }
+        }
+        for (final favPeer in gFFI.favoritePeersModel.peers) {
+          if (favPeer.id == p.id) {
+            favPeer.hash = '';
+          }
         }
       }
     }
