@@ -220,22 +220,161 @@ pub fn install_service() -> bool {
     is_installed_daemon(false)
 }
 
+/// Resolve the enclosing `/Applications/<Name>.app` bundle from an executable path
+/// such as `/Applications/RustDesk.app/Contents/MacOS/RustDesk` or
+/// `/Applications/KapiDesk.app/Contents/MacOS/service`.
+/// Rejects relative paths, traversal (`..`), paths outside `/Applications`, nested
+/// subdirectories, and invalid bundle names.
+pub(crate) fn resolve_installed_app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::path::Component;
+
+    let mut comps = exe.components();
+    if comps.next() != Some(Component::RootDir) {
+        return None;
+    }
+    if comps.next() != Some(Component::Normal(OsStr::new("Applications"))) {
+        return None;
+    }
+    let Component::Normal(bundle_os) = comps.next()? else {
+        return None;
+    };
+    let bundle_name = bundle_os.to_str()?;
+    let stem = bundle_name.strip_suffix(".app")?;
+    if validate_install_app_name(stem).is_err() {
+        return None;
+    }
+    if comps.next() != Some(Component::Normal(OsStr::new("Contents"))) {
+        return None;
+    }
+    if comps.next() != Some(Component::Normal(OsStr::new("MacOS"))) {
+        return None;
+    }
+    let Component::Normal(exe_name) = comps.next()? else {
+        return None;
+    };
+    if exe_name.is_empty() || comps.next().is_some() {
+        return None;
+    }
+    Some(PathBuf::from("/Applications").join(bundle_name))
+}
+
+pub(crate) fn active_installed_app_bundle() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| resolve_installed_app_bundle_from_exe(&exe))
+        .unwrap_or_else(|| PathBuf::from(format!("/Applications/{}.app", crate::get_app_name())))
+}
+
+fn decode_xml_entities(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn extract_first_plist_string(slice: &str) -> Option<String> {
+    let open = slice.find("<string>")?;
+    let after_open = &slice[open + "<string>".len()..];
+    let close = after_open.find("</string>")?;
+    let decoded = decode_xml_entities(&after_open[..close]);
+    if decoded.is_empty() {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Extract the executable path (`ProgramArguments[0]`, falling back to `Program`)
+/// from an XML launchd plist body.
+fn extract_plist_executable_from_xml(plist_xml: &str) -> Option<PathBuf> {
+    if let Some(key_pos) = plist_xml.find("<key>ProgramArguments</key>") {
+        let after_key = &plist_xml[key_pos + "<key>ProgramArguments</key>".len()..];
+        let value_scope = match after_key.find("<key>") {
+            Some(next_key) => &after_key[..next_key],
+            None => after_key,
+        };
+        if let Some(arr_start) = value_scope.find("<array>") {
+            let after_arr = &value_scope[arr_start + "<array>".len()..];
+            if let Some(arr_end) = after_arr.find("</array>") {
+                if let Some(exe) = extract_first_plist_string(&after_arr[..arr_end]) {
+                    let path = PathBuf::from(exe);
+                    if path.is_absolute() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(key_pos) = plist_xml.find("<key>Program</key>") {
+        let after_key = &plist_xml[key_pos + "<key>Program</key>".len()..];
+        let value_scope = match after_key.find("<key>") {
+            Some(next_key) => &after_key[..next_key],
+            None => after_key,
+        };
+        if let Some(exe) = extract_first_plist_string(value_scope) {
+            let path = PathBuf::from(exe);
+            if path.is_absolute() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn extract_plist_executable_from_file(plist_path: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(plist_path).ok()?;
+    if bytes.starts_with(b"bplist") {
+        for key in ["Print :ProgramArguments:0", "Print :Program"] {
+            if let Ok(output) = Command::new("/usr/libexec/PlistBuddy")
+                .args(["-c", key])
+                .arg(plist_path)
+                .output()
+            {
+                if output.status.success() {
+                    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                    let path = PathBuf::from(value);
+                    if path.is_absolute() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    let xml = std::str::from_utf8(&bytes).ok()?;
+    extract_plist_executable_from_xml(xml)
+}
+
+fn plist_references_existing_executable(plist_path: &Path) -> bool {
+    if !plist_path.is_file() {
+        return false;
+    }
+    let Some(exe_path) = extract_plist_executable_from_file(plist_path) else {
+        return false;
+    };
+    exe_path.is_file()
+}
+
+fn are_daemon_plists_valid(daemon_plist_path: &Path, agent_plist_path: &Path) -> bool {
+    plist_references_existing_executable(daemon_plist_path)
+        && plist_references_existing_executable(agent_plist_path)
+}
+
 // Remember to check if `update_daemon_agent()` need to be changed if changing `is_installed_daemon()`.
 // No need to merge the existing dup code, because the code in these two functions are too critical.
 // New code should be written in a common function.
 pub fn is_installed_daemon(prompt: bool) -> bool {
     let daemon = format!("{}_service.plist", crate::get_full_name());
     let agent = format!("{}_server.plist", crate::get_full_name());
+    let daemon_plist_file = format!("/Library/LaunchDaemons/{}", daemon);
     let agent_plist_file = format!("/Library/LaunchAgents/{}", agent);
     if !prompt {
         // in macos 13, there is new way to check if they are running or enabled, https://developer.apple.com/documentation/servicemanagement/updating-helper-executables-from-earlier-versions-of-macos#Respond-to-changes-in-System-Settings
-        if !std::path::Path::new(&format!("/Library/LaunchDaemons/{}", daemon)).exists() {
-            return false;
-        }
-        if !std::path::Path::new(&agent_plist_file).exists() {
-            return false;
-        }
-        return true;
+        return are_daemon_plists_valid(
+            Path::new(&daemon_plist_file),
+            Path::new(&agent_plist_file),
+        );
     }
 
     let Some(install_script) = PRIVILEGES_SCRIPTS_DIR.get_file("install.scpt") else {
@@ -248,17 +387,24 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
     let Some(daemon_plist) = PRIVILEGES_SCRIPTS_DIR.get_file("daemon.plist") else {
         return false;
     };
-    let Some(daemon_plist_body) = daemon_plist.contents_utf8().map(correct_app_name) else {
+    let Some(daemon_plist_body) = daemon_plist
+        .contents_utf8()
+        .map(render_plist_for_current_app)
+    else {
         return false;
     };
 
     let Some(agent_plist) = PRIVILEGES_SCRIPTS_DIR.get_file("agent.plist") else {
         return false;
     };
-    let Some(agent_plist_body) = agent_plist.contents_utf8().map(correct_app_name) else {
+    let Some(agent_plist_body) = agent_plist
+        .contents_utf8()
+        .map(render_plist_for_current_app)
+    else {
         return false;
     };
 
+    let agent_label = format!("{}_server", crate::get_full_name());
     std::thread::spawn(move || {
         match std::process::Command::new("osascript")
             .arg("-e")
@@ -271,15 +417,45 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
             Err(e) => {
                 log::error!("run osascript failed: {}", e);
             }
-            _ => {
+            Ok(status) if !status.success() => {
+                log::warn!("install daemon osascript failed with status: {}", status);
+            }
+            Ok(_) => {
                 let installed = std::path::Path::new(&agent_plist_file).exists();
                 log::info!("Agent file {} installed: {}", agent_plist_file, installed);
                 if installed {
                     log::info!("launch server");
-                    std::process::Command::new("launchctl")
-                        .args(&["load", "-w", &agent_plist_file])
-                        .status()
-                        .ok();
+                    let active_uid = get_active_userid();
+                    if !active_uid.is_empty() && active_uid != "0" {
+                        let gui_domain = format!("gui/{}", active_uid);
+                        let gui_target = format!("{}/{}", gui_domain, agent_label);
+                        // Unload any previous agent registration under the shared label
+                        // (e.g. switching between RustDesk.app and KapiDesk.app) before
+                        // bootstrapping the newly installed plist.
+                        std::process::Command::new("launchctl")
+                            .args(["bootout", &gui_target])
+                            .status()
+                            .ok();
+                        let bootstrapped = std::process::Command::new("launchctl")
+                            .args(["bootstrap", &gui_domain, &agent_plist_file])
+                            .status()
+                            .is_ok_and(|s| s.success());
+                        if !bootstrapped {
+                            std::process::Command::new("launchctl")
+                                .args(["load", "-w", &agent_plist_file])
+                                .status()
+                                .ok();
+                        }
+                    } else {
+                        std::process::Command::new("launchctl")
+                            .args(["unload", "-w", &agent_plist_file])
+                            .status()
+                            .ok();
+                        std::process::Command::new("launchctl")
+                            .args(["load", "-w", &agent_plist_file])
+                            .status()
+                            .ok();
+                    }
                 }
             }
         }
@@ -362,14 +538,43 @@ fn update_daemon_agent(agent_plist_file: String, update_source: UpdateSource) ->
     func()
 }
 
-fn correct_app_name(s: &str) -> String {
+fn correct_app_name_with(s: &str, app_name: &str, bundle_id: Option<&str>) -> String {
     let mut s = s.to_owned();
-    if let Some(bundleid) = get_bundle_id() {
-        s = s.replace("com.carriez.rustdesk", &bundleid);
+    if let Some(bundleid) = bundle_id {
+        s = s.replace("com.carriez.rustdesk", bundleid);
     }
-    s = s.replace("rustdesk", &crate::get_app_name().to_lowercase());
-    s = s.replace("RustDesk", &crate::get_app_name());
+    s = s.replace("rustdesk", &app_name.to_lowercase());
+    s = s.replace("RustDesk", app_name);
     s
+}
+
+fn correct_app_name(s: &str) -> String {
+    correct_app_name_with(s, &crate::get_app_name(), get_bundle_id().as_deref())
+}
+
+fn render_plist_for_app_bundle(
+    template: &str,
+    app_name: &str,
+    bundle_id: Option<&str>,
+    app_bundle: &Path,
+) -> String {
+    let mut rendered = correct_app_name_with(template, app_name, bundle_id);
+    let default_bundle = format!("/Applications/{}.app", app_name);
+    if let Some(bundle_str) = app_bundle.to_str() {
+        if !bundle_str.is_empty() && bundle_str != default_bundle {
+            rendered = rendered.replace(&default_bundle, bundle_str);
+        }
+    }
+    rendered
+}
+
+fn render_plist_for_current_app(template: &str) -> String {
+    render_plist_for_app_bundle(
+        template,
+        &crate::get_app_name(),
+        get_bundle_id().as_deref(),
+        &active_installed_app_bundle(),
+    )
 }
 
 fn write_plist_atomically(path: &str, body: &str) -> ResultType<()> {
@@ -406,13 +611,19 @@ pub fn write_plists() -> ResultType<()> {
     let Some(daemon_plist) = PRIVILEGES_SCRIPTS_DIR.get_file("daemon.plist") else {
         bail!("daemon.plist not found in embedded resources");
     };
-    let Some(daemon_plist_body) = daemon_plist.contents_utf8().map(correct_app_name) else {
+    let Some(daemon_plist_body) = daemon_plist
+        .contents_utf8()
+        .map(render_plist_for_current_app)
+    else {
         bail!("Failed to read daemon.plist");
     };
     let Some(agent_plist) = PRIVILEGES_SCRIPTS_DIR.get_file("agent.plist") else {
         bail!("agent.plist not found in embedded resources");
     };
-    let Some(agent_plist_body) = agent_plist.contents_utf8().map(correct_app_name) else {
+    let Some(agent_plist_body) = agent_plist
+        .contents_utf8()
+        .map(render_plist_for_current_app)
+    else {
         bail!("Failed to read agent.plist");
     };
     write_plist_atomically(&daemon_plist_path, &daemon_plist_body)?;
@@ -466,7 +677,7 @@ pub fn uninstall_service(show_new_window: bool, sync: bool) -> bool {
                     if show_new_window {
                         std::process::Command::new("open")
                             .arg("-n")
-                            .arg(&format!("/Applications/{}.app", crate::get_app_name()))
+                            .arg(active_installed_app_bundle())
                             .spawn()
                             .ok();
                         // leave open a little time
@@ -932,10 +1143,13 @@ pub fn block_input(_v: bool) -> (bool, String) {
 
 pub fn is_installed() -> bool {
     if let Ok(p) = std::env::current_exe() {
+        if resolve_installed_app_bundle_from_exe(&p).is_some() {
+            return true;
+        }
         return p
             .to_str()
             .unwrap_or_default()
-            .starts_with(&format!("/Applications/{}.app", crate::get_app_name()));
+            .starts_with(&format!("/Applications/{}.app/", crate::get_app_name()));
     }
     false
 }
@@ -2213,5 +2427,217 @@ mod update_tests {
         }
 
         std::fs::remove_dir_all(test_dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_installed_app_bundle_accepts_rustdesk_and_kapidesk_and_rejects_untrusted() {
+        assert_eq!(
+            resolve_installed_app_bundle_from_exe(Path::new(
+                "/Applications/RustDesk.app/Contents/MacOS/RustDesk"
+            )),
+            Some(PathBuf::from("/Applications/RustDesk.app"))
+        );
+        assert_eq!(
+            resolve_installed_app_bundle_from_exe(Path::new(
+                "/Applications/RustDesk.app/Contents/MacOS/service"
+            )),
+            Some(PathBuf::from("/Applications/RustDesk.app"))
+        );
+        assert_eq!(
+            resolve_installed_app_bundle_from_exe(Path::new(
+                "/Applications/KapiDesk.app/Contents/MacOS/RustDesk"
+            )),
+            Some(PathBuf::from("/Applications/KapiDesk.app"))
+        );
+        assert_eq!(
+            resolve_installed_app_bundle_from_exe(Path::new(
+                "/Applications/KapiDesk.app/Contents/MacOS/service"
+            )),
+            Some(PathBuf::from("/Applications/KapiDesk.app"))
+        );
+
+        for rejected in [
+            "/Users/alice/Applications/KapiDesk.app/Contents/MacOS/RustDesk",
+            "/Volumes/KapiDesk/KapiDesk.app/Contents/MacOS/RustDesk",
+            "/tmp/RustDesk.app/Contents/MacOS/RustDesk",
+            "/Applications2/KapiDesk.app/Contents/MacOS/RustDesk",
+            "Applications/KapiDesk.app/Contents/MacOS/RustDesk",
+            "/Applications/../tmp/KapiDesk.app/Contents/MacOS/RustDesk",
+            "/Applications/KapiDesk.app/Contents/MacOS/../../evil",
+            "/Applications/KapiDesk.app/Contents/MacOS/..",
+            "/Applications/SubDir/KapiDesk.app/Contents/MacOS/RustDesk",
+            "/Applications/KapiDesk.app/Contents/MacOS/sub/RustDesk",
+            "/Applications/KapiDesk.app",
+            "/Applications/KapiDesk.app/Contents",
+            "/Applications/.app/Contents/MacOS/RustDesk",
+            "/Applications/-bad.app/Contents/MacOS/RustDesk",
+            "/Applications/Kapi&Desk.app/Contents/MacOS/RustDesk",
+            "/Applications/KapiDesk.app/Contents/Resources/RustDesk",
+        ] {
+            assert_eq!(
+                resolve_installed_app_bundle_from_exe(Path::new(rejected)),
+                None,
+                "expected path to be rejected: {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_plists_substitutes_kapidesk_bundle_while_preserving_shared_labels() {
+        let daemon_tpl = PRIVILEGES_SCRIPTS_DIR
+            .get_file("daemon.plist")
+            .unwrap()
+            .contents_utf8()
+            .unwrap();
+        let agent_tpl = PRIVILEGES_SCRIPTS_DIR
+            .get_file("agent.plist")
+            .unwrap()
+            .contents_utf8()
+            .unwrap();
+
+        let kapi_bundle = Path::new("/Applications/KapiDesk.app");
+        let daemon_kapi = render_plist_for_app_bundle(
+            daemon_tpl,
+            "RustDesk",
+            Some("work.kapi.kapidesk"),
+            kapi_bundle,
+        );
+        let agent_kapi = render_plist_for_app_bundle(
+            agent_tpl,
+            "RustDesk",
+            Some("work.kapi.kapidesk"),
+            kapi_bundle,
+        );
+
+        assert!(daemon_kapi.contains("<string>com.carriez.RustDesk_service</string>"));
+        assert!(daemon_kapi.contains("<string>work.kapi.kapidesk</string>"));
+        assert!(
+            daemon_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/service</string>")
+        );
+        assert!(daemon_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/</string>"));
+        assert!(!daemon_kapi.contains("/Applications/RustDesk.app"));
+        assert_eq!(
+            extract_plist_executable_from_xml(&daemon_kapi),
+            Some(PathBuf::from(
+                "/Applications/KapiDesk.app/Contents/MacOS/service"
+            ))
+        );
+
+        assert!(agent_kapi.contains("<string>com.carriez.RustDesk_server</string>"));
+        assert!(agent_kapi.contains("<string>work.kapi.kapidesk</string>"));
+        assert!(
+            agent_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/RustDesk</string>")
+        );
+        assert!(agent_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/</string>"));
+        assert!(!agent_kapi.contains("/Applications/RustDesk.app"));
+        assert_eq!(
+            extract_plist_executable_from_xml(&agent_kapi),
+            Some(PathBuf::from(
+                "/Applications/KapiDesk.app/Contents/MacOS/RustDesk"
+            ))
+        );
+
+        // Standard RustDesk bundle stays fully intact.
+        let rd_bundle = Path::new("/Applications/RustDesk.app");
+        let daemon_rd = render_plist_for_app_bundle(
+            daemon_tpl,
+            "RustDesk",
+            Some("com.carriez.rustdesk"),
+            rd_bundle,
+        );
+        assert!(daemon_rd.contains("<string>com.carriez.RustDesk_service</string>"));
+        assert!(daemon_rd.contains("<string>com.carriez.rustdesk</string>"));
+        assert_eq!(
+            extract_plist_executable_from_xml(&daemon_rd),
+            Some(PathBuf::from(
+                "/Applications/RustDesk.app/Contents/MacOS/service"
+            ))
+        );
+    }
+
+    #[test]
+    fn daemon_plist_validation_detects_missing_or_ghost_executables() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "rustdesk-plist-validation-test-{}-{}",
+            std::process::id(),
+            hbb_common::rand::random::<u64>()
+        ));
+        let macos_dir = test_dir.join("KapiDesk.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        let service_bin = macos_dir.join("service");
+        let server_bin = macos_dir.join("RustDesk");
+        std::fs::write(&service_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&server_bin, b"#!/bin/sh\n").unwrap();
+
+        let daemon_plist = test_dir.join("com.carriez.RustDesk_service.plist");
+        let agent_plist = test_dir.join("com.carriez.RustDesk_server.plist");
+
+        let make_plist = |exe: &Path| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{}</string>
+    <string>--server</string>
+  </array>
+</dict></plist>"#,
+                exe.display()
+            )
+        };
+
+        // Both plists and referenced executables exist -> valid.
+        std::fs::write(&daemon_plist, make_plist(&service_bin)).unwrap();
+        std::fs::write(&agent_plist, make_plist(&server_bin)).unwrap();
+        assert!(are_daemon_plists_valid(&daemon_plist, &agent_plist));
+
+        // Ghost plist pointing to a deleted RustDesk.app binary -> invalid!
+        let missing_service = test_dir.join("DeletedRustDesk.app/Contents/MacOS/service");
+        std::fs::write(&daemon_plist, make_plist(&missing_service)).unwrap();
+        assert!(!are_daemon_plists_valid(&daemon_plist, &agent_plist));
+
+        // Restore daemon plist, break agent plist -> invalid!
+        std::fs::write(&daemon_plist, make_plist(&service_bin)).unwrap();
+        let missing_server = test_dir.join("DeletedRustDesk.app/Contents/MacOS/RustDesk");
+        std::fs::write(&agent_plist, make_plist(&missing_server)).unwrap();
+        assert!(!are_daemon_plists_valid(&daemon_plist, &agent_plist));
+
+        // Program key fallback works when ProgramArguments is absent.
+        let program_only_plist = format!(
+            r#"<plist version="1.0"><dict><key>Program</key><string>{}</string></dict></plist>"#,
+            server_bin.display()
+        );
+        std::fs::write(&agent_plist, program_only_plist).unwrap();
+        assert!(are_daemon_plists_valid(&daemon_plist, &agent_plist));
+
+        // Malformed plist where ProgramArguments has no <array> must not bleed into next key's <array>.
+        let malformed = r#"<plist version="1.0"><dict>
+            <key>ProgramArguments</key>
+            <key>LimitLoadToSessionType</key>
+            <array><string>/bin/sh</string></array>
+        </dict></plist>"#;
+        assert_eq!(extract_plist_executable_from_xml(malformed), None);
+        std::fs::write(&agent_plist, malformed).unwrap();
+        assert!(!are_daemon_plists_valid(&daemon_plist, &agent_plist));
+
+        // Missing plist file -> invalid.
+        std::fs::remove_file(&agent_plist).unwrap();
+        assert!(!are_daemon_plists_valid(&daemon_plist, &agent_plist));
+
+        std::fs::remove_dir_all(test_dir).unwrap();
+    }
+
+    #[test]
+    fn install_script_ensures_root_prefs_dir_and_shared_labels() {
+        let install_tpl = PRIVILEGES_SCRIPTS_DIR
+            .get_file("install.scpt")
+            .unwrap()
+            .contents_utf8()
+            .unwrap();
+        let rendered = correct_app_name_with(install_tpl, "RustDesk", Some("work.kapi.kapidesk"));
+        assert!(rendered.contains("mkdir -p"));
+        assert!(rendered.contains("/var/root/Library/Preferences/com.carriez.RustDesk"));
+        assert!(rendered.contains("/Library/LaunchDaemons/com.carriez.RustDesk_service.plist"));
+        assert!(rendered.contains("/Library/LaunchAgents/com.carriez.RustDesk_server.plist"));
     }
 }

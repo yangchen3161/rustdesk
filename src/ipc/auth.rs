@@ -607,11 +607,9 @@ pub(crate) fn authorize_user_server_process(
     let Ok(peer_exe) = peer_exe_canonical_path_by_pid(peer_pid) else {
         return false;
     };
-    let expected_path = PathBuf::from(format!(
-        "/Applications/{}.app/Contents/MacOS/{}",
-        crate::get_app_name(),
-        crate::get_app_name()
-    ));
+    let expected_path = crate::platform::macos::active_installed_app_bundle()
+        .join("Contents/MacOS")
+        .join(crate::get_app_name());
     let Ok(expected_path) = fs::canonicalize(expected_path) else {
         return false;
     };

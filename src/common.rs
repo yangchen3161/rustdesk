@@ -2853,6 +2853,85 @@ fn store_ipv6_probe_result(epoch: u64, addr: SocketAddr) -> bool {
     true
 }
 
+/// Whether an IPv6 address is off-link routable (neither loopback, unspecified,
+/// multicast, nor link-local `fe80::/10`). Allows both global unicast (`2000::/3`)
+/// and ULA (`fc00::/7`) so NAT66 hosts still run STUN discovery.
+fn is_routable_ipv6(ip: &std::net::Ipv6Addr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && (ip.segments()[0] & 0xffc0) != 0xfe80
+}
+
+fn is_global_unicast_ipv6(ip: &std::net::Ipv6Addr) -> bool {
+    is_routable_ipv6(ip) && (ip.segments()[0] & 0xe000) == 0x2000
+}
+
+#[cfg(any(not(target_os = "ios"), test))]
+fn has_routable_ipv6_in<'a>(addrs: impl IntoIterator<Item = &'a std::net::Ipv6Addr>) -> bool {
+    addrs.into_iter().any(is_routable_ipv6)
+}
+
+/// Inspect local network interfaces to check whether the host has any off-link
+/// routable IPv6 address. Returns `None` if interface enumeration is unavailable.
+#[cfg(not(target_os = "ios"))]
+fn has_routable_local_ipv6() -> Option<bool> {
+    let interfaces = default_net::get_interfaces();
+    if interfaces.is_empty() {
+        return None;
+    }
+    Some(
+        interfaces
+            .iter()
+            .any(|iface| has_routable_ipv6_in(iface.ipv6.iter().map(|net| &net.addr))),
+    )
+}
+
+#[cfg(target_os = "ios")]
+fn has_routable_local_ipv6() -> Option<bool> {
+    None
+}
+
+/// Whether an `io::Error` indicates the OS has no IPv6 route or address family
+/// available (`EHOSTUNREACH`, `ENETUNREACH`, `EAFNOSUPPORT`, `EADDRNOTAVAIL`).
+fn is_ipv6_unreachable_io_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::AddrNotAvailable {
+        return true;
+    }
+    let Some(code) = err.raw_os_error() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        matches!(
+            code,
+            hbb_common::libc::EHOSTUNREACH
+                | hbb_common::libc::ENETUNREACH
+                | hbb_common::libc::EAFNOSUPPORT
+                | hbb_common::libc::EADDRNOTAVAIL
+        )
+    }
+    #[cfg(windows)]
+    {
+        // WSAEAFNOSUPPORT (10047), WSAEADDRNOTAVAIL (10049),
+        // WSAENETUNREACH (10051), WSAEHOSTUNREACH (10065)
+        matches!(code, 10047 | 10049 | 10051 | 10065)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = code;
+        false
+    }
+}
+
+fn is_ipv6_route_unavailable_err(err: &hbb_common::anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(is_ipv6_unreachable_io_error)
+    })
+}
+
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
     let epoch = {
         // One look and one claim of the minute, under one lock: two connections arriving
@@ -2869,14 +2948,17 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
         IPV6_PROBE_EPOCH.load(Ordering::SeqCst)
     };
 
+    // Fast-skip on IPv4-only hosts (zero non-loopback, non-link-local IPv6 addresses)
+    // to avoid burning DNS/STUN timeouts and error logs on every reconnect.
+    if has_routable_local_ipv6() == Some(false) {
+        log::debug!("Skipping IPv6 probe: no routable local IPv6 address found");
+        return None;
+    }
+
     match test_bind_ipv6().await {
         Ok(mut addr) => {
             if let std::net::IpAddr::V6(ip) = addr.ip() {
-                if !ip.is_loopback()
-                    && !ip.is_unspecified()
-                    && !ip.is_multicast()
-                    && (ip.segments()[0] & 0xe000) == 0x2000
-                {
+                if is_global_unicast_ipv6(&ip) {
                     addr.set_port(0);
                     if store_ipv6_probe_result(epoch, addr) {
                         log::debug!("Found public IPv6 address locally: {}", addr);
@@ -2885,6 +2967,13 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
             }
         }
         Err(e) => {
+            if is_ipv6_route_unavailable_err(&e) {
+                log::debug!(
+                    "Skipping IPv6 STUN probe: no IPv6 route available ({})",
+                    e
+                );
+                return None;
+            }
             log::warn!("Failed to bind IPv6 socket: {}", e);
         }
     }
@@ -2944,7 +3033,11 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
                 }
             }
             Ok(Err(e)) => {
-                log::error!("Failed to get public IPv6 address: {}", e);
+                if is_ipv6_route_unavailable_err(&e) {
+                    log::debug!("IPv6 STUN probe unreachable: {}", e);
+                } else {
+                    log::error!("Failed to get public IPv6 address: {}", e);
+                }
             }
             Err(_) => {
                 log::warn!("No STUN server answered for IPv6 within {STUN_IPV6_TIMEOUT_MS}ms");
@@ -3743,5 +3836,63 @@ mod tests {
         assert!(!DOMESTIC_ICE_SERVERS.contains("google"));
         assert!(!DOMESTIC_ICE_SERVERS.contains("cloudflare"));
         assert!(!DOMESTIC_ICE_SERVERS.contains("miwifi"));
+    }
+
+    #[test]
+    fn test_ipv6_fast_skip_classification() {
+        use std::net::Ipv6Addr;
+
+        // Loopback, unspecified, multicast, and link-local (fe80::/10) are NOT off-link routable.
+        let non_routable = [
+            Ipv6Addr::LOCALHOST,
+            Ipv6Addr::UNSPECIFIED,
+            "ff02::1".parse::<Ipv6Addr>().unwrap(),
+            "fe80::1".parse::<Ipv6Addr>().unwrap(),
+            "febf::abcd".parse::<Ipv6Addr>().unwrap(),
+        ];
+        for ip in &non_routable {
+            assert!(!is_routable_ipv6(ip), "expected non-routable: {ip}");
+            assert!(!is_global_unicast_ipv6(ip), "expected non-global: {ip}");
+        }
+        assert!(!has_routable_ipv6_in(&non_routable));
+        assert!(!has_routable_ipv6_in(std::iter::empty::<&Ipv6Addr>()));
+
+        // ULA (fc00::/7) is routable (for NAT66 STUN discovery) but not global unicast.
+        let ula: Ipv6Addr = "fd12:3456:789a::1".parse().unwrap();
+        assert!(is_routable_ipv6(&ula));
+        assert!(!is_global_unicast_ipv6(&ula));
+        assert!(has_routable_ipv6_in([&non_routable[0], &ula]));
+
+        // Global unicast (2000::/3) is both routable and global unicast.
+        let global: Ipv6Addr = "240e:1234::1".parse().unwrap();
+        assert!(is_routable_ipv6(&global));
+        assert!(is_global_unicast_ipv6(&global));
+        assert!(has_routable_ipv6_in([&non_routable[3], &global]));
+
+        // Unreachable OS errors trigger fast-skip; unrelated errors do not.
+        #[cfg(unix)]
+        for code in [
+            hbb_common::libc::EHOSTUNREACH,
+            hbb_common::libc::ENETUNREACH,
+            hbb_common::libc::EAFNOSUPPORT,
+            hbb_common::libc::EADDRNOTAVAIL,
+        ] {
+            let err = hbb_common::anyhow::Error::from(std::io::Error::from_raw_os_error(code));
+            assert!(
+                is_ipv6_route_unavailable_err(&err),
+                "expected OS error {code} to fast-skip"
+            );
+        }
+        let addr_not_avail = hbb_common::anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no ipv6 addr",
+        ));
+        assert!(is_ipv6_route_unavailable_err(&addr_not_avail));
+
+        let timed_out = hbb_common::anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out",
+        ));
+        assert!(!is_ipv6_route_unavailable_err(&timed_out));
     }
 }
