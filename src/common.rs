@@ -2867,14 +2867,17 @@ fn is_global_unicast_ipv6(ip: &std::net::Ipv6Addr) -> bool {
     is_routable_ipv6(ip) && (ip.segments()[0] & 0xe000) == 0x2000
 }
 
-#[cfg(any(not(target_os = "ios"), test))]
+#[cfg(any(not(any(target_os = "ios", target_os = "android")), test))]
 fn has_routable_ipv6_in<'a>(addrs: impl IntoIterator<Item = &'a std::net::Ipv6Addr>) -> bool {
     addrs.into_iter().any(is_routable_ipv6)
 }
 
 /// Inspect local network interfaces to check whether the host has any off-link
 /// routable IPv6 address. Returns `None` if interface enumeration is unavailable.
-#[cfg(not(target_os = "ios"))]
+/// Disabled on Android (SELinux on Android 11+ can restrict netlink enumeration to `lo`)
+/// and iOS (`default_net::get_interfaces()` simulator symbol issue); mobile relies on
+/// `test_bind_ipv6()` + `is_ipv6_route_unavailable_err`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn has_routable_local_ipv6() -> Option<bool> {
     let interfaces = default_net::get_interfaces();
     if interfaces.is_empty() {
@@ -2887,7 +2890,7 @@ fn has_routable_local_ipv6() -> Option<bool> {
     )
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 fn has_routable_local_ipv6() -> Option<bool> {
     None
 }

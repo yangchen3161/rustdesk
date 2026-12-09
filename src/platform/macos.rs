@@ -346,19 +346,44 @@ fn extract_plist_executable_from_file(plist_path: &Path) -> Option<PathBuf> {
     extract_plist_executable_from_xml(xml)
 }
 
-fn plist_references_existing_executable(plist_path: &Path) -> bool {
+fn executable_belongs_to_bundle(exe_path: &Path, expected_bundle: &Path) -> bool {
+    use std::path::Component;
+
+    if !exe_path.is_file() {
+        return false;
+    }
+    if exe_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    match (
+        std::fs::canonicalize(exe_path),
+        std::fs::canonicalize(expected_bundle),
+    ) {
+        (Ok(canon_exe), Ok(canon_bundle)) => canon_exe.starts_with(&canon_bundle),
+        _ => false,
+    }
+}
+
+fn plist_references_existing_executable(plist_path: &Path, expected_bundle: &Path) -> bool {
     if !plist_path.is_file() {
         return false;
     }
     let Some(exe_path) = extract_plist_executable_from_file(plist_path) else {
         return false;
     };
-    exe_path.is_file()
+    executable_belongs_to_bundle(&exe_path, expected_bundle)
 }
 
-fn are_daemon_plists_valid(daemon_plist_path: &Path, agent_plist_path: &Path) -> bool {
-    plist_references_existing_executable(daemon_plist_path)
-        && plist_references_existing_executable(agent_plist_path)
+fn are_daemon_plists_valid(
+    daemon_plist_path: &Path,
+    agent_plist_path: &Path,
+    expected_bundle: &Path,
+) -> bool {
+    plist_references_existing_executable(daemon_plist_path, expected_bundle)
+        && plist_references_existing_executable(agent_plist_path, expected_bundle)
 }
 
 // Remember to check if `update_daemon_agent()` need to be changed if changing `is_installed_daemon()`.
@@ -371,9 +396,11 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
     let agent_plist_file = format!("/Library/LaunchAgents/{}", agent);
     if !prompt {
         // in macos 13, there is new way to check if they are running or enabled, https://developer.apple.com/documentation/servicemanagement/updating-helper-executables-from-earlier-versions-of-macos#Respond-to-changes-in-System-Settings
+        let expected_bundle = active_installed_app_bundle();
         return are_daemon_plists_valid(
             Path::new(&daemon_plist_file),
             Path::new(&agent_plist_file),
+            &expected_bundle,
         );
     }
 
@@ -430,16 +457,35 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
                         let gui_domain = format!("gui/{}", active_uid);
                         let gui_target = format!("{}/{}", gui_domain, agent_label);
                         // Unload any previous agent registration under the shared label
-                        // (e.g. switching between RustDesk.app and KapiDesk.app) before
-                        // bootstrapping the newly installed plist.
+                        // (e.g. switching between RustDesk.app and KapiDesk.app) and wait briefly
+                        // for launchd teardown before bootstrapping the newly installed plist.
                         std::process::Command::new("launchctl")
                             .args(["bootout", &gui_target])
                             .status()
                             .ok();
-                        let bootstrapped = std::process::Command::new("launchctl")
+                        for _ in 0..10 {
+                            let still_loaded = std::process::Command::new("launchctl")
+                                .args(["print", &gui_target])
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status()
+                                .is_ok_and(|s| s.success());
+                            if !still_loaded {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                        }
+                        let mut bootstrapped = std::process::Command::new("launchctl")
                             .args(["bootstrap", &gui_domain, &agent_plist_file])
                             .status()
                             .is_ok_and(|s| s.success());
+                        if !bootstrapped {
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                            bootstrapped = std::process::Command::new("launchctl")
+                                .args(["bootstrap", &gui_domain, &agent_plist_file])
+                                .status()
+                                .is_ok_and(|s| s.success());
+                        }
                         if !bootstrapped {
                             std::process::Command::new("launchctl")
                                 .args(["load", "-w", &agent_plist_file])
@@ -2556,18 +2602,26 @@ mod update_tests {
     }
 
     #[test]
-    fn daemon_plist_validation_detects_missing_or_ghost_executables() {
+    fn daemon_plist_validation_detects_missing_ghost_or_other_bundle_executables() {
         let test_dir = std::env::temp_dir().join(format!(
             "rustdesk-plist-validation-test-{}-{}",
             std::process::id(),
             hbb_common::rand::random::<u64>()
         ));
-        let macos_dir = test_dir.join("KapiDesk.app/Contents/MacOS");
-        std::fs::create_dir_all(&macos_dir).unwrap();
-        let service_bin = macos_dir.join("service");
-        let server_bin = macos_dir.join("RustDesk");
-        std::fs::write(&service_bin, b"#!/bin/sh\n").unwrap();
-        std::fs::write(&server_bin, b"#!/bin/sh\n").unwrap();
+        let kapi_bundle = test_dir.join("KapiDesk.app");
+        let rustdesk_bundle = test_dir.join("RustDesk.app");
+        let kapi_macos = kapi_bundle.join("Contents/MacOS");
+        let rustdesk_macos = rustdesk_bundle.join("Contents/MacOS");
+        std::fs::create_dir_all(&kapi_macos).unwrap();
+        std::fs::create_dir_all(&rustdesk_macos).unwrap();
+
+        let kapi_service = kapi_macos.join("service");
+        let kapi_server = kapi_macos.join("RustDesk");
+        let rd_service = rustdesk_macos.join("service");
+        let rd_server = rustdesk_macos.join("RustDesk");
+        for bin in [&kapi_service, &kapi_server, &rd_service, &rd_server] {
+            std::fs::write(bin, b"#!/bin/sh\n").unwrap();
+        }
 
         let daemon_plist = test_dir.join("com.carriez.RustDesk_service.plist");
         let agent_plist = test_dir.join("com.carriez.RustDesk_server.plist");
@@ -2586,29 +2640,77 @@ mod update_tests {
             )
         };
 
-        // Both plists and referenced executables exist -> valid.
-        std::fs::write(&daemon_plist, make_plist(&service_bin)).unwrap();
-        std::fs::write(&agent_plist, make_plist(&server_bin)).unwrap();
-        assert!(are_daemon_plists_valid(&daemon_plist, &agent_plist));
+        // Both plists match KapiDesk.app and referenced executables exist -> valid for KapiDesk.
+        std::fs::write(&daemon_plist, make_plist(&kapi_service)).unwrap();
+        std::fs::write(&agent_plist, make_plist(&kapi_server)).unwrap();
+        assert!(are_daemon_plists_valid(&daemon_plist, &agent_plist, &kapi_bundle));
+        // But NOT valid when expected bundle is RustDesk.app (allows takeover).
+        assert!(!are_daemon_plists_valid(
+            &daemon_plist,
+            &agent_plist,
+            &rustdesk_bundle
+        ));
 
-        // Ghost plist pointing to a deleted RustDesk.app binary -> invalid!
+        // Dual-install case: both RustDesk.app and KapiDesk.app exist on disk, while plists
+        // still point to RustDesk.app -> valid for RustDesk.app, FALSE for KapiDesk.app so
+        // KapiDesk offers 1-click daemon takeover!
+        std::fs::write(&daemon_plist, make_plist(&rd_service)).unwrap();
+        std::fs::write(&agent_plist, make_plist(&rd_server)).unwrap();
+        assert!(are_daemon_plists_valid(
+            &daemon_plist,
+            &agent_plist,
+            &rustdesk_bundle
+        ));
+        assert!(!are_daemon_plists_valid(
+            &daemon_plist,
+            &agent_plist,
+            &kapi_bundle
+        ));
+
+        // Mixed plists (daemon points to KapiDesk, agent still points to RustDesk) -> invalid!
+        std::fs::write(&daemon_plist, make_plist(&kapi_service)).unwrap();
+        assert!(!are_daemon_plists_valid(
+            &daemon_plist,
+            &agent_plist,
+            &kapi_bundle
+        ));
+
+        // Restore both to KapiDesk, then test ghost plist pointing to a deleted binary -> invalid!
+        std::fs::write(&agent_plist, make_plist(&kapi_server)).unwrap();
         let missing_service = test_dir.join("DeletedRustDesk.app/Contents/MacOS/service");
         std::fs::write(&daemon_plist, make_plist(&missing_service)).unwrap();
-        assert!(!are_daemon_plists_valid(&daemon_plist, &agent_plist));
+        assert!(!are_daemon_plists_valid(
+            &daemon_plist,
+            &agent_plist,
+            &kapi_bundle
+        ));
 
         // Restore daemon plist, break agent plist -> invalid!
-        std::fs::write(&daemon_plist, make_plist(&service_bin)).unwrap();
+        std::fs::write(&daemon_plist, make_plist(&kapi_service)).unwrap();
         let missing_server = test_dir.join("DeletedRustDesk.app/Contents/MacOS/RustDesk");
         std::fs::write(&agent_plist, make_plist(&missing_server)).unwrap();
-        assert!(!are_daemon_plists_valid(&daemon_plist, &agent_plist));
+        assert!(!are_daemon_plists_valid(
+            &daemon_plist,
+            &agent_plist,
+            &kapi_bundle
+        ));
 
-        // Program key fallback works when ProgramArguments is absent.
+        // ParentDir traversal out of expected bundle -> rejected!
+        let traversal = kapi_macos.join("../../../RustDesk.app/Contents/MacOS/RustDesk");
+        std::fs::write(&agent_plist, make_plist(&traversal)).unwrap();
+        assert!(!are_daemon_plists_valid(
+            &daemon_plist,
+            &agent_plist,
+            &kapi_bundle
+        ));
+
+        // Program key fallback works when ProgramArguments is absent and path matches bundle.
         let program_only_plist = format!(
             r#"<plist version="1.0"><dict><key>Program</key><string>{}</string></dict></plist>"#,
-            server_bin.display()
+            kapi_server.display()
         );
         std::fs::write(&agent_plist, program_only_plist).unwrap();
-        assert!(are_daemon_plists_valid(&daemon_plist, &agent_plist));
+        assert!(are_daemon_plists_valid(&daemon_plist, &agent_plist, &kapi_bundle));
 
         // Malformed plist where ProgramArguments has no <array> must not bleed into next key's <array>.
         let malformed = r#"<plist version="1.0"><dict>
@@ -2618,11 +2720,19 @@ mod update_tests {
         </dict></plist>"#;
         assert_eq!(extract_plist_executable_from_xml(malformed), None);
         std::fs::write(&agent_plist, malformed).unwrap();
-        assert!(!are_daemon_plists_valid(&daemon_plist, &agent_plist));
+        assert!(!are_daemon_plists_valid(
+            &daemon_plist,
+            &agent_plist,
+            &kapi_bundle
+        ));
 
         // Missing plist file -> invalid.
         std::fs::remove_file(&agent_plist).unwrap();
-        assert!(!are_daemon_plists_valid(&daemon_plist, &agent_plist));
+        assert!(!are_daemon_plists_valid(
+            &daemon_plist,
+            &agent_plist,
+            &kapi_bundle
+        ));
 
         std::fs::remove_dir_all(test_dir).unwrap();
     }
@@ -2639,5 +2749,7 @@ mod update_tests {
         assert!(rendered.contains("/var/root/Library/Preferences/com.carriez.RustDesk"));
         assert!(rendered.contains("/Library/LaunchDaemons/com.carriez.RustDesk_service.plist"));
         assert!(rendered.contains("/Library/LaunchAgents/com.carriez.RustDesk_server.plist"));
+        assert!(rendered.contains("launchctl print system/com.carriez.RustDesk_service"));
+        assert!(rendered.contains("launchctl bootstrap system /Library/LaunchDaemons/com.carriez.RustDesk_service.plist"));
     }
 }

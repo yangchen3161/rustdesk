@@ -15,7 +15,7 @@ on run {daemon_file, agent_file, user}
 
   set sh4 to "if [ -f " & prefs2_toml & " ]; then cp -f " & prefs2_toml & " " & root_prefs_slash_q & "; fi;"
 
-  set sh5 to "launchctl bootout system/com.carriez.RustDesk_service 2>/dev/null || launchctl unload -w /Library/LaunchDaemons/com.carriez.RustDesk_service.plist 2>/dev/null || true; launchctl bootstrap system /Library/LaunchDaemons/com.carriez.RustDesk_service.plist 2>/dev/null || launchctl load -w /Library/LaunchDaemons/com.carriez.RustDesk_service.plist;"
+  set sh5 to "launchctl bootout system/com.carriez.RustDesk_service 2>/dev/null || launchctl unload -w /Library/LaunchDaemons/com.carriez.RustDesk_service.plist 2>/dev/null || true; i=0; while [ $i -lt 10 ] && launchctl print system/com.carriez.RustDesk_service >/dev/null 2>&1; do /bin/sleep 0.2; i=$((i + 1)); done; launchctl bootstrap system /Library/LaunchDaemons/com.carriez.RustDesk_service.plist 2>/dev/null || ( /bin/sleep 0.5 && launchctl bootstrap system /Library/LaunchDaemons/com.carriez.RustDesk_service.plist 2>/dev/null ) || launchctl load -w /Library/LaunchDaemons/com.carriez.RustDesk_service.plist;"
 
   set sh to sh1 & sh2 & sh3 & sh4 & sh5
 
