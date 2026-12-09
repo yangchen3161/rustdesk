@@ -12,6 +12,7 @@ import 'package:get/get.dart';
 import 'package:bot_toast/bot_toast.dart';
 
 import '../utils/http_service.dart' as http;
+import '../utils/multi_window_manager.dart';
 import '../common.dart';
 import 'user_model.dart' show isCurrentUserToken;
 
@@ -73,6 +74,8 @@ class AbModel {
   // Personal peers can be loaded before the shared profile list is complete.
   String _booksSessionKey = '';
   String _listSessionKey = '';
+  String _migratedPreLoginSessionKey = '';
+  bool _migratingPreLoginPeers = false;
   bool get listInitialized => _listSessionKey.isNotEmpty &&
       _listSessionKey == gFFI.userModel.sessionKey;
   var _maxPeerOneAb = 0;
@@ -107,6 +110,7 @@ class AbModel {
     _listPullError.value = '';
     _booksSessionKey = '';
     _listSessionKey = '';
+    _migratedPreLoginSessionKey = '';
     await bind.mainClearAb();
   }
 
@@ -137,7 +141,10 @@ class AbModel {
         if (book.isPersonal() && refreshed) personalRefreshed = true;
       }
     }
-    if (personalRefreshed) await _saveCache();
+    if (personalRefreshed) {
+      await _migratePreLoginPeersIfNeeded(startToken, gFFI.userModel.sessionKey);
+      await _saveCache();
+    }
   }
 
 // #region ab
@@ -193,6 +200,7 @@ class AbModel {
           addressbooks.clear();
           _currentName.value = '';
           _listSessionKey = '';
+          _migratedPreLoginSessionKey = '';
           _callbackPeerUpdate();
         }
         // Read personal guid every time to avoid upgrading the server without closing the main window
@@ -226,7 +234,8 @@ class AbModel {
             if (addressbooks.containsKey(p.name)) {
               addressbooks[p.name]?.setSharedProfile(p);
             } else {
-              addressbooks[p.name] = Ab(p, p.guid == _personalAbGuid);
+              addressbooks[p.name] =
+                  Ab(p, p.guid == _personalAbGuid, owner: this);
             }
           }
         } else {
@@ -278,6 +287,11 @@ class AbModel {
       }
     }
     if (gFFI.userModel.sessionKey != sessionKey) return pulled;
+    final personalAb = addressbooks[_personalAddressBookName];
+    if (personalAb != null && personalAb.initialized) {
+      await _migratePreLoginPeersIfNeeded(startToken, sessionKey);
+      if (gFFI.userModel.sessionKey != sessionKey) return pulled;
+    }
     _callbackPeerUpdate();
     if (listInitialized && current.initialized) {
       await _saveCache();
@@ -519,17 +533,34 @@ class AbModel {
 
   Future<bool> changePersonalHashPassword(String id, String hash) async {
     var ret = false;
-    final personalAb = addressbooks[_personalAddressBookName];
+    var personalAb = addressbooks[_personalAddressBookName];
+    if (personalAb == null &&
+        addressbooks[_legacyAddressBookName] == null &&
+        gFFI.userModel.isLogin &&
+        !bind.isDisableAb()) {
+      await pullAb(force: null, quiet: true);
+      personalAb = addressbooks[_personalAddressBookName];
+    }
     if (personalAb != null) {
+      final hadPeer = personalAb.peers.any((e) => e.id == id);
       ret = await personalAb.changePersonalHashPassword(id, hash);
-      await personalAb.pullAb(quiet: true);
+      if (ret) {
+        await _saveCache();
+        await personalAb.pullAb(quiet: true);
+        if (!hadPeer) {
+          _callbackPeerUpdate();
+          if (currentName.value == personalAb.name()) {
+            _refreshTab();
+          }
+        }
+      }
     } else {
       final legacyAb = addressbooks[_legacyAddressBookName];
       if (legacyAb != null) {
         ret = await legacyAb.changePersonalHashPassword(id, hash);
       }
     }
-    _saveCache();
+    await _saveCache();
     return ret;
   }
 
@@ -611,6 +642,177 @@ class AbModel {
   }
 
 // #endregion
+
+  Future<void> _migratePreLoginPeersIfNeeded(
+      String startToken, String sessionKey) async {
+    if (sessionKey.isEmpty ||
+        _migratedPreLoginSessionKey == sessionKey ||
+        _migratingPreLoginPeers) {
+      return;
+    }
+    if (!isCurrentUserToken(startToken) ||
+        gFFI.userModel.sessionKey != sessionKey ||
+        bind.isDisableAb()) {
+      return;
+    }
+    if (!listInitialized && _listPullError.value.isNotEmpty) {
+      return;
+    }
+    final personalAb = addressbooks[_personalAddressBookName];
+    if (personalAb is! Ab || !personalAb.personal || !personalAb.initialized) {
+      return;
+    }
+    _migratingPreLoginPeers = true;
+    try {
+      final candidates = await _collectPreLoginLocalPeers();
+      if (!isCurrentUserToken(startToken) ||
+          gFFI.userModel.sessionKey != sessionKey) {
+        return;
+      }
+      var migratedAny = false;
+      var hadUploadError = false;
+      for (final candidate in candidates) {
+        if (!isCurrentUserToken(startToken) ||
+            gFFI.userModel.sessionKey != sessionKey) {
+          return;
+        }
+        if (candidate.id.isEmpty) continue;
+        // Never overwrite existing cloud peers or cloud hashes.
+        if (personalAb.peers.any((e) => e.id == candidate.id)) {
+          continue;
+        }
+        // Skip peers that belong only to a shared address book unless the user
+        // has a local personal password hash saved for them.
+        final inSharedBook = addressbooks.values.any((ab) =>
+            !ab.isPersonal() && ab.peers.any((e) => e.id == candidate.id));
+        if (inSharedBook && candidate.hash.isEmpty) {
+          continue;
+        }
+        if (personalAb.isFull()) {
+          break;
+        }
+        final payload = _buildPersonalAbAddPayload(candidate);
+        final errMsg = await personalAb.addPeers([payload]);
+        if (!isCurrentUserToken(startToken) ||
+            gFFI.userModel.sessionKey != sessionKey) {
+          return;
+        }
+        if (errMsg == null) {
+          if (!personalAb.peers.any((e) => e.id == candidate.id)) {
+            personalAb.peers.add(Peer.copy(candidate));
+          }
+          migratedAny = true;
+        } else {
+          hadUploadError = true;
+          debugPrint('migratePreLoginPeer(${candidate.id}) failed: $errMsg');
+        }
+      }
+      if (!hadUploadError) {
+        _migratedPreLoginSessionKey = sessionKey;
+      }
+      if (migratedAny) {
+        if (currentName.value == personalAb.name()) {
+          personalAb.peers.refresh();
+        }
+        _callbackPeerUpdate();
+        await _saveCache();
+      }
+    } finally {
+      _migratingPreLoginPeers = false;
+    }
+  }
+
+  Future<List<Peer>> _collectPreLoginLocalPeers() async {
+    final byId = <String, Peer>{};
+    final order = <String>[];
+
+    void mergePeer(Peer incoming) {
+      if (incoming.id.isEmpty) return;
+      final existing = byId[incoming.id];
+      if (existing == null) {
+        order.add(incoming.id);
+        byId[incoming.id] = Peer.copy(incoming);
+      } else {
+        if (existing.username.isEmpty && incoming.username.isNotEmpty) {
+          existing.username = incoming.username;
+        }
+        if (existing.hostname.isEmpty && incoming.hostname.isNotEmpty) {
+          existing.hostname = incoming.hostname;
+        }
+        if (existing.platform.isEmpty && incoming.platform.isNotEmpty) {
+          existing.platform = incoming.platform;
+        }
+        if (existing.alias.isEmpty && incoming.alias.isNotEmpty) {
+          existing.alias = incoming.alias;
+        }
+        if (existing.hash.isEmpty && incoming.hash.isNotEmpty) {
+          existing.hash = incoming.hash;
+        }
+      }
+    }
+
+    try {
+      final loadStr =
+          await bind.mainLoadRecentPeersForAb(filter: jsonEncode(const []));
+      if (loadStr.isNotEmpty) {
+        final decoded = jsonDecode(loadStr);
+        if (decoded is List) {
+          for (final item in decoded) {
+            if (item is Map<String, dynamic>) {
+              mergePeer(Peer.fromJson(item));
+            } else if (item is Map) {
+              mergePeer(Peer.fromJson(
+                  item.map((k, v) => MapEntry(k.toString(), v))));
+            }
+          }
+        }
+      }
+    } catch (_) {
+      // Ignore on web/test bindings that do not implement mainLoadRecentPeersForAb.
+    }
+
+    if (Get.isRegistered<FFI>()) {
+      for (final p in gFFI.recentPeersModel.peers) {
+        mergePeer(p);
+      }
+      for (final p in gFFI.favoritePeersModel.peers) {
+        mergePeer(p);
+      }
+    }
+
+    try {
+      final favIds = await bind.mainGetFav();
+      for (final rawId in favIds) {
+        final id = rawId.trim();
+        if (id.isEmpty) continue;
+        if (!byId.containsKey(id)) {
+          final localPeer = await _loadLocalPeerMetadata(id);
+          mergePeer(localPeer);
+        } else if (byId[id]!.alias.isEmpty) {
+          try {
+            final alias = await bind.mainGetPeerOption(id: id, key: 'alias');
+            if (alias.isNotEmpty) {
+              byId[id]!.alias = alias;
+            }
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+
+    for (final id in order) {
+      final peer = byId[id]!;
+      if (peer.alias.isEmpty) {
+        try {
+          final alias = await bind.mainGetPeerOption(id: id, key: 'alias');
+          if (alias.isNotEmpty) {
+            peer.alias = alias;
+          }
+        } catch (_) {}
+      }
+    }
+
+    return [for (final id in order) byId[id]!];
+  }
 
 // #region sync from recent
   Future<void> _syncFromRecent({bool push = true}) async {
@@ -746,6 +948,7 @@ class AbModel {
     _listPullError.value = '';
     _booksSessionKey = '';
     _listSessionKey = '';
+    _migratedPreLoginSessionKey = '';
     final abEntries = data['ab_entries'];
     if (abEntries is List) {
       for (var i = 0; i < abEntries.length; i++) {
@@ -761,7 +964,8 @@ class AbModel {
               continue;
             }
             ab = Ab(AbProfile(guid, name, '', '', ShareRule.read.value, null),
-                name == _personalAddressBookName);
+                name == _personalAddressBookName,
+                owner: this);
           }
           addressbooks[name] = ab;
           if (abEntry['tags'] is List) {
@@ -855,10 +1059,16 @@ class AbModel {
       await current.pullAb(quiet: quiet);
     }
     if (!isCurrentUserToken(startToken)) return;
+    if (current.isPersonal() && current.initialized) {
+      await _migratePreLoginPeersIfNeeded(
+          startToken, gFFI.userModel.sessionKey);
+      if (!isCurrentUserToken(startToken)) return;
+    }
     _refreshTab();
-    if (oldName != _currentName.value) {
+    if (oldName != _currentName.value ||
+        (current.isPersonal() && current.initialized)) {
       _syncAllFromRecent = true;
-      _saveCache();
+      await _saveCache();
     }
   }
 
@@ -1151,6 +1361,7 @@ class LegacyAb extends BaseAb {
           if (data != null) {
             _deserialize(data);
           }
+          await _syncPulledPersonalAbPeersToLocal(peers, startToken);
           ret = true;
         }
       }
@@ -1321,7 +1532,7 @@ class LegacyAb extends BaseAb {
   }
 
   void _merge(Peer r, Peer p) {
-    p.hash = r.hash.isEmpty ? p.hash : r.hash;
+    p.hash = p.hash.isEmpty ? r.hash : p.hash;
     p.username = r.username.isEmpty ? p.username : r.username;
     p.hostname = r.hostname.isEmpty ? p.hostname : r.hostname;
     p.platform = r.platform.isEmpty ? p.platform : r.platform;
@@ -1337,6 +1548,11 @@ class LegacyAb extends BaseAb {
         it.first.hash = hash;
         changed = true;
       }
+    } else if (!isFull()) {
+      final localPeer = await _loadLocalPeerMetadata(id, hash: hash);
+      localPeer.hash = hash;
+      peers.add(localPeer);
+      changed = true;
     }
     if (changed) {
       return await pushAb(toastIfSucc: false, toastIfFail: false);
@@ -1477,9 +1693,10 @@ class LegacyAb extends BaseAb {
 class Ab extends BaseAb {
   AbProfile profile;
   late final bool personal;
+  final AbModel? _owner;
   bool get emtpy => peers.isEmpty && tags.isEmpty;
 
-  Ab(this.profile, this.personal);
+  Ab(this.profile, this.personal, {AbModel? owner}) : _owner = owner;
 
   @override
   String name() {
@@ -1502,6 +1719,7 @@ class Ab extends BaseAb {
 
   @override
   bool isFull() {
+    if (!Get.isRegistered<FFI>()) return false;
     return gFFI.abModel._maxPeerOneAb > 0 &&
         peers.length >= gFFI.abModel._maxPeerOneAb;
   }
@@ -1533,12 +1751,59 @@ class Ab extends BaseAb {
     List<AbTag> tmpTags = [];
     final tagsFetched = await _fetchTags(tmpTags, startToken, quiet: quiet);
     if (!isCurrentUserToken(startToken)) return false;
-    if (peersFetched) peers.value = tmpPeers;
+    if (peersFetched) {
+      peers.value = tmpPeers;
+      if (personal) {
+        await _syncPulledPersonalAbPeersToLocal(tmpPeers, startToken);
+      }
+    }
     if (tagsFetched) {
       tags.value = tmpTags.map((e) => e.name).toList();
       tagColors.value = {for (final tag in tmpTags) tag.name: tag.color};
     }
+    if (personal && peersFetched && isCurrentUserToken(startToken)) {
+      if (_owner != null) {
+        await _owner!._saveCache();
+      } else {
+        await _persistStandalonePersonalAbCache(startToken);
+      }
+    }
     return peersFetched && tagsFetched;
+  }
+
+  Future<void> _persistStandalonePersonalAbCache(String token) async {
+    if (!personal || token.isEmpty) return;
+    final m = <String, dynamic>{
+      "access_token": token,
+      "ab_entries": [
+        {
+          "guid": profile.guid,
+          "name": name(),
+          "tags": tags.toList(),
+          "peers":
+              peers.map((e) => e.toCustomJson(includingHash: true)).toList(),
+          "tag_colors": jsonEncode(tagColors),
+        }
+      ],
+    };
+    await bind.mainSaveAb(json: jsonEncode(m));
+  }
+
+  Future<void> _persistPersonalAbAfterMutation() async {
+    if (!personal) return;
+    final token = bind.mainGetLocalOption(key: 'access_token');
+    if (token.isEmpty) return;
+    if (_owner != null && _owner!.listInitialized) {
+      await _owner!._saveCache();
+      return;
+    }
+    if (Get.isRegistered<FFI>() &&
+        identical(gFFI.abModel.addressbooks[_personalAddressBookName], this) &&
+        gFFI.abModel.listInitialized) {
+      await gFFI.abModel._saveCache();
+      return;
+    }
+    await _persistStandalonePersonalAbCache(token);
   }
 
   Future<bool> _fetchPeers(List<Peer> tmpPeers, String startToken,
@@ -1786,8 +2051,36 @@ class Ab extends BaseAb {
   @override
   Future<bool> changePersonalHashPassword(String id, String hash) async {
     if (!personal) return false;
-    if (!peers.any((e) => e.id == id)) return true;
-    return await _setPassword({"id": id, "hash": hash});
+    final existing = peers.firstWhereOrNull((e) => e.id == id);
+    if (existing == null) {
+      final localPeer = await _loadLocalPeerMetadata(id, hash: hash);
+      localPeer.hash = hash;
+      final payload = _buildPersonalAbAddPayload(localPeer, hashOverride: hash);
+      final errMsg = await addPeers([payload]);
+      if (errMsg != null) {
+        if (!isFull() && errMsg.toLowerCase().contains('exist')) {
+          final updated = await _setPassword({"id": id, "hash": hash});
+          if (!updated) return false;
+        } else {
+          debugPrint('changePersonalHashPassword addPeers err: $errMsg');
+          return false;
+        }
+      }
+      final idx = peers.indexWhere((e) => e.id == id);
+      if (idx < 0) {
+        peers.add(localPeer);
+      } else {
+        peers[idx].hash = hash;
+      }
+      await _persistPersonalAbAfterMutation();
+      return true;
+    }
+    final ok = await _setPassword({"id": id, "hash": hash});
+    if (ok) {
+      existing.hash = hash;
+      await _persistPersonalAbAfterMutation();
+    }
+    return ok;
   }
 
   @override
@@ -1807,28 +2100,28 @@ class Ab extends BaseAb {
 
     Future<bool> trySyncOnePeer(Peer p, Peer r) async {
       var map = Map<String, String>.fromEntries([]);
-      if (p.sameServer != true &&
+      final syncUsername = p.sameServer != true &&
           r.username.isNotEmpty &&
-          p.username != r.username) {
-        p.username = r.username;
+          p.username != r.username;
+      if (syncUsername) {
         map['username'] = r.username;
       }
-      if (p.sameServer != true &&
+      final syncHostname = p.sameServer != true &&
           r.hostname.isNotEmpty &&
-          p.hostname != r.hostname) {
-        p.hostname = r.hostname;
+          p.hostname != r.hostname;
+      if (syncHostname) {
         map['hostname'] = r.hostname;
       }
-      if (p.sameServer != true &&
+      final syncPlatform = p.sameServer != true &&
           r.platform.isNotEmpty &&
-          p.platform != r.platform) {
-        p.platform = r.platform;
+          p.platform != r.platform;
+      if (syncPlatform) {
         map['platform'] = r.platform;
       }
-      if (personal && r.hash.isNotEmpty && p.hash != r.hash) {
-        p.hash = r.hash;
+      // Cloud password is authoritative: only migrate local hash when cloud hash is empty.
+      final syncHash = personal && p.hash.isEmpty && r.hash.isNotEmpty;
+      if (syncHash) {
         map['hash'] = r.hash;
-        saveCache = true;
       }
       if (map.isEmpty) {
         // no need to sync
@@ -1841,6 +2134,13 @@ class Ab extends BaseAb {
       if (errMsg.isNotEmpty) {
         debugPrint('syncOnePeer errMsg: $errMsg');
         return false;
+      }
+      if (syncUsername) p.username = r.username;
+      if (syncHostname) p.hostname = r.hostname;
+      if (syncPlatform) p.platform = r.platform;
+      if (syncHash) {
+        p.hash = r.hash;
+        saveCache = true;
       }
       uiUpdate = true;
       return true;
@@ -1855,11 +2155,13 @@ class Ab extends BaseAb {
         }
       }
       // Pull cannot be used for sync to avoid cyclic sync.
-      if (uiUpdate && gFFI.abModel.currentName.value == profile.name) {
+      if (Get.isRegistered<FFI>() &&
+          uiUpdate &&
+          gFFI.abModel.currentName.value == profile.name) {
         peers.refresh();
       }
       if (saveCache) {
-        gFFI.abModel._saveCache();
+        await _persistPersonalAbAfterMutation();
       }
     } catch (err) {
       debugPrint('syncFromRecent err: ${err.toString()}');
@@ -2146,4 +2448,171 @@ String _jsonDecodeActionResp(http.Response resp) {
 // https://github.com/seanmonstar/reqwest/issues/838
 void _setEmptyBody(Map<String, String> headers) {
   headers['Content-Length'] = '0';
+}
+
+Future<Peer> _loadLocalPeerMetadata(String id, {String hash = ''}) async {
+  var username = '';
+  var hostname = '';
+  var platform = '';
+  var alias = '';
+  var resolvedHash = hash;
+
+  void absorb(Peer p) {
+    if (username.isEmpty && p.username.isNotEmpty) username = p.username;
+    if (hostname.isEmpty && p.hostname.isNotEmpty) hostname = p.hostname;
+    if (platform.isEmpty && p.platform.isNotEmpty) platform = p.platform;
+    if (alias.isEmpty && p.alias.isNotEmpty) alias = p.alias;
+    if (resolvedHash.isEmpty && p.hash.isNotEmpty) resolvedHash = p.hash;
+  }
+
+  if (Get.isRegistered<FFI>()) {
+    final recent =
+        gFFI.recentPeersModel.peers.firstWhereOrNull((e) => e.id == id);
+    if (recent != null) absorb(recent);
+    final fav = gFFI.favoritePeersModel.peers.firstWhereOrNull((e) => e.id == id);
+    if (fav != null) absorb(fav);
+  }
+
+  try {
+    final loadStr =
+        await bind.mainLoadRecentPeersForAb(filter: jsonEncode([id]));
+    if (loadStr.isNotEmpty) {
+      final decoded = jsonDecode(loadStr);
+      if (decoded is List) {
+        for (final item in decoded) {
+          if (item is Map) {
+            final p = Peer.fromJson(
+                item.map((k, v) => MapEntry(k.toString(), v)));
+            if (p.id == id) {
+              absorb(p);
+              break;
+            }
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  if (username.isEmpty ||
+      hostname.isEmpty ||
+      platform.isEmpty ||
+      alias.isEmpty) {
+    try {
+      final raw = bind.mainGetPeerSync(id: id);
+      if (raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          final info = decoded['info'];
+          if (info is Map) {
+            if (username.isEmpty && info['username'] is String) {
+              username = info['username'] as String;
+            }
+            if (hostname.isEmpty && info['hostname'] is String) {
+              hostname = info['hostname'] as String;
+            }
+            if (platform.isEmpty && info['platform'] is String) {
+              platform = info['platform'] as String;
+            }
+          }
+          final options = decoded['options'];
+          if (alias.isEmpty && options is Map && options['alias'] is String) {
+            alias = options['alias'] as String;
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  if (alias.isEmpty) {
+    try {
+      final optAlias = await bind.mainGetPeerOption(id: id, key: 'alias');
+      if (optAlias.isNotEmpty) alias = optAlias;
+    } catch (_) {}
+  }
+
+  return Peer.fromJson({
+    'id': id,
+    'hash': resolvedHash,
+    'username': username,
+    'hostname': hostname,
+    'platform': platform,
+    'alias': alias,
+  });
+}
+
+Map<String, dynamic> _buildPersonalAbAddPayload(Peer peer,
+    {String? hashOverride}) {
+  final effectiveHash = hashOverride ?? peer.hash;
+  return <String, dynamic>{
+    'id': peer.id,
+    if (peer.username.isNotEmpty) 'username': peer.username,
+    if (peer.hostname.isNotEmpty) 'hostname': peer.hostname,
+    if (peer.platform.isNotEmpty) 'platform': peer.platform,
+    if (peer.alias.isNotEmpty) 'alias': peer.alias,
+    if (effectiveHash.isNotEmpty) 'hash': effectiveHash,
+    'tags': const <dynamic>[],
+  };
+}
+
+Future<void> _syncPulledPersonalAbPeersToLocal(
+    List<Peer> pulledPeers, String startToken) async {
+  for (final p in pulledPeers) {
+    if (!isCurrentUserToken(startToken)) return;
+    if (p.id.isEmpty || p.hash.isEmpty) continue;
+    try {
+      await bind.mainSetCommon(
+        key: kCommonSyncPeerHashPassword,
+        value: jsonEncode({'id': p.id, 'hash': p.hash}),
+      );
+    } catch (_) {
+      // Ignore on web/test bindings that do not implement mainSetCommon.
+    }
+    if (Get.isRegistered<FFI>()) {
+      for (final localPeer in gFFI.recentPeersModel.peers) {
+        if (localPeer.id == p.id) {
+          localPeer.hash = p.hash;
+        }
+      }
+      for (final favPeer in gFFI.favoritePeersModel.peers) {
+        if (favPeer.id == p.id) {
+          favPeer.hash = p.hash;
+        }
+      }
+    }
+  }
+}
+
+Future<void> forwardSyncPeerHashPasswordToMain(String id, String hash) async {
+  try {
+    await rustDeskWinManager.call(
+      WindowType.Main,
+      kWindowEventSyncPeerHashPassword,
+      {'id': id, 'hash': hash},
+    );
+  } catch (e) {
+    debugPrint('forwardSyncPeerHashPasswordToMain failed: $e');
+  }
+}
+
+Future<bool> handleSyncPeerHashPasswordWindowCall(dynamic arguments) async {
+  dynamic payload = arguments;
+  if (payload is String && payload.isNotEmpty) {
+    try {
+      payload = jsonDecode(payload);
+    } catch (_) {
+      return false;
+    }
+  }
+  if (payload is Map) {
+    final rawId = payload['id'];
+    final rawHash = payload['hash'];
+    if (rawId != null && rawHash != null) {
+      final id = rawId.toString();
+      if (id.isNotEmpty) {
+        return await gFFI.abModel
+            .changePersonalHashPassword(id, rawHash.toString());
+      }
+    }
+  }
+  return false;
 }

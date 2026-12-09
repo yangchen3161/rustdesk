@@ -489,12 +489,17 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'fingerprint') {
         FingerprintState.find(peerId).value = evt['fingerprint'] ?? '';
       } else if (name == "sync_peer_hash_password_to_personal_ab") {
-        if (desktopType == DesktopType.main || isWeb || isMobile) {
-          final id = evt['id'];
-          final hash = evt['hash'];
-          if (id != null && hash != null) {
-            gFFI.abModel
-                .changePersonalHashPassword(id.toString(), hash.toString());
+        final id = evt['id'];
+        final hash = evt['hash'];
+        if (id != null && hash != null) {
+          final peerIdStr = id.toString();
+          final hashStr = hash.toString();
+          if (desktopType == DesktopType.main || isWeb || isMobile) {
+            gFFI.abModel.changePersonalHashPassword(peerIdStr, hashStr);
+          } else {
+            unawaited(
+              forwardSyncPeerHashPasswordToMain(peerIdStr, hashStr),
+            );
           }
         }
       } else if (name == "cm_file_transfer_log") {

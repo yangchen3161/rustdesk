@@ -306,6 +306,77 @@ pub fn forget_password(id: String) {
     c.store(&id);
 }
 
+pub fn sync_peer_hash_password_from_json(payload: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return false;
+    };
+    let Some(id) = val.get("id").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let Some(hash) = val.get("hash").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if id.is_empty() || hash.is_empty() {
+        return false;
+    }
+    let Ok(decoded) = hbb_common::sodiumoxide::base64::decode(
+        hash.as_bytes(),
+        hbb_common::sodiumoxide::base64::Variant::Original,
+    ) else {
+        return false;
+    };
+    if decoded.is_empty() || !PeerConfig::exists(id) {
+        return false;
+    }
+    let mut c = PeerConfig::load(id);
+    if c.password != decoded {
+        c.password = decoded;
+        c.store(id);
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod sync_peer_hash_password_tests {
+    use super::sync_peer_hash_password_from_json;
+    use hbb_common::{config::PeerConfig, sodiumoxide::base64};
+
+    #[test]
+    fn syncs_non_empty_cloud_hash_into_existing_local_peer_config() {
+        let id = format!("sync-peer-hash-test-{}", uuid::Uuid::new_v4());
+        let mut config = PeerConfig::default();
+        config.info.platform = "Mac OS".to_owned();
+        config.password = vec![1; 32];
+        config.store(&id);
+
+        let cloud_bytes = vec![9; 32];
+        let cloud_hash = base64::encode(&cloud_bytes, base64::Variant::Original);
+        let payload = serde_json::json!({ "id": &id, "hash": &cloud_hash }).to_string();
+
+        assert!(sync_peer_hash_password_from_json(&payload));
+        assert_eq!(PeerConfig::load(&id).password, cloud_bytes);
+        // Second identical sync is a no-op.
+        assert!(!sync_peer_hash_password_from_json(&payload));
+
+        PeerConfig::remove(&id);
+    }
+
+    #[test]
+    fn skips_missing_peer_and_invalid_payloads() {
+        let missing_id = format!("sync-peer-hash-missing-{}", uuid::Uuid::new_v4());
+        PeerConfig::remove(&missing_id);
+        let cloud_hash = base64::encode(&vec![7; 32], base64::Variant::Original);
+        let payload = serde_json::json!({ "id": &missing_id, "hash": &cloud_hash }).to_string();
+        assert!(!sync_peer_hash_password_from_json(&payload));
+        assert!(!PeerConfig::exists(&missing_id));
+        assert!(!sync_peer_hash_password_from_json("not-json"));
+        assert!(!sync_peer_hash_password_from_json(
+            &serde_json::json!({ "id": &missing_id, "hash": "" }).to_string()
+        ));
+    }
+}
+
 #[inline]
 pub fn get_peer_option(id: String, name: String) -> String {
     let c = PeerConfig::load(&id);
