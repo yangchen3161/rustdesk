@@ -13,6 +13,7 @@ import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/widgets/update_progress.dart';
+import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -826,8 +827,12 @@ class _DesktopHomePageState extends State<DesktopHomePage>
 
     rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
       if (!isChattyMethod(call.method)) {
-        debugPrint(
-          "[Main] call ${call.method} with args ${call.arguments} from window $fromWindowId");
+        if (call.method == kWindowEventSyncPeerHashPassword) {
+          debugPrint("[Main] call ${call.method} from window $fromWindowId");
+        } else {
+          debugPrint(
+            "[Main] call ${call.method} with args ${call.arguments} from window $fromWindowId");
+        }
       }
       if (call.method == kWindowMainWindowOnTop) {
         windowOnTop(null);
@@ -893,6 +898,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           return jsonEncode(
               await rustDeskWinManager.getOtherRemoteWindowCoords(windowId));
         }
+      } else if (call.method == kWindowEventSyncPeerHashPassword) {
+        return await handleSyncPeerHashPasswordWindowCall(call.arguments);
       }
     });
     _uniLinksSubscription = listenUniLinks();

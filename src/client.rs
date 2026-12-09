@@ -4580,6 +4580,7 @@ pub struct LoginConfigHandler {
     pub selected_windows_session_id: Option<u32>,
     pub peer_info: Option<PeerInfo>,
     password_source: PasswordSource, // where the sent password comes from
+    rejected_personal_ab_password: Option<Vec<u8>>, // personal ab password already rejected in this session
     shared_password: Option<String>, // Store the shared password
     pub enable_trusted_devices: bool,
     pub record_state: bool,
@@ -4698,6 +4699,7 @@ impl LoginConfigHandler {
         let config = self.load_config();
         self.remember = !config.password.is_empty();
         self.config = config;
+        self.rejected_personal_ab_password = None;
 
         let conn_token = conn_token
             .map(|x| serde_json::from_str::<ConnToken>(&x).ok())
@@ -5462,6 +5464,7 @@ impl LoginConfigHandler {
     /// * `username` - The name of the peer.
     /// * `pi` - The peer info.
     pub fn handle_peer_info(&mut self, pi: &PeerInfo) {
+        self.rejected_personal_ab_password = None;
         if !pi.version.is_empty() {
             self.version = hbb_common::get_version_number(&pi.version);
         }
@@ -6522,11 +6525,22 @@ pub fn handle_login_error(
     interface: &impl Interface,
 ) -> bool {
     if err == LOGIN_MSG_PASSWORD_EMPTY {
-        lc.write().unwrap().password = Default::default();
+        {
+            let mut lc = lc.write().unwrap();
+            lc.password = Default::default();
+            lc.password_source = Default::default();
+        }
         interface.msgbox("input-password", "Password Required", "", "");
         true
     } else if err == LOGIN_MSG_PASSWORD_WRONG {
-        lc.write().unwrap().password = Default::default();
+        {
+            let mut lc = lc.write().unwrap();
+            if lc.password_source.is_personal_ab(&lc.password) {
+                lc.rejected_personal_ab_password = Some(lc.password.clone());
+            }
+            lc.password = Default::default();
+            lc.password_source = Default::default();
+        }
         interface.msgbox("re-input-password", err, "Do you want to enter again?", "");
         true
     } else if err == LOGIN_MSG_2FA_WRONG || err == REQUIRE_2FA {
@@ -6723,19 +6737,13 @@ pub async fn handle_hash(
             lc.write().unwrap().password_source = PasswordSource::SharedAb(shared_password);
         }
     }
-    // peer config password
+    // personal ab password (authoritative when logged in) or local peer config password
+    let mut skipped_rejected_personal_ab = false;
     if password.is_empty() {
-        password = lc.read().unwrap().config.password.clone();
-        if !password.is_empty() {
-            lc.write().unwrap().password_source = Default::default();
-        }
-    }
-    // personal ab password
-    if password.is_empty() {
-        try_get_password_from_personal_ab(lc.clone(), &mut password);
+        skipped_rejected_personal_ab = try_resolve_saved_password(lc.clone(), &mut password);
     }
 
-    if password.is_empty() {
+    if password.is_empty() && !skipped_rejected_personal_ab {
         let p = crate::ui_interface::get_builtin_option(keys::OPTION_DEFAULT_CONNECT_PASSWORD);
         if !p.is_empty() {
             let mut hasher = Sha256::new();
@@ -6804,28 +6812,95 @@ pub async fn handle_hash(
     true
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedSavedPassword {
+    PersonalAb(Vec<u8>),
+    LocalConfig(Vec<u8>),
+    PersonalAbRejected,
+    None,
+}
+
 #[inline]
-fn try_get_password_from_personal_ab(lc: Arc<RwLock<LoginConfigHandler>>, password: &mut Vec<u8>) {
+fn lookup_personal_ab_password(
+    access_token: &str,
+    ab: &config::Ab,
+    peer_id: &str,
+) -> Option<Vec<u8>> {
+    if access_token.is_empty() || access_token != ab.access_token {
+        return None;
+    }
+    let personal_ab = ab.ab_entries.iter().find(|a| a.personal())?;
+    let peer = personal_ab.peers.iter().find(|p| p.id == peer_id)?;
+    if peer.hash.is_empty() {
+        return None;
+    }
+    let hash_password = base64::decode(peer.hash.as_bytes(), base64::Variant::Original).ok()?;
+    if hash_password.is_empty() {
+        return None;
+    }
+    Some(hash_password)
+}
+
+#[inline]
+fn resolve_saved_password_from_sources(
+    access_token: &str,
+    ab: &config::Ab,
+    peer_id: &str,
+    local_password: &[u8],
+    rejected_personal_ab_password: Option<&[u8]>,
+) -> ResolvedSavedPassword {
+    if let Some(cloud_password) = lookup_personal_ab_password(access_token, ab, peer_id) {
+        if rejected_personal_ab_password == Some(cloud_password.as_slice()) {
+            return ResolvedSavedPassword::PersonalAbRejected;
+        }
+        return ResolvedSavedPassword::PersonalAb(cloud_password);
+    }
+    if !local_password.is_empty() {
+        return ResolvedSavedPassword::LocalConfig(local_password.to_vec());
+    }
+    ResolvedSavedPassword::None
+}
+
+/// Resolve saved password with cloud-first authority when logged in.
+/// Returns `true` when the authoritative Personal AB password was already rejected
+/// in this session and should not be retried automatically.
+#[inline]
+fn try_resolve_saved_password(
+    lc: Arc<RwLock<LoginConfigHandler>>,
+    password: &mut Vec<u8>,
+) -> bool {
     let access_token = LocalConfig::get_option("access_token");
     let ab = config::Ab::load();
-    if !access_token.is_empty() && access_token == ab.access_token {
-        let id = lc.read().unwrap().id.clone();
-        if let Some(ab) = ab.ab_entries.iter().find(|a| a.personal()) {
-            if let Some(p) = ab
-                .peers
-                .iter()
-                .find_map(|p| if p.id == id { Some(p) } else { None })
-            {
-                if let Ok(hash_password) = base64::decode(p.hash.clone(), base64::Variant::Original)
-                {
-                    if !hash_password.is_empty() {
-                        *password = hash_password.clone();
-                        lc.write().unwrap().password_source =
-                            PasswordSource::PersonalAb(hash_password);
-                    }
-                }
-            }
+    let (id, local_password, rejected_personal_ab_password) = {
+        let guard = lc.read().unwrap();
+        (
+            guard.id.clone(),
+            guard.config.password.clone(),
+            guard.rejected_personal_ab_password.clone(),
+        )
+    };
+    match resolve_saved_password_from_sources(
+        &access_token,
+        &ab,
+        &id,
+        &local_password,
+        rejected_personal_ab_password.as_deref(),
+    ) {
+        ResolvedSavedPassword::PersonalAb(hash_password) => {
+            *password = hash_password.clone();
+            lc.write().unwrap().password_source = PasswordSource::PersonalAb(hash_password);
+            false
         }
+        ResolvedSavedPassword::LocalConfig(local_password) => {
+            *password = local_password;
+            lc.write().unwrap().password_source = Default::default();
+            false
+        }
+        ResolvedSavedPassword::PersonalAbRejected => {
+            lc.write().unwrap().password_source = Default::default();
+            true
+        }
+        ResolvedSavedPassword::None => false,
     }
 }
 
@@ -6876,10 +6951,7 @@ pub async fn handle_login_from_ui(
     let mut hash_password = if password.is_empty() {
         let mut password2 = lc.read().unwrap().password.clone();
         if password2.is_empty() {
-            password2 = lc.read().unwrap().config.password.clone();
-            if !password2.is_empty() {
-                lc.write().unwrap().password_source = Default::default();
-            }
+            let _ = try_resolve_saved_password(lc.clone(), &mut password2);
         }
         password2
     } else {
@@ -8247,5 +8319,502 @@ mod kx_tests {
             "expected fast fallback, took {:?}",
             elapsed
         );
+    }
+}
+
+#[cfg(test)]
+mod personal_ab_password_authority_tests {
+    use super::{
+        handle_hash, handle_login_error, handle_login_from_ui, resolve_saved_password_from_sources,
+        Interface, LoginConfigHandler, PasswordSource, ResolvedSavedPassword,
+        LOGIN_MSG_PASSWORD_WRONG,
+    };
+    use async_trait::async_trait;
+    use base::message_proto::{Hash, Message, PeerInfo, TestDelay, WindowsSession};
+    use hbb_common::{
+        config::{self, AbEntry, AbPeer, LocalConfig, PeerConfig},
+        protobuf::Message as _,
+        sodiumoxide::base64,
+        tcp::FramedStream,
+        tokio, Stream,
+    };
+    use sha2::{Digest, Sha256};
+    use std::sync::{Arc, Mutex, RwLock};
+
+    lazy_static::lazy_static! {
+        static ref ACCOUNT_CONFIG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
+    }
+
+    struct GlobalAccountConfigGuard {
+        prev_token: String,
+        prev_ab_json: String,
+        peer_ids: Vec<String>,
+    }
+
+    impl GlobalAccountConfigGuard {
+        fn capture() -> Self {
+            Self {
+                prev_token: LocalConfig::get_option("access_token"),
+                prev_ab_json: serde_json::to_string(&config::Ab::load()).unwrap_or_default(),
+                peer_ids: Vec::new(),
+            }
+        }
+
+        fn track_peer(&mut self, id: &str) {
+            self.peer_ids.push(id.to_owned());
+        }
+    }
+
+    impl Drop for GlobalAccountConfigGuard {
+        fn drop(&mut self) {
+            LocalConfig::set_option("access_token".to_owned(), self.prev_token.clone());
+            if self.prev_ab_json.is_empty() {
+                config::Ab::remove();
+            } else {
+                config::Ab::store(self.prev_ab_json.clone());
+            }
+            for id in &self.peer_ids {
+                PeerConfig::remove(id);
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct TestInterface {
+        lc: Arc<RwLock<LoginConfigHandler>>,
+        msgboxes: Arc<Mutex<Vec<(String, String, String, String)>>>,
+    }
+
+    #[async_trait]
+    impl Interface for TestInterface {
+        fn send(&self, _data: super::Data) {}
+
+        fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str) {
+            self.msgboxes.lock().unwrap().push((
+                msgtype.to_owned(),
+                title.to_owned(),
+                text.to_owned(),
+                link.to_owned(),
+            ));
+        }
+
+        fn handle_login_error(&self, err: &str) -> bool {
+            handle_login_error(self.lc.clone(), err, self)
+        }
+
+        fn handle_peer_info(&self, pi: PeerInfo) {
+            self.lc.write().unwrap().handle_peer_info(&pi);
+        }
+
+        fn set_multiple_windows_session(&self, _sessions: Vec<WindowsSession>) {}
+
+        async fn handle_hash(
+            &self,
+            pass: &str,
+            hash: Hash,
+            trust: &mut crate::trusted_devices::client::Session,
+            peer: &mut Stream,
+        ) -> bool {
+            handle_hash(self.lc.clone(), pass, hash, self, trust, peer).await
+        }
+
+        async fn handle_login_from_ui(
+            &self,
+            os_username: String,
+            os_password: String,
+            password: String,
+            remember: bool,
+            trust: &mut crate::trusted_devices::client::Session,
+            peer: &mut Stream,
+        ) {
+            let _ = handle_login_from_ui(
+                self.lc.clone(),
+                os_username,
+                os_password,
+                password,
+                remember,
+                trust,
+                peer,
+            )
+            .await;
+        }
+
+        async fn handle_test_delay(&self, _t: TestDelay, _peer: &mut Stream) {}
+
+        fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>> {
+            self.lc.clone()
+        }
+    }
+
+    async fn loopback_streams() -> (Stream, Stream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server, peer_addr) = listener.accept().await.unwrap();
+        (
+            Stream::Tcp(FramedStream::from(client, addr)),
+            Stream::Tcp(FramedStream::from(server, peer_addr)),
+        )
+    }
+
+    async fn read_login_password(peer: &mut Stream) -> Vec<u8> {
+        let bytes = peer.next_timeout(3000).await.unwrap().unwrap();
+        Message::parse_from_bytes(&bytes)
+            .unwrap()
+            .login_request()
+            .password
+            .to_vec()
+    }
+
+    fn challenge_hash(salted: &[u8], challenge: &str) -> Vec<u8> {
+        let mut hasher = Sha256::new();
+        hasher.update(salted);
+        hasher.update(challenge);
+        hasher.finalize()[..].to_vec()
+    }
+
+    fn salt_hash(plain: &str, salt: &str) -> Vec<u8> {
+        let mut hasher = Sha256::new();
+        hasher.update(plain);
+        hasher.update(salt);
+        hasher.finalize()[..].to_vec()
+    }
+
+    fn make_ab(token: &str, peer_id: &str, hash_bytes: &[u8]) -> config::Ab {
+        let hash = if hash_bytes.is_empty() {
+            String::new()
+        } else {
+            base64::encode(hash_bytes, base64::Variant::Original)
+        };
+        config::Ab {
+            access_token: token.to_owned(),
+            ab_entries: vec![AbEntry {
+                guid: "personal-guid".to_owned(),
+                name: "My address book".to_owned(),
+                peers: vec![AbPeer {
+                    id: peer_id.to_owned(),
+                    hash,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+    }
+
+    #[test]
+    fn resolve_saved_password_prefers_personal_ab_when_logged_in() {
+        let cloud = vec![0xAA; 32];
+        let local = vec![0x11; 32];
+        let ab = make_ab("tok-1", "peer-1", &cloud);
+
+        assert_eq!(
+            resolve_saved_password_from_sources("tok-1", &ab, "peer-1", &local, None),
+            ResolvedSavedPassword::PersonalAb(cloud.clone())
+        );
+        // Unlogged -> local fallback
+        assert_eq!(
+            resolve_saved_password_from_sources("", &ab, "peer-1", &local, None),
+            ResolvedSavedPassword::LocalConfig(local.clone())
+        );
+        // Token mismatch -> local fallback
+        assert_eq!(
+            resolve_saved_password_from_sources("other-tok", &ab, "peer-1", &local, None),
+            ResolvedSavedPassword::LocalConfig(local.clone())
+        );
+        // Peer absent from Personal AB -> local fallback
+        assert_eq!(
+            resolve_saved_password_from_sources("tok-1", &ab, "peer-2", &local, None),
+            ResolvedSavedPassword::LocalConfig(local.clone())
+        );
+        // Cloud hash empty -> local fallback
+        let empty_hash_ab = make_ab("tok-1", "peer-1", &[]);
+        assert_eq!(
+            resolve_saved_password_from_sources("tok-1", &empty_hash_ab, "peer-1", &local, None),
+            ResolvedSavedPassword::LocalConfig(local.clone())
+        );
+        // Rejected cloud password -> skip retry and skip stale local
+        assert_eq!(
+            resolve_saved_password_from_sources(
+                "tok-1",
+                &ab,
+                "peer-1",
+                &local,
+                Some(cloud.as_slice()),
+            ),
+            ResolvedSavedPassword::PersonalAbRejected
+        );
+        // Updated cloud password after earlier rejection -> use new cloud password
+        let newer_cloud = vec![0xBB; 32];
+        let newer_ab = make_ab("tok-1", "peer-1", &newer_cloud);
+        assert_eq!(
+            resolve_saved_password_from_sources(
+                "tok-1",
+                &newer_ab,
+                "peer-1",
+                &local,
+                Some(cloud.as_slice()),
+            ),
+            ResolvedSavedPassword::PersonalAb(newer_cloud)
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_hash_uses_cloud_first_when_logged_in_and_mirrors_on_success() {
+        let _lock = ACCOUNT_CONFIG_LOCK.lock().await;
+        let mut guard = GlobalAccountConfigGuard::capture();
+        let peer_id = format!("cloud-first-peer-{}", uuid::Uuid::new_v4());
+        guard.track_peer(&peer_id);
+
+        let stale_local = vec![0x22; 32];
+        let cloud_hash = vec![0x88; 32];
+        let mut stored = PeerConfig::default();
+        stored.info.platform = "Mac OS".to_owned();
+        stored.password = stale_local.clone();
+        stored.store(&peer_id);
+
+        LocalConfig::set_option("access_token".to_owned(), "tok-cloud".to_owned());
+        config::Ab::store(
+            serde_json::to_string(&make_ab("tok-cloud", &peer_id, &cloud_hash)).unwrap(),
+        );
+
+        let iface = TestInterface::default();
+        {
+            let mut lc = iface.lc.write().unwrap();
+            lc.id = peer_id.clone();
+            lc.config = PeerConfig::load(&peer_id);
+            lc.remember = !lc.config.password.is_empty();
+        }
+        let (mut client_stream, mut peer_stream) = loopback_streams().await;
+        let hash = Hash {
+            salt: "salt-1".into(),
+            challenge: "challenge-1".into(),
+            ..Default::default()
+        };
+        assert!(
+            handle_hash(
+                iface.lc.clone(),
+                "",
+                hash.clone(),
+                &iface,
+                &mut Default::default(),
+                &mut client_stream,
+            )
+            .await
+        );
+        let wire_pw = read_login_password(&mut peer_stream).await;
+        assert_eq!(wire_pw, challenge_hash(&cloud_hash, &hash.challenge));
+        assert_eq!(
+            iface.lc.read().unwrap().password_source,
+            PasswordSource::PersonalAb(cloud_hash.clone())
+        );
+
+        // When Personal AB password succeeds, it mirrors into local PeerConfig.password.
+        iface.lc.write().unwrap().handle_peer_info(&PeerInfo {
+            platform: "Mac OS".into(),
+            ..Default::default()
+        });
+        assert_eq!(PeerConfig::load(&peer_id).password, cloud_hash);
+    }
+
+    #[tokio::test]
+    async fn handle_hash_preserves_unlogged_local_fallback_and_explicit_password_precedence() {
+        let _lock = ACCOUNT_CONFIG_LOCK.lock().await;
+        let mut guard = GlobalAccountConfigGuard::capture();
+        let peer_id = format!("fallback-explicit-peer-{}", uuid::Uuid::new_v4());
+        guard.track_peer(&peer_id);
+
+        let local_hash = vec![0x33; 32];
+        let cloud_hash = vec![0x77; 32];
+        let hash = Hash {
+            salt: "salt-2".into(),
+            challenge: "challenge-2".into(),
+            ..Default::default()
+        };
+
+        // Case 1: unlogged user -> uses local PeerConfig.password even if an AB cache exists.
+        LocalConfig::set_option("access_token".to_owned(), String::new());
+        config::Ab::store(
+            serde_json::to_string(&make_ab("tok-old", &peer_id, &cloud_hash)).unwrap(),
+        );
+        let iface_unlogged = TestInterface::default();
+        {
+            let mut lc = iface_unlogged.lc.write().unwrap();
+            lc.id = peer_id.clone();
+            lc.config.password = local_hash.clone();
+        }
+        let (mut c1, mut p1) = loopback_streams().await;
+        assert!(
+            handle_hash(
+                iface_unlogged.lc.clone(),
+                "",
+                hash.clone(),
+                &iface_unlogged,
+                &mut Default::default(),
+                &mut c1,
+            )
+            .await
+        );
+        assert_eq!(
+            read_login_password(&mut p1).await,
+            challenge_hash(&local_hash, &hash.challenge)
+        );
+
+        // Case 2: logged in, explicit preset password -> ALWAYS takes precedence over cloud & local.
+        LocalConfig::set_option("access_token".to_owned(), "tok-logged".to_owned());
+        config::Ab::store(
+            serde_json::to_string(&make_ab("tok-logged", &peer_id, &cloud_hash)).unwrap(),
+        );
+        let iface_explicit = TestInterface::default();
+        {
+            let mut lc = iface_explicit.lc.write().unwrap();
+            lc.id = peer_id.clone();
+            lc.config.password = local_hash.clone();
+        }
+        let (mut c2, mut p2) = loopback_streams().await;
+        assert!(
+            handle_hash(
+                iface_explicit.lc.clone(),
+                "typed-explicit-secret",
+                hash.clone(),
+                &iface_explicit,
+                &mut Default::default(),
+                &mut c2,
+            )
+            .await
+        );
+        let expected_preset = challenge_hash(
+            &salt_hash("typed-explicit-secret", &hash.salt),
+            &hash.challenge,
+        );
+        assert_eq!(read_login_password(&mut p2).await, expected_preset);
+        assert_eq!(
+            iface_explicit.lc.read().unwrap().password_source,
+            PasswordSource::Undefined
+        );
+
+        // Case 3: handle_login_from_ui with explicit password ALWAYS uses the typed password.
+        let (mut c3, mut p3) = loopback_streams().await;
+        handle_login_from_ui(
+            iface_explicit.lc.clone(),
+            String::new(),
+            String::new(),
+            "manual-ui-secret".to_owned(),
+            true,
+            &mut Default::default(),
+            &mut c3,
+        )
+        .await
+        .unwrap();
+        let expected_ui = challenge_hash(
+            &salt_hash("manual-ui-secret", &hash.salt),
+            &hash.challenge,
+        );
+        assert_eq!(read_login_password(&mut p3).await, expected_ui);
+    }
+
+    #[tokio::test]
+    async fn wrong_personal_ab_password_stops_retrying_and_prompts_user() {
+        let _lock = ACCOUNT_CONFIG_LOCK.lock().await;
+        let mut guard = GlobalAccountConfigGuard::capture();
+        let peer_id = format!("wrong-ab-pw-peer-{}", uuid::Uuid::new_v4());
+        guard.track_peer(&peer_id);
+
+        let stale_local = vec![0x44; 32];
+        let rejected_cloud = vec![0x55; 32];
+        LocalConfig::set_option("access_token".to_owned(), "tok-wrong".to_owned());
+        config::Ab::store(
+            serde_json::to_string(&make_ab("tok-wrong", &peer_id, &rejected_cloud)).unwrap(),
+        );
+
+        let iface = TestInterface::default();
+        {
+            let mut lc = iface.lc.write().unwrap();
+            lc.id = peer_id.clone();
+            lc.config.password = stale_local.clone();
+            lc.remember = true;
+        }
+        let hash = Hash {
+            salt: "salt-3".into(),
+            challenge: "challenge-3".into(),
+            ..Default::default()
+        };
+
+        // Attempt 1: tries Personal AB password.
+        let (mut c1, mut p1) = loopback_streams().await;
+        assert!(
+            handle_hash(
+                iface.lc.clone(),
+                "",
+                hash.clone(),
+                &iface,
+                &mut Default::default(),
+                &mut c1,
+            )
+            .await
+        );
+        assert_eq!(
+            read_login_password(&mut p1).await,
+            challenge_hash(&rejected_cloud, &hash.challenge)
+        );
+
+        // Peer rejects Personal AB password with Wrong Password.
+        assert!(handle_login_error(
+            iface.lc.clone(),
+            LOGIN_MSG_PASSWORD_WRONG,
+            &iface
+        ));
+        assert_eq!(
+            iface.lc.read().unwrap().rejected_personal_ab_password,
+            Some(rejected_cloud.clone())
+        );
+        assert!(iface.lc.read().unwrap().password.is_empty());
+
+        // Attempt 2 (reconnect / re-challenge): must NOT retry rejected cloud password
+        // or stale local password; must prompt user with input-password and send empty password.
+        iface.msgboxes.lock().unwrap().clear();
+        let (mut c2, mut p2) = loopback_streams().await;
+        assert!(
+            handle_hash(
+                iface.lc.clone(),
+                "",
+                hash.clone(),
+                &iface,
+                &mut Default::default(),
+                &mut c2,
+            )
+            .await
+        );
+        assert!(read_login_password(&mut p2).await.is_empty());
+        assert!(iface
+            .msgboxes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(msgtype, _, _, _)| msgtype == "input-password"));
+
+        // User enters the new password via UI and logs in successfully -> saved locally and rejection cleared.
+        let (mut c3, mut p3) = loopback_streams().await;
+        handle_login_from_ui(
+            iface.lc.clone(),
+            String::new(),
+            String::new(),
+            "brand-new-pass".to_owned(),
+            true,
+            &mut Default::default(),
+            &mut c3,
+        )
+        .await
+        .unwrap();
+        let expected_salted = salt_hash("brand-new-pass", &hash.salt);
+        assert_eq!(
+            read_login_password(&mut p3).await,
+            challenge_hash(&expected_salted, &hash.challenge)
+        );
+        iface.lc.write().unwrap().handle_peer_info(&PeerInfo {
+            platform: "Mac OS".into(),
+            ..Default::default()
+        });
+        assert!(iface.lc.read().unwrap().rejected_personal_ab_password.is_none());
+        assert_eq!(PeerConfig::load(&peer_id).password, expected_salted);
     }
 }

@@ -3010,6 +3010,8 @@ pub fn main_set_common(_key: String, _value: String) {
         crate::hbbs_http::downloader::remove(&_value);
     } else if _key == "cancel-downloader" {
         crate::hbbs_http::downloader::cancel(&_value);
+    } else if _key == "sync-peer-hash-password" {
+        ui_interface::sync_peer_hash_password_from_json(&_value);
     }
 
     #[cfg(target_os = "linux")]
