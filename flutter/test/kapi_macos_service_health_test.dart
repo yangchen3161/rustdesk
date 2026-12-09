@@ -201,12 +201,26 @@ void main() {
         },
       );
 
+      // Deferred before initial connect status poll completes (so activeVideoConnCount=0
+      // during initState never kicks an already-connected incoming session).
+      final firedBeforePoll = await afterReopen.maybeKickstartAfterGrant(
+        isMacOs: true,
+        daemonInstalled: true,
+        screenRecordingGranted: true,
+        activeVideoConnCount: 0,
+        connectStatusReady: false,
+      );
+      expect(firedBeforePoll, isFalse);
+      expect(persistedFlag, 'Y');
+      expect(kickstartCalls, 0);
+
       // Deferred while an active incoming session is connected.
       final firedWhileBusy = await afterReopen.maybeKickstartAfterGrant(
         isMacOs: true,
         daemonInstalled: true,
         screenRecordingGranted: true,
         activeVideoConnCount: 1,
+        connectStatusReady: true,
       );
       expect(firedWhileBusy, isFalse);
       expect(persistedFlag, 'Y');
@@ -286,6 +300,34 @@ void main() {
       completer.complete(true);
       expect(await first, isTrue);
       expect(kickstartCalls, 1);
+    });
+
+    test('clearPendingFlag prevents racing with a freshly switched daemon',
+        () async {
+      var persistedFlag = 'Y';
+      var kickstartCalls = 0;
+      final controller = KapiMacServerKickstartController(
+        readFlag: () => persistedFlag,
+        writeFlag: (v) async => persistedFlag = v,
+        runKickstart: () async {
+          kickstartCalls++;
+          return true;
+        },
+      );
+
+      await controller.clearPendingFlag();
+      expect(persistedFlag, '');
+      expect(
+        await controller.maybeKickstartAfterGrant(
+          isMacOs: true,
+          daemonInstalled: true,
+          screenRecordingGranted: true,
+          activeVideoConnCount: 0,
+          connectStatusReady: true,
+        ),
+        isFalse,
+      );
+      expect(kickstartCalls, 0);
     });
   });
 

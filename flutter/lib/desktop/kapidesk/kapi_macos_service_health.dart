@@ -187,18 +187,31 @@ class KapiMacServerKickstartController {
     await _writeFlag('Y');
   }
 
+  /// Clears a pending kickstart flag when the daemon itself was just
+  /// reinstalled/switched (whose `bootout + bootstrap` already spawns a fresh
+  /// `--server` process and must not be raced with a concurrent `kickstart`).
+  Future<void> clearPendingFlag() async {
+    if (!_isPending()) return;
+    _pendingCache = false;
+    await _writeFlag('');
+  }
+
   Future<bool> maybeKickstartAfterGrant({
     required bool isMacOs,
     required bool daemonInstalled,
     required bool screenRecordingGranted,
     required int activeVideoConnCount,
+    bool connectStatusReady = true,
   }) async {
     if (!isMacOs) return false;
     if (!screenRecordingGranted) {
       await markPermissionMissingOrRequested();
       return false;
     }
-    if (!daemonInstalled || activeVideoConnCount > 0 || _inFlight) {
+    if (!connectStatusReady ||
+        !daemonInstalled ||
+        activeVideoConnCount > 0 ||
+        _inFlight) {
       return false;
     }
     if (!_isPending()) return false;

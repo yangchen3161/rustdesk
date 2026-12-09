@@ -211,6 +211,7 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub fn all_subscriber_ids(&self) -> std::collections::HashSet<i32> {
         let lock = self.0.read().unwrap();
         lock.subscribes
@@ -220,6 +221,7 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
             .collect()
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub fn send_to_any(&self, msg: Message, id: i32) -> bool {
         let msg = Arc::new(msg);
         let mut lock = self.0.write().unwrap();

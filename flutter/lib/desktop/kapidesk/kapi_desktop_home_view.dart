@@ -408,6 +408,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   bool _daemonInstalled = true;
   KapiMacDaemonState _legacyDaemonState = KapiMacDaemonState.healthy;
   bool _permissionsInitialized = false;
+  bool _connectStatusPolled = false;
   bool _permissionsDialogOpen = false;
   BuildContext? _permissionsDialogContext;
 
@@ -660,14 +661,24 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
             )
           : KapiMacDaemonState.healthy;
     }
+    final daemonJustSwitched =
+        !needInit && !prevDaemon && appInstalled && _daemonInstalled;
     _permissionsInitialized = true;
 
-    unawaited(_macServerKickstartController.maybeKickstartAfterGrant(
-      isMacOs: isMacOS,
-      daemonInstalled: appInstalled && _daemonInstalled,
-      screenRecordingGranted: _canScreenRecording,
-      activeVideoConnCount: stateGlobal.videoConnCount.value,
-    ));
+    if (daemonJustSwitched && _canScreenRecording) {
+      // `is_installed_daemon(true)` already runs `bootout + bootstrap` to spawn
+      // a fresh `--server` with current TCC state; clear the pending flag so a
+      // concurrent `launchctl kickstart -k` does not race with bootstrap.
+      unawaited(_macServerKickstartController.clearPendingFlag());
+    } else {
+      unawaited(_macServerKickstartController.maybeKickstartAfterGrant(
+        isMacOs: isMacOS,
+        daemonInstalled: appInstalled && _daemonInstalled,
+        screenRecordingGranted: _canScreenRecording,
+        activeVideoConnCount: stateGlobal.videoConnCount.value,
+        connectStatusReady: _connectStatusPolled,
+      ));
+    }
 
     final changed = prevScreen != _canScreenRecording ||
         prevAcc != _isProcessTrusted ||
@@ -747,6 +758,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
       if (videoCount is int) {
         stateGlobal.videoConnCount.value = videoCount;
       }
+      _connectStatusPolled = true;
     } catch (_) {
       // Ignore transient status decode failures during startup/teardown.
     }
