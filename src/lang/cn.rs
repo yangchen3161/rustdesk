@@ -826,5 +826,11 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("install-directory-not-empty-tip", "所选文件夹不为空。安装可能删除现有数据。建议选择其他文件夹。"),
         ("Request approval", "请求批准"),
         ("Forever", "永久"),
+        ("Screen Recording Permission Required", "被控端缺少屏幕录制权限"),
+        ("The remote Mac has not granted Screen Recording permission. Please enable Screen Recording for KapiDesk in System Settings → Privacy & Security, then reopen KapiDesk.", "被控端 Mac 未开启「屏幕录制」权限，无法传输画面。请在被控端打开「系统设置 → 隐私与安全性 → 屏幕录制」勾选 KapiDesk，并重新打开 KapiDesk 后重试。"),
+        ("Remote Service Needs Switch", "被控端后台服务需切换"),
+        ("The remote Mac background service is running from a deleted or moved app bundle and Screen Recording permission check failed. Please open KapiDesk on the Mac and switch System Service.", "被控端 Mac 后台仍在运行已删除或已移入废纸篓的旧版服务，导致系统拒绝录屏。请在被控端打开新版 KapiDesk 并点击「一键切换服务」后重试。"),
+        ("Screen Capture Unavailable", "被控端画面采集失败"),
+        ("Unable to start screen capture on the remote Mac. Please unlock the screen, verify Screen Recording permission for KapiDesk in System Settings, and restart KapiDesk.", "被控端 Mac 无法启动画面采集。请解锁屏幕、确认「屏幕录制」权限已勾选 KapiDesk，并重启 KapiDesk 后重试。"),
     ].iter().cloned().collect();
 }

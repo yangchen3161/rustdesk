@@ -12,6 +12,7 @@ import 'package:flutter_hbb/common/widgets/kapi_update_widgets.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_macos_service_health.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_peers_panel.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_sso_login.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
@@ -391,6 +392,8 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
       ValueNotifier<List<KapiSystemPermissionItem>>(const []);
   final GlobalKey<KapiForceUpdateGateState> _updateGateKey =
       GlobalKey<KapiForceUpdateGateState>();
+  final KapiMacServerKickstartController _macServerKickstartController =
+      KapiMacServerKickstartController();
 
   bool _showPassword = false;
   bool _permanentPasswordSet = false;
@@ -403,6 +406,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   bool _isProcessTrusted = true;
   bool _canInputMonitoring = true;
   bool _daemonInstalled = true;
+  KapiMacDaemonState _legacyDaemonState = KapiMacDaemonState.healthy;
   bool _permissionsInitialized = false;
   bool _permissionsDialogOpen = false;
   BuildContext? _permissionsDialogContext;
@@ -583,7 +587,11 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
         label: isZh ? '屏幕录制' : 'Screen Recording',
         granted: _canScreenRecording,
         actionLabel: openSettingsLabel,
-        onAction: widget.onRequestScreenRecording,
+        onAction: () {
+          unawaited(
+              _macServerKickstartController.markPermissionMissingOrRequested());
+          widget.onRequestScreenRecording();
+        },
       ));
       items.add(KapiSystemPermissionItem(
         id: 'acc',
@@ -606,11 +614,16 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
         !widget.svcStopped.value &&
         bind.mainIsInstalled() &&
         !_daemonInstalled) {
+      final needsSwitch = _legacyDaemonState.isLegacyOrBroken;
       items.add(KapiSystemPermissionItem(
         id: 'daemon',
-        label: isZh ? '系统服务' : 'System Daemon',
+        label: needsSwitch
+            ? (isZh ? '系统服务（需切换）' : 'System Daemon (Switch)')
+            : (isZh ? '系统服务' : 'System Daemon'),
         granted: false,
-        actionLabel: isZh ? '安装服务' : kapiTranslate('Install'),
+        actionLabel: needsSwitch
+            ? (isZh ? '一键切换' : 'Switch')
+            : (isZh ? '安装服务' : kapiTranslate('Install')),
         onAction: widget.onInstallDaemon,
       ));
     }
@@ -623,6 +636,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     final prevAcc = _isProcessTrusted;
     final prevInput = _canInputMonitoring;
     final prevDaemon = _daemonInstalled;
+    final prevLegacyDaemonState = _legacyDaemonState;
 
     final needInit = !_permissionsInitialized;
     if (needInit || forceAll || !_canScreenRecording) {
@@ -634,16 +648,32 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     if (needInit || forceAll || !_canInputMonitoring) {
       _canInputMonitoring = bind.mainIsCanInputMonitoring(prompt: false);
     }
+    final appInstalled = bind.mainIsInstalled();
     if (needInit || forceAll || !_daemonInstalled) {
-      _daemonInstalled = !bind.mainIsInstalled() ||
-          bind.mainIsInstalledDaemon(prompt: false);
+      _daemonInstalled =
+          !appInstalled || bind.mainIsInstalledDaemon(prompt: false);
+      _legacyDaemonState = appInstalled
+          ? inspectKapiMacDaemonState(
+              daemonInstalled: _daemonInstalled,
+              currentAppBundlePath:
+                  resolveKapiAppBundlePath(Platform.resolvedExecutable),
+            )
+          : KapiMacDaemonState.healthy;
     }
     _permissionsInitialized = true;
+
+    unawaited(_macServerKickstartController.maybeKickstartAfterGrant(
+      isMacOs: isMacOS,
+      daemonInstalled: appInstalled && _daemonInstalled,
+      screenRecordingGranted: _canScreenRecording,
+      activeVideoConnCount: stateGlobal.videoConnCount.value,
+    ));
 
     final changed = prevScreen != _canScreenRecording ||
         prevAcc != _isProcessTrusted ||
         prevInput != _canInputMonitoring ||
-        prevDaemon != _daemonInstalled;
+        prevDaemon != _daemonInstalled ||
+        prevLegacyDaemonState != _legacyDaemonState;
     if (notify && changed && mounted) {
       final latest = _collectPermissions(bind.isOutgoingOnly());
       _permissionsNotifier.value = latest;
@@ -830,7 +860,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
                   .map((e) => e.id)
                   .join('|');
               final signature =
-                  '$svcStopped|$svcStatus|${widget.systemError}|${updateNotice?.label ?? ''}|$permSig';
+                  '$svcStopped|$svcStatus|${widget.systemError}|${updateNotice?.label ?? ''}|${_legacyDaemonState.name}|$permSig';
               if (_lastIncomingOnlySignature != signature) {
                 _lastIncomingOnlySignature = signature;
                 widget.onIncomingOnlySizeChanged?.call();
@@ -886,6 +916,8 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
               onRevealAppInFinder: appBundlePath != null
                   ? () => _revealAppInFinder(appBundlePath)
                   : null,
+              legacyDaemonState: _legacyDaemonState,
+              onSwitchLegacyDaemon: widget.onInstallDaemon,
               systemPermissions: systemPermissions,
               onOpenPermissionsDialog: () =>
                   unawaited(_openPermissionsModal(brandName, appBundlePath)),
@@ -960,6 +992,8 @@ class KapiDesktopHomeContent extends StatelessWidget {
   final bool needsInstallInApplications;
   final VoidCallback? onOpenApplicationsGuide;
   final VoidCallback? onRevealAppInFinder;
+  final KapiMacDaemonState legacyDaemonState;
+  final VoidCallback? onSwitchLegacyDaemon;
   final List<KapiSystemPermissionItem> systemPermissions;
   final VoidCallback? onOpenPermissionsDialog;
   final Widget? peersSection;
@@ -1006,6 +1040,8 @@ class KapiDesktopHomeContent extends StatelessWidget {
     this.needsInstallInApplications = false,
     this.onOpenApplicationsGuide,
     this.onRevealAppInFinder,
+    this.legacyDaemonState = KapiMacDaemonState.healthy,
+    this.onSwitchLegacyDaemon,
     this.systemPermissions = const [],
     this.onOpenPermissionsDialog,
     this.peersSection,
@@ -1050,8 +1086,41 @@ class KapiDesktopHomeContent extends StatelessWidget {
     return kapiTranslate('not_ready_status');
   }
 
+  bool get _hasMissingScreenRecording =>
+      !isOutgoingOnly &&
+      systemPermissions.any((item) => item.id == 'screen' && !item.granted);
+
+  bool get _hasLegacyOrBrokenDaemon =>
+      !isOutgoingOnly && !serviceStopped && legacyDaemonState.isLegacyOrBroken;
+
+  Color _headerBadgeColor(KapiDesktopPalette p) {
+    if (!serviceStopped && serviceStatus == SvcStatus.ready) {
+      if (_hasLegacyOrBrokenDaemon) {
+        return legacyDaemonState == KapiMacDaemonState.brokenOrTrashedTarget
+            ? p.danger
+            : p.amber;
+      }
+      if (_hasMissingScreenRecording) return p.amber;
+      return p.green;
+    }
+    return _statusDotColor(p);
+  }
+
+  Color _headerBadgeSoftColor(KapiDesktopPalette p) {
+    final color = _headerBadgeColor(p);
+    if (color == p.green) return p.greenSoft;
+    if (color == p.danger) return p.dangerSoft;
+    return p.amberSoft;
+  }
+
   String _headerStatusLabel() {
     if (!serviceStopped && serviceStatus == SvcStatus.ready) {
+      if (_hasLegacyOrBrokenDaemon) {
+        return _isZhUi ? '需切换服务' : 'Switch Service';
+      }
+      if (_hasMissingScreenRecording) {
+        return _isZhUi ? '缺少录屏权限' : 'Screen Perm Needed';
+      }
       return _isZhUi ? '允许被控' : kapiTranslate('Ready');
     }
     return _sidebarStatusLabel();
@@ -1067,8 +1136,15 @@ class KapiDesktopHomeContent extends StatelessWidget {
   bool get _hasCopyablePassword =>
       showOneTimePassword && password.isNotEmpty && password != '-';
 
-  List<KapiSystemPermissionItem> get _missingPermissions =>
-      systemPermissions.where((item) => !item.granted).toList(growable: false);
+  List<KapiSystemPermissionItem> get _stripPermissions =>
+      _hasLegacyOrBrokenDaemon
+          ? systemPermissions
+              .where((item) => item.id != 'daemon')
+              .toList(growable: false)
+          : systemPermissions;
+
+  List<KapiSystemPermissionItem> get _missingStripPermissions =>
+      _stripPermissions.where((item) => !item.granted).toList(growable: false);
 
   void _handleOpenPermissions(BuildContext context) {
     if (onOpenPermissionsDialog != null) {
@@ -1096,7 +1172,9 @@ class KapiDesktopHomeContent extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = KapiDesktopPalette.of(context);
-    final missing = _missingPermissions;
+    final missingStrip = _missingStripPermissions;
+    final showLegacyDaemonStrip =
+        !needsInstallInApplications && _hasLegacyOrBrokenDaemon;
 
     if (isIncomingOnly) {
       return ColoredBox(
@@ -1124,6 +1202,8 @@ class KapiDesktopHomeContent extends StatelessWidget {
                           _buildUpdateStrip(p, updateNotice!),
                         if (needsInstallInApplications)
                           _buildInstallToApplicationsStrip(p),
+                        if (showLegacyDaemonStrip)
+                          _buildLegacyDaemonMigrationStrip(p),
                         if (systemError.isNotEmpty)
                           _buildAlertStrip(
                             p: p,
@@ -1132,7 +1212,7 @@ class KapiDesktopHomeContent extends StatelessWidget {
                             border: p.dangerBorder,
                             label: systemError,
                           ),
-                        if (missing.isNotEmpty)
+                        if (missingStrip.isNotEmpty)
                           _buildCompactPermissionsStrip(context, p),
                         _buildLocalHostCard(p),
                         const SizedBox(height: 10),
@@ -1195,6 +1275,8 @@ class KapiDesktopHomeContent extends StatelessWidget {
                           _buildUpdateStrip(p, updateNotice!),
                         if (needsInstallInApplications)
                           _buildInstallToApplicationsStrip(p),
+                        if (showLegacyDaemonStrip)
+                          _buildLegacyDaemonMigrationStrip(p),
                         if (systemError.isNotEmpty)
                           _buildAlertStrip(
                             p: p,
@@ -1203,7 +1285,7 @@ class KapiDesktopHomeContent extends StatelessWidget {
                             border: p.dangerBorder,
                             label: systemError,
                           ),
-                        if (missing.isNotEmpty)
+                        if (missingStrip.isNotEmpty)
                           _buildCompactPermissionsStrip(context, p),
                         _buildTopSection(p),
                         const SizedBox(height: 12),
@@ -1510,7 +1592,8 @@ class KapiDesktopHomeContent extends StatelessWidget {
 
   Widget _buildHeader(KapiDesktopPalette p) {
     final isZh = _isZhUi;
-    final ready = !serviceStopped && serviceStatus == SvcStatus.ready;
+    final badgeColor = _headerBadgeColor(p);
+    final badgeSoft = _headerBadgeSoftColor(p);
     final headerTitle = isOutgoingOnly
         ? (isZh ? '远程控制' : kapiTranslate('Control Remote Desktop'))
         : (isIncomingOnly
@@ -1576,7 +1659,7 @@ class KapiDesktopHomeContent extends StatelessWidget {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                 decoration: BoxDecoration(
-                  color: ready ? p.greenSoft : p.amberSoft,
+                  color: badgeSoft,
                   borderRadius: BorderRadius.circular(999),
                 ),
                 child: Row(
@@ -1586,7 +1669,7 @@ class KapiDesktopHomeContent extends StatelessWidget {
                       width: 7,
                       height: 7,
                       decoration: BoxDecoration(
-                        color: _statusDotColor(p),
+                        color: badgeColor,
                         shape: BoxShape.circle,
                       ),
                     ),
@@ -1599,7 +1682,7 @@ class KapiDesktopHomeContent extends StatelessWidget {
                         style: TextStyle(
                           fontSize: 11.5,
                           fontWeight: FontWeight.w600,
-                          color: ready ? p.green : p.amber,
+                          color: badgeColor,
                         ),
                       ),
                     ),
@@ -1618,7 +1701,7 @@ class KapiDesktopHomeContent extends StatelessWidget {
   ) {
     final isZh = _isZhUi;
     final summary = formatKapiMissingPermissionsSummary(
-      systemPermissions,
+      _stripPermissions,
       isZh: isZh,
     );
     return Container(
@@ -1803,6 +1886,84 @@ class KapiDesktopHomeContent extends StatelessWidget {
             ],
           );
         },
+      ),
+    );
+  }
+
+  Widget _buildLegacyDaemonMigrationStrip(KapiDesktopPalette p) {
+    final isZh = _isZhUi;
+    final isBroken =
+        legacyDaemonState == KapiMacDaemonState.brokenOrTrashedTarget;
+    final fg = isBroken ? p.danger : p.amber;
+    final bg = isBroken ? p.dangerSoft : p.amberSoft;
+    final border = isBroken ? p.dangerBorder : p.amberBorder;
+    final btnBg = isBroken ? p.danger : p.accent;
+    final label = isBroken
+        ? (isZh
+            ? '旧版后台服务已失效，远控将无法传输画面'
+            : 'Legacy background service is broken; remote screen will not render')
+        : (isZh
+            ? '后台仍在运行旧版 RustDesk 服务，请切换至当前应用'
+            : 'Legacy RustDesk service is active; switch to this app');
+    final btnLabel = isZh ? '一键切换服务' : 'Switch Service';
+    return Container(
+      key: const Key('kapi_home_legacy_daemon_strip'),
+      height: 38,
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.fromLTRB(12, 0, 10, 0),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: border),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            isBroken ? Icons.error_outline_rounded : Icons.sync_problem_rounded,
+            size: 15,
+            color: fg,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: fg,
+              ),
+            ),
+          ),
+          if (onSwitchLegacyDaemon != null) ...[
+            const SizedBox(width: 8),
+            SizedBox(
+              height: 25,
+              child: ElevatedButton(
+                key: const Key('kapi_home_switch_daemon_btn'),
+                onPressed: onSwitchLegacyDaemon,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: btnBg,
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  minimumSize: const Size(0, 25),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                ),
+                child: Text(
+                  btnLabel,
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

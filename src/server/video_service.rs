@@ -279,6 +279,158 @@ pub struct VideoService {
     source: VideoSource,
     #[cfg(windows)]
     dxgi_recovery_state: Arc<Mutex<DxgiRecoveryState>>,
+    #[cfg(target_os = "macos")]
+    mac_capture_failure_notifier: Arc<Mutex<MacCaptureFailureNotifier>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacCaptureFailureKind {
+    TrashedOrMissingBundle,
+    MissingScreenRecordingPermission,
+    CaptureInitFailed,
+}
+
+#[cfg(any(target_os = "macos", test))]
+const MAC_CAPTURE_GENERIC_NOTIFY_THRESHOLD: u32 = 3;
+#[cfg(any(target_os = "macos", test))]
+const MAC_CAPTURE_FAILURE_STALE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(any(target_os = "macos", test))]
+const MAC_ERR_TITLE_SCREEN_RECORDING: &str = "Screen Recording Permission Required";
+#[cfg(any(target_os = "macos", test))]
+const MAC_ERR_TEXT_SCREEN_RECORDING: &str = "The remote Mac has not granted Screen Recording permission. Please enable Screen Recording for KapiDesk in System Settings → Privacy & Security, then reopen KapiDesk.";
+#[cfg(any(target_os = "macos", test))]
+const MAC_ERR_TITLE_SERVICE_OUTDATED: &str = "Remote Service Needs Switch";
+#[cfg(any(target_os = "macos", test))]
+const MAC_ERR_TEXT_SERVICE_OUTDATED: &str = "The remote Mac background service is running from a deleted or moved app bundle and Screen Recording permission check failed. Please open KapiDesk on the Mac and switch System Service.";
+#[cfg(any(target_os = "macos", test))]
+const MAC_ERR_TITLE_CAPTURE_FAILED: &str = "Screen Capture Unavailable";
+#[cfg(any(target_os = "macos", test))]
+const MAC_ERR_TEXT_CAPTURE_FAILED: &str = "Unable to start screen capture on the remote Mac. Please unlock the screen, verify Screen Recording permission for KapiDesk in System Settings, and restart KapiDesk.";
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_mac_capture_failure(
+    exe_exists: bool,
+    exe_path_str: &str,
+    can_screen_recording: bool,
+) -> MacCaptureFailureKind {
+    if !exe_exists || exe_path_str.contains("/.Trash/") {
+        MacCaptureFailureKind::TrashedOrMissingBundle
+    } else if !can_screen_recording {
+        MacCaptureFailureKind::MissingScreenRecordingPermission
+    } else {
+        MacCaptureFailureKind::CaptureInitFailed
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_mac_capture_failure_message(kind: MacCaptureFailureKind) -> Message {
+    let (title, text) = match kind {
+        MacCaptureFailureKind::TrashedOrMissingBundle => {
+            (MAC_ERR_TITLE_SERVICE_OUTDATED, MAC_ERR_TEXT_SERVICE_OUTDATED)
+        }
+        MacCaptureFailureKind::MissingScreenRecordingPermission => {
+            (MAC_ERR_TITLE_SCREEN_RECORDING, MAC_ERR_TEXT_SCREEN_RECORDING)
+        }
+        MacCaptureFailureKind::CaptureInitFailed => {
+            (MAC_ERR_TITLE_CAPTURE_FAILED, MAC_ERR_TEXT_CAPTURE_FAILED)
+        }
+    };
+    let mut msg_out = Message::new();
+    msg_out.set_message_box(MessageBox {
+        msgtype: "error-nocancel".to_owned(),
+        title: title.to_owned(),
+        text: text.to_owned(),
+        link: "".to_owned(),
+        ..Default::default()
+    });
+    msg_out
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct MacCaptureFailureNotifier {
+    consecutive_failures: u32,
+    notified_conn_ids: HashSet<i32>,
+    last_failure_at: Option<Instant>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacCaptureFailureNotifier {
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.notified_conn_ids.clear();
+        self.last_failure_at = None;
+    }
+
+    fn record_failure_and_pending_targets(
+        &mut self,
+        kind: MacCaptureFailureKind,
+        active_conn_ids: &HashSet<i32>,
+        now: Instant,
+    ) -> Vec<i32> {
+        if active_conn_ids.is_empty() {
+            self.reset();
+            return Vec::new();
+        }
+        if let Some(prev) = self.last_failure_at {
+            if now.saturating_duration_since(prev) > MAC_CAPTURE_FAILURE_STALE_WINDOW {
+                self.reset();
+            }
+        }
+        self.last_failure_at = Some(now);
+        self.notified_conn_ids
+            .retain(|id| active_conn_ids.contains(id));
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let threshold = match kind {
+            MacCaptureFailureKind::TrashedOrMissingBundle
+            | MacCaptureFailureKind::MissingScreenRecordingPermission => 1,
+            MacCaptureFailureKind::CaptureInitFailed => MAC_CAPTURE_GENERIC_NOTIFY_THRESHOLD,
+        };
+        if self.consecutive_failures < threshold {
+            return Vec::new();
+        }
+        let mut pending = Vec::new();
+        for &id in active_conn_ids {
+            if self.notified_conn_ids.insert(id) {
+                pending.push(id);
+            }
+        }
+        pending
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn notify_mac_capture_failure(
+    notifier: &Mutex<MacCaptureFailureNotifier>,
+    sp: &GenericService,
+    err: &hbb_common::anyhow::Error,
+) {
+    let (exe_exists, exe_path_str) = match std::env::current_exe() {
+        Ok(p) => (p.is_file(), p.to_string_lossy().into_owned()),
+        Err(_) => (false, String::new()),
+    };
+    let can_screen_recording = crate::platform::macos::is_can_screen_recording(false);
+    let kind = classify_mac_capture_failure(exe_exists, &exe_path_str, can_screen_recording);
+    let active_ids = sp.all_subscriber_ids();
+    let targets = notifier
+        .lock()
+        .unwrap()
+        .record_failure_and_pending_targets(kind, &active_ids, Instant::now());
+    if targets.is_empty() {
+        return;
+    }
+    log::warn!(
+        "macOS capture failed ({:?}): {}; notifying {} subscriber(s)",
+        kind,
+        err,
+        targets.len()
+    );
+    let msg = build_mac_capture_failure_message(kind);
+    for id in targets {
+        sp.send_to_any(msg.clone(), id);
+    }
 }
 
 impl Deref for VideoService {
@@ -314,6 +466,8 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
         source,
         #[cfg(windows)]
         dxgi_recovery_state: Arc::new(Mutex::new(DxgiRecoveryState::new())),
+        #[cfg(target_os = "macos")]
+        mac_capture_failure_notifier: Arc::new(Mutex::new(MacCaptureFailureNotifier::default())),
     };
     GenericService::run(&vs, run);
     vs.sp
@@ -629,7 +783,24 @@ fn run(vs: VideoService) -> ResultType<()> {
     #[cfg(windows)]
     let dxgi_recovery_state = vs.dxgi_recovery_state.clone();
     let sp = vs.sp;
-    let mut c = get_capturer(vs.source, display_idx, last_portable_service_running)?;
+    #[cfg(target_os = "macos")]
+    let mac_capture_failure_notifier = vs.mac_capture_failure_notifier.clone();
+    let mut c = match get_capturer(vs.source, display_idx, last_portable_service_running) {
+        Ok(capturer) => {
+            #[cfg(target_os = "macos")]
+            if vs.source.is_monitor() {
+                mac_capture_failure_notifier.lock().unwrap().reset();
+            }
+            capturer
+        }
+        Err(err) => {
+            #[cfg(target_os = "macos")]
+            if vs.source.is_monitor() {
+                notify_mac_capture_failure(&mac_capture_failure_notifier, &sp, &err);
+            }
+            return Err(err);
+        }
+    };
     #[cfg(windows)]
     // ACCESS_LOST marks the next successful capturer creation as a recovery. This timestamp is
     // consumed once and temporarily holds off the normal WouldBlock-to-GDI fallback, giving the
@@ -1575,7 +1746,12 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 
 #[cfg(test)]
 mod tests {
-    use super::refresh_allowed;
+    use super::{
+        build_mac_capture_failure_message, classify_mac_capture_failure, message, refresh_allowed,
+        MacCaptureFailureKind, MacCaptureFailureNotifier, MAC_ERR_TITLE_CAPTURE_FAILED,
+        MAC_ERR_TITLE_SCREEN_RECORDING, MAC_ERR_TITLE_SERVICE_OUTDATED,
+    };
+    use std::collections::HashSet;
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {
@@ -1588,5 +1764,140 @@ mod tests {
         assert!(refresh_allowed(false, false, true));
         // Nothing fed yet: no warm-up to lose, and a refresh can restart a stalled capturer.
         assert!(refresh_allowed(true, false, false));
+    }
+
+    #[test]
+    fn classifies_mac_capture_failure_causes_accurately() {
+        // Trashed or missing executable always wins over cached TCC state.
+        assert_eq!(
+            classify_mac_capture_failure(
+                true,
+                "/Users/alice/.Trash/RustDesk.app/Contents/MacOS/RustDesk",
+                true,
+            ),
+            MacCaptureFailureKind::TrashedOrMissingBundle,
+        );
+        assert_eq!(
+            classify_mac_capture_failure(false, "/Applications/RustDesk.app/Contents/MacOS/RustDesk", true),
+            MacCaptureFailureKind::TrashedOrMissingBundle,
+        );
+        // Valid KapiDesk bundle without Screen Recording permission.
+        assert_eq!(
+            classify_mac_capture_failure(
+                true,
+                "/Applications/KapiDesk.app/Contents/MacOS/RustDesk",
+                false,
+            ),
+            MacCaptureFailureKind::MissingScreenRecordingPermission,
+        );
+        // Valid bundle with cached preflight=true yet CGDisplayStream failed.
+        assert_eq!(
+            classify_mac_capture_failure(
+                true,
+                "/Applications/KapiDesk.app/Contents/MacOS/RustDesk",
+                true,
+            ),
+            MacCaptureFailureKind::CaptureInitFailed,
+        );
+    }
+
+    #[test]
+    fn mac_capture_failure_notifier_throttles_and_deduplicates_per_subscriber() {
+        let mut notifier = MacCaptureFailureNotifier::default();
+        let mut subs = HashSet::from([101]);
+        let t0 = std::time::Instant::now();
+
+        // Generic failure waits until threshold (3) to avoid wake-from-sleep false positives.
+        assert!(notifier
+            .record_failure_and_pending_targets(MacCaptureFailureKind::CaptureInitFailed, &subs, t0)
+            .is_empty());
+        assert!(notifier
+            .record_failure_and_pending_targets(
+                MacCaptureFailureKind::CaptureInitFailed,
+                &subs,
+                t0 + std::time::Duration::from_secs(1),
+            )
+            .is_empty());
+        assert_eq!(
+            notifier.record_failure_and_pending_targets(
+                MacCaptureFailureKind::CaptureInitFailed,
+                &subs,
+                t0 + std::time::Duration::from_secs(2),
+            ),
+            vec![101]
+        );
+        // Already notified -> no duplicate spam.
+        assert!(notifier
+            .record_failure_and_pending_targets(
+                MacCaptureFailureKind::CaptureInitFailed,
+                &subs,
+                t0 + std::time::Duration::from_secs(3),
+            )
+            .is_empty());
+
+        // Second client connects while failure persists -> notifies only the new subscriber.
+        subs.insert(202);
+        assert_eq!(
+            notifier.record_failure_and_pending_targets(
+                MacCaptureFailureKind::CaptureInitFailed,
+                &subs,
+                t0 + std::time::Duration::from_secs(4),
+            ),
+            vec![202]
+        );
+
+        // After a long quiet gap (>10s), consecutive failure count resets so a later
+        // connection gets a fresh grace window instead of firing on its first attempt.
+        let later = t0 + std::time::Duration::from_secs(20);
+        let fresh = HashSet::from([404]);
+        assert!(notifier
+            .record_failure_and_pending_targets(
+                MacCaptureFailureKind::CaptureInitFailed,
+                &fresh,
+                later,
+            )
+            .is_empty());
+
+        // Recovery resets state; definite permission failure notifies on 1st failure.
+        notifier.reset();
+        let one = HashSet::from([303]);
+        assert_eq!(
+            notifier.record_failure_and_pending_targets(
+                MacCaptureFailureKind::MissingScreenRecordingPermission,
+                &one,
+                later,
+            ),
+            vec![303]
+        );
+    }
+
+    #[test]
+    fn mac_capture_failure_messages_are_non_retryable_and_actionable() {
+        for (kind, expected_title) in [
+            (
+                MacCaptureFailureKind::MissingScreenRecordingPermission,
+                MAC_ERR_TITLE_SCREEN_RECORDING,
+            ),
+            (
+                MacCaptureFailureKind::TrashedOrMissingBundle,
+                MAC_ERR_TITLE_SERVICE_OUTDATED,
+            ),
+            (
+                MacCaptureFailureKind::CaptureInitFailed,
+                MAC_ERR_TITLE_CAPTURE_FAILED,
+            ),
+        ] {
+            let msg = build_mac_capture_failure_message(kind);
+            let Some(message::Union::MessageBox(mb)) = msg.union else {
+                panic!("expected MessageBox");
+            };
+            assert_eq!(mb.msgtype, "error-nocancel");
+            assert_eq!(mb.title, expected_title);
+            assert!(
+                mb.text.to_lowercase().contains("permission"),
+                "message must mention permission so mobile silent-resume stops immediately: {}",
+                mb.text
+            );
+        }
     }
 }
