@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
+import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_home_view.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
@@ -1291,6 +1292,46 @@ void main() {
           'Continue with 公司 SSO');
       expect(providers[1].op, 'github');
       expect(providers[1].displayName, 'GitHub');
+    });
+
+    test('re-login unconditionally overwrites stale local access_token',
+        () async {
+      final localOptions = <String, String>{
+        'access_token': 'stale-expired-token',
+      };
+      final persisted = <String>[];
+
+      final ok = await completeKapiDesktopSsoAuthBody(
+        {
+          'type': HttpType.kAuthResTypeToken,
+          'access_token': 'fresh-sso-token-2026',
+        },
+        parseAuthBody: LoginResponse.fromJson,
+        persistAccessToken: (token) async {
+          persisted.add(token);
+          localOptions['access_token'] = token;
+        },
+      );
+
+      expect(ok, isTrue);
+      expect(persisted, const ['fresh-sso-token-2026']);
+      expect(localOptions['access_token'], 'fresh-sso-token-2026');
+
+      // Empty token or non-token response does not overwrite the stored token.
+      final rejectedEmpty = await completeKapiDesktopSsoAuthBody(
+        {
+          'type': HttpType.kAuthResTypeToken,
+          'access_token': '',
+        },
+        parseAuthBody: LoginResponse.fromJson,
+        persistAccessToken: (token) async {
+          persisted.add(token);
+          localOptions['access_token'] = token;
+        },
+      );
+      expect(rejectedEmpty, isFalse);
+      expect(localOptions['access_token'], 'fresh-sso-token-2026');
+      expect(persisted, const ['fresh-sso-token-2026']);
     });
 
     testWidgets(

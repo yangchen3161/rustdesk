@@ -143,6 +143,58 @@ List<PopupMenuEntry<MobilePeerMenuAction>> buildMobilePeerPopupMenuEntries({
   return items;
 }
 
+/// Executes the confirmed mobile peer `移除` action across favorites, imported
+/// store, local recent/LAN caches, and writable cloud address books so removing
+/// a favorited peer genuinely deletes the peer rather than merely unfavoriting.
+Future<void> removeMobileHomePeer({
+  required MobileHomePeerEntry entry,
+  required Future<List<String>> Function() getFavs,
+  required Future<void> Function(List<String> favs) storeFavs,
+  required void Function() loadFavPeers,
+  required Future<void> Function(String id, bool fav) setImportedFav,
+  required Future<void> Function(String id) removeImportedPeer,
+  required Future<void> Function(String id) removeLocalPeer,
+  required void Function() loadRecentPeers,
+  required Future<void> Function(String id) removeDiscoveredPeer,
+  required void Function() loadLanPeers,
+  void Function(List<String> updatedFavs)? onFavoritesUpdated,
+  Future<void> Function(String id)? deleteFromWritableAb,
+  Future<void> Function(String id)? deleteFromPersonalAb,
+}) async {
+  final id = entry.peer.id;
+
+  // Always clean up favorite state if present.
+  final favs = (await getFavs()).toList();
+  final removedFav = favs.remove(id);
+  if (removedFav) {
+    await storeFavs(favs);
+    loadFavPeers();
+  }
+  await setImportedFav(id, false);
+  if (removedFav || entry.isFavorite) {
+    onFavoritesUpdated?.call(favs);
+  }
+
+  if (entry.isImportedOnly) {
+    await removeImportedPeer(id);
+  } else if (entry.isAccountOnly) {
+    if (deleteFromWritableAb != null) {
+      await deleteFromWritableAb(id);
+    }
+  } else {
+    if (entry.sourceTab == PeerTabIndex.lan || entry.isLan) {
+      await removeDiscoveredPeer(id);
+      loadLanPeers();
+    }
+    await removeLocalPeer(id);
+    await removeImportedPeer(id);
+    loadRecentPeers();
+    if (entry.isSyncedPersonal && deleteFromPersonalAb != null) {
+      await deleteFromPersonalAb(id);
+    }
+  }
+}
+
 /// A single peer item prepared for rendering in the unified mobile Home list.
 class MobileHomePeerEntry {
   final Peer peer;
@@ -2461,44 +2513,38 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
         break;
       case MobilePeerMenuAction.remove:
         deleteConfirmDialog(() async {
-          if (entry.isImportedOnly) {
-            await MobileImportedPeersStore.remove(peer.id);
-            final favs = (await bind.mainGetFav()).toList();
-            if (favs.remove(peer.id)) {
-              await bind.mainStoreFav(favs: favs);
-              bind.mainLoadFavPeers();
-            }
-          } else if (entry.isAccountOnly) {
-            if (writableAb != null) {
-              await writableAb.deletePeers([peer.id]);
-              await writableAb.pullAb(quiet: true);
-            }
-          } else if (entry.isFavorite) {
-            final favs = (await bind.mainGetFav()).toList();
-            if (favs.remove(peer.id)) {
-              await bind.mainStoreFav(favs: favs);
-              bind.mainLoadFavPeers();
-            }
-            await MobileImportedPeersStore.setFav(peer.id, false);
-            if (mounted &&
-                sessionKey.isNotEmpty &&
-                sessionKey == _currentSessionKey()) {
-              setState(() => _accountFavoriteIds = favs);
-            }
-          } else if (entry.sourceTab == PeerTabIndex.lan) {
-            await bind.mainRemoveDiscovered(id: peer.id);
-            bind.mainLoadLanPeers();
-          } else {
-            await bind.mainRemovePeer(id: peer.id);
-            await MobileImportedPeersStore.remove(peer.id);
-            bind.mainLoadRecentPeers();
-            if (entry.isSyncedPersonal &&
-                personalAb != null &&
-                personalAb.canWrite()) {
-              await personalAb.deletePeers([peer.id]);
-              await personalAb.pullAb(quiet: true);
-            }
-          }
+          await removeMobileHomePeer(
+            entry: entry,
+            getFavs: () => bind.mainGetFav(),
+            storeFavs: (favs) => bind.mainStoreFav(favs: favs),
+            loadFavPeers: () => bind.mainLoadFavPeers(),
+            setImportedFav: MobileImportedPeersStore.setFav,
+            removeImportedPeer: MobileImportedPeersStore.remove,
+            removeLocalPeer: (id) => bind.mainRemovePeer(id: id),
+            loadRecentPeers: () => bind.mainLoadRecentPeers(),
+            removeDiscoveredPeer: (id) => bind.mainRemoveDiscovered(id: id),
+            loadLanPeers: () => bind.mainLoadLanPeers(),
+            onFavoritesUpdated: (favs) {
+              if (mounted &&
+                  sessionKey.isNotEmpty &&
+                  sessionKey == _currentSessionKey()) {
+                setState(() => _accountFavoriteIds = favs);
+              }
+            },
+            deleteFromWritableAb: writableAb == null
+                ? null
+                : (id) async {
+                    await writableAb.deletePeers([id]);
+                    await writableAb.pullAb(quiet: true);
+                  },
+            deleteFromPersonalAb:
+                (personalAb != null && personalAb.canWrite())
+                    ? (id) async {
+                        await personalAb.deletePeers([id]);
+                        await personalAb.pullAb(quiet: true);
+                      }
+                    : null,
+          );
           showToast(translate('Successful'));
         }, '${isZh ? '移除' : translate('Remove')} "${peer.alias.isEmpty ? formatID(peer.id) : peer.alias}"?');
         break;

@@ -590,6 +590,33 @@ Future<bool?> showKapiSsoLoginDialog(
   return result;
 }
 
+/// Applies the OIDC `auth_body` via [parseAuthBody] and persists any fresh
+/// non-empty `access_token` via [persistAccessToken], unconditionally
+/// overwriting stale or expired local tokens on re-login.
+Future<bool> completeKapiDesktopSsoAuthBody(
+  Map<String, dynamic> authBody, {
+  LoginResponse Function(Map<String, dynamic> body)? parseAuthBody,
+  Future<void> Function(String token)? persistAccessToken,
+}) async {
+  final resp =
+      (parseAuthBody ?? gFFI.userModel.getLoginResponseFromAuthBody)(authBody);
+  final token = resp.access_token;
+  if (resp.type == HttpType.kAuthResTypeToken &&
+      token != null &&
+      token.isNotEmpty) {
+    if (persistAccessToken != null) {
+      await persistAccessToken(token);
+    } else {
+      await bind.mainSetLocalOption(
+        key: 'access_token',
+        value: token,
+      );
+    }
+    return true;
+  }
+  return false;
+}
+
 class _KapiSsoLoginDialogHost extends StatefulWidget {
   final String brandName;
   final ValueChanged<bool> onDone;
@@ -750,16 +777,8 @@ class _KapiSsoLoginDialogHostState extends State<_KapiSsoLoginDialogHost> {
 
   Future<void> _completeLogin(Map<String, dynamic> authBody) async {
     try {
-      final resp = gFFI.userModel.getLoginResponseFromAuthBody(authBody);
-      if (resp.type == HttpType.kAuthResTypeToken &&
-          resp.access_token != null &&
-          resp.access_token!.isNotEmpty) {
-        if (bind.mainGetLocalOption(key: 'access_token').isEmpty) {
-          await bind.mainSetLocalOption(
-            key: 'access_token',
-            value: resp.access_token!,
-          );
-        }
+      final completed = await completeKapiDesktopSsoAuthBody(authBody);
+      if (completed) {
         if (mounted) {
           setState(() => _activeOp = null);
           widget.onDone(true);

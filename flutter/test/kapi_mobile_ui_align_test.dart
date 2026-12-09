@@ -246,6 +246,136 @@ void main() {
       await tester.pumpAndSettle();
       expect(chosen, MobilePeerMenuAction.fileTransfer);
     });
+
+    test(
+        'removeMobileHomePeer on favorited synced/local peer removes favorite AND peer records (local + personal AB)',
+        () async {
+      final favStore = <String>['153913802', '999999999'];
+      final importedFavCalls = <(String, bool)>[];
+      final removedImported = <String>[];
+      final removedLocal = <String>[];
+      final removedLan = <String>[];
+      final deletedPersonalAb = <String>[];
+      final deletedWritableAb = <String>[];
+      var loadFavCount = 0;
+      var loadRecentCount = 0;
+      var loadLanCount = 0;
+      List<String>? notifiedFavs;
+
+      final favoritedSyncedLocal = MobileHomePeerEntry(
+        peer: _peer('153913802', alias: 'Studio Mac'),
+        isFavorite: true,
+        isLan: false,
+        online: true,
+        sourceTab: PeerTabIndex.fav,
+        isSyncedPersonal: true,
+        isAccountOnly: false,
+        isImportedOnly: false,
+      );
+
+      await removeMobileHomePeer(
+        entry: favoritedSyncedLocal,
+        getFavs: () async => List<String>.from(favStore),
+        storeFavs: (favs) async {
+          favStore
+            ..clear()
+            ..addAll(favs);
+        },
+        loadFavPeers: () => loadFavCount++,
+        setImportedFav: (id, fav) async => importedFavCalls.add((id, fav)),
+        removeImportedPeer: (id) async => removedImported.add(id),
+        removeLocalPeer: (id) async => removedLocal.add(id),
+        loadRecentPeers: () => loadRecentCount++,
+        removeDiscoveredPeer: (id) async => removedLan.add(id),
+        loadLanPeers: () => loadLanCount++,
+        onFavoritesUpdated: (favs) => notifiedFavs = List<String>.from(favs),
+        deleteFromWritableAb: (id) async => deletedWritableAb.add(id),
+        deleteFromPersonalAb: (id) async => deletedPersonalAb.add(id),
+      );
+
+      // Favorite status cleaned up.
+      expect(favStore, const ['999999999']);
+      expect(notifiedFavs, const ['999999999']);
+      expect(loadFavCount, 1);
+      expect(importedFavCalls, const [('153913802', false)]);
+      // Peer record genuinely removed from local store, imported store, AND personal AB.
+      expect(removedLocal, const ['153913802']);
+      expect(removedImported, const ['153913802']);
+      expect(loadRecentCount, 1);
+      expect(deletedPersonalAb, const ['153913802']);
+      expect(removedLan, isEmpty);
+      expect(loadLanCount, 0);
+      expect(deletedWritableAb, isEmpty);
+
+      // Also verify favorited account-only peer removes favorite AND deletes from writable AB.
+      final favStore2 = <String>['200002'];
+      final deletedAb2 = <String>[];
+      final removedLocal2 = <String>[];
+      final favoritedAccountOnly = MobileHomePeerEntry(
+        peer: _peer('200002', alias: 'Cloud Mac'),
+        isFavorite: true,
+        isLan: false,
+        online: true,
+        sourceTab: PeerTabIndex.fav,
+        isSyncedPersonal: true,
+        isAccountOnly: true,
+      );
+
+      await removeMobileHomePeer(
+        entry: favoritedAccountOnly,
+        getFavs: () async => List<String>.from(favStore2),
+        storeFavs: (favs) async {
+          favStore2
+            ..clear()
+            ..addAll(favs);
+        },
+        loadFavPeers: () {},
+        setImportedFav: (_, __) async {},
+        removeImportedPeer: (_) async {},
+        removeLocalPeer: (id) async => removedLocal2.add(id),
+        loadRecentPeers: () {},
+        removeDiscoveredPeer: (_) async {},
+        loadLanPeers: () {},
+        deleteFromWritableAb: (id) async => deletedAb2.add(id),
+      );
+
+      expect(favStore2, isEmpty);
+      expect(deletedAb2, const ['200002']);
+      expect(removedLocal2, isEmpty);
+
+      // Also verify favorited LAN peer removes favorite, LAN discovered entry, AND local peer.
+      final favStore3 = <String>['300003'];
+      final removedLan3 = <String>[];
+      final removedLocal3 = <String>[];
+      final favoritedLan = MobileHomePeerEntry(
+        peer: _peer('300003', alias: 'LAN iMac'),
+        isFavorite: true,
+        isLan: true,
+        online: true,
+        sourceTab: PeerTabIndex.fav,
+      );
+
+      await removeMobileHomePeer(
+        entry: favoritedLan,
+        getFavs: () async => List<String>.from(favStore3),
+        storeFavs: (favs) async {
+          favStore3
+            ..clear()
+            ..addAll(favs);
+        },
+        loadFavPeers: () {},
+        setImportedFav: (_, __) async {},
+        removeImportedPeer: (_) async {},
+        removeLocalPeer: (id) async => removedLocal3.add(id),
+        loadRecentPeers: () {},
+        removeDiscoveredPeer: (id) async => removedLan3.add(id),
+        loadLanPeers: () {},
+      );
+
+      expect(favStore3, isEmpty);
+      expect(removedLan3, const ['300003']);
+      expect(removedLocal3, const ['300003']);
+    });
   });
 
   group('Simplified Mobile Settings', () {
