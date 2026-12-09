@@ -42,6 +42,33 @@ List<Peer> filterKapiAutocompletePeers(Iterable<Peer> peers, String rawQuery) {
 
 enum KapiConnectMode { remote, fileTransfer, terminal, tcpTunneling, camera }
 
+enum KapiAccessModeKind {
+  manualApproval,
+  permanentOnly,
+  temporaryOnly,
+  both,
+}
+
+KapiAccessModeKind resolveKapiAccessModeKind({
+  required String approveMode,
+  required String verificationMethod,
+  required bool showOneTimePassword,
+}) {
+  if (approveMode == 'click') {
+    return KapiAccessModeKind.manualApproval;
+  }
+  if (verificationMethod == kUsePermanentPassword) {
+    return KapiAccessModeKind.permanentOnly;
+  }
+  if (verificationMethod == kUseTemporaryPassword) {
+    return KapiAccessModeKind.temporaryOnly;
+  }
+  if (!showOneTimePassword) {
+    return KapiAccessModeKind.permanentOnly;
+  }
+  return KapiAccessModeKind.both;
+}
+
 @immutable
 class KapiConnectRequest {
   final KapiConnectMode mode;
@@ -362,6 +389,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
       ValueNotifier<List<KapiSystemPermissionItem>>(const []);
 
   bool _showPassword = false;
+  bool _permanentPasswordSet = false;
   bool _updateCardDismissed = false;
   Timer? _statusTimer;
   bool _registeredIdController = false;
@@ -419,8 +447,21 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     });
     _statusTimer = periodic_immediate(const Duration(seconds: 1), () async {
       await _pollConnectStatus();
+      await _refreshPermanentPasswordState();
       _refreshPermissions(forceAll: false, notify: true);
     });
+  }
+
+  Future<void> _refreshPermanentPasswordState() async {
+    try {
+      final isSet =
+          (await bind.mainGetCommon(key: 'permanent-password-set')) == 'true';
+      if (mounted && isSet != _permanentPasswordSet) {
+        setState(() => _permanentPasswordSet = isSet);
+      }
+    } catch (_) {
+      // Ignore transient bridge errors during startup/teardown.
+    }
   }
 
   Future<void> _applyMacWindowTitle() async {
@@ -480,6 +521,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   void onWindowFocus() {
     super.onWindowFocus();
     unawaited(_applyMacWindowTitle());
+    unawaited(_refreshPermanentPasswordState());
     _refreshPermissions(forceAll: true, notify: true);
   }
 
@@ -769,6 +811,9 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
               serverId: serverModel.serverId.text,
               password: rawPasswd,
               showOneTimePassword: showOneTime,
+              approveMode: serverModel.approveMode,
+              verificationMethod: serverModel.verificationMethod,
+              permanentPasswordSet: _permanentPasswordSet,
               passwordVisible: _showPassword,
               isIncomingOnly: isIncomingOnly,
               isOutgoingOnly: isOutgoingOnly,
@@ -849,6 +894,9 @@ class KapiDesktopHomeContent extends StatelessWidget {
   final String serverId;
   final String password;
   final bool showOneTimePassword;
+  final String approveMode;
+  final String verificationMethod;
+  final bool permanentPasswordSet;
   final bool passwordVisible;
   final bool isIncomingOnly;
   final bool isOutgoingOnly;
@@ -892,6 +940,9 @@ class KapiDesktopHomeContent extends StatelessWidget {
     required this.serverId,
     required this.password,
     required this.showOneTimePassword,
+    this.approveMode = '',
+    this.verificationMethod = kUseBothPasswords,
+    this.permanentPasswordSet = false,
     required this.passwordVisible,
     required this.isIncomingOnly,
     required this.isOutgoingOnly,
@@ -1840,76 +1891,207 @@ class KapiDesktopHomeContent extends StatelessWidget {
             padding: const EdgeInsets.symmetric(vertical: 9),
             child: Divider(height: 1, color: p.border),
           ),
-          Row(
+          _buildAccessRow(p, isZh),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAccessRow(KapiDesktopPalette p, bool isZh) {
+    final accessMode = resolveKapiAccessModeKind(
+      approveMode: approveMode,
+      verificationMethod: verificationMethod,
+      showOneTimePassword: showOneTimePassword,
+    );
+
+    if (accessMode == KapiAccessModeKind.manualApproval) {
+      return Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  isZh ? '访问方式' : 'Access',
+                  style: TextStyle(fontSize: 11, color: p.textMuted),
+                ),
+                const SizedBox(height: 4),
+                Container(
+                  key: const Key('kapi_home_access_mode_badge'),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: p.accentSoft,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    isZh ? '手动批准' : 'Manual approval',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: p.accentText,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (!disableSettings)
+            _KapiIconButton(
+              key: const Key('kapi_home_edit_pwd_btn'),
+              palette: p,
+              icon: Icons.edit_outlined,
+              tooltip: isZh ? '安全设置' : kapiTranslate('Security'),
+              onPressed: onOpenSafetySettings,
+            ),
+        ],
+      );
+    }
+
+    if (accessMode == KapiAccessModeKind.permanentOnly) {
+      return Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  isZh ? '固定密码' : kapiTranslate('Permanent Password'),
+                  style: TextStyle(fontSize: 11, color: p.textMuted),
+                ),
+                const SizedBox(height: 4),
+                Container(
+                  key: const Key('kapi_home_permanent_pwd_badge'),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: permanentPasswordSet ? p.greenSoft : p.amberSoft,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    permanentPasswordSet
+                        ? (isZh ? '已设置' : 'Configured')
+                        : (isZh ? '未设置' : 'Not set'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: permanentPasswordSet ? p.green : p.amber,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (!disableSettings)
+            _KapiIconButton(
+              key: const Key('kapi_home_edit_pwd_btn'),
+              palette: p,
+              icon: Icons.edit_outlined,
+              tooltip: isZh ? '修改密码' : kapiTranslate('Change Password'),
+              onPressed: onOpenSafetySettings,
+            ),
+        ],
+      );
+    }
+
+    final showPermanentPill =
+        accessMode == KapiAccessModeKind.both && permanentPasswordSet;
+
+    return Row(
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
+              Row(
+                children: [
+                  Flexible(
+                    child: Text(
                       isZh ? '一次性密码' : kapiTranslate('One-time Password'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 11, color: p.textMuted),
                     ),
-                    const SizedBox(height: 2),
-                    GestureDetector(
-                      onDoubleTap: _hasCopyablePassword ? onCopyPassword : null,
-                      child: SelectableText(
-                        _displayPassword(),
-                        key: const Key('kapi_home_password_value'),
+                  ),
+                  if (showPermanentPill) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      key: const Key('kapi_home_both_permanent_badge'),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 1),
+                      decoration: BoxDecoration(
+                        color: p.greenSoft,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        isZh ? '固定密码已设置' : 'Permanent set',
                         style: TextStyle(
-                          fontSize: 15,
+                          fontSize: 10,
                           fontWeight: FontWeight.w600,
-                          letterSpacing: 0.9,
-                          color: p.textPrimary,
+                          color: p.green,
                         ),
                       ),
                     ),
                   ],
+                ],
+              ),
+              const SizedBox(height: 2),
+              GestureDetector(
+                onDoubleTap: _hasCopyablePassword ? onCopyPassword : null,
+                child: SelectableText(
+                  _displayPassword(),
+                  key: const Key('kapi_home_password_value'),
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.9,
+                    color: p.textPrimary,
+                  ),
                 ),
               ),
-              if (_hasCopyablePassword) ...[
-                _KapiIconButton(
-                  key: const Key('kapi_home_copy_pwd_btn'),
-                  palette: p,
-                  icon: Icons.copy_rounded,
-                  tooltip: kapiTranslate('Copy to clipboard'),
-                  onPressed: onCopyPassword,
-                ),
-                const SizedBox(width: 5),
-              ],
-              if (showOneTimePassword) ...[
-                _KapiIconButton(
-                  key: const Key('kapi_home_toggle_pwd_btn'),
-                  palette: p,
-                  icon: passwordVisible
-                      ? Icons.visibility_off_outlined
-                      : Icons.visibility_outlined,
-                  tooltip: isZh ? '显示/隐藏' : kapiTranslate('Password'),
-                  onPressed: onTogglePasswordVisible,
-                ),
-                const SizedBox(width: 5),
-                _KapiIconButton(
-                  key: const Key('kapi_home_refresh_pwd_btn'),
-                  palette: p,
-                  icon: Icons.refresh_rounded,
-                  tooltip: isZh ? '刷新密码' : kapiTranslate('Refresh Password'),
-                  onPressed: onRefreshPassword,
-                ),
-              ],
-              if (!disableSettings) ...[
-                const SizedBox(width: 5),
-                _KapiIconButton(
-                  key: const Key('kapi_home_edit_pwd_btn'),
-                  palette: p,
-                  icon: Icons.edit_outlined,
-                  tooltip: isZh ? '修改密码' : kapiTranslate('Change Password'),
-                  onPressed: onOpenSafetySettings,
-                ),
-              ],
             ],
           ),
+        ),
+        if (_hasCopyablePassword) ...[
+          _KapiIconButton(
+            key: const Key('kapi_home_copy_pwd_btn'),
+            palette: p,
+            icon: Icons.copy_rounded,
+            tooltip: kapiTranslate('Copy to clipboard'),
+            onPressed: onCopyPassword,
+          ),
+          const SizedBox(width: 5),
         ],
-      ),
+        if (showOneTimePassword) ...[
+          _KapiIconButton(
+            key: const Key('kapi_home_toggle_pwd_btn'),
+            palette: p,
+            icon: passwordVisible
+                ? Icons.visibility_off_outlined
+                : Icons.visibility_outlined,
+            tooltip: isZh ? '显示/隐藏' : kapiTranslate('Password'),
+            onPressed: onTogglePasswordVisible,
+          ),
+          const SizedBox(width: 5),
+          _KapiIconButton(
+            key: const Key('kapi_home_refresh_pwd_btn'),
+            palette: p,
+            icon: Icons.refresh_rounded,
+            tooltip: isZh ? '刷新密码' : kapiTranslate('Refresh Password'),
+            onPressed: onRefreshPassword,
+          ),
+        ],
+        if (!disableSettings) ...[
+          const SizedBox(width: 5),
+          _KapiIconButton(
+            key: const Key('kapi_home_edit_pwd_btn'),
+            palette: p,
+            icon: Icons.edit_outlined,
+            tooltip: isZh ? '修改密码' : kapiTranslate('Change Password'),
+            onPressed: onOpenSafetySettings,
+          ),
+        ],
+      ],
     );
   }
 
@@ -1958,175 +2140,40 @@ class KapiDesktopHomeContent extends StatelessWidget {
                 },
               ),
               const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: SizedBox(
-                      height: 34,
-                      child: ElevatedButton(
-                        key: const Key('kapi_home_connect_btn'),
-                        onPressed: () {
-                          final id = idController.id.trim();
-                          if (id.isNotEmpty) {
-                            onConnect(
-                              id,
-                              const KapiConnectRequest(KapiConnectMode.remote),
-                            );
-                          }
-                        },
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: p.accent,
-                          foregroundColor: Colors.white,
-                          elevation: 0,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                        ),
-                        child: Text(
-                          isZh ? '连接' : kapiTranslate('Connect'),
-                          style: const TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  PopupMenuButton<KapiConnectRequest>(
-                    key: const Key('kapi_home_connect_mode_btn'),
-                    tooltip: isZh ? '更多连接模式' : kapiTranslate('Connect'),
-                    color: p.surface,
-                    surfaceTintColor: Colors.transparent,
-                    elevation: 6,
-                    padding: EdgeInsets.zero,
-                    offset: const Offset(0, 38),
+              SizedBox(
+                height: 34,
+                child: ElevatedButton(
+                  key: const Key('kapi_home_connect_btn'),
+                  onPressed: () {
+                    final id = idController.id.trim();
+                    if (id.isNotEmpty) {
+                      onConnect(
+                        id,
+                        const KapiConnectRequest(KapiConnectMode.remote),
+                      );
+                    }
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: p.accent,
+                    foregroundColor: Colors.white,
+                    elevation: 0,
                     shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
-                      side: BorderSide(color: p.border),
-                    ),
-                    onSelected: (request) {
-                      final id = idController.id.trim();
-                      if (id.isNotEmpty) onConnect(id, request);
-                    },
-                    itemBuilder: (_) => [
-                      _buildConnectMenuItem(
-                        p,
-                        value: const KapiConnectRequest(
-                            KapiConnectMode.fileTransfer),
-                        label: isZh ? '传输文件' : kapiTranslate('Transfer file'),
-                      ),
-                      _buildConnectMenuItem(
-                        p,
-                        value: const KapiConnectRequest(KapiConnectMode.camera),
-                        label: isZh ? '查看摄像头' : kapiTranslate('View camera'),
-                      ),
-                      _buildConnectMenuItem(
-                        p,
-                        value:
-                            const KapiConnectRequest(KapiConnectMode.terminal),
-                        label: isZh
-                            ? '终端 (beta)'
-                            : '${kapiTranslate('Terminal')} (beta)',
-                      ),
-                      _buildConnectMenuItem(
-                        p,
-                        value: const KapiConnectRequest(
-                            KapiConnectMode.tcpTunneling),
-                        label: isZh ? 'TCP 隧道' : kapiTranslate('TCP tunneling'),
-                      ),
-                      const PopupMenuDivider(height: 8),
-                      _buildConnectMenuItem(
-                        p,
-                        key: const Key('kapi_home_request_approval_remote'),
-                        value: const KapiConnectRequest(
-                          KapiConnectMode.remote,
-                          requestApproval: true,
-                        ),
-                        label: isZh
-                            ? '请求批准 · 连接'
-                            : '${kapiTranslate('Request approval')} · ${kapiTranslate('Connect')}',
-                      ),
-                      _buildConnectMenuItem(
-                        p,
-                        value: const KapiConnectRequest(
-                          KapiConnectMode.fileTransfer,
-                          requestApproval: true,
-                        ),
-                        label: isZh
-                            ? '请求批准 · 传输文件'
-                            : '${kapiTranslate('Request approval')} · ${kapiTranslate('Transfer file')}',
-                      ),
-                      _buildConnectMenuItem(
-                        p,
-                        value: const KapiConnectRequest(
-                          KapiConnectMode.camera,
-                          requestApproval: true,
-                        ),
-                        label: isZh
-                            ? '请求批准 · 查看摄像头'
-                            : '${kapiTranslate('Request approval')} · ${kapiTranslate('View camera')}',
-                      ),
-                      _buildConnectMenuItem(
-                        p,
-                        value: const KapiConnectRequest(
-                          KapiConnectMode.terminal,
-                          requestApproval: true,
-                        ),
-                        label: isZh
-                            ? '请求批准 · 终端'
-                            : '${kapiTranslate('Request approval')} · ${kapiTranslate('Terminal')}',
-                      ),
-                      _buildConnectMenuItem(
-                        p,
-                        value: const KapiConnectRequest(
-                          KapiConnectMode.tcpTunneling,
-                          requestApproval: true,
-                        ),
-                        label: isZh
-                            ? '请求批准 · TCP 隧道'
-                            : '${kapiTranslate('Request approval')} · ${kapiTranslate('TCP tunneling')}',
-                      ),
-                    ],
-                    child: Container(
-                      width: 34,
-                      height: 34,
-                      decoration: BoxDecoration(
-                        color: p.subtle,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: p.border),
-                      ),
-                      child: Icon(
-                        Icons.keyboard_arrow_down_rounded,
-                        size: 18,
-                        color: p.textSecondary,
-                      ),
+                      borderRadius: BorderRadius.circular(8),
                     ),
                   ),
-                ],
+                  child: Text(
+                    isZh ? '连接' : kapiTranslate('Connect'),
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
               ),
             ],
           ),
           const SizedBox(height: 4),
         ],
-      ),
-    );
-  }
-
-  PopupMenuItem<KapiConnectRequest> _buildConnectMenuItem(
-    KapiDesktopPalette p, {
-    Key? key,
-    required KapiConnectRequest value,
-    required String label,
-  }) {
-    return PopupMenuItem<KapiConnectRequest>(
-      key: key,
-      value: value,
-      height: 30,
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      child: Text(
-        label,
-        style: TextStyle(fontSize: 12.5, color: p.textPrimary),
       ),
     );
   }

@@ -11,6 +11,7 @@ import 'package:flutter_hbb/desktop/kapidesk/kapi_server_card.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_sso_login.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
+import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -216,21 +217,99 @@ void main() {
       expect(connectedReq?.mode, KapiConnectMode.remote);
       expect(connectedReq?.requestApproval, isFalse);
 
-      // Request approval mode in dropdown passes requestApproval=true.
-      await tester.tap(find.byKey(const Key('kapi_home_connect_mode_btn')));
-      await tester.pumpAndSettle();
-      await tester
-          .tap(find.byKey(const Key('kapi_home_request_approval_remote')));
-      await tester.pumpAndSettle();
-      expect(connectedId, '1205241953');
-      expect(connectedReq?.mode, KapiConnectMode.remote);
-      expect(connectedReq?.requestApproval, isTrue);
+      // Simplified remote control card has no connect-mode dropdown arrow.
+      expect(find.byKey(const Key('kapi_home_connect_mode_btn')), findsNothing);
 
       // Revealed password + Dark theme renders cleanly with zero overflow.
       await tester.pumpWidget(
         buildHome(brightness: Brightness.dark, passwordVisible: true),
       );
       expect(find.text('ab12cd'), findsOneWidget);
+    });
+
+    testWidgets(
+        'displays clear access states for permanent-only, manual-approval, and both password modes',
+        (tester) async {
+      kapiTranslateOverride = (key) => key == 'Configure' ? '配置' : key;
+      final idController = IDTextEditingController();
+      addTearDown(idController.dispose);
+
+      Widget buildAccess({
+        required String approveMode,
+        required String verificationMethod,
+        required bool permanentPasswordSet,
+        bool showOneTime = true,
+      }) {
+        return _wrapTheme(
+          KapiDesktopHomeContent(
+            serverId: '360 934 354',
+            password: showOneTime ? 'ab12cd' : '-',
+            showOneTimePassword: showOneTime,
+            approveMode: approveMode,
+            verificationMethod: verificationMethod,
+            permanentPasswordSet: permanentPasswordSet,
+            passwordVisible: false,
+            isIncomingOnly: false,
+            isOutgoingOnly: false,
+            disableSettings: false,
+            serviceStopped: false,
+            serviceStatus: SvcStatus.ready,
+            systemError: '',
+            idController: idController,
+            onCopyId: () {},
+            onCopyPassword: () {},
+            onTogglePasswordVisible: () {},
+            onRefreshPassword: () {},
+            onOpenSettings: () {},
+            onOpenSafetySettings: () {},
+            onStartService: () {},
+            onConnect: (_, __) {},
+          ),
+        );
+      }
+
+      // Permanent-only & configured: shows 固定密码 + 已设置 (never 一次性密码: -).
+      await tester.pumpWidget(buildAccess(
+        approveMode: 'password',
+        verificationMethod: kUsePermanentPassword,
+        permanentPasswordSet: true,
+        showOneTime: false,
+      ));
+      expect(find.text('固定密码'), findsOneWidget);
+      expect(find.text('已设置'), findsOneWidget);
+      expect(find.text('一次性密码'), findsNothing);
+      expect(find.byKey(const Key('kapi_home_password_value')), findsNothing);
+
+      // Permanent-only & not set: shows 固定密码 + 未设置.
+      await tester.pumpWidget(buildAccess(
+        approveMode: 'password',
+        verificationMethod: kUsePermanentPassword,
+        permanentPasswordSet: false,
+        showOneTime: false,
+      ));
+      expect(find.text('固定密码'), findsOneWidget);
+      expect(find.text('未设置'), findsOneWidget);
+
+      // Manual approval mode: shows 访问方式 + 手动批准.
+      await tester.pumpWidget(buildAccess(
+        approveMode: 'click',
+        verificationMethod: kUseBothPasswords,
+        permanentPasswordSet: false,
+        showOneTime: false,
+      ));
+      expect(find.text('访问方式'), findsOneWidget);
+      expect(find.text('手动批准'), findsOneWidget);
+
+      // Both modes with permanent password configured: shows 一次性密码 + 固定密码已设置 pill.
+      await tester.pumpWidget(buildAccess(
+        approveMode: '',
+        verificationMethod: kUseBothPasswords,
+        permanentPasswordSet: true,
+        showOneTime: true,
+      ));
+      expect(find.text('一次性密码'), findsOneWidget);
+      expect(find.text('固定密码已设置'), findsOneWidget);
+      expect(find.text('••••••'), findsOneWidget);
     });
 
     testWidgets(
@@ -1562,6 +1641,12 @@ void main() {
 
       await tester.tap(find.byKey(const Key('kapi_peer_menu_529104882')));
       await tester.pumpAndSettle();
+      // Simplified menu removes camera, terminal, TCP tunneling, and request approval.
+      expect(find.text('查看摄像头'), findsNothing);
+      expect(find.text('终端 (beta)'), findsNothing);
+      expect(find.text('TCP 隧道'), findsNothing);
+      expect(find.text('请求批准 · 连接'), findsNothing);
+      expect(find.text('复制设备码'), findsNothing);
       await tester.tap(find.text('传输文件'));
       await tester.pumpAndSettle();
       expect(triggeredAction, KapiPeerCardAction.fileTransfer);

@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
@@ -19,11 +18,6 @@ enum KapiPeerTabKind { myDevices, shared, recent, favorites, lan }
 enum KapiPeerCardAction {
   connect,
   fileTransfer,
-  viewCamera,
-  terminal,
-  tcpTunneling,
-  requestApproval,
-  copyId,
   toggleFavorite,
   addToMyDevices,
   rename,
@@ -488,10 +482,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   Future<void> _connectEntry(
     KapiPeerEntry entry, {
     bool isFileTransfer = false,
-    bool isViewCamera = false,
-    bool isTcpTunneling = false,
-    bool isTerminal = false,
-    String loginMethod = '',
   }) async {
     final peer = entry.peer;
     if (entry.sharedAbName != null) {
@@ -513,13 +503,9 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
       connect(
         context,
         peer.id,
-        loginMethod: loginMethod,
         password: password,
         isSharedPassword: isSharedPassword,
         isFileTransfer: isFileTransfer,
-        isTerminal: isTerminal,
-        isViewCamera: isViewCamera,
-        isTcpTunneling: isTcpTunneling,
       );
       return;
     }
@@ -529,10 +515,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
       peer,
       entry.sourceTab,
       isFileTransfer: isFileTransfer,
-      isViewCamera: isViewCamera,
-      isTcpTunneling: isTcpTunneling,
-      isTerminal: isTerminal,
-      loginMethod: loginMethod,
     );
   }
 
@@ -547,22 +529,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         break;
       case KapiPeerCardAction.fileTransfer:
         await _connectEntry(entry, isFileTransfer: true);
-        break;
-      case KapiPeerCardAction.viewCamera:
-        await _connectEntry(entry, isViewCamera: true);
-        break;
-      case KapiPeerCardAction.terminal:
-        await _connectEntry(entry, isTerminal: true);
-        break;
-      case KapiPeerCardAction.tcpTunneling:
-        await _connectEntry(entry, isTcpTunneling: true);
-        break;
-      case KapiPeerCardAction.requestApproval:
-        await _connectEntry(entry, loginMethod: 'request-approval');
-        break;
-      case KapiPeerCardAction.copyId:
-        await Clipboard.setData(ClipboardData(text: formatID(peer.id)));
-        showToast(translate('Copied'));
         break;
       case KapiPeerCardAction.toggleFavorite:
         final favs = (await bind.mainGetFav()).toList();
@@ -1248,32 +1214,21 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     }
 
     return [
-      item(KapiPeerCardAction.fileTransfer,
-          isZh ? '传输文件' : kapiTranslate('Transfer file')),
-      item(KapiPeerCardAction.viewCamera,
-          isZh ? '查看摄像头' : kapiTranslate('View camera')),
-      item(KapiPeerCardAction.terminal,
-          isZh ? '终端 (beta)' : '${kapiTranslate('Terminal')} (beta)'),
-      item(KapiPeerCardAction.tcpTunneling,
-          isZh ? 'TCP 隧道' : kapiTranslate('TCP tunneling')),
       item(
-        KapiPeerCardAction.requestApproval,
-        isZh
-            ? '请求批准 · 连接'
-            : '${kapiTranslate('Request approval')} · ${kapiTranslate('Connect')}',
-      ),
-      const PopupMenuDivider(height: 8),
-      item(KapiPeerCardAction.copyId, isZh ? '复制设备码' : 'Copy ID'),
-      item(
-        KapiPeerCardAction.toggleFavorite,
-        entry.isFavorite
-            ? (isZh ? '取消收藏' : 'Remove favorite')
-            : (isZh ? '添加到收藏' : 'Add to favorites'),
+        KapiPeerCardAction.fileTransfer,
+        isZh ? '传输文件' : kapiTranslate('Transfer file'),
       ),
       if (entry.canAddToMyDevices)
         item(
           KapiPeerCardAction.addToMyDevices,
           isZh ? '保存到我的设备' : 'Add to My Devices',
+        )
+      else
+        item(
+          KapiPeerCardAction.toggleFavorite,
+          entry.isFavorite
+              ? (isZh ? '取消收藏' : 'Remove favorite')
+              : (isZh ? '收藏' : 'Favorite'),
         ),
       if (entry.canRename)
         item(KapiPeerCardAction.rename, isZh ? '重命名' : kapiTranslate('Rename')),

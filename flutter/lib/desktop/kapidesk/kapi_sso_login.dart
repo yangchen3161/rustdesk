@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
-import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
@@ -189,13 +188,11 @@ class KapiSsoLoginDialogContent extends StatelessWidget {
   final String? activeOp;
   final String? authUrl;
   final String? errorMessage;
-  final bool allowLegacyPasswordFallback;
   final ValueChanged<KapiOidcProvider> onSelectProvider;
   final VoidCallback onCancelAuth;
   final VoidCallback onRetryLoad;
   final ValueChanged<String>? onOpenAuthUrl;
   final ValueChanged<String>? onCopyAuthUrl;
-  final VoidCallback? onOpenLegacyLogin;
   final VoidCallback onClose;
 
   const KapiSsoLoginDialogContent({
@@ -206,13 +203,11 @@ class KapiSsoLoginDialogContent extends StatelessWidget {
     this.activeOp,
     this.authUrl,
     this.errorMessage,
-    this.allowLegacyPasswordFallback = false,
     required this.onSelectProvider,
     required this.onCancelAuth,
     required this.onRetryLoad,
     this.onOpenAuthUrl,
     this.onCopyAuthUrl,
-    this.onOpenLegacyLogin,
     required this.onClose,
   }) : super(key: key);
 
@@ -406,30 +401,6 @@ class KapiSsoLoginDialogContent extends StatelessWidget {
                 ],
               ),
             ],
-          ] else if (allowLegacyPasswordFallback &&
-              onOpenLegacyLogin != null) ...[
-            SizedBox(
-              height: 42,
-              child: ElevatedButton(
-                key: const Key('kapi_sso_legacy_fallback_btn'),
-                onPressed: onOpenLegacyLogin,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: p.accent,
-                  foregroundColor: Colors.white,
-                  elevation: 0,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                ),
-                child: Text(
-                  isZh ? '使用服务器账号登录' : kapiTranslate('Login'),
-                  style: const TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ),
           ] else ...[
             SizedBox(
               height: 40,
@@ -596,7 +567,6 @@ Future<bool?> showKapiSsoLoginDialog(
       brandName ?? resolveKapiMacBrandName(bind.mainGetAppNameSync());
   if (!context.mounted) return null;
 
-  bool openLegacyAfterClose = false;
   final result = await showDialog<bool>(
     context: context,
     barrierDismissible: true,
@@ -607,18 +577,11 @@ Future<bool?> showKapiSsoLoginDialog(
       insetPadding: const EdgeInsets.all(24),
       child: _KapiSsoLoginDialogHost(
         brandName: resolvedBrand,
-        onRequestLegacyLogin: () {
-          openLegacyAfterClose = true;
-          Navigator.of(dialogCtx).pop(false);
-        },
         onDone: (success) => Navigator.of(dialogCtx).pop(success),
       ),
     ),
   );
 
-  if (openLegacyAfterClose) {
-    return await loginDialog();
-  }
   if (result == true) {
     await UserModel.updateOtherModels();
     final isZh = kapiTranslate('Login') == '登录';
@@ -629,12 +592,10 @@ Future<bool?> showKapiSsoLoginDialog(
 
 class _KapiSsoLoginDialogHost extends StatefulWidget {
   final String brandName;
-  final VoidCallback onRequestLegacyLogin;
   final ValueChanged<bool> onDone;
 
   const _KapiSsoLoginDialogHost({
     required this.brandName,
-    required this.onRequestLegacyLogin,
     required this.onDone,
   });
 
@@ -646,7 +607,6 @@ class _KapiSsoLoginDialogHost extends StatefulWidget {
 class _KapiSsoLoginDialogHostState extends State<_KapiSsoLoginDialogHost> {
   bool _isLoadingOptions = true;
   List<KapiOidcProvider> _providers = const [];
-  bool _allowLegacyFallback = false;
   String? _activeOp;
   String? _authUrl;
   String? _openedUrl;
@@ -685,16 +645,13 @@ class _KapiSsoLoginDialogHostState extends State<_KapiSsoLoginDialogHost> {
     });
     try {
       await ensureKapiMacApiServerDefault(forceForExplicitLogin: true);
-      final apiServer = await bind.mainGetApiServer();
       final raw = await UserModel.queryOidcLoginOptions();
       if (!mounted) return;
       final parsed = parseKapiOidcProviders(raw);
-      final isKapiApi = isKapiDefaultApiServer(apiServer);
       setState(() {
         _isLoadingOptions = false;
         _providers = parsed;
-        _allowLegacyFallback = parsed.isEmpty && !isKapiApi;
-        if (parsed.isEmpty && isKapiApi) {
+        if (parsed.isEmpty) {
           _errorMessage = '未获取到公司 SSO 登录项，请稍后重试';
         }
       });
@@ -703,7 +660,6 @@ class _KapiSsoLoginDialogHostState extends State<_KapiSsoLoginDialogHost> {
       setState(() {
         _isLoadingOptions = false;
         _providers = const [];
-        _allowLegacyFallback = false;
         _errorMessage = e.toString();
       });
     }
@@ -866,13 +822,11 @@ class _KapiSsoLoginDialogHostState extends State<_KapiSsoLoginDialogHost> {
       activeOp: _activeOp,
       authUrl: _authUrl,
       errorMessage: _errorMessage,
-      allowLegacyPasswordFallback: _allowLegacyFallback,
       onSelectProvider: _startAuth,
       onCancelAuth: _cancelActiveAuth,
       onRetryLoad: _loadProviders,
       onOpenAuthUrl: _openBrowser,
       onCopyAuthUrl: _copyAuthUrl,
-      onOpenLegacyLogin: widget.onRequestLegacyLogin,
       onClose: () {
         if (_activeOp != null) {
           unawaited(_cancelActiveAuth());
