@@ -6773,9 +6773,47 @@ pub async fn handle_hash(
         return true;
     }
 
+    let mut account_ticket = String::new();
+    if hash.kapi_account_ticket_supported
+        && !hash.kapi_ticket_nonce.is_empty()
+        && !request_approval
+    {
+        let access_token = LocalConfig::get_option("access_token");
+        let (has_other_server, target_peer_id, source_peer_id) = {
+            let guard = lc.read().unwrap();
+            (
+                guard.other_server.is_some(),
+                guard.id.clone(),
+                Config::get_id(),
+            )
+        };
+        if !access_token.is_empty() && !has_other_server {
+            let api_server = crate::common::get_api_server(
+                Config::get_option("api-server"),
+                Config::get_option("custom-rendezvous-server"),
+            );
+            let ch = crate::kapi_account_trust::compute_challenge_hash(
+                &hash.salt,
+                &hash.challenge,
+                &hash.kapi_ticket_nonce,
+            );
+            if let Some(ticket) = crate::kapi_account_trust::fetch_connect_ticket(
+                &api_server,
+                &access_token,
+                &target_peer_id,
+                &source_peer_id,
+                &ch,
+            )
+            .await
+            {
+                account_ticket = ticket;
+            }
+        }
+    }
+
     let password = if password.is_empty() {
         // login without password, the remote side can click accept
-        if !request_approval {
+        if !request_approval && account_ticket.is_empty() {
             interface.msgbox("input-password", "Password Required", "", "");
         }
         Vec::new()
@@ -6795,11 +6833,12 @@ pub async fn handle_hash(
         );
     }
 
-    if let Err(error) = send_login(
+    if let Err(error) = send_login_with_ticket(
         lc.clone(),
         String::new(),
         String::new(),
         password,
+        account_ticket,
         trust,
         peer,
     )
@@ -6921,10 +6960,27 @@ async fn send_login(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
-    let msg_out = lc
+    send_login_with_ticket(lc, os_username, os_password, password, String::new(), trust, peer).await
+}
+
+async fn send_login_with_ticket(
+    lc: Arc<RwLock<LoginConfigHandler>>,
+    os_username: String,
+    os_password: String,
+    password: Vec<u8>,
+    account_ticket: String,
+    trust: &mut crate::trusted_devices::client::Session,
+    peer: &mut Stream,
+) -> ResultType<()> {
+    let mut msg_out = lc
         .read()
         .unwrap()
         .create_login_msg(os_username, os_password, password);
+    if !account_ticket.is_empty() {
+        if let Some(message::Union::LoginRequest(lr)) = msg_out.union.as_mut() {
+            lr.kapi_account_ticket = account_ticket;
+        }
+    }
     let msg_out = trust.login(msg_out).await?;
     peer.send(&msg_out).await
 }

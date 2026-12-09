@@ -5,6 +5,7 @@ import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
+import 'package:flutter_hbb/models/kapi_account_trust.dart';
 import 'package:get/get.dart';
 
 import '../common.dart';
@@ -122,6 +123,9 @@ class UserModel {
 
       final user = UserPayload.fromJson(data);
       _parseAndUpdateUser(user);
+      await applyKapiAccountTrustPayload(
+        data is Map<String, dynamic> ? data : null,
+      );
     } catch (e) {
       if (!isCurrentUserToken(token)) return;
       debugPrint('Failed to refreshCurrentUser: $e');
@@ -160,6 +164,7 @@ class UserModel {
   Future<void> reset({bool resetOther = false}) async {
     await bind.mainSetLocalOption(key: 'access_token', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
+    await clearKapiAccountTrust();
     userName.value = '';
     displayName.value = '';
     avatar.value = '';

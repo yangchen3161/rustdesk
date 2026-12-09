@@ -543,9 +543,16 @@ impl Connection {
         let _raii_control_permissions_id =
             raii::ControlPermissionsID::new(id, &control_permissions);
         let salt = Config::get_effective_permanent_password_salt();
+        let ticket_supported = crate::kapi_account_trust::host_supports_account_ticket();
         let hash = Hash {
             salt,
             challenge: Config::get_auto_password(6),
+            kapi_account_ticket_supported: ticket_supported,
+            kapi_ticket_nonce: if ticket_supported {
+                crate::kapi_account_trust::generate_ticket_nonce()
+            } else {
+                String::new()
+            },
             ..Default::default()
         };
         let (tx_from_cm_holder, mut rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
@@ -1905,6 +1912,7 @@ impl Connection {
             return false;
         }
         self.lr.trusted_device_v2_token.clear();
+        self.lr.kapi_account_ticket.clear();
         self.authorized = true;
         self.unauthorized_id = None;
         // One-time means gone once it has let a peer in, not once that peer
@@ -3039,6 +3047,67 @@ impl Connection {
             let allow_logon_screen_password =
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
+
+            if !lr.kapi_account_ticket.is_empty() {
+                let ticket = lr.kapi_account_ticket.clone();
+                self.lr.kapi_account_ticket.clear();
+                let verify_result = if !self.hash.kapi_account_ticket_supported
+                    || self.hash.kapi_ticket_nonce.is_empty()
+                {
+                    Err(crate::kapi_account_trust::TicketVerifyError::Disabled)
+                } else {
+                    let ch = crate::kapi_account_trust::compute_challenge_hash(
+                        &self.hash.salt,
+                        &self.hash.challenge,
+                        &self.hash.kapi_ticket_nonce,
+                    );
+                    crate::kapi_account_trust::verify_ticket_from_config(
+                        &ticket,
+                        &Config::get_id(),
+                        &ch,
+                    )
+                };
+                match verify_result {
+                    Ok(verified) => {
+                        log::info!(
+                            "#{} Authorized via KapiDesk account ticket (scope={}, actor={})",
+                            self.inner.id,
+                            verified.scope,
+                            verified.actor_username
+                        );
+                        if !self.send_logon_response_and_keep_alive().await {
+                            return false;
+                        }
+                        let peer_name = if !verified.actor_name.is_empty()
+                            && !lr.my_name.contains(&verified.actor_name)
+                        {
+                            format!("{} ({})", lr.my_name, verified.actor_name)
+                        } else {
+                            lr.my_name.clone()
+                        };
+                        self.try_start_cm(lr.my_id.clone(), peer_name, self.authorized);
+                        return true;
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "#{} Rejected KapiDesk account ticket: {}",
+                            self.inner.id,
+                            err
+                        );
+                        if lr.password.is_empty() {
+                            let click_only = (password::approve_mode() == ApproveMode::Click
+                                && !allow_logon_screen_password)
+                                || (password::approve_mode() == ApproveMode::Both
+                                    && !password::has_valid_password());
+                            if !click_only {
+                                self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_EMPTY)
+                                    .await;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
 
             if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()

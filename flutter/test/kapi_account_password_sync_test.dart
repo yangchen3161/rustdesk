@@ -457,7 +457,19 @@ void main() {
       binding.currentAbNameOption = 'Team';
       await gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: true);
 
-      // Verify pre-login migration POSTs: only missing pre-login peers, never cloud-existing or shared-team-peer.
+      // Initial pull stages pre-login peers for explicit user confirmation instead of silently uploading them.
+      expect(
+          binding.requests
+              .where((r) => r.uri.path == '/api/ab/peer/add/personal-guid'),
+          isEmpty);
+      expect(
+          gFFI.abModel.pendingPreLoginSyncPeers.map((e) => e.id).toList(),
+          ['prelogin-recent', 'prelogin-fav']);
+
+      // User confirms sync -> uploads ONLY missing pre-login peers, never cloud-existing or shared-team-peer.
+      final synced = await gFFI.abModel.syncPendingPreLoginPeersToAccount();
+      expect(synced, 2);
+      expect(gFFI.abModel.pendingPreLoginSyncPeers, isEmpty);
       final addReqs = binding.requests
           .where((r) =>
               r.method == 'POST' &&
@@ -633,7 +645,7 @@ void main() {
         }
       };
 
-      // 1. Anonymous pre-login -> Account A (alice) first login: SHOULD migrate.
+      // 1. Anonymous pre-login -> Account A (alice) first login: stages pending peer, syncs on confirm.
       binding.token = 'tok-alice-1';
       gFFI.userModel.userName.value = 'alice';
       binding.recentPeersForAb = [
@@ -644,6 +656,13 @@ void main() {
         },
       ];
       await gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: true);
+      expect(gFFI.abModel.pendingPreLoginSyncPeers.map((e) => e.id).toList(),
+          ['alice-prelogin']);
+      expect(
+          binding.requests
+              .where((r) => r.method == 'POST' && r.uri.path.contains('/peer/add/')),
+          isEmpty);
+      expect(await gFFI.abModel.syncPendingPreLoginPeersToAccount(), 1);
       expect(
           binding.requests
               .where((r) => r.method == 'POST' && r.uri.path.contains('/peer/add/'))
@@ -659,7 +678,7 @@ void main() {
           'https://ab.test|alice');
       binding.resetTracking();
 
-      // 3. Same Account A (alice) re-logs in with another local peer -> SHOULD migrate.
+      // 3. Same Account A (alice) re-logs in with another local peer -> stages only new peer, syncs on confirm.
       binding.token = 'tok-alice-2';
       gFFI.userModel.userName.value = 'alice';
       cloudPeersByToken['tok-alice-2'] = [
@@ -682,6 +701,9 @@ void main() {
         },
       ];
       await gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: true);
+      expect(gFFI.abModel.pendingPreLoginSyncPeers.map((e) => e.id).toList(),
+          ['alice-relogin']);
+      expect(await gFFI.abModel.syncPendingPreLoginPeersToAccount(), 1);
       expect(
           binding.requests
               .where((r) => r.method == 'POST' && r.uri.path.contains('/peer/add/'))
@@ -692,12 +714,13 @@ void main() {
           'https://ab.test|alice');
 
       // 4. Account A logs out and Account B (bob) logs in on same device:
-      // MUST NOT upload Alice's leftover local peers/hashes into Bob's Personal AB!
+      // MUST NOT offer or upload Alice's leftover local peers/hashes into Bob's Personal AB!
       await gFFI.abModel.reset();
       binding.resetTracking();
       binding.token = 'tok-bob-1';
       gFFI.userModel.userName.value = 'bob';
       await gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: true);
+      expect(gFFI.abModel.pendingPreLoginSyncPeers, isEmpty);
 
       expect(
           binding.requests

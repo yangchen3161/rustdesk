@@ -16,6 +16,7 @@ import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/mobile/mobile_connect_warmup.dart';
 import 'package:flutter_hbb/mobile/widgets/dialog.dart';
+import 'package:flutter_hbb/models/kapi_account_trust.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
@@ -1171,8 +1172,56 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
         ],
       ).marginOnly(left: 30);
 
+      final sameAccountPassless = Row(
+        children: [
+          Flexible(
+            child: CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              dense: true,
+              title: Text(translate('Login') == '登录'
+                  ? '允许同账号设备免密连接'
+                  : 'Allow passwordless connection from same SSO account'),
+              value: isKapiSameAccountConnectEnabled(),
+              onChanged: locked
+                  ? null
+                  : (v) async {
+                      if (v == null) return;
+                      await setKapiSameAccountConnectEnabled(v);
+                      if (mounted) setState(() {});
+                    },
+            ),
+          ),
+        ],
+      ).marginOnly(left: 30);
+
+      final sharedAccountPassless = Row(
+        children: [
+          Flexible(
+            child: CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              dense: true,
+              title: Text(translate('Login') == '登录'
+                  ? '允许共享给同事的设备免密连接'
+                  : 'Allow passwordless connection from authorized shared users'),
+              value: isKapiSharedAccountConnectEnabled(),
+              onChanged: locked
+                  ? null
+                  : (v) async {
+                      if (v == null) return;
+                      await setKapiSharedAccountConnectEnabled(v);
+                      if (mounted) setState(() {});
+                    },
+            ),
+          ),
+        ],
+      ).marginOnly(left: 30);
+
       return Column(
         children: [
+          sameAccountPassless,
+          sharedAccountPassless,
           tfa,
           bot,
           trust,

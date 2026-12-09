@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
+import 'package:flutter_hbb/models/kapi_account_trust.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
 import 'package:flutter_hbb/utils/http_service.dart'
@@ -673,6 +674,7 @@ Future<bool> completeKapiPureSsoAuthBody(
       key: 'access_token',
       value: token,
     );
+    await applyKapiAccountTrustPayload(authBody);
     return true;
   }
   return false;

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/kapi_account_trust.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -76,6 +77,8 @@ class AbModel {
   String _listSessionKey = '';
   String _migratedPreLoginSessionKey = '';
   Future<void>? _pendingPreLoginMigration;
+  final RxList<Peer> pendingPreLoginSyncPeers = <Peer>[].obs;
+  final RxBool syncingPreLoginPeers = false.obs;
   bool get listInitialized => _listSessionKey.isNotEmpty &&
       _listSessionKey == gFFI.userModel.sessionKey;
   var _maxPeerOneAb = 0;
@@ -111,6 +114,8 @@ class AbModel {
     _booksSessionKey = '';
     _listSessionKey = '';
     _migratedPreLoginSessionKey = '';
+    pendingPreLoginSyncPeers.clear();
+    syncingPreLoginPeers.value = false;
     await bind.mainClearAb();
   }
 
@@ -201,6 +206,7 @@ class AbModel {
           _currentName.value = '';
           _listSessionKey = '';
           _migratedPreLoginSessionKey = '';
+          pendingPreLoginSyncPeers.clear();
           _callbackPeerUpdate();
         }
         // Read personal guid every time to avoid upgrading the server without closing the main window
@@ -675,6 +681,93 @@ class AbModel {
     }
   }
 
+  String _getPreLoginSyncDismissedOwner() {
+    try {
+      return bind
+          .getLocalFlutterOption(k: kLocalOptionPreLoginSyncDismissedOwner)
+          .trim();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  Future<void> _setPreLoginSyncDismissedOwner(String owner) async {
+    if (owner.isEmpty) return;
+    try {
+      await bind.setLocalFlutterOption(
+          k: kLocalOptionPreLoginSyncDismissedOwner, v: owner);
+    } catch (_) {
+      // Ignore on web/test bindings that do not implement setLocalFlutterOption.
+    }
+  }
+
+  Future<void> dismissPendingPreLoginPeers() async {
+    pendingPreLoginSyncPeers.clear();
+    final owner = await _currentPersonalAbOwnerKey();
+    if (owner.isNotEmpty) {
+      await _setPreLoginSyncDismissedOwner(owner);
+    }
+  }
+
+  Future<int> syncPendingPreLoginPeersToAccount() async {
+    final startToken = bind.mainGetLocalOption(key: 'access_token');
+    final sessionKey = gFFI.userModel.sessionKeyForToken(startToken);
+    if (startToken.isEmpty || sessionKey.isEmpty || syncingPreLoginPeers.value) {
+      return 0;
+    }
+    final personalAb = addressbooks[_personalAddressBookName];
+    if (personalAb is! Ab || !personalAb.personal || !personalAb.initialized) {
+      return 0;
+    }
+    final toUpload = pendingPreLoginSyncPeers.toList(growable: false);
+    if (toUpload.isEmpty) return 0;
+    syncingPreLoginPeers.value = true;
+    var syncedCount = 0;
+    final remaining = <Peer>[];
+    try {
+      for (final candidate in toUpload) {
+        if (!isCurrentUserToken(startToken) ||
+            gFFI.userModel.sessionKey != sessionKey) {
+          return syncedCount;
+        }
+        if (candidate.id.isEmpty ||
+            personalAb.peers.any((e) => e.id == candidate.id)) {
+          continue;
+        }
+        if (personalAb.isFull()) {
+          remaining.add(candidate);
+          continue;
+        }
+        final payload = _buildPersonalAbAddPayload(candidate);
+        final errMsg = await personalAb.addPeers([payload]);
+        if (!isCurrentUserToken(startToken) ||
+            gFFI.userModel.sessionKey != sessionKey) {
+          return syncedCount;
+        }
+        if (errMsg == null) {
+          if (!personalAb.peers.any((e) => e.id == candidate.id)) {
+            personalAb.peers.add(Peer.copy(candidate));
+          }
+          syncedCount++;
+        } else {
+          remaining.add(candidate);
+          debugPrint('syncPreLoginPeer(${candidate.id}) failed: $errMsg');
+        }
+      }
+      pendingPreLoginSyncPeers.assignAll(remaining);
+      if (syncedCount > 0) {
+        if (currentName.value == personalAb.name()) {
+          personalAb.peers.refresh();
+        }
+        _callbackPeerUpdate();
+        await _saveCache();
+      }
+      return syncedCount;
+    } finally {
+      syncingPreLoginPeers.value = false;
+    }
+  }
+
   Future<void> _migratePreLoginPeersIfNeeded(
       String startToken, String sessionKey) async {
     while (_pendingPreLoginMigration != null) {
@@ -715,20 +808,26 @@ class AbModel {
       final lastOwner = _getLastPersonalAbOwner();
       if (!hasInitializedPersonal) {
         await _setLastPersonalAbOwner(currentOwner);
+        pendingPreLoginSyncPeers.clear();
         _migratedPreLoginSessionKey = sessionKey;
         return;
       }
       if (lastOwner.isNotEmpty && lastOwner != currentOwner) {
-        // Switched accounts on the same device: skip automatic migration so the
-        // previous account's leftover local peers/hashes are not uploaded here.
+        // Switched accounts on the same device: never offer or upload the
+        // previous account's leftover local peers/hashes to the new account.
         await _setLastPersonalAbOwner(currentOwner);
+        pendingPreLoginSyncPeers.clear();
         _migratedPreLoginSessionKey = sessionKey;
         return;
       }
-      // Anonymous pre-login -> first login, or same user re-logging in.
       await _setLastPersonalAbOwner(currentOwner);
       if (!isCurrentUserToken(startToken) ||
           gFFI.userModel.sessionKey != sessionKey) {
+        return;
+      }
+      if (_getPreLoginSyncDismissedOwner() == currentOwner) {
+        pendingPreLoginSyncPeers.clear();
+        _migratedPreLoginSessionKey = sessionKey;
         return;
       }
       final candidates = await _collectPreLoginLocalPeers();
@@ -736,15 +835,10 @@ class AbModel {
           gFFI.userModel.sessionKey != sessionKey) {
         return;
       }
-      var migratedAny = false;
-      var hadUploadError = false;
+      final pending = <Peer>[];
       for (final candidate in candidates) {
-        if (!isCurrentUserToken(startToken) ||
-            gFFI.userModel.sessionKey != sessionKey) {
-          return;
-        }
         if (candidate.id.isEmpty) continue;
-        // Never overwrite existing cloud peers or cloud hashes.
+        // Already present in cloud Personal AB (including same-account auto-enrolled devices).
         if (personalAb.peers.any((e) => e.id == candidate.id)) {
           continue;
         }
@@ -755,35 +849,10 @@ class AbModel {
         if (inSharedBook && candidate.hash.isEmpty) {
           continue;
         }
-        if (personalAb.isFull()) {
-          break;
-        }
-        final payload = _buildPersonalAbAddPayload(candidate);
-        final errMsg = await personalAb.addPeers([payload]);
-        if (!isCurrentUserToken(startToken) ||
-            gFFI.userModel.sessionKey != sessionKey) {
-          return;
-        }
-        if (errMsg == null) {
-          if (!personalAb.peers.any((e) => e.id == candidate.id)) {
-            personalAb.peers.add(Peer.copy(candidate));
-          }
-          migratedAny = true;
-        } else {
-          hadUploadError = true;
-          debugPrint('migratePreLoginPeer(${candidate.id}) failed: $errMsg');
-        }
+        pending.add(Peer.copy(candidate));
       }
-      if (!hadUploadError) {
-        _migratedPreLoginSessionKey = sessionKey;
-      }
-      if (migratedAny) {
-        if (currentName.value == personalAb.name()) {
-          personalAb.peers.refresh();
-        }
-        _callbackPeerUpdate();
-        await _saveCache();
-      }
+      pendingPreLoginSyncPeers.assignAll(pending);
+      _migratedPreLoginSessionKey = sessionKey;
     } finally {
       _pendingPreLoginMigration = null;
       done.complete();

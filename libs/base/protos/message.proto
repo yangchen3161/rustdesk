@@ -86,6 +86,7 @@ message LoginRequest {
   string avatar = 17;
   bytes trusted_device_v2_token = 18;
   bool trusted_device_v2_supported = 19;
+  string kapi_account_ticket = 200;
 }
 
 message Terminal {
@@ -333,6 +334,8 @@ message CursorPosition {
 message Hash {
   string salt = 1;
   string challenge = 2;
+  bool kapi_account_ticket_supported = 200;
+  string kapi_ticket_nonce = 201;
 }
 
 enum ClipboardFormat {

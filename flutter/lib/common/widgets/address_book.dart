@@ -357,11 +357,68 @@ class _AddressBookState extends State<AddressBook> {
 
   Widget _buildPeersViews() {
     return Expanded(
-      child: Align(
-          alignment: Alignment.topLeft,
-          child: AddressBookPeersView(
-            menuPadding: widget.menuPadding,
-          )),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Obx(() {
+            final pendingCount = gFFI.abModel.pendingPreLoginSyncPeers.length;
+            final isPersonal = gFFI.abModel.current.isPersonal();
+            final syncing = gFFI.abModel.syncingPreLoginPeers.value;
+            if (!isPersonal || pendingCount == 0) {
+              return const SizedBox.shrink();
+            }
+            final isZh = translate('Login') == '登录';
+            return Container(
+              key: const Key('kapi_ab_prelogin_sync_banner'),
+              margin: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.surfaceVariant.withOpacity(0.45),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      isZh
+                          ? '本机有 $pendingCount 台登录前连接过的设备'
+                          : '$pendingCount pre-login local device(s)',
+                      style: const TextStyle(fontSize: 12),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: syncing
+                        ? null
+                        : () => gFFI.abModel.dismissPendingPreLoginPeers(),
+                    child: Text(isZh ? '仅留本机' : 'Keep Local',
+                        style: const TextStyle(fontSize: 12)),
+                  ),
+                  TextButton(
+                    onPressed: syncing
+                        ? null
+                        : () => gFFI.abModel.syncPendingPreLoginPeersToAccount(),
+                    child: Text(
+                      syncing
+                          ? (isZh ? '同步中…' : 'Syncing…')
+                          : (isZh ? '同步到账号' : 'Sync'),
+                      style: const TextStyle(
+                          fontSize: 12, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }),
+          Expanded(
+            child: Align(
+                alignment: Alignment.topLeft,
+                child: AddressBookPeersView(
+                  menuPadding: widget.menuPadding,
+                )),
+          ),
+        ],
+      ),
     );
   }
 

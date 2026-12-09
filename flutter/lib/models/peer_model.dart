@@ -22,6 +22,8 @@ class Peer {
   String device_group_name;
   String note;
   bool? sameServer;
+  bool ownedByMe = false;
+  String passwordlessScope = '';
 
   String getId() {
     if (alias != '') {
@@ -45,7 +47,10 @@ class Peer {
         loginName = json['loginName'] ?? '',
         device_group_name = json['device_group_name'] ?? '',
         note = json['note'] is String ? json['note'] : '',
-        sameServer = json['same_server'];
+        sameServer = json['same_server'],
+        ownedByMe = json['owned_by_me'] == true,
+        passwordlessScope =
+            json['passwordless_scope'] is String ? json['passwordless_scope'] : '';
 
   Map<String, dynamic> toJson() {
     return <String, dynamic>{
@@ -64,6 +69,8 @@ class Peer {
       'device_group_name': device_group_name,
       'note': note,
       'same_server': sameServer,
+      'owned_by_me': ownedByMe,
+      'passwordless_scope': passwordlessScope,
     };
   }
 
@@ -109,6 +116,8 @@ class Peer {
     required this.device_group_name,
     required this.note,
     this.sameServer,
+    this.ownedByMe = false,
+    this.passwordlessScope = '',
   });
 
   Peer.loading()
@@ -142,7 +151,9 @@ class Peer {
         rdpUsername == other.rdpUsername &&
         device_group_name == other.device_group_name &&
         loginName == other.loginName &&
-        note == other.note;
+        note == other.note &&
+        ownedByMe == other.ownedByMe &&
+        passwordlessScope == other.passwordlessScope;
   }
 
   factory Peer.copy(Peer other) {
@@ -161,7 +172,9 @@ class Peer {
         loginName: other.loginName,
         device_group_name: other.device_group_name,
         note: other.note,
-        sameServer: other.sameServer);
+        sameServer: other.sameServer,
+        ownedByMe: other.ownedByMe,
+        passwordlessScope: other.passwordlessScope);
     peer.online = other.online;
     return peer;
   }

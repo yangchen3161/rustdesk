@@ -483,13 +483,23 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     switch (tab) {
       case KapiPeerTabKind.myDevices:
         if (personalAb == null) return const [];
-        return personalAb.peers.map((peer) {
+        final sortedPeers = personalAb.peers.toList(growable: false)
+          ..sort((a, b) {
+            final aSelf = myCleanId.isNotEmpty && trimID(a.id) == myCleanId;
+            final bSelf = myCleanId.isNotEmpty && trimID(b.id) == myCleanId;
+            if (aSelf != bSelf) return aSelf ? -1 : 1;
+            if (a.ownedByMe != b.ownedByMe) return a.ownedByMe ? -1 : 1;
+            return 0;
+          });
+        return sortedPeers.map((peer) {
           final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
           final tag = isSelf
               ? (isZh ? '本机' : 'This Mac')
-              : (peer.tags.isNotEmpty
-                  ? peer.tags.first.toString()
-                  : (isZh ? '云端同步' : 'Cloud'));
+              : (peer.ownedByMe
+                  ? (isZh ? '同账号免密' : 'Passwordless')
+                  : (peer.tags.isNotEmpty
+                      ? peer.tags.first.toString()
+                      : (isZh ? '云端同步' : 'Cloud')));
           return KapiPeerEntry(
             peer: peer,
             sourceTab: PeerTabIndex.ab,
@@ -808,6 +818,10 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
       }
       gFFI.groupModel.peers.length;
       gFFI.groupModel.groupLoading.value;
+      final pendingPreLoginCount = activeTab == KapiPeerTabKind.myDevices
+          ? gFFI.abModel.pendingPreLoginSyncPeers.length
+          : 0;
+      final isSyncingPreLogin = gFFI.abModel.syncingPreLoginPeers.value;
 
       final entries = _collectEntries(activeTab, isZh, svcStatus);
       final visibleIds = <String>{
@@ -845,6 +859,12 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         isLoading: isLoading,
         errorMessage: errorMessage,
         showRefresh: isCloudTab || activeTab == KapiPeerTabKind.lan,
+        pendingPreLoginCount: pendingPreLoginCount,
+        isSyncingPreLogin: isSyncingPreLogin,
+        onSyncPreLoginPeers: () =>
+            unawaited(gFFI.abModel.syncPendingPreLoginPeersToAccount()),
+        onDismissPreLoginPeers: () =>
+            unawaited(gFFI.abModel.dismissPendingPreLoginPeers()),
         onSelectTab: (tab) {
           setState(() => _activeTab = tab);
           _loadTabData(tab, forceCloud: false);
@@ -897,6 +917,10 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
   final bool isLoading;
   final String? errorMessage;
   final bool showRefresh;
+  final int pendingPreLoginCount;
+  final bool isSyncingPreLogin;
+  final VoidCallback? onSyncPreLoginPeers;
+  final VoidCallback? onDismissPreLoginPeers;
   final ValueChanged<KapiPeerTabKind> onSelectTab;
   final VoidCallback onToggleSearch;
   final ValueChanged<String> onSearchChanged;
@@ -918,6 +942,10 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     this.isLoading = false,
     this.errorMessage,
     this.showRefresh = false,
+    this.pendingPreLoginCount = 0,
+    this.isSyncingPreLogin = false,
+    this.onSyncPreLoginPeers,
+    this.onDismissPreLoginPeers,
     required this.onSelectTab,
     required this.onToggleSearch,
     required this.onSearchChanged,
@@ -1028,6 +1056,67 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 10),
+        if (activeTab == KapiPeerTabKind.myDevices &&
+            pendingPreLoginCount > 0) ...[
+          Container(
+            key: const Key('kapi_prelogin_sync_banner'),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            decoration: BoxDecoration(
+              color: p.subtle,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: p.border),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.devices_other_rounded, size: 15, color: p.accent),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    isZh
+                        ? '检测到本机有 $pendingPreLoginCount 台登录前连接过的设备'
+                        : '$pendingPreLoginCount pre-login local device(s) found',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12, color: p.textPrimary),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                TextButton(
+                  key: const Key('kapi_prelogin_sync_dismiss_btn'),
+                  onPressed: isSyncingPreLogin ? null : onDismissPreLoginPeers,
+                  style: TextButton.styleFrom(
+                    foregroundColor: p.textSecondary,
+                    minimumSize: const Size(0, 26),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  child: Text(
+                    isZh ? '仅留本机' : 'Keep Local',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                ElevatedButton(
+                  key: const Key('kapi_prelogin_sync_confirm_btn'),
+                  onPressed: isSyncingPreLogin ? null : onSyncPreLoginPeers,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: p.accent,
+                    foregroundColor: Colors.white,
+                    elevation: 0,
+                    minimumSize: const Size(0, 26),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  child: Text(
+                    isSyncingPreLogin
+                        ? (isZh ? '同步中…' : 'Syncing…')
+                        : (isZh ? '同步到账号' : 'Sync to Account'),
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
         Expanded(
           child: _buildBody(
             p,
