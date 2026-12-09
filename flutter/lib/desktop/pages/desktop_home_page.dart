@@ -72,21 +72,27 @@ class _DesktopHomePageState extends State<DesktopHomePage>
               DesktopSettingPage.switch2page(SettingsTabKey.safety),
           onRequestScreenRecording: () {
             bind.mainIsCanScreenRecording(prompt: true);
-            launchUrl(Uri.parse(
-                'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'));
             watchIsCanScreenRecording = true;
+            Future.delayed(const Duration(milliseconds: 250), () {
+              launchUrl(Uri.parse(
+                  'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'));
+            });
           },
           onRequestAccessibility: () {
             bind.mainIsProcessTrusted(prompt: true);
-            launchUrl(Uri.parse(
-                'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'));
             watchIsProcessTrust = true;
+            Future.delayed(const Duration(milliseconds: 250), () {
+              launchUrl(Uri.parse(
+                  'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'));
+            });
           },
           onRequestInputMonitoring: () {
             bind.mainIsCanInputMonitoring(prompt: true);
-            launchUrl(Uri.parse(
-                'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent'));
             watchIsInputMonitoring = true;
+            Future.delayed(const Duration(milliseconds: 250), () {
+              launchUrl(Uri.parse(
+                  'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent'));
+            });
           },
           onInstallDaemon: () {
             bind.mainIsInstalledDaemon(prompt: true);

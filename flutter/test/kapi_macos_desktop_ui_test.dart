@@ -62,6 +62,33 @@ void main() {
         kapiBrandizeText('Grant RustDesk "Accessibility"', brandName: 'AcmeDesk'),
         'Grant AcmeDesk "Accessibility"',
       );
+
+      expect(
+        resolveKapiAppBundlePath('/Applications/KapiDesk.app/Contents/MacOS/RustDesk'),
+        '/Applications/KapiDesk.app',
+      );
+      expect(resolveKapiAppBundlePath('/usr/local/bin/rustdesk'), isNull);
+      expect(
+        isKapiAppInApplications('/Applications/KapiDesk.app/Contents/MacOS/RustDesk'),
+        isTrue,
+      );
+      expect(
+        isKapiAppInApplications(
+          '/Users/alice/Applications/KapiDesk.app/Contents/MacOS/RustDesk',
+          homeDir: '/Users/alice',
+        ),
+        isTrue,
+      );
+      expect(
+        isKapiAppInApplications('/Volumes/KapiDesk 1.5.3/KapiDesk.app/Contents/MacOS/RustDesk'),
+        isFalse,
+      );
+      expect(
+        isKapiAppInApplications(
+          '/private/var/folders/xx/AppTranslocation/ABC/d/KapiDesk.app/Contents/MacOS/RustDesk',
+        ),
+        isFalse,
+      );
     });
 
     testWidgets('resolves Light and Dark palettes from Theme brightness',
@@ -212,6 +239,8 @@ void main() {
       var permTriggered = false;
       var accTriggered = false;
       var inputTriggered = false;
+      var openAppsTriggered = false;
+      var revealAppTriggered = false;
       var updateTriggered = false;
       var changelogTriggered = false;
       var updateDismissed = false;
@@ -238,6 +267,9 @@ void main() {
               onOpenChangelog: () => changelogTriggered = true,
               onDismiss: () => updateDismissed = true,
             ),
+            needsInstallInApplications: true,
+            onOpenApplicationsGuide: () => openAppsTriggered = true,
+            onRevealAppInFinder: () => revealAppTriggered = true,
             missingPermissions: [
               KapiMissingPermissionItem(
                 label: 'Screen Capture required for KapiDesk',
@@ -273,11 +305,18 @@ void main() {
       expect(find.text('Accessibility required for KapiDesk'), findsOneWidget);
       expect(
           find.text('Input Monitoring required for KapiDesk'), findsOneWidget);
+      expect(find.byKey(const Key('kapi_home_install_apps_strip')), findsOneWidget);
       expect(find.byKey(const Key('kapi_home_permissions_card')), findsOneWidget);
       expect(find.byKey(const Key('kapi_home_update_strip')), findsOneWidget);
       final badgeRect =
           tester.getRect(find.byKey(const Key('kapi_home_header_status_badge')));
       expect(badgeRect.right, closeTo(800 - 16, 1.0));
+
+      await tester.tap(find.byKey(const Key('kapi_home_open_apps_btn')));
+      expect(openAppsTriggered, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_home_reveal_app_btn')));
+      expect(revealAppTriggered, isTrue);
 
       await tester.tap(find.byKey(const Key('kapi_home_alert_action_btn')));
       expect(permTriggered, isTrue);

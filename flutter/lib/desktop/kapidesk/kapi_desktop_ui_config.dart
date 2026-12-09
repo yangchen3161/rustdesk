@@ -46,6 +46,43 @@ String kapiBrandizeText(String text, {String? brandName}) {
   return text.replaceAll('RustDesk', resolved);
 }
 
+/// Extracts the enclosing `.app` bundle path from a macOS executable path
+/// (e.g. `/Applications/KapiDesk.app/Contents/MacOS/RustDesk` ->
+/// `/Applications/KapiDesk.app`). Returns `null` when not running from a `.app`.
+String? resolveKapiAppBundlePath(String executablePath) {
+  final normalized = executablePath.trim();
+  if (normalized.isEmpty) return null;
+  const marker = '.app/';
+  final idx = normalized.indexOf(marker);
+  if (idx != -1) {
+    return normalized.substring(0, idx + 4);
+  }
+  if (normalized.endsWith('.app')) {
+    return normalized;
+  }
+  return null;
+}
+
+/// Returns `true` when the macOS `.app` bundle resides inside `/Applications`
+/// or `~/Applications` (and is not running from a mounted DMG volume or
+/// App Translocation staging path).
+bool isKapiAppInApplications(String executablePath, {String? homeDir}) {
+  final bundlePath = resolveKapiAppBundlePath(executablePath);
+  if (bundlePath == null) return false;
+  if (bundlePath.startsWith('/Applications/')) {
+    return true;
+  }
+  final home = homeDir?.trim() ?? '';
+  if (home.isNotEmpty) {
+    final normalizedHome =
+        home.endsWith('/') ? home.substring(0, home.length - 1) : home;
+    if (bundlePath.startsWith('$normalizedHome/Applications/')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// Collapsed mini-pill window size for the macOS incoming connection card
 /// (28px tab bar + compact 56px pill + vertical breathing room).
 const Size kKapiCmCollapsedWindowSize = Size(300, 96);

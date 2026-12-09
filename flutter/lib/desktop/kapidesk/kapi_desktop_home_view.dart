@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -383,6 +384,21 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     return items;
   }
 
+  void _revealAppInFinder(String bundlePath) {
+    if (!isMacOS) return;
+    unawaited(Process.start('/usr/bin/open', ['-R', bundlePath]).catchError(
+      (_) => Process.start('/usr/bin/open', ['/Applications']),
+    ));
+  }
+
+  void _openApplicationsGuide(String bundlePath) {
+    if (!isMacOS) return;
+    unawaited(Process.start('/usr/bin/open', ['/Applications'])
+        .catchError((_) => Process.start('/usr/bin/true', const [])));
+    unawaited(Process.start('/usr/bin/open', ['-R', bundlePath])
+        .catchError((_) => Process.start('/usr/bin/true', const [])));
+  }
+
   void _connectTo(String peerId, KapiConnectRequest request) {
     final trimmed = trimID(peerId);
     if (trimmed.isEmpty) return;
@@ -403,6 +419,14 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     final isOutgoingOnly = bind.isOutgoingOnly();
     final disableSettings = bind.isDisableSettings();
     final brandName = resolveKapiMacBrandName(bind.mainGetAppNameSync());
+    final resolvedExe = isMacOS ? Platform.resolvedExecutable : '';
+    final appBundlePath = resolveKapiAppBundlePath(resolvedExe);
+    final needsInstallInApplications = isMacOS &&
+        appBundlePath != null &&
+        !isKapiAppInApplications(
+          resolvedExe,
+          homeDir: Platform.environment['HOME'],
+        );
 
     return ChangeNotifierProvider<ServerModel>.value(
       value: widget.serverModel,
@@ -443,6 +467,13 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
               presetPasswordWarning:
                   isOutgoingOnly ? null : buildPresetPasswordWarning(),
               updateNotice: updateNotice,
+              needsInstallInApplications: needsInstallInApplications,
+              onOpenApplicationsGuide: appBundlePath != null
+                  ? () => _openApplicationsGuide(appBundlePath)
+                  : null,
+              onRevealAppInFinder: appBundlePath != null
+                  ? () => _revealAppInFinder(appBundlePath)
+                  : null,
               missingPermissions: missingPermissions,
               peersSection: isIncomingOnly ? null : const PeerTabPage(),
               idController: _idController,
@@ -500,6 +531,9 @@ class KapiDesktopHomeContent extends StatelessWidget {
   final String systemError;
   final Widget? presetPasswordWarning;
   final KapiHomeUpdateNotice? updateNotice;
+  final bool needsInstallInApplications;
+  final VoidCallback? onOpenApplicationsGuide;
+  final VoidCallback? onRevealAppInFinder;
   final List<KapiMissingPermissionItem> missingPermissions;
   final Widget? peersSection;
   final IDTextEditingController idController;
@@ -534,6 +568,9 @@ class KapiDesktopHomeContent extends StatelessWidget {
     required this.systemError,
     this.presetPasswordWarning,
     this.updateNotice,
+    this.needsInstallInApplications = false,
+    this.onOpenApplicationsGuide,
+    this.onRevealAppInFinder,
     required this.missingPermissions,
     this.peersSection,
     required this.idController,
@@ -609,6 +646,8 @@ class KapiDesktopHomeContent extends StatelessWidget {
                           presetPasswordWarning!,
                         if (updateNotice != null)
                           _buildUpdateStrip(p, updateNotice!),
+                        if (needsInstallInApplications)
+                          _buildInstallToApplicationsStrip(p),
                         if (systemError.isNotEmpty)
                           _buildAlertStrip(
                             p: p,
@@ -678,6 +717,8 @@ class KapiDesktopHomeContent extends StatelessWidget {
                           presetPasswordWarning!,
                         if (updateNotice != null)
                           _buildUpdateStrip(p, updateNotice!),
+                        if (needsInstallInApplications)
+                          _buildInstallToApplicationsStrip(p),
                         if (systemError.isNotEmpty)
                           _buildAlertStrip(
                             p: p,
@@ -972,10 +1013,68 @@ class KapiDesktopHomeContent extends StatelessWidget {
     );
   }
 
+  bool get _isZhUi => kapiTranslate('Configure') == '配置';
+
+  Widget _buildInstallToApplicationsStrip(KapiDesktopPalette p) {
+    final label = _isZhUi
+        ? '请先将 $brandName 拖入「应用程序」文件夹，再配置系统权限'
+        : 'Drag $brandName into Applications before granting permissions';
+    final btnLabel = _isZhUi ? '打开应用程序' : 'Open Applications';
+    return Container(
+      key: const Key('kapi_home_install_apps_strip'),
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: p.accentSoft,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: p.accent.withOpacity(0.32)),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.drive_file_move_outlined, size: 16, color: p.accentText),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              label,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: p.accentText,
+              ),
+            ),
+          ),
+          if (onOpenApplicationsGuide != null) ...[
+            const SizedBox(width: 8),
+            SizedBox(
+              height: 26,
+              child: ElevatedButton(
+                key: const Key('kapi_home_open_apps_btn'),
+                onPressed: onOpenApplicationsGuide,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: p.accent,
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                ),
+                child: Text(btnLabel, style: const TextStyle(fontSize: 11.5)),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildPermissionsCard(
     KapiDesktopPalette p,
     List<KapiMissingPermissionItem> items,
   ) {
+    final locateLabel = _isZhUi ? '在访达中定位 $brandName' : 'Reveal $brandName';
     return Container(
       key: const Key('kapi_home_permissions_card'),
       margin: const EdgeInsets.only(bottom: 12),
@@ -987,6 +1086,51 @@ class KapiDesktopHomeContent extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (onRevealAppInFinder != null) ...[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 6, 8, 5),
+              child: Row(
+                children: [
+                  Icon(Icons.verified_user_outlined, size: 14, color: p.amber),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      kapiTranslate('Permissions'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: p.amber,
+                      ),
+                    ),
+                  ),
+                  TextButton.icon(
+                    key: const Key('kapi_home_reveal_app_btn'),
+                    onPressed: onRevealAppInFinder,
+                    style: TextButton.styleFrom(
+                      foregroundColor: p.accentText,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      minimumSize: const Size(0, 22),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    icon: const Icon(Icons.folder_open_rounded, size: 13),
+                    label: Text(
+                      locateLabel,
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Divider(height: 1, color: p.amberBorder),
+          ],
           for (var i = 0; i < items.length; i++) ...[
             if (i > 0) Divider(height: 1, color: p.amberBorder),
             Padding(
