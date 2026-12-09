@@ -29,6 +29,8 @@ import 'package:window_manager/window_manager.dart';
 import 'package:window_size/window_size.dart' as window_size;
 
 import '../consts.dart';
+import 'common/widgets/kapi_pure_sso_dialog.dart'
+    show resolveKapiDisplayBrandName;
 import 'common/widgets/overlay.dart';
 import 'mobile/android_session_keepalive.dart';
 import 'mobile/pages/file_manager_page.dart';
@@ -3087,7 +3089,7 @@ int versionCmp(String v1, String v2) {
 }
 
 String getWindowName({WindowType? overrideType}) {
-  final name = bind.mainGetAppNameSync();
+  final name = resolveKapiDisplayBrandName(bind.mainGetAppNameSync());
   switch (overrideType ?? kWindowType) {
     case WindowType.Main:
       return name;

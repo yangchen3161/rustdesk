@@ -744,7 +744,9 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
             tiles: [
               SettingsTile(
                 title: Obx(() => Text(gFFI.userModel.userName.value.isEmpty
-                    ? translate('Login')
+                    ? (translate('Login') == '登录'
+                        ? '公司 SSO 登录'
+                        : 'Company SSO Login')
                     : '${translate('Logout')} (${gFFI.userModel.accountLabelWithHandle})')),
                 leading: Obx(() {
                   final avatar = bind.mainResolveAvatarUrl(

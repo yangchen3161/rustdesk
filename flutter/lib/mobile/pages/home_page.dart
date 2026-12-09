@@ -8,6 +8,7 @@ import '../../common.dart';
 import '../../common/widgets/chat_page.dart';
 import '../../models/platform_model.dart';
 import '../../models/state_model.dart';
+import '../widgets/mobile_sso_action.dart';
 import 'connection_page.dart';
 
 abstract class PageShape extends Widget {
@@ -66,6 +67,7 @@ class HomePageState extends State<HomePage> {
         key: _connectionPageKey,
         appBarActions: isMobile
             ? [
+                const MobileAppBarSsoAction(),
                 Padding(
                   padding: const EdgeInsets.only(right: 6),
                   child: IconButton(

@@ -21,6 +21,7 @@ import '../../mobile/mobile_adaptive_connect.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import 'address_book.dart';
+import 'kapi_pure_sso_dialog.dart';
 
 void clientClose(SessionID sessionId, FFI ffi) async {
   if (allowAskForNoteAtEndOfConnection(ffi, true)) {
@@ -1100,7 +1101,10 @@ _connectDialog(
       }
       return Column(
         children: [
-          descWidget(translate('verify_rustdesk_password_tip')),
+          descWidget(kapiBrandizePrompt(
+            translate('verify_rustdesk_password_tip'),
+            brandName: bind.mainGetAppNameSync(),
+          )),
           PasswordWidget(
             controller: passwordController,
             autoFocus: osUsernameController == null,
