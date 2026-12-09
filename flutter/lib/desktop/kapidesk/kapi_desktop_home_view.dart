@@ -1,14 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/autocomplete.dart';
-import 'package:flutter_hbb/common/widgets/peer_tab_page.dart';
+import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_peers_panel.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_sso_login.dart';
 import 'package:flutter_hbb/desktop/widgets/update_progress.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -39,6 +42,33 @@ List<Peer> filterKapiAutocompletePeers(Iterable<Peer> peers, String rawQuery) {
 
 enum KapiConnectMode { remote, fileTransfer, terminal, tcpTunneling, camera }
 
+enum KapiAccessModeKind {
+  manualApproval,
+  permanentOnly,
+  temporaryOnly,
+  both,
+}
+
+KapiAccessModeKind resolveKapiAccessModeKind({
+  required String approveMode,
+  required String verificationMethod,
+  required bool showOneTimePassword,
+}) {
+  if (approveMode == 'click') {
+    return KapiAccessModeKind.manualApproval;
+  }
+  if (verificationMethod == kUsePermanentPassword) {
+    return KapiAccessModeKind.permanentOnly;
+  }
+  if (verificationMethod == kUseTemporaryPassword) {
+    return KapiAccessModeKind.temporaryOnly;
+  }
+  if (!showOneTimePassword) {
+    return KapiAccessModeKind.permanentOnly;
+  }
+  return KapiAccessModeKind.both;
+}
+
 @immutable
 class KapiConnectRequest {
   final KapiConnectMode mode;
@@ -48,13 +78,17 @@ class KapiConnectRequest {
 }
 
 @immutable
-class KapiMissingPermissionItem {
+class KapiSystemPermissionItem {
+  final String id;
   final String label;
+  final bool granted;
   final String actionLabel;
   final VoidCallback onAction;
 
-  const KapiMissingPermissionItem({
+  const KapiSystemPermissionItem({
+    required this.id,
     required this.label,
+    required this.granted,
     required this.actionLabel,
     required this.onAction,
   });
@@ -79,8 +113,240 @@ class KapiHomeUpdateNotice {
   });
 }
 
+/// Builds the concise 1-line summary for the collapsed macOS permission bar.
+String formatKapiMissingPermissionsSummary(
+  List<KapiSystemPermissionItem> permissions, {
+  required bool isZh,
+}) {
+  final missing = permissions.where((item) => !item.granted).toList();
+  if (missing.isEmpty) return '';
+  final joined = missing.map((item) => item.label).join(' / ');
+  if (isZh) {
+    return '缺少 ${missing.length} 项系统权限（$joined）';
+  }
+  return 'Missing ${missing.length} permissions ($joined)';
+}
+
+/// Pure presentation modal listing macOS system permissions and Finder reveal.
+/// Matches `compare.html`'s `#perm-modal` 1:1.
+class KapiPermissionsDialogContent extends StatelessWidget {
+  final String brandName;
+  final List<KapiSystemPermissionItem> permissions;
+  final VoidCallback? onRevealAppInFinder;
+  final VoidCallback onClose;
+
+  const KapiPermissionsDialogContent({
+    Key? key,
+    this.brandName = kKapiMacDefaultBrandName,
+    required this.permissions,
+    this.onRevealAppInFinder,
+    required this.onClose,
+  }) : super(key: key);
+
+  bool get _isZhUi =>
+      kapiTranslate('Configure') == '配置' || kapiTranslate('Login') == '登录';
+
+  @override
+  Widget build(BuildContext context) {
+    final p = KapiDesktopPalette.of(context);
+    final isZh = _isZhUi;
+
+    return Container(
+      key: const Key('kapi_permissions_dialog'),
+      width: 440,
+      decoration: BoxDecoration(
+        color: p.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: p.borderStrong),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withOpacity(0.24),
+            blurRadius: 36,
+            offset: const Offset(0, 16),
+          ),
+        ],
+      ),
+      padding: const EdgeInsets.all(18),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Text(
+                isZh ? '系统权限' : kapiTranslate('Permissions'),
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: p.textPrimary,
+                ),
+              ),
+              const Spacer(),
+              if (onRevealAppInFinder != null) ...[
+                OutlinedButton(
+                  key: const Key('kapi_perms_reveal_app_btn'),
+                  onPressed: onRevealAppInFinder,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: p.accentText,
+                    side: BorderSide(color: p.border),
+                    backgroundColor: p.surface,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    minimumSize: const Size(0, 26),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                  ),
+                  child: Text(
+                    isZh ? '在访达中定位 $brandName' : 'Reveal $brandName',
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
+              InkWell(
+                key: const Key('kapi_perms_close_btn'),
+                borderRadius: BorderRadius.circular(7),
+                onTap: onClose,
+                child: SizedBox(
+                  width: 26,
+                  height: 26,
+                  child: Icon(
+                    Icons.close_rounded,
+                    size: 16,
+                    color: p.textMuted,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Container(
+            decoration: BoxDecoration(
+              color: p.windowBg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: p.border),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (var i = 0; i < permissions.length; i++) ...[
+                  if (i > 0) Divider(height: 1, color: p.border),
+                  _buildPermissionRow(p, permissions[i], isZh),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPermissionRow(
+    KapiDesktopPalette p,
+    KapiSystemPermissionItem item,
+    bool isZh,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      child: Row(
+        children: [
+          Expanded(
+            child: Row(
+              children: [
+                Flexible(
+                  child: Text(
+                    item.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: p.textPrimary,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: item.granted ? p.greenSoft : p.amberSoft,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    item.granted
+                        ? (isZh ? '已授权' : 'Granted')
+                        : (isZh ? '未授权' : 'Not granted'),
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: item.granted ? p.green : p.amber,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          SizedBox(
+            height: 26,
+            child: item.granted
+                ? OutlinedButton(
+                    key: Key('kapi_perm_action_${item.id}'),
+                    onPressed: item.onAction,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: p.textSecondary,
+                      side: BorderSide(color: p.border),
+                      backgroundColor: p.surface,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      minimumSize: const Size(0, 26),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                    ),
+                    child: Text(
+                      isZh ? '已就绪' : 'Ready',
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                  )
+                : ElevatedButton(
+                    key: Key('kapi_perm_action_${item.id}'),
+                    onPressed: item.onAction,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: p.accent,
+                      foregroundColor: Colors.white,
+                      elevation: 0,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      minimumSize: const Size(0, 26),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                    ),
+                    child: Text(
+                      item.actionLabel,
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// Stateful wrapper that binds [KapiDesktopHomeContent] to live RustDesk models
-/// (`ServerModel`, `PeerTabPage`, `stateGlobal`, `WindowListener`, and `bind.*`).
+/// (`ServerModel`, `UserModel`, `KapiDesktopPeersPanel`, `stateGlobal`,
+/// `WindowListener`, and `bind.*`).
 class KapiDesktopHomeView extends StatefulWidget {
   final ServerModel serverModel;
   final RxBool svcStopped;
@@ -119,12 +385,23 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   final TextEditingController _idEditingController = TextEditingController();
   final FocusNode _idFocusNode = FocusNode();
   final AllPeersLoader _allPeersLoader = AllPeersLoader();
+  final ValueNotifier<List<KapiSystemPermissionItem>> _permissionsNotifier =
+      ValueNotifier<List<KapiSystemPermissionItem>>(const []);
+
   bool _showPassword = false;
+  bool _permanentPasswordSet = false;
   bool _updateCardDismissed = false;
   Timer? _statusTimer;
   bool _registeredIdController = false;
   bool _registeredTextController = false;
   String _lastIncomingOnlySignature = '';
+  bool _canScreenRecording = true;
+  bool _isProcessTrusted = true;
+  bool _canInputMonitoring = true;
+  bool _daemonInstalled = true;
+  bool _permissionsInitialized = false;
+  bool _permissionsDialogOpen = false;
+  BuildContext? _permissionsDialogContext;
 
   @override
   void initState() {
@@ -140,7 +417,22 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
       _registeredIdController = true;
     }
     windowManager.addListener(this);
+    _refreshPermissions(forceAll: true, notify: false);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await _applyMacWindowTitle();
+      Future.delayed(const Duration(milliseconds: 500), () {
+        if (mounted) unawaited(_applyMacWindowTitle());
+      });
+      Future.delayed(const Duration(milliseconds: 1500), () {
+        if (mounted) unawaited(_applyMacWindowTitle());
+      });
+
+      final bootstrappedApi = await ensureKapiMacApiServerDefault();
+      if (bootstrappedApi &&
+          bind.mainGetLocalOption(key: 'access_token').isNotEmpty) {
+        gFFI.userModel.refreshCurrentUser();
+      }
+
       final lastRemoteId = await bind.mainGetLastRemoteId();
       if (mounted &&
           _idController.text.isEmpty &&
@@ -155,7 +447,31 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     });
     _statusTimer = periodic_immediate(const Duration(seconds: 1), () async {
       await _pollConnectStatus();
+      await _refreshPermanentPasswordState();
+      _refreshPermissions(forceAll: false, notify: true);
     });
+  }
+
+  Future<void> _refreshPermanentPasswordState() async {
+    try {
+      final isSet =
+          (await bind.mainGetCommon(key: 'permanent-password-set')) == 'true';
+      if (mounted && isSet != _permanentPasswordSet) {
+        setState(() => _permanentPasswordSet = isSet);
+      }
+    } catch (_) {
+      // Ignore transient bridge errors during startup/teardown.
+    }
+  }
+
+  Future<void> _applyMacWindowTitle() async {
+    if (!isMacOS) return;
+    try {
+      await windowManager
+          .setTitle(resolveKapiMacBrandName(bind.mainGetAppNameSync()));
+    } catch (_) {
+      // Ignore if window title API is unavailable in tests or teardown.
+    }
   }
 
   void _onIdFocusChanged() {
@@ -185,6 +501,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     }
     _idController.dispose();
     _idEditingController.dispose();
+    _permissionsNotifier.dispose();
     super.dispose();
   }
 
@@ -201,9 +518,149 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   }
 
   @override
+  void onWindowFocus() {
+    super.onWindowFocus();
+    unawaited(_applyMacWindowTitle());
+    unawaited(_refreshPermanentPasswordState());
+    _refreshPermissions(forceAll: true, notify: true);
+  }
+
+  @override
   void onWindowClose() {
     super.onWindowClose();
     bind.mainOnMainWindowClose();
+  }
+
+  bool get _isZhUi =>
+      kapiTranslate('Configure') == '配置' || kapiTranslate('Login') == '登录';
+
+  List<KapiSystemPermissionItem> _collectPermissions(bool isOutgoingOnly) {
+    if (!isMacOS) return const [];
+    if (!_permissionsInitialized) {
+      _refreshPermissions(forceAll: true, notify: false);
+    }
+    final hideHelpCards =
+        bind.mainGetBuildinOption(key: kOptionHideHelpCards) == 'Y';
+    final isZh = _isZhUi;
+    final openSettingsLabel = isZh ? '打开设置' : kapiTranslate('Configure');
+    final items = <KapiSystemPermissionItem>[];
+    if (!hideHelpCards && !isOutgoingOnly) {
+      items.add(KapiSystemPermissionItem(
+        id: 'screen',
+        label: isZh ? '屏幕录制' : 'Screen Recording',
+        granted: _canScreenRecording,
+        actionLabel: openSettingsLabel,
+        onAction: widget.onRequestScreenRecording,
+      ));
+      items.add(KapiSystemPermissionItem(
+        id: 'acc',
+        label: isZh ? '辅助功能' : 'Accessibility',
+        granted: _isProcessTrusted,
+        actionLabel: openSettingsLabel,
+        onAction: widget.onRequestAccessibility,
+      ));
+    }
+    if (!hideHelpCards) {
+      items.add(KapiSystemPermissionItem(
+        id: 'input',
+        label: isZh ? '输入监控' : 'Input Monitoring',
+        granted: _canInputMonitoring,
+        actionLabel: openSettingsLabel,
+        onAction: widget.onRequestInputMonitoring,
+      ));
+    }
+    if (!isOutgoingOnly &&
+        !widget.svcStopped.value &&
+        bind.mainIsInstalled() &&
+        !_daemonInstalled) {
+      items.add(KapiSystemPermissionItem(
+        id: 'daemon',
+        label: isZh ? '系统服务' : 'System Daemon',
+        granted: false,
+        actionLabel: isZh ? '安装服务' : kapiTranslate('Install'),
+        onAction: widget.onInstallDaemon,
+      ));
+    }
+    return items;
+  }
+
+  void _refreshPermissions({required bool forceAll, required bool notify}) {
+    if (!isMacOS || (notify && !mounted)) return;
+    final prevScreen = _canScreenRecording;
+    final prevAcc = _isProcessTrusted;
+    final prevInput = _canInputMonitoring;
+    final prevDaemon = _daemonInstalled;
+
+    final needInit = !_permissionsInitialized;
+    if (needInit || forceAll || !_canScreenRecording) {
+      _canScreenRecording = bind.mainIsCanScreenRecording(prompt: false);
+    }
+    if (needInit || forceAll || !_isProcessTrusted) {
+      _isProcessTrusted = bind.mainIsProcessTrusted(prompt: false);
+    }
+    if (needInit || forceAll || !_canInputMonitoring) {
+      _canInputMonitoring = bind.mainIsCanInputMonitoring(prompt: false);
+    }
+    if (needInit || forceAll || !_daemonInstalled) {
+      _daemonInstalled = !bind.mainIsInstalled() ||
+          bind.mainIsInstalledDaemon(prompt: false);
+    }
+    _permissionsInitialized = true;
+
+    final changed = prevScreen != _canScreenRecording ||
+        prevAcc != _isProcessTrusted ||
+        prevInput != _canInputMonitoring ||
+        prevDaemon != _daemonInstalled;
+    if (notify && changed && mounted) {
+      final latest = _collectPermissions(bind.isOutgoingOnly());
+      _permissionsNotifier.value = latest;
+      if (_permissionsDialogOpen &&
+          latest.every((item) => item.granted) &&
+          _permissionsDialogContext != null &&
+          _permissionsDialogContext!.mounted) {
+        Navigator.of(_permissionsDialogContext!).pop();
+      }
+      setState(() {});
+      widget.onIncomingOnlySizeChanged?.call();
+    }
+  }
+
+  Future<void> _openPermissionsModal(
+    String brandName,
+    String? appBundlePath,
+  ) async {
+    if (_permissionsDialogOpen) return;
+    _permissionsDialogOpen = true;
+    _permissionsNotifier.value = _collectPermissions(bind.isOutgoingOnly());
+    try {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: true,
+        barrierColor: Colors.black.withOpacity(0.36),
+        builder: (dialogCtx) {
+          _permissionsDialogContext = dialogCtx;
+          return Dialog(
+            backgroundColor: Colors.transparent,
+            elevation: 0,
+            insetPadding: const EdgeInsets.all(24),
+            child: ValueListenableBuilder<List<KapiSystemPermissionItem>>(
+              valueListenable: _permissionsNotifier,
+              builder: (_, items, __) => KapiPermissionsDialogContent(
+                brandName: brandName,
+                permissions: items,
+                onRevealAppInFinder: appBundlePath != null
+                    ? () => _revealAppInFinder(appBundlePath)
+                    : null,
+                onClose: () => Navigator.of(dialogCtx).pop(),
+              ),
+            ),
+          );
+        },
+      );
+    } finally {
+      _permissionsDialogOpen = false;
+      _permissionsDialogContext = null;
+    }
   }
 
   Future<void> _pollConnectStatus() async {
@@ -244,9 +701,13 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     }
     final isToUpdate = (isWindows || isMacOS) && bind.mainIsInstalled();
     final newVersion = bind.mainGetNewVersion();
-    final appName = bind.mainGetAppNameSync();
+    final rawAppName = bind.mainGetAppNameSync();
+    final brandName = resolveKapiMacBrandName(rawAppName);
     return KapiHomeUpdateNotice(
-      label: '${kapiTranslate("new-version-of-{$appName}-tip")} ($newVersion).',
+      label: kapiBrandizeText(
+        '${kapiTranslate("new-version-of-{$rawAppName}-tip")} ($newVersion).',
+        brandName: brandName,
+      ),
       actionLabel: kapiTranslate(isToUpdate ? 'Update' : 'Download'),
       onAction: () async {
         if (isToUpdate) {
@@ -270,46 +731,19 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     );
   }
 
-  List<KapiMissingPermissionItem> _collectMissingPermissions(
-      bool isOutgoingOnly) {
-    if (!isMacOS) return const [];
-    final hideHelpCards =
-        bind.mainGetBuildinOption(key: kOptionHideHelpCards) == 'Y';
-    final items = <KapiMissingPermissionItem>[];
-    if (!hideHelpCards &&
-        !isOutgoingOnly &&
-        !bind.mainIsCanScreenRecording(prompt: false)) {
-      items.add(KapiMissingPermissionItem(
-        label: kapiTranslate('config_screen'),
-        actionLabel: kapiTranslate('Configure'),
-        onAction: widget.onRequestScreenRecording,
-      ));
-    } else if (!hideHelpCards &&
-        !isOutgoingOnly &&
-        !bind.mainIsProcessTrusted(prompt: false)) {
-      items.add(KapiMissingPermissionItem(
-        label: kapiTranslate('config_acc'),
-        actionLabel: kapiTranslate('Configure'),
-        onAction: widget.onRequestAccessibility,
-      ));
-    } else if (!hideHelpCards &&
-        !bind.mainIsCanInputMonitoring(prompt: false)) {
-      items.add(KapiMissingPermissionItem(
-        label: kapiTranslate('config_input'),
-        actionLabel: kapiTranslate('Configure'),
-        onAction: widget.onRequestInputMonitoring,
-      ));
-    } else if (!isOutgoingOnly &&
-        !widget.svcStopped.value &&
-        bind.mainIsInstalled() &&
-        !bind.mainIsInstalledDaemon(prompt: false)) {
-      items.add(KapiMissingPermissionItem(
-        label: kapiTranslate('install_daemon_tip'),
-        actionLabel: kapiTranslate('Install'),
-        onAction: widget.onInstallDaemon,
-      ));
-    }
-    return items;
+  void _revealAppInFinder(String bundlePath) {
+    if (!isMacOS) return;
+    unawaited(Process.start('/usr/bin/open', ['-R', bundlePath]).catchError(
+      (_) => Process.start('/usr/bin/open', ['/Applications']),
+    ));
+  }
+
+  void _openApplicationsGuide(String bundlePath) {
+    if (!isMacOS) return;
+    unawaited(Process.start('/usr/bin/open', ['/Applications'])
+        .catchError((_) => Process.start('/usr/bin/true', const [])));
+    unawaited(Process.start('/usr/bin/open', ['-R', bundlePath])
+        .catchError((_) => Process.start('/usr/bin/true', const [])));
   }
 
   void _connectTo(String peerId, KapiConnectRequest request) {
@@ -331,8 +765,16 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     final isIncomingOnly = bind.isIncomingOnly();
     final isOutgoingOnly = bind.isOutgoingOnly();
     final disableSettings = bind.isDisableSettings();
-    final resolvedAppName = bind.mainGetAppNameSync().trim();
-    final brandName = resolvedAppName.isEmpty ? 'KapiDesk' : resolvedAppName;
+    final disableAccount = bind.isDisableAccount();
+    final brandName = resolveKapiMacBrandName(bind.mainGetAppNameSync());
+    final resolvedExe = isMacOS ? Platform.resolvedExecutable : '';
+    final appBundlePath = resolveKapiAppBundlePath(resolvedExe);
+    final needsInstallInApplications = isMacOS &&
+        appBundlePath != null &&
+        !isKapiAppInApplications(
+          resolvedExe,
+          homeDir: Platform.environment['HOME'],
+        );
 
     return ChangeNotifierProvider<ServerModel>.value(
       value: widget.serverModel,
@@ -346,10 +788,15 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
             final svcStopped = widget.svcStopped.value;
             final svcStatus = stateGlobal.svcStatus.value;
             final updateNotice = _buildUpdateNotice(stateGlobal.updateUrl.value);
-            final missingPermissions =
-                _collectMissingPermissions(isOutgoingOnly);
+            final systemPermissions = _collectPermissions(isOutgoingOnly);
+            final isLoggedIn = gFFI.userModel.isLogin;
+            final userDisplayName = gFFI.userModel.displayNameOrUserName;
+
             if (isIncomingOnly) {
-              final permSig = missingPermissions.map((e) => e.label).join('|');
+              final permSig = systemPermissions
+                  .where((e) => !e.granted)
+                  .map((e) => e.id)
+                  .join('|');
               final signature =
                   '$svcStopped|$svcStatus|${widget.systemError}|${updateNotice?.label ?? ''}|$permSig';
               if (_lastIncomingOnlySignature != signature) {
@@ -357,24 +804,49 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
                 widget.onIncomingOnlySizeChanged?.call();
               }
             }
+
             return KapiDesktopHomeContent(
               contentKey: widget.childKey,
               brandName: brandName,
               serverId: serverModel.serverId.text,
               password: rawPasswd,
               showOneTimePassword: showOneTime,
+              approveMode: serverModel.approveMode,
+              verificationMethod: serverModel.verificationMethod,
+              permanentPasswordSet: _permanentPasswordSet,
               passwordVisible: _showPassword,
               isIncomingOnly: isIncomingOnly,
               isOutgoingOnly: isOutgoingOnly,
               disableSettings: disableSettings,
+              disableAccount: disableAccount,
+              isLoggedIn: isLoggedIn,
+              accountDisplayName: userDisplayName,
+              onOpenSsoLogin: () {
+                unawaited(showKapiSsoLoginDialog(
+                  context,
+                  brandName: brandName,
+                ));
+              },
+              onLogout: logOutConfirmDialog,
               serviceStopped: svcStopped,
               serviceStatus: svcStatus,
               systemError: widget.systemError,
               presetPasswordWarning:
                   isOutgoingOnly ? null : buildPresetPasswordWarning(),
               updateNotice: updateNotice,
-              missingPermissions: missingPermissions,
-              peersSection: isIncomingOnly ? null : const PeerTabPage(),
+              needsInstallInApplications: needsInstallInApplications,
+              onOpenApplicationsGuide: appBundlePath != null
+                  ? () => _openApplicationsGuide(appBundlePath)
+                  : null,
+              onRevealAppInFinder: appBundlePath != null
+                  ? () => _revealAppInFinder(appBundlePath)
+                  : null,
+              systemPermissions: systemPermissions,
+              onOpenPermissionsDialog: () =>
+                  unawaited(_openPermissionsModal(brandName, appBundlePath)),
+              peersSection: isIncomingOnly
+                  ? null
+                  : KapiDesktopPeersPanel(myId: serverModel.serverId.text),
               idController: _idController,
               idEditingController: _idEditingController,
               idFocusNode: _idFocusNode,
@@ -415,22 +887,35 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
 }
 
 /// Pure presentation layer for the macOS KapiDesk main window.
+/// Aligned 1:1 with the approved `compare.html` specification.
 class KapiDesktopHomeContent extends StatelessWidget {
   final Key? contentKey;
   final String brandName;
   final String serverId;
   final String password;
   final bool showOneTimePassword;
+  final String approveMode;
+  final String verificationMethod;
+  final bool permanentPasswordSet;
   final bool passwordVisible;
   final bool isIncomingOnly;
   final bool isOutgoingOnly;
   final bool disableSettings;
+  final bool disableAccount;
+  final bool isLoggedIn;
+  final String accountDisplayName;
+  final VoidCallback? onOpenSsoLogin;
+  final VoidCallback? onLogout;
   final bool serviceStopped;
   final SvcStatus serviceStatus;
   final String systemError;
   final Widget? presetPasswordWarning;
   final KapiHomeUpdateNotice? updateNotice;
-  final List<KapiMissingPermissionItem> missingPermissions;
+  final bool needsInstallInApplications;
+  final VoidCallback? onOpenApplicationsGuide;
+  final VoidCallback? onRevealAppInFinder;
+  final List<KapiSystemPermissionItem> systemPermissions;
+  final VoidCallback? onOpenPermissionsDialog;
   final Widget? peersSection;
   final IDTextEditingController idController;
   final TextEditingController? idEditingController;
@@ -451,20 +936,32 @@ class KapiDesktopHomeContent extends StatelessWidget {
   const KapiDesktopHomeContent({
     Key? key,
     this.contentKey,
-    this.brandName = 'KapiDesk',
+    this.brandName = kKapiMacDefaultBrandName,
     required this.serverId,
     required this.password,
     required this.showOneTimePassword,
+    this.approveMode = '',
+    this.verificationMethod = kUseBothPasswords,
+    this.permanentPasswordSet = false,
     required this.passwordVisible,
     required this.isIncomingOnly,
     required this.isOutgoingOnly,
     required this.disableSettings,
+    this.disableAccount = false,
+    this.isLoggedIn = false,
+    this.accountDisplayName = '',
+    this.onOpenSsoLogin,
+    this.onLogout,
     required this.serviceStopped,
     required this.serviceStatus,
     required this.systemError,
     this.presetPasswordWarning,
     this.updateNotice,
-    required this.missingPermissions,
+    this.needsInstallInApplications = false,
+    this.onOpenApplicationsGuide,
+    this.onRevealAppInFinder,
+    this.systemPermissions = const [],
+    this.onOpenPermissionsDialog,
     this.peersSection,
     required this.idController,
     this.idEditingController,
@@ -483,6 +980,9 @@ class KapiDesktopHomeContent extends StatelessWidget {
     required this.onConnect,
   }) : super(key: key);
 
+  bool get _isZhUi =>
+      kapiTranslate('Configure') == '配置' || kapiTranslate('Login') == '登录';
+
   Color _statusDotColor(KapiDesktopPalette p) {
     if (serviceStopped || serviceStatus == SvcStatus.connecting) {
       return p.amber;
@@ -493,13 +993,22 @@ class KapiDesktopHomeContent extends StatelessWidget {
     return p.danger;
   }
 
-  String _statusLabel() {
+  String _sidebarStatusLabel() {
     if (serviceStopped) return kapiTranslate('Service is not running');
     if (serviceStatus == SvcStatus.connecting) {
       return kapiTranslate('connecting_status');
     }
-    if (serviceStatus == SvcStatus.ready) return kapiTranslate('Ready');
+    if (serviceStatus == SvcStatus.ready) {
+      return _isZhUi ? '就绪' : kapiTranslate('Ready');
+    }
     return kapiTranslate('not_ready_status');
+  }
+
+  String _headerStatusLabel() {
+    if (!serviceStopped && serviceStatus == SvcStatus.ready) {
+      return _isZhUi ? '允许被控' : kapiTranslate('Ready');
+    }
+    return _sidebarStatusLabel();
   }
 
   String _displayPassword() {
@@ -512,9 +1021,37 @@ class KapiDesktopHomeContent extends StatelessWidget {
   bool get _hasCopyablePassword =>
       showOneTimePassword && password.isNotEmpty && password != '-';
 
+  List<KapiSystemPermissionItem> get _missingPermissions =>
+      systemPermissions.where((item) => !item.granted).toList(growable: false);
+
+  void _handleOpenPermissions(BuildContext context) {
+    if (onOpenPermissionsDialog != null) {
+      onOpenPermissionsDialog!();
+      return;
+    }
+    showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierColor: Colors.black.withOpacity(0.36),
+      builder: (dialogCtx) => Dialog(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        insetPadding: const EdgeInsets.all(24),
+        child: KapiPermissionsDialogContent(
+          brandName: brandName,
+          permissions: systemPermissions,
+          onRevealAppInFinder: onRevealAppInFinder,
+          onClose: () => Navigator.of(dialogCtx).pop(),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = KapiDesktopPalette.of(context);
+    final missing = _missingPermissions;
+
     if (isIncomingOnly) {
       return ColoredBox(
         color: p.windowBg,
@@ -539,6 +1076,8 @@ class KapiDesktopHomeContent extends StatelessWidget {
                           presetPasswordWarning!,
                         if (updateNotice != null)
                           _buildUpdateStrip(p, updateNotice!),
+                        if (needsInstallInApplications)
+                          _buildInstallToApplicationsStrip(p),
                         if (systemError.isNotEmpty)
                           _buildAlertStrip(
                             p: p,
@@ -547,16 +1086,8 @@ class KapiDesktopHomeContent extends StatelessWidget {
                             border: p.dangerBorder,
                             label: systemError,
                           ),
-                        if (missingPermissions.isNotEmpty)
-                          _buildAlertStrip(
-                            p: p,
-                            color: p.amber,
-                            bg: p.amberSoft,
-                            border: p.amberBorder,
-                            label: missingPermissions.first.label,
-                            actionLabel: missingPermissions.first.actionLabel,
-                            onAction: missingPermissions.first.onAction,
-                          ),
+                        if (missing.isNotEmpty)
+                          _buildCompactPermissionsStrip(context, p),
                         _buildLocalHostCard(p),
                         const SizedBox(height: 10),
                         Row(
@@ -608,7 +1139,7 @@ class KapiDesktopHomeContent extends StatelessWidget {
                 _buildHeader(p),
                 Expanded(
                   child: Padding(
-                    padding: const EdgeInsets.all(16),
+                    padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
@@ -616,6 +1147,8 @@ class KapiDesktopHomeContent extends StatelessWidget {
                           presetPasswordWarning!,
                         if (updateNotice != null)
                           _buildUpdateStrip(p, updateNotice!),
+                        if (needsInstallInApplications)
+                          _buildInstallToApplicationsStrip(p),
                         if (systemError.isNotEmpty)
                           _buildAlertStrip(
                             p: p,
@@ -624,18 +1157,10 @@ class KapiDesktopHomeContent extends StatelessWidget {
                             border: p.dangerBorder,
                             label: systemError,
                           ),
-                        if (missingPermissions.isNotEmpty)
-                          _buildAlertStrip(
-                            p: p,
-                            color: p.amber,
-                            bg: p.amberSoft,
-                            border: p.amberBorder,
-                            label: missingPermissions.first.label,
-                            actionLabel: missingPermissions.first.actionLabel,
-                            onAction: missingPermissions.first.onAction,
-                          ),
+                        if (missing.isNotEmpty)
+                          _buildCompactPermissionsStrip(context, p),
                         _buildTopSection(p),
-                        const SizedBox(height: 14),
+                        const SizedBox(height: 12),
                         Expanded(child: _buildPeersCard(p)),
                       ],
                     ),
@@ -650,12 +1175,14 @@ class KapiDesktopHomeContent extends StatelessWidget {
   }
 
   Widget _buildSidebar(KapiDesktopPalette p) {
+    final isZh = _isZhUi;
     final dotColor = _statusDotColor(p);
     final badgeLetter = brandName.trim().isNotEmpty
         ? brandName.trim().characters.first.toUpperCase()
         : 'K';
+
     return Container(
-      width: 168,
+      width: 188,
       decoration: BoxDecoration(
         color: p.sidebarBg,
         border: Border(right: BorderSide(color: p.border)),
@@ -696,7 +1223,7 @@ class KapiDesktopHomeContent extends StatelessWidget {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: 13.5,
+                      fontSize: 14,
                       fontWeight: FontWeight.w600,
                       color: p.textPrimary,
                     ),
@@ -708,30 +1235,35 @@ class KapiDesktopHomeContent extends StatelessWidget {
           _SidebarNavItem(
             palette: p,
             icon: Icons.desktop_mac_outlined,
-            label: kapiTranslate('Home'),
+            label: isZh ? '本机与设备' : kapiTranslate('Home'),
             selected: true,
             onTap: () {},
           ),
           if (!disableSettings) ...[
-            const SizedBox(height: 4),
+            const SizedBox(height: 3),
             _SidebarNavItem(
               key: const Key('kapi_home_sidebar_settings_btn'),
               palette: p,
               icon: Icons.settings_outlined,
-              label: kapiTranslate('Settings'),
+              label: isZh ? '设置' : kapiTranslate('Settings'),
               selected: false,
               onTap: onOpenSettings,
             ),
           ],
           const Spacer(),
+          if (!disableAccount) ...[
+            _buildSidebarAccountSlot(p, isZh),
+            const SizedBox(height: 10),
+          ],
           if (!isOutgoingOnly)
             Container(
-              padding: const EdgeInsets.only(top: 10),
+              padding: const EdgeInsets.only(top: 9),
               decoration: BoxDecoration(
                 border: Border(top: BorderSide(color: p.border)),
               ),
               child: Row(
                 children: [
+                  const SizedBox(width: 4),
                   Container(
                     width: 7,
                     height: 7,
@@ -740,10 +1272,10 @@ class KapiDesktopHomeContent extends StatelessWidget {
                       shape: BoxShape.circle,
                     ),
                   ),
-                  const SizedBox(width: 7),
+                  const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      _statusLabel(),
+                      _sidebarStatusLabel(),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 11.5, color: p.textSecondary),
@@ -770,67 +1302,157 @@ class KapiDesktopHomeContent extends StatelessWidget {
     );
   }
 
-  Widget _buildHeader(KapiDesktopPalette p) {
-    final ready = !serviceStopped && serviceStatus == SvcStatus.ready;
+  Widget _buildSidebarAccountSlot(KapiDesktopPalette p, bool isZh) {
+    if (!isLoggedIn) {
+      return Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(9),
+          boxShadow: [
+            BoxShadow(
+              color: const Color(0xFF2563EB).withOpacity(0.22),
+              blurRadius: 12,
+              offset: const Offset(0, 4),
+            ),
+          ],
+        ),
+        child: SizedBox(
+          height: 38,
+          child: ElevatedButton(
+            key: const Key('kapi_home_sidebar_sso_btn'),
+            onPressed: onOpenSsoLogin,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: p.accent,
+              foregroundColor: Colors.white,
+              elevation: 0,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(9),
+              ),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Icon(Icons.verified_user_outlined, size: 14),
+                const SizedBox(width: 7),
+                Flexible(
+                  child: Text(
+                    isZh ? '公司 SSO 登录' : 'Company SSO',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    final displayName =
+        accountDisplayName.trim().isNotEmpty ? accountDisplayName.trim() : 'SSO';
+    final avatarChar = displayName.characters.first.toUpperCase();
     return Container(
-      height: 46,
-      padding: const EdgeInsets.symmetric(horizontal: 16),
+      key: const Key('kapi_home_sidebar_user_card'),
       decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: p.border)),
+        color: p.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: p.border),
       ),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
       child: Row(
         children: [
-          Flexible(
+          Container(
+            width: 26,
+            height: 26,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(7),
+              gradient: const LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [Color(0xFF2563EB), Color(0xFF0284C7)],
+              ),
+            ),
+            alignment: Alignment.center,
             child: Text(
-              isOutgoingOnly
-                  ? kapiTranslate('Control Remote Desktop')
-                  : kapiTranslate('Your Desktop'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 14,
-                fontWeight: FontWeight.w600,
-                color: p.textPrimary,
+              avatarChar,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
               ),
             ),
           ),
-          const SizedBox(width: 8),
-          if (!isOutgoingOnly)
-            Flexible(
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: ready ? p.greenSoft : p.amberSoft,
-                    borderRadius: BorderRadius.circular(999),
+          const SizedBox(width: 7),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  displayName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: p.textPrimary,
                   ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 6,
-                        height: 6,
-                        decoration: BoxDecoration(
-                          color: _statusDotColor(p),
-                          shape: BoxShape.circle,
+                ),
+                const SizedBox(height: 1),
+                Row(
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: p.green,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Flexible(
+                      child: Text(
+                        isZh ? '公司 SSO' : 'Company SSO',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w500,
+                          color: p.green,
                         ),
                       ),
-                      const SizedBox(width: 5),
-                      Flexible(
-                        child: Text(
-                          _statusLabel(),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: ready ? p.green : p.amber,
-                          ),
-                        ),
-                      ),
-                    ],
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          if (onLogout != null)
+            Tooltip(
+              message: isZh ? '退出登录' : kapiTranslate('Logout'),
+              child: Material(
+                color: p.subtle,
+                borderRadius: BorderRadius.circular(6),
+                child: InkWell(
+                  key: const Key('kapi_home_sidebar_logout_btn'),
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: onLogout,
+                  child: Container(
+                    width: 24,
+                    height: 24,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: p.border),
+                    ),
+                    child: Icon(
+                      Icons.logout_rounded,
+                      size: 13,
+                      color: p.textSecondary,
+                    ),
                   ),
                 ),
               ),
@@ -840,24 +1462,193 @@ class KapiDesktopHomeContent extends StatelessWidget {
     );
   }
 
+  Widget _buildHeader(KapiDesktopPalette p) {
+    final isZh = _isZhUi;
+    final ready = !serviceStopped && serviceStatus == SvcStatus.ready;
+    final headerTitle = isOutgoingOnly
+        ? (isZh ? '远程控制' : kapiTranslate('Control Remote Desktop'))
+        : (isIncomingOnly
+            ? (isZh ? '本机' : kapiTranslate('Your Desktop'))
+            : (isZh ? '本机与设备' : kapiTranslate('Your Desktop')));
+
+    return Container(
+      height: 48,
+      padding: const EdgeInsets.symmetric(horizontal: 18),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: p.border)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              headerTitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 14.5,
+                fontWeight: FontWeight.w600,
+                color: p.textPrimary,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          if (!isLoggedIn && !disableAccount && !isIncomingOnly) ...[
+            SizedBox(
+              height: 28,
+              child: OutlinedButton.icon(
+                key: const Key('kapi_home_header_sso_btn'),
+                onPressed: onOpenSsoLogin,
+                style: OutlinedButton.styleFrom(
+                  backgroundColor: p.accentSoft,
+                  foregroundColor: p.accentText,
+                  side: BorderSide(color: p.accent.withOpacity(0.28)),
+                  padding: const EdgeInsets.symmetric(horizontal: 11),
+                  minimumSize: const Size(0, 28),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(7),
+                  ),
+                ),
+                icon: const Icon(Icons.login_rounded, size: 13),
+                label: Text(
+                  isZh ? 'SSO 登录' : 'SSO Login',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
+          if (!isOutgoingOnly)
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: isIncomingOnly ? 140 : 220,
+              ),
+              child: Container(
+                key: const Key('kapi_home_header_status_badge'),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: ready ? p.greenSoft : p.amberSoft,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: _statusDotColor(p),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        _headerStatusLabel(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: ready ? p.green : p.amber,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCompactPermissionsStrip(
+    BuildContext context,
+    KapiDesktopPalette p,
+  ) {
+    final isZh = _isZhUi;
+    final summary = formatKapiMissingPermissionsSummary(
+      systemPermissions,
+      isZh: isZh,
+    );
+    return Container(
+      key: const Key('kapi_home_perm_strip'),
+      height: 38,
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.fromLTRB(12, 0, 10, 0),
+      decoration: BoxDecoration(
+        color: p.amberSoft,
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: p.amberBorder),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.warning_amber_rounded, size: 15, color: p.amber),
+          const SizedBox(width: 7),
+          Expanded(
+            child: Text(
+              summary,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: p.amber,
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          SizedBox(
+            height: 25,
+            child: ElevatedButton(
+              key: const Key('kapi_home_open_perms_btn'),
+              onPressed: () => _handleOpenPermissions(context),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: p.accent,
+                foregroundColor: Colors.white,
+                elevation: 0,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                minimumSize: const Size(0, 25),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(6),
+                ),
+              ),
+              child: Text(
+                isZh ? '去授权' : kapiTranslate('Configure'),
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildUpdateStrip(KapiDesktopPalette p, KapiHomeUpdateNotice notice) {
     return Container(
       key: const Key('kapi_home_update_strip'),
-      margin: const EdgeInsets.only(bottom: 12),
+      margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
         color: p.accentSoft,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(9),
         border: Border.all(color: p.accent.withOpacity(0.32)),
       ),
       child: Row(
         children: [
-          Icon(Icons.system_update_alt_rounded, size: 16, color: p.accentText),
+          Icon(Icons.system_update_alt_rounded, size: 15, color: p.accentText),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
               notice.label,
-              maxLines: 2,
+              maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 12,
@@ -874,7 +1665,7 @@ class KapiDesktopHomeContent extends StatelessWidget {
               onPressed: notice.onOpenChangelog,
               style: TextButton.styleFrom(
                 padding: const EdgeInsets.symmetric(horizontal: 8),
-                minimumSize: const Size(0, 26),
+                minimumSize: const Size(0, 25),
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               ),
               child: Text(
@@ -885,7 +1676,7 @@ class KapiDesktopHomeContent extends StatelessWidget {
           ],
           const SizedBox(width: 6),
           SizedBox(
-            height: 26,
+            height: 25,
             child: ElevatedButton(
               key: const Key('kapi_home_update_action_btn'),
               onPressed: notice.onAction,
@@ -917,26 +1708,80 @@ class KapiDesktopHomeContent extends StatelessWidget {
     );
   }
 
+  Widget _buildInstallToApplicationsStrip(KapiDesktopPalette p) {
+    final label = _isZhUi
+        ? '请先将 $brandName 拖入「应用程序」文件夹'
+        : 'Move $brandName to Applications';
+    final btnLabel = _isZhUi ? '打开应用程序' : 'Open Applications';
+    return Container(
+      key: const Key('kapi_home_install_apps_strip'),
+      height: 38,
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.fromLTRB(12, 0, 10, 0),
+      decoration: BoxDecoration(
+        color: p.accentSoft,
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: p.accent.withOpacity(0.32)),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.drive_file_move_outlined, size: 15, color: p.accentText),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: p.accentText,
+              ),
+            ),
+          ),
+          if (onOpenApplicationsGuide != null) ...[
+            const SizedBox(width: 8),
+            SizedBox(
+              height: 25,
+              child: ElevatedButton(
+                key: const Key('kapi_home_open_apps_btn'),
+                onPressed: onOpenApplicationsGuide,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: p.accent,
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                ),
+                child: Text(btnLabel, style: const TextStyle(fontSize: 11.5)),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildAlertStrip({
     required KapiDesktopPalette p,
     required Color color,
     required Color bg,
     required Color border,
     required String label,
-    String? actionLabel,
-    VoidCallback? onAction,
   }) {
     return Container(
-      margin: const EdgeInsets.only(bottom: 12),
+      margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
         color: bg,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(9),
         border: Border.all(color: border),
       ),
       child: Row(
         children: [
-          Icon(Icons.warning_amber_rounded, size: 16, color: color),
+          Icon(Icons.warning_amber_rounded, size: 15, color: color),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
@@ -950,26 +1795,6 @@ class KapiDesktopHomeContent extends StatelessWidget {
               ),
             ),
           ),
-          if (actionLabel != null && onAction != null) ...[
-            const SizedBox(width: 8),
-            SizedBox(
-              height: 26,
-              child: ElevatedButton(
-                key: const Key('kapi_home_alert_action_btn'),
-                onPressed: onAction,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: p.accent,
-                  foregroundColor: Colors.white,
-                  elevation: 0,
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                ),
-                child: Text(actionLabel, style: const TextStyle(fontSize: 11.5)),
-              ),
-            ),
-          ],
         ],
       ),
     );
@@ -983,30 +1808,33 @@ class KapiDesktopHomeContent extends StatelessWidget {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Expanded(flex: 11, child: _buildLocalHostCard(p)),
+          Expanded(flex: 108, child: _buildLocalHostCard(p)),
           const SizedBox(width: 12),
-          Expanded(flex: 9, child: _buildRemoteConnectCard(p)),
+          Expanded(flex: 92, child: _buildRemoteConnectCard(p)),
         ],
       ),
     );
   }
 
   Widget _buildLocalHostCard(KapiDesktopPalette p) {
+    final isZh = _isZhUi;
     final displayId = serverId.isEmpty ? '-' : serverId;
+
     return Container(
       decoration: BoxDecoration(
         color: p.surface,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: p.border),
       ),
-      padding: const EdgeInsets.fromLTRB(16, 13, 16, 14),
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
           Row(
             children: [
               Text(
-                kapiTranslate('ID'),
+                isZh ? '本机' : 'This Mac',
                 style: TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
@@ -1019,40 +1847,12 @@ class KapiDesktopHomeContent extends StatelessWidget {
                   key: const Key('kapi_home_more_btn'),
                   palette: p,
                   icon: Icons.more_vert,
-                  tooltip: kapiTranslate('Settings'),
-                  onPressed: onOpenSettings,
+                  tooltip: isZh ? '安全设置' : kapiTranslate('Settings'),
+                  onPressed: onOpenSafetySettings,
                 ),
             ],
           ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: SelectableText(
-                  displayId,
-                  key: const Key('kapi_home_server_id'),
-                  style: TextStyle(
-                    fontSize: 19,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.6,
-                    color: p.textPrimary,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ),
-              _KapiIconButton(
-                key: const Key('kapi_home_copy_id_btn'),
-                palette: p,
-                icon: Icons.copy_rounded,
-                tooltip: kapiTranslate('Copy to clipboard'),
-                onPressed: onCopyId,
-              ),
-            ],
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 10),
-            child: Divider(height: 1, color: p.border),
-          ),
+          const SizedBox(height: 11),
           Row(
             children: [
               Expanded(
@@ -1060,232 +1860,319 @@ class KapiDesktopHomeContent extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      kapiTranslate('One-time Password'),
+                      isZh ? '设备码' : kapiTranslate('ID'),
                       style: TextStyle(fontSize: 11, color: p.textMuted),
                     ),
                     const SizedBox(height: 2),
-                    GestureDetector(
-                      onDoubleTap: _hasCopyablePassword ? onCopyPassword : null,
-                      child: SelectableText(
-                        _displayPassword(),
-                        key: const Key('kapi_home_password_value'),
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: 0.8,
-                          color: p.textPrimary,
-                        ),
+                    SelectableText(
+                      displayId,
+                      key: const Key('kapi_home_server_id'),
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.5,
+                        color: p.textPrimary,
+                        fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
                   ],
                 ),
               ),
-              if (_hasCopyablePassword) ...[
-                _KapiIconButton(
-                  key: const Key('kapi_home_copy_pwd_btn'),
-                  palette: p,
-                  icon: Icons.copy_rounded,
-                  tooltip: kapiTranslate('Copy to clipboard'),
-                  onPressed: onCopyPassword,
-                ),
-                const SizedBox(width: 6),
-              ],
-              if (showOneTimePassword) ...[
-                _KapiIconButton(
-                  key: const Key('kapi_home_toggle_pwd_btn'),
-                  palette: p,
-                  icon: passwordVisible
-                      ? Icons.visibility_off_outlined
-                      : Icons.visibility_outlined,
-                  tooltip: kapiTranslate('Password'),
-                  onPressed: onTogglePasswordVisible,
-                ),
-                const SizedBox(width: 6),
-                _KapiIconButton(
-                  key: const Key('kapi_home_refresh_pwd_btn'),
-                  palette: p,
-                  icon: Icons.refresh_rounded,
-                  tooltip: kapiTranslate('Refresh Password'),
-                  onPressed: onRefreshPassword,
-                ),
-              ],
-              if (!disableSettings) ...[
-                const SizedBox(width: 6),
-                _KapiIconButton(
-                  key: const Key('kapi_home_edit_pwd_btn'),
-                  palette: p,
-                  icon: Icons.edit_outlined,
-                  tooltip: kapiTranslate('Change Password'),
-                  onPressed: onOpenSafetySettings,
-                ),
-              ],
+              _KapiIconButton(
+                key: const Key('kapi_home_copy_id_btn'),
+                palette: p,
+                icon: Icons.copy_rounded,
+                tooltip: isZh ? '复制设备码' : kapiTranslate('Copy to clipboard'),
+                onPressed: onCopyId,
+              ),
             ],
           ),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 9),
+            child: Divider(height: 1, color: p.border),
+          ),
+          _buildAccessRow(p, isZh),
         ],
       ),
     );
   }
 
+  Widget _buildAccessRow(KapiDesktopPalette p, bool isZh) {
+    final accessMode = resolveKapiAccessModeKind(
+      approveMode: approveMode,
+      verificationMethod: verificationMethod,
+      showOneTimePassword: showOneTimePassword,
+    );
+
+    if (accessMode == KapiAccessModeKind.manualApproval) {
+      return Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  isZh ? '访问方式' : 'Access',
+                  style: TextStyle(fontSize: 11, color: p.textMuted),
+                ),
+                const SizedBox(height: 4),
+                Container(
+                  key: const Key('kapi_home_access_mode_badge'),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: p.accentSoft,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    isZh ? '手动批准' : 'Manual approval',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: p.accentText,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (!disableSettings)
+            _KapiIconButton(
+              key: const Key('kapi_home_edit_pwd_btn'),
+              palette: p,
+              icon: Icons.edit_outlined,
+              tooltip: isZh ? '安全设置' : kapiTranslate('Security'),
+              onPressed: onOpenSafetySettings,
+            ),
+        ],
+      );
+    }
+
+    if (accessMode == KapiAccessModeKind.permanentOnly) {
+      return Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  isZh ? '固定密码' : kapiTranslate('Permanent Password'),
+                  style: TextStyle(fontSize: 11, color: p.textMuted),
+                ),
+                const SizedBox(height: 4),
+                Container(
+                  key: const Key('kapi_home_permanent_pwd_badge'),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: permanentPasswordSet ? p.greenSoft : p.amberSoft,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    permanentPasswordSet
+                        ? (isZh ? '已设置' : 'Configured')
+                        : (isZh ? '未设置' : 'Not set'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: permanentPasswordSet ? p.green : p.amber,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (!disableSettings)
+            _KapiIconButton(
+              key: const Key('kapi_home_edit_pwd_btn'),
+              palette: p,
+              icon: Icons.edit_outlined,
+              tooltip: isZh ? '修改密码' : kapiTranslate('Change Password'),
+              onPressed: onOpenSafetySettings,
+            ),
+        ],
+      );
+    }
+
+    final showPermanentPill =
+        accessMode == KapiAccessModeKind.both && permanentPasswordSet;
+
+    return Row(
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      isZh ? '一次性密码' : kapiTranslate('One-time Password'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, color: p.textMuted),
+                    ),
+                  ),
+                  if (showPermanentPill) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      key: const Key('kapi_home_both_permanent_badge'),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 1),
+                      decoration: BoxDecoration(
+                        color: p.greenSoft,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        isZh ? '固定密码已设置' : 'Permanent set',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                          color: p.green,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 2),
+              GestureDetector(
+                onDoubleTap: _hasCopyablePassword ? onCopyPassword : null,
+                child: SelectableText(
+                  _displayPassword(),
+                  key: const Key('kapi_home_password_value'),
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.9,
+                    color: p.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (_hasCopyablePassword) ...[
+          _KapiIconButton(
+            key: const Key('kapi_home_copy_pwd_btn'),
+            palette: p,
+            icon: Icons.copy_rounded,
+            tooltip: kapiTranslate('Copy to clipboard'),
+            onPressed: onCopyPassword,
+          ),
+          const SizedBox(width: 5),
+        ],
+        if (showOneTimePassword) ...[
+          _KapiIconButton(
+            key: const Key('kapi_home_toggle_pwd_btn'),
+            palette: p,
+            icon: passwordVisible
+                ? Icons.visibility_off_outlined
+                : Icons.visibility_outlined,
+            tooltip: isZh ? '显示/隐藏' : kapiTranslate('Password'),
+            onPressed: onTogglePasswordVisible,
+          ),
+          const SizedBox(width: 5),
+          _KapiIconButton(
+            key: const Key('kapi_home_refresh_pwd_btn'),
+            palette: p,
+            icon: Icons.refresh_rounded,
+            tooltip: isZh ? '刷新密码' : kapiTranslate('Refresh Password'),
+            onPressed: onRefreshPassword,
+          ),
+        ],
+        if (!disableSettings) ...[
+          const SizedBox(width: 5),
+          _KapiIconButton(
+            key: const Key('kapi_home_edit_pwd_btn'),
+            palette: p,
+            icon: Icons.edit_outlined,
+            tooltip: isZh ? '修改密码' : kapiTranslate('Change Password'),
+            onPressed: onOpenSafetySettings,
+          ),
+        ],
+      ],
+    );
+  }
+
   Widget _buildRemoteConnectCard(KapiDesktopPalette p) {
+    final isZh = _isZhUi;
     return Container(
       decoration: BoxDecoration(
         color: p.surface,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: p.border),
       ),
-      padding: const EdgeInsets.fromLTRB(16, 13, 16, 14),
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
       child: Column(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(
-            kapiTranslate('Control Remote Desktop'),
+            isZh ? '远程控制' : kapiTranslate('Control Remote Desktop'),
             style: TextStyle(
               fontSize: 13,
               fontWeight: FontWeight.w600,
               color: p.textPrimary,
             ),
           ),
-          const SizedBox(height: 14),
-          _KapiRemoteIdAutocompleteField(
-            palette: p,
-            idController: idController,
-            textEditingController: idEditingController,
-            focusNode: idFocusNode,
-            peers: autocompletePeers,
-            loading: autocompleteLoading,
-            onMatches: onAutocompleteMatches,
-            onSubmitted: () {
-              final id = idController.id.trim();
-              if (id.isNotEmpty) {
-                onConnect(id, const KapiConnectRequest(KapiConnectMode.remote));
-              }
-            },
-          ),
-          const SizedBox(height: 10),
-          Row(
+          const SizedBox(height: 16),
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Expanded(
-                child: SizedBox(
-                  height: 34,
-                  child: ElevatedButton(
-                    key: const Key('kapi_home_connect_btn'),
-                    onPressed: () {
-                      final id = idController.id.trim();
-                      if (id.isNotEmpty) {
-                        onConnect(
-                          id,
-                          const KapiConnectRequest(KapiConnectMode.remote),
-                        );
-                      }
-                    },
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: p.accent,
-                      foregroundColor: Colors.white,
-                      elevation: 0,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                    child: Text(
-                      kapiTranslate('Connect'),
-                      style: const TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 6),
-              PopupMenuButton<KapiConnectRequest>(
-                key: const Key('kapi_home_connect_mode_btn'),
-                tooltip: kapiTranslate('Connect'),
-                onSelected: (request) {
+              _KapiRemoteIdAutocompleteField(
+                palette: p,
+                idController: idController,
+                textEditingController: idEditingController,
+                focusNode: idFocusNode,
+                peers: autocompletePeers,
+                loading: autocompleteLoading,
+                hintText: isZh ? '输入对方设备码' : kapiTranslate('Enter Remote ID'),
+                onMatches: onAutocompleteMatches,
+                onSubmitted: () {
                   final id = idController.id.trim();
-                  if (id.isNotEmpty) onConnect(id, request);
+                  if (id.isNotEmpty) {
+                    onConnect(
+                        id, const KapiConnectRequest(KapiConnectMode.remote));
+                  }
                 },
-                itemBuilder: (_) => [
-                  PopupMenuItem(
-                    value: const KapiConnectRequest(KapiConnectMode.fileTransfer),
-                    child: Text(kapiTranslate('Transfer file')),
-                  ),
-                  PopupMenuItem(
-                    value: const KapiConnectRequest(KapiConnectMode.camera),
-                    child: Text(kapiTranslate('View camera')),
-                  ),
-                  PopupMenuItem(
-                    value: const KapiConnectRequest(KapiConnectMode.terminal),
-                    child: Text('${kapiTranslate('Terminal')} (beta)'),
-                  ),
-                  PopupMenuItem(
-                    value: const KapiConnectRequest(KapiConnectMode.tcpTunneling),
-                    child: Text(kapiTranslate('TCP tunneling')),
-                  ),
-                  const PopupMenuDivider(),
-                  PopupMenuItem(
-                    key: const Key('kapi_home_request_approval_remote'),
-                    value: const KapiConnectRequest(
-                      KapiConnectMode.remote,
-                      requestApproval: true,
-                    ),
-                    child: Text(
-                      '${kapiTranslate('Request approval')} · ${kapiTranslate('Connect')}',
+              ),
+              const SizedBox(height: 10),
+              SizedBox(
+                height: 34,
+                child: ElevatedButton(
+                  key: const Key('kapi_home_connect_btn'),
+                  onPressed: () {
+                    final id = idController.id.trim();
+                    if (id.isNotEmpty) {
+                      onConnect(
+                        id,
+                        const KapiConnectRequest(KapiConnectMode.remote),
+                      );
+                    }
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: p.accent,
+                    foregroundColor: Colors.white,
+                    elevation: 0,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
                     ),
                   ),
-                  PopupMenuItem(
-                    value: const KapiConnectRequest(
-                      KapiConnectMode.fileTransfer,
-                      requestApproval: true,
+                  child: Text(
+                    isZh ? '连接' : kapiTranslate('Connect'),
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
                     ),
-                    child: Text(
-                      '${kapiTranslate('Request approval')} · ${kapiTranslate('Transfer file')}',
-                    ),
-                  ),
-                  PopupMenuItem(
-                    value: const KapiConnectRequest(
-                      KapiConnectMode.camera,
-                      requestApproval: true,
-                    ),
-                    child: Text(
-                      '${kapiTranslate('Request approval')} · ${kapiTranslate('View camera')}',
-                    ),
-                  ),
-                  PopupMenuItem(
-                    value: const KapiConnectRequest(
-                      KapiConnectMode.terminal,
-                      requestApproval: true,
-                    ),
-                    child: Text(
-                      '${kapiTranslate('Request approval')} · ${kapiTranslate('Terminal')}',
-                    ),
-                  ),
-                  PopupMenuItem(
-                    value: const KapiConnectRequest(
-                      KapiConnectMode.tcpTunneling,
-                      requestApproval: true,
-                    ),
-                    child: Text(
-                      '${kapiTranslate('Request approval')} · ${kapiTranslate('TCP tunneling')}',
-                    ),
-                  ),
-                ],
-                child: Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    color: p.subtle,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: p.border),
-                  ),
-                  child: Icon(
-                    Icons.keyboard_arrow_down_rounded,
-                    size: 18,
-                    color: p.textSecondary,
                   ),
                 ),
               ),
             ],
           ),
+          const SizedBox(height: 4),
         ],
       ),
     );
@@ -1299,12 +2186,36 @@ class KapiDesktopHomeContent extends StatelessWidget {
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: p.border),
       ),
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
       child: peersSection ??
           Center(
-            child: Text(
-              kapiTranslate('Empty'),
-              style: TextStyle(fontSize: 12.5, color: p.textMuted),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 42,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: p.subtle,
+                    borderRadius: BorderRadius.circular(11),
+                  ),
+                  alignment: Alignment.center,
+                  child: Icon(
+                    Icons.desktop_mac_outlined,
+                    size: 20,
+                    color: p.textMuted,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  _isZhUi ? '暂无会话' : kapiTranslate('Empty'),
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    color: p.textMuted,
+                  ),
+                ),
+              ],
             ),
           ),
     );
@@ -1336,7 +2247,7 @@ class _SidebarNavItem extends StatelessWidget {
         borderRadius: BorderRadius.circular(8),
         onTap: onTap,
         child: Container(
-          height: 33,
+          height: 34,
           padding: const EdgeInsets.symmetric(horizontal: 10),
           child: Row(
             children: [
@@ -1352,7 +2263,7 @@ class _SidebarNavItem extends StatelessWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 12.5,
+                    fontSize: 13,
                     fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
                     color:
                         selected ? palette.accentText : palette.textSecondary,
@@ -1414,6 +2325,7 @@ class _KapiRemoteIdAutocompleteField extends StatefulWidget {
   final FocusNode? focusNode;
   final List<Peer> peers;
   final bool loading;
+  final String hintText;
   final ValueChanged<Iterable<Peer>>? onMatches;
   final VoidCallback onSubmitted;
 
@@ -1424,6 +2336,7 @@ class _KapiRemoteIdAutocompleteField extends StatefulWidget {
     this.focusNode,
     required this.peers,
     required this.loading,
+    required this.hintText,
     this.onMatches,
     required this.onSubmitted,
   });
@@ -1757,7 +2670,7 @@ class _KapiRemoteIdAutocompleteFieldState
               fontFeatures: const [FontFeature.tabularFigures()],
             ),
             decoration: InputDecoration(
-              hintText: kapiTranslate('Enter Remote ID'),
+              hintText: widget.hintText,
               hintStyle: TextStyle(fontSize: 12.5, color: p.textMuted),
               filled: true,
               fillColor: p.inputBg,
