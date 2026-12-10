@@ -531,13 +531,15 @@ pub extern "C" fn KapiIsWithinLockOnCloseSettleWindow() -> bool {
     recent_lock_on_close_elapsed().map_or(false, |e| e < LOCK_ON_CLOSE_SETTLE_WINDOW)
 }
 
-pub fn wait_for_in_flight_auto_unlock() {
-    #[cfg(target_os = "macos")]
-    {
-        let _guard = AUTO_UNLOCK_EXEC_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-    }
+#[cfg(target_os = "macos")]
+pub fn run_serialized_with_auto_unlock<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let _guard = AUTO_UNLOCK_EXEC_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    f()
 }
 
 pub fn reset_auto_unlock_failure_cooldown() {

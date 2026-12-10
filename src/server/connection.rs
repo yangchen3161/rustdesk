@@ -5965,58 +5965,109 @@ impl Connection {
                     crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
                 }
             }
-        } else {
-            crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
         }
         if should_lock_on_close {
             #[cfg(target_os = "macos")]
             {
-                // Serialize with any in-flight Keychain auto-unlock (e.g. a sibling connection
-                // that already posted `kVK_Return` to loginwindow) BEFORE locking and tearing
-                // down blackout so loginwindow cannot finish unlocking AFTER the shield lifts.
-                let _ = tokio::task::spawn_blocking(
-                    crate::kapi_privacy_guard::wait_for_in_flight_auto_unlock,
-                )
-                .await;
-                let still_reconnected = raii::AuthedConnID::session_reconnected(
-                    self.inner.id(),
-                    &self.session_key(),
-                );
-                let now_other_owns_privacy = privacy_mode::get_privacy_mode_conn_id().map_or(
-                    false,
-                    |id| {
-                        id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID
-                            && id != self.inner.id()
-                    },
-                );
-                if still_reconnected {
-                    if auto_unlocked {
-                        if let Some(newer_id) = raii::AuthedConnID::latest_session_remote_conn_id(
-                            self.inner.id(),
-                            &self.session_key(),
-                        ) {
-                            crate::kapi_privacy_guard::mark_session_auto_unlocked(newer_id);
-                        }
-                    }
-                } else if !now_other_owns_privacy {
-                    // Lock BEFORE lifting Gamma blackout when native SACLockScreenImmediate is
-                    // available so bystanders never see a flash of the unlocked desktop.
-                    if crate::kapi_privacy_guard::lock_screen_native() {
-                        for _ in 0..12 {
-                            if crate::kapi_privacy_guard::is_screen_locked_fast() {
-                                break;
+                // Hold `AUTO_UNLOCK_EXEC_LOCK` continuously across re-check, `SACLockScreenImmediate`,
+                // lock confirmation, and `turn_off_before_lock` (keeping `AUTO_UNLOCKED_CONN_IDS`
+                // intact until inside the lock) so neither a queued sibling auto-unlock nor a
+                // concurrent same-session reconnect can slip through and leave the host unlocked.
+                let conn_id = self.inner.id();
+                let session_key = self.session_key();
+                let need_fallback_lock = tokio::task::spawn_blocking(move || {
+                    crate::kapi_privacy_guard::run_serialized_with_auto_unlock(|| {
+                        let still_reconnected =
+                            raii::AuthedConnID::session_reconnected(conn_id, &session_key);
+                        let now_other_owns_privacy =
+                            privacy_mode::get_privacy_mode_conn_id().map_or(false, |id| {
+                                id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID && id != conn_id
+                            });
+                        let was_auto_unlocked = auto_unlocked
+                            || crate::kapi_privacy_guard::is_session_auto_unlocked(conn_id);
+                        if still_reconnected {
+                            if was_auto_unlocked {
+                                if let Some(newer_id) =
+                                    raii::AuthedConnID::latest_session_remote_conn_id(
+                                        conn_id,
+                                        &session_key,
+                                    )
+                                {
+                                    crate::kapi_privacy_guard::mark_session_auto_unlocked(newer_id);
+                                }
                             }
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
+                            return false;
                         }
-                        privacy_mode::macos::turn_off_before_lock(self.inner.id());
-                    } else {
-                        privacy_mode::macos::turn_off_before_lock(self.inner.id());
-                        lock_screen().await;
-                    }
+                        if now_other_owns_privacy {
+                            crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
+                            return false;
+                        }
+                        if crate::kapi_privacy_guard::lock_screen_native() {
+                            for _ in 0..40 {
+                                if crate::kapi_privacy_guard::is_screen_locked_fast() {
+                                    break;
+                                }
+                                if raii::AuthedConnID::session_reconnected(conn_id, &session_key) {
+                                    if was_auto_unlocked {
+                                        if let Some(newer_id) =
+                                            raii::AuthedConnID::latest_session_remote_conn_id(
+                                                conn_id,
+                                                &session_key,
+                                            )
+                                        {
+                                            crate::kapi_privacy_guard::mark_session_auto_unlocked(
+                                                newer_id,
+                                            );
+                                        }
+                                    }
+                                    crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
+                                    return false;
+                                }
+                                if privacy_mode::get_privacy_mode_conn_id().map_or(false, |id| {
+                                    id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID
+                                        && id != conn_id
+                                }) {
+                                    crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
+                                    return false;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                            }
+                            if raii::AuthedConnID::session_reconnected(conn_id, &session_key) {
+                                if was_auto_unlocked {
+                                    if let Some(newer_id) =
+                                        raii::AuthedConnID::latest_session_remote_conn_id(
+                                            conn_id,
+                                            &session_key,
+                                        )
+                                    {
+                                        crate::kapi_privacy_guard::mark_session_auto_unlocked(
+                                            newer_id,
+                                        );
+                                    }
+                                }
+                                crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
+                                return false;
+                            }
+                            crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
+                            privacy_mode::macos::turn_off_before_lock(conn_id);
+                            false
+                        } else {
+                            crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
+                            privacy_mode::macos::turn_off_before_lock(conn_id);
+                            true
+                        }
+                    })
+                })
+                .await
+                .unwrap_or(false);
+                if need_fallback_lock {
+                    lock_screen().await;
                 }
             }
             #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
             {
+                crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
                 if self.kapi_privacy_guard_active
                     && privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id())
                 {
@@ -6024,12 +6075,21 @@ impl Connection {
                 }
                 lock_screen().await;
             }
-        } else if self.kapi_privacy_guard_active && !reconnected {
-            #[cfg(target_os = "macos")]
-            privacy_mode::macos::turn_off_before_lock(self.inner.id());
-            #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
-            if privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id()) {
-                let _ = privacy_mode::turn_off_privacy(self.inner.id(), None);
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
+            }
+        } else {
+            if !reconnected {
+                crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
+            }
+            if self.kapi_privacy_guard_active && !reconnected {
+                #[cfg(target_os = "macos")]
+                privacy_mode::macos::turn_off_before_lock(self.inner.id());
+                #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+                if privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id()) {
+                    let _ = privacy_mode::turn_off_privacy(self.inner.id(), None);
+                }
             }
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]

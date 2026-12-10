@@ -1698,7 +1698,9 @@ static void ScheduleDelayedBlackoutReapplication(const char* reason) {
 extern "C" bool MacIsScreenLocked();
 static void ScheduleWallpaperUpgradeFromBlackout(uint64_t epoch, uint32_t retryAttempts);
 static void ScheduleWallpaperUpgradeRetry(uint64_t epoch, uint64_t expectedGen, uint32_t nextRetries);
-static void ScheduleDeferredLockSettleResumeLocked(uint64_t epoch, uint32_t delayMs);
+static void ScheduleDeferredLockSettleResumeLocked(uint64_t epoch,
+                                                   uint64_t expectedGen,
+                                                   uint32_t delayMs);
 static bool ApplyStrictGammaBlackoutLocked();
 
 static void DisplayReconfigurationCallback(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *userInfo) {
@@ -2116,17 +2118,33 @@ static void ScheduleWallpaperUpgradeFromBlackout(uint64_t epoch, uint32_t retryA
             SyncClockRefreshTimerLocked();
 
             // Wait one display frame for WindowServer to composite the opaque wallpaper
-            // before lifting Gamma blackout, verifying generation & full display coverage again
-            // so a newly hot-plugged monitor is never exposed.
+            // before lifting Gamma blackout, verifying generation, unlock state, and full
+            // display coverage again so a newly locked or hot-plugged monitor is never exposed.
             dispatch_after(
                 dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)),
                 dispatch_get_main_queue(),
                 ^{
                     std::lock_guard<std::mutex> restoreLock(g_privacyModeMutex);
-                    if (g_privacyModeActive && g_privacyModeEpoch == epoch &&
-                        g_wallpaperGeneration == expectedGen &&
-                        g_privacyModeUsingWallpaper &&
-                        AllOnlineDisplaysCoveredByWallpaperLocked()) {
+                    if (!g_privacyModeActive || g_privacyModeEpoch != epoch ||
+                        g_wallpaperGeneration != expectedGen || !g_privacyModeUsingWallpaper) {
+                        return;
+                    }
+                    if (MacIsScreenLocked() || g_deferWallpaperUpgradeForLockSettle) {
+                        // Lock Screen arrived during the 50ms compositor settle: keep blackout
+                        // armed and tear down user-session wallpaper overlays instead of restoring gamma.
+                        uint64_t revertGen = BumpWallpaperGenerationLocked();
+                        DestroyWallpaperWindowsOnMainThreadLocked();
+                        g_privacyModeUsingWallpaper = false;
+                        UpdateWallpaperActiveOrPendingLocked();
+                        ClearExcludedWindowsAsync(revertGen);
+                        ScheduleDelayedBlackoutReapplication("screen locked during wallpaper reveal");
+                        if (!g_deferWallpaperUpgradeForLockSettle &&
+                            g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported()) {
+                            StartWallpaperUpgradeAfterUnlockLocked(epoch, 240);
+                        }
+                        return;
+                    }
+                    if (AllOnlineDisplaysCoveredByWallpaperLocked()) {
                         if (!g_originalGammas.empty()) {
                             RestoreAllGammas();
                             CGDisplayRestoreColorSyncSettings();
@@ -2345,19 +2363,19 @@ static bool EnablePrivacyModeOnMainThreadLocked() {
     g_deferWallpaperUpgradeForLockSettle = deferForLockSettle;
     g_privacyModeEpoch++;
     g_privacyModeEpochAtomic.store(g_privacyModeEpoch, std::memory_order_release);
-    BumpWallpaperGenerationLocked();
+    uint64_t initGen = BumpWallpaperGenerationLocked();
     UpdateWallpaperActiveOrPendingLocked();
 
     ScheduleDelayedBlackoutReapplication("after privacy mode enabled");
     if (!tapReady) {
         ScheduleEventTapRetryOnMainThread(g_privacyModeEpoch, 120);
     }
-    if (g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported()) {
-        if (deferForLockSettle) {
-            // Failsafe resume after LOCK_ON_CLOSE_SETTLE_WINDOW (1.2s) if Lock Screen never
-            // materializes or if ownership transfers before the settle loop calls resume.
-            ScheduleDeferredLockSettleResumeLocked(g_privacyModeEpoch, 1400);
-        } else if (locked || !KapiScrapIsSckSupported()) {
+    if (deferForLockSettle) {
+        // Schedule unconditionally (even in black mode) so `g_deferWallpaperUpgradeForLockSettle`
+        // always clears after LOCK_ON_CLOSE_SETTLE_WINDOW and live Black->Wallpaper switching works.
+        ScheduleDeferredLockSettleResumeLocked(g_privacyModeEpoch, initGen, 1400);
+    } else if (g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported()) {
+        if (locked || !KapiScrapIsSckSupported()) {
             StartWallpaperUpgradeAfterUnlockLocked(g_privacyModeEpoch, 240);
         } else {
             ScheduleWallpaperUpgradeFromBlackout(g_privacyModeEpoch, 8);
@@ -2611,7 +2629,9 @@ static bool AllOnlineDisplaysBlackedOutLocked() {
     return true;
 }
 
-static void ScheduleDeferredLockSettleResumeLocked(uint64_t epoch, uint32_t delayMs) {
+static void ScheduleDeferredLockSettleResumeLocked(uint64_t epoch,
+                                                   uint64_t expectedGen,
+                                                   uint32_t delayMs) {
     uint32_t clampedMs = (delayMs > 2000) ? 2000 : delayMs;
     dispatch_after(
         dispatch_time(DISPATCH_TIME_NOW, (int64_t)clampedMs * NSEC_PER_MSEC),
@@ -2619,7 +2639,14 @@ static void ScheduleDeferredLockSettleResumeLocked(uint64_t epoch, uint32_t dela
         ^{
             std::lock_guard<std::mutex> lock(g_privacyModeMutex);
             if (!g_privacyModeActive || g_privacyModeEpoch != epoch ||
+                g_wallpaperGeneration != expectedGen ||
                 !g_deferWallpaperUpgradeForLockSettle) {
+                return;
+            }
+            // If a fresh lock-on-close settle window is still active, defer again rather than
+            // lifting Gamma blackout before SACLockScreenImmediate finishes locking.
+            if (KapiIsWithinLockOnCloseSettleWindow() && !MacIsScreenLocked()) {
+                ScheduleDeferredLockSettleResumeLocked(epoch, expectedGen, 300);
                 return;
             }
             g_deferWallpaperUpgradeForLockSettle = false;
@@ -2642,40 +2669,33 @@ static void ScheduleDeferredLockSettleResumeLocked(uint64_t epoch, uint32_t dela
 // which cannot cover macOS loginwindow's Lock Screen) while preserving `g_privacyModeWantsWallpaper`
 // so wallpaper mode seamlessly resumes after unlock.
 // When `scheduleUpgradeAfterUnlock` is false (preemptive call before Lock Screen finishes
-// appearing), sets `g_deferWallpaperUpgradeForLockSettle = true` and bumps `g_wallpaperGeneration`
-// to suppress every pending/new wallpaper upgrade timer until Lock Screen settles or resumes.
+// appearing), always bumps `g_wallpaperGeneration`, sets `g_deferWallpaperUpgradeForLockSettle`,
+// and arms a generation-bound 1400ms failsafe timer so stale timers from earlier settles cannot
+// lift Gamma blackout prematurely.
 extern "C" bool MacEnsureBlackoutForLockScreen(uint64_t expectedEpoch,
                                                bool scheduleUpgradeAfterUnlock) {
     if (expectedEpoch == 0) {
         return false;
     }
-    auto isAlreadyCompliantLocked = [&]() -> bool {
-        if (g_privacyModeUsingWallpaper || !g_wallpaperWindows.empty() ||
+    auto isAlreadyCompliantForConfirmedLockLocked = [&]() -> bool {
+        if (!scheduleUpgradeAfterUnlock ||
+            g_privacyModeUsingWallpaper || !g_wallpaperWindows.empty() ||
             g_wallpaperUpgradeInFlight || g_originalGammas.empty() ||
-            !g_blackoutReapplicationScheduled) {
+            !g_blackoutReapplicationScheduled || g_deferWallpaperUpgradeForLockSettle) {
             return false;
         }
-        if (scheduleUpgradeAfterUnlock) {
-            if (g_deferWallpaperUpgradeForLockSettle) {
-                return false;
-            }
-            if (g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported() &&
-                !g_unlockUpgradePollingActive) {
-                return false;
-            }
-        } else {
-            if (!g_deferWallpaperUpgradeForLockSettle || g_unlockUpgradePollingActive) {
-                return false;
-            }
+        if (g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported() &&
+            !g_unlockUpgradePollingActive) {
+            return false;
         }
         return AllOnlineDisplaysBlackedOutLocked();
     };
-    {
+    if (scheduleUpgradeAfterUnlock) {
         std::lock_guard<std::mutex> lock(g_privacyModeMutex);
         if (!g_privacyModeActive || g_privacyModeEpoch != expectedEpoch) {
             return false;
         }
-        if (isAlreadyCompliantLocked()) {
+        if (isAlreadyCompliantForConfirmedLockLocked()) {
             return true;
         }
     }
@@ -2686,7 +2706,7 @@ extern "C" bool MacEnsureBlackoutForLockScreen(uint64_t expectedEpoch,
             ok = false;
             return;
         }
-        if (isAlreadyCompliantLocked()) {
+        if (isAlreadyCompliantForConfirmedLockLocked()) {
             ok = true;
             return;
         }
@@ -2723,10 +2743,10 @@ extern "C" bool MacEnsureBlackoutForLockScreen(uint64_t expectedEpoch,
             if (g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported()) {
                 StartWallpaperUpgradeAfterUnlockLocked(expectedEpoch, 240);
             }
-        } else if (g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported()) {
-            // Bounded failsafe so a same-epoch handover after LOCK_ON_CLOSE_SETTLE_WINDOW
-            // cannot leave Wallpaper Mode permanently suppressed if Lock Screen never arrived.
-            ScheduleDeferredLockSettleResumeLocked(expectedEpoch, 1400);
+        } else {
+            // Schedule unconditionally (bound to `gen`) so a same-epoch handover or Black->Wallpaper
+            // live toggle after LOCK_ON_CLOSE_SETTLE_WINDOW cannot stay permanently suppressed.
+            ScheduleDeferredLockSettleResumeLocked(expectedEpoch, gen, 1400);
         }
         ok = true;
     };
@@ -2744,7 +2764,16 @@ extern "C" void MacResumeWallpaperUpgradeIfUnlocked(uint64_t expectedEpoch, uint
     if (expectedEpoch == 0) {
         return;
     }
-    ScheduleDeferredLockSettleResumeLocked(expectedEpoch, delayMs);
+    uint64_t curGen = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+        if (!g_privacyModeActive || g_privacyModeEpoch != expectedEpoch ||
+            !g_deferWallpaperUpgradeForLockSettle) {
+            return;
+        }
+        curGen = g_wallpaperGeneration;
+    }
+    ScheduleDeferredLockSettleResumeLocked(expectedEpoch, curGen, delayMs);
 }
 
 static void PostKapiTaggedKey(CGEventSourceRef src, CGKeyCode keyCode, CGEventFlags flags, bool keyDown) {
@@ -2807,6 +2836,15 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
         // BEFORE waking the display or posting any keystrokes so bystanders never see Lock Screen.
         if (!MacEnsureBlackoutForLockScreen(expectedEpoch, true)) {
             return -1;
+        }
+        uint64_t unlockGen = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+            if (!g_privacyModeActive || g_privacyModeEpoch != expectedEpoch ||
+                g_deferWallpaperUpgradeForLockSettle) {
+                return -1;
+            }
+            unlockGen = g_wallpaperGeneration;
         }
         NSString *username = NSUserName();
         if (username == nil || username.length == 0) {
@@ -2960,8 +2998,9 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
         // and trigger immediate wallpaper upgrade right after unlock (skipping the 250ms poll wait).
         dispatch_async(dispatch_get_main_queue(), ^{
             std::lock_guard<std::mutex> lock(g_privacyModeMutex);
-            if (g_privacyModeActive && g_privacyModeEpoch == expectedEpoch && !g_privacyModeUsingWallpaper) {
-                g_deferWallpaperUpgradeForLockSettle = false;
+            if (g_privacyModeActive && g_privacyModeEpoch == expectedEpoch &&
+                g_wallpaperGeneration == unlockGen &&
+                !g_deferWallpaperUpgradeForLockSettle && !g_privacyModeUsingWallpaper) {
                 ScheduleDelayedBlackoutReapplication("after auto-unlock transition");
                 if (g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported()) {
                     if (unlocked && !MacIsScreenLocked() && !g_wallpaperUpgradeInFlight &&
