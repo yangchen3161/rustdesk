@@ -98,6 +98,7 @@ static AUTO_UNLOCK_EXEC_LOCK: Mutex<()> = Mutex::new(());
 static LAST_AUTO_UNLOCK_SUBMITTED_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_LOCK_ON_CLOSE_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static AUTO_UNLOCKED_CONN_IDS: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
+static AUTO_UNLOCKED_EPOCHS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 #[cfg(target_os = "macos")]
 static LAST_LOCAL_EXIT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -121,7 +122,8 @@ extern "C" {
     );
     fn MacSetPrivacyExitHotkey(key_code: i32, modifier_mask: u64, enabled: bool);
     fn MacFallbackPrivacyWallpaperToBlackout();
-    fn MacEnsureBlackoutForLockScreen(expected_epoch: u64) -> bool;
+    fn MacEnsureBlackoutForLockScreen(expected_epoch: u64, schedule_upgrade_after_unlock: bool) -> bool;
+    fn MacResumeWallpaperUpgradeIfUnlocked(expected_epoch: u64, delay_ms: u32);
     fn MacVerifyAndStoreAutoUnlockPassword(password_utf8: *const std::os::raw::c_char) -> i32;
     fn MacClearAutoUnlockPassword() -> bool;
     fn MacHasAutoUnlockPassword() -> bool;
@@ -508,6 +510,13 @@ pub fn recent_lock_on_close_elapsed() -> Option<Duration> {
     }
 }
 
+pub fn clear_recent_lock_on_close() {
+    let mut guard = LAST_LOCK_ON_CLOSE_AT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    *guard = None;
+}
+
 pub fn reset_auto_unlock_failure_cooldown() {
     let mut guard = LAST_AUTO_UNLOCK_FAILURE
         .lock()
@@ -544,6 +553,42 @@ pub fn clear_session_auto_unlocked(conn_id: i32) {
         if let Some(set) = guard.as_mut() {
             set.remove(&conn_id);
         }
+    }
+}
+
+pub fn mark_epoch_auto_unlocked(epoch: u64) {
+    if epoch == 0 {
+        return;
+    }
+    let mut guard = AUTO_UNLOCKED_EPOCHS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let set = guard.get_or_insert_with(HashSet::new);
+    set.insert(epoch);
+    // Keep strictly bounded while preserving active and recent monotonic privacy epochs.
+    let min_keep = epoch.saturating_sub(4);
+    set.retain(|&e| e >= min_keep);
+}
+
+pub fn is_epoch_auto_unlocked(epoch: u64) -> bool {
+    if epoch == 0 {
+        return false;
+    }
+    let guard = AUTO_UNLOCKED_EPOCHS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().map_or(false, |s| s.contains(&epoch))
+}
+
+pub fn clear_epoch_auto_unlocked(epoch: u64) {
+    if epoch == 0 {
+        return;
+    }
+    let mut guard = AUTO_UNLOCKED_EPOCHS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(set) = guard.as_mut() {
+        set.remove(&epoch);
     }
 }
 
@@ -670,10 +715,14 @@ fn exit_macos_privacy_mode_safely(
         );
         return;
     }
-    // Security invariant (fail closed): if this session auto-unlocked the Mac from Lock Screen,
-    // exiting privacy mode (whether via local hotkey or native error shutdown) MUST confirm the
-    // screen is locked BEFORE lifting the shield so bystanders never gain unlocked desktop access.
-    if is_session_auto_unlocked(initial_conn_id) {
+    // Security invariant (fail closed): if this privacy epoch or connection auto-unlocked the Mac
+    // from Lock Screen, exiting privacy mode (whether via local hotkey or native error shutdown)
+    // MUST confirm the screen is locked BEFORE lifting the shield so bystanders never gain
+    // unlocked desktop access, regardless of concurrent same-session conn_id handovers.
+    if is_epoch_auto_unlocked(epoch)
+        || epoch_has_submitted_auto_unlock(epoch)
+        || is_session_auto_unlocked(initial_conn_id)
+    {
         if !lock_screen_native() {
             log::error!(
                 "macOS privacy exit ({}) refused to lift shield: SACLockScreenImmediate failed for auto-unlocked session (conn_id={}, epoch={})",
@@ -732,7 +781,11 @@ fn exit_macos_privacy_mode_safely(
         );
         return;
     };
-    if is_session_auto_unlocked(current_conn_id) && !is_screen_locked_fast() {
+    if (is_epoch_auto_unlocked(epoch)
+        || epoch_has_submitted_auto_unlock(epoch)
+        || is_session_auto_unlocked(current_conn_id))
+        && !is_screen_locked_fast()
+    {
         log::error!(
             "macOS privacy exit ({}) refused to lift shield: current owner conn_id={} is auto-unlocked and screen is not locked",
             reason,
@@ -831,18 +884,34 @@ pub fn current_privacy_mode_epoch() -> u64 {
     }
 }
 
-pub fn ensure_blackout_for_lock_screen(expected_epoch: u64) -> bool {
+pub fn ensure_blackout_for_lock_screen(
+    expected_epoch: u64,
+    schedule_upgrade_after_unlock: bool,
+) -> bool {
     #[cfg(target_os = "macos")]
     {
         if expected_epoch == 0 {
             return false;
         }
-        unsafe { MacEnsureBlackoutForLockScreen(expected_epoch) }
+        unsafe { MacEnsureBlackoutForLockScreen(expected_epoch, schedule_upgrade_after_unlock) }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = expected_epoch;
+        let _ = (expected_epoch, schedule_upgrade_after_unlock);
         false
+    }
+}
+
+pub fn resume_wallpaper_upgrade_if_unlocked(expected_epoch: u64, delay_ms: u32) {
+    #[cfg(target_os = "macos")]
+    {
+        if expected_epoch != 0 {
+            unsafe { MacResumeWallpaperUpgradeIfUnlocked(expected_epoch, delay_ms) }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (expected_epoch, delay_ms);
     }
 }
 
@@ -974,6 +1043,7 @@ pub fn perform_auto_unlock_from_keychain(
         }
         match outcome {
             AutoUnlockOutcome::Unlocked => {
+                clear_recent_lock_on_close();
                 log::info!("macOS Keychain auto-unlock verified unlocked under Privacy Guard");
             }
             AutoUnlockOutcome::SkippedNotLocked => {
@@ -1247,6 +1317,14 @@ mod tests {
         assert!(epoch_has_submitted_auto_unlock(42));
         assert!(!epoch_has_submitted_auto_unlock(43));
         LAST_AUTO_UNLOCK_SUBMITTED_EPOCH.store(0, Ordering::Release);
+
+        // Epoch auto-unlock latch tracks active epochs and ignores 0.
+        mark_epoch_auto_unlocked(0);
+        assert!(!is_epoch_auto_unlocked(0));
+        mark_epoch_auto_unlocked(100);
+        assert!(is_epoch_auto_unlocked(100));
+        clear_epoch_auto_unlocked(100);
+        assert!(!is_epoch_auto_unlocked(100));
     }
 
     #[test]

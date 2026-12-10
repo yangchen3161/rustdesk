@@ -2547,14 +2547,36 @@ static bool IsAutoUnlockStillSafe(uint64_t expectedEpoch) {
     }
     std::lock_guard<std::mutex> lock(g_privacyModeMutex);
     return g_privacyModeActive && g_privacyModeEpoch == expectedEpoch &&
-           !g_privacyModeUsingWallpaper;
+           !g_privacyModeUsingWallpaper && !g_originalGammas.empty();
+}
+
+static bool AllOnlineDisplaysBlackedOutLocked() {
+    uint32_t count = 0;
+    CGGetOnlineDisplayList(0, NULL, &count);
+    if (count == 0) {
+        return false;
+    }
+    std::vector<CGDirectDisplayID> displays(count);
+    CGGetOnlineDisplayList(count, displays.data(), &count);
+    if (count == 0) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (!IsDisplayBlackedOut(displays[i])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Ensures physical Gamma blackout is active (tearing down user-session wallpaper overlays,
 // which cannot cover macOS loginwindow's Lock Screen) while preserving `g_privacyModeWantsWallpaper`
-// so wallpaper mode seamlessly resumes after unlock. Fast-paths without touching the main queue
-// when Gamma blackout is already enforced.
-extern "C" bool MacEnsureBlackoutForLockScreen(uint64_t expectedEpoch) {
+// so wallpaper mode seamlessly resumes after unlock.
+// When `scheduleUpgradeAfterUnlock` is false (preemptive call before Lock Screen finishes
+// appearing), wallpaper recovery polling is intentionally deferred so the 250ms poll cannot
+// re-enable Wallpaper Mode and lift Gamma blackout before `CGSSessionScreenIsLocked` flips true.
+extern "C" bool MacEnsureBlackoutForLockScreen(uint64_t expectedEpoch,
+                                               bool scheduleUpgradeAfterUnlock) {
     if (expectedEpoch == 0) {
         return false;
     }
@@ -2564,7 +2586,11 @@ extern "C" bool MacEnsureBlackoutForLockScreen(uint64_t expectedEpoch) {
             return false;
         }
         if (!g_privacyModeUsingWallpaper && g_wallpaperWindows.empty() &&
-            !g_wallpaperUpgradeInFlight && !g_originalGammas.empty()) {
+            !g_wallpaperUpgradeInFlight && !g_originalGammas.empty() &&
+            g_blackoutReapplicationScheduled &&
+            (!scheduleUpgradeAfterUnlock || !g_privacyModeWantsWallpaper ||
+             g_unlockUpgradePollingActive) &&
+            AllOnlineDisplaysBlackedOutLocked()) {
             return true;
         }
     }
@@ -2576,14 +2602,32 @@ extern "C" bool MacEnsureBlackoutForLockScreen(uint64_t expectedEpoch) {
             return;
         }
         if (!g_privacyModeUsingWallpaper && g_wallpaperWindows.empty() &&
-            !g_wallpaperUpgradeInFlight && !g_originalGammas.empty()) {
+            !g_wallpaperUpgradeInFlight && !g_originalGammas.empty() &&
+            g_blackoutReapplicationScheduled &&
+            (!scheduleUpgradeAfterUnlock || !g_privacyModeWantsWallpaper ||
+             g_unlockUpgradePollingActive) &&
+            AllOnlineDisplaysBlackedOutLocked()) {
             ok = true;
+            return;
+        }
+        // If 0 displays are currently online (e.g. clamshell sleep before wake), return false
+        // without calling ApplyStrictGammaBlackoutLocked() so existing saved gammas or active
+        // state are not rolled back before wake_display() runs.
+        uint32_t onlineCount = 0;
+        CGGetOnlineDisplayList(0, NULL, &onlineCount);
+        if (onlineCount == 0) {
+            ok = false;
             return;
         }
         uint64_t gen = BumpWallpaperGenerationLocked();
         g_wallpaperUpgradeInFlight = false;
         if (!ApplyStrictGammaBlackoutLocked()) {
+            if (!g_privacyModeUsingWallpaper) {
+                DestroyWallpaperWindowsOnMainThreadLocked();
+                ClearExcludedWindowsAsync(gen);
+            }
             UpdateWallpaperActiveOrPendingLocked();
+            ScheduleAsyncPrivacyModeShutdown("ensure blackout for lock screen failed");
             ok = false;
             return;
         }
@@ -2592,7 +2636,8 @@ extern "C" bool MacEnsureBlackoutForLockScreen(uint64_t expectedEpoch) {
         UpdateWallpaperActiveOrPendingLocked();
         ClearExcludedWindowsAsync(gen);
         ScheduleDelayedBlackoutReapplication("re-enforce blackout for lock screen");
-        if (g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported()) {
+        if (scheduleUpgradeAfterUnlock && g_privacyModeWantsWallpaper &&
+            KapiScrapIsSckOsSupported()) {
             StartWallpaperUpgradeAfterUnlockLocked(expectedEpoch, 240);
         }
         ok = true;
@@ -2603,6 +2648,34 @@ extern "C" bool MacEnsureBlackoutForLockScreen(uint64_t expectedEpoch) {
         dispatch_sync(dispatch_get_main_queue(), blackoutBlock);
     }
     return ok;
+}
+
+// Resumes Wallpaper Mode after a preemptive lock-screen blackout if the screen never became
+// locked (or already unlocked) after the bounded `delayMs` settle period.
+extern "C" void MacResumeWallpaperUpgradeIfUnlocked(uint64_t expectedEpoch, uint32_t delayMs) {
+    if (expectedEpoch == 0) {
+        return;
+    }
+    uint32_t clampedMs = (delayMs > 2000) ? 2000 : delayMs;
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)clampedMs * NSEC_PER_MSEC),
+        dispatch_get_main_queue(),
+        ^{
+            std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+            if (!g_privacyModeActive || g_privacyModeEpoch != expectedEpoch ||
+                g_privacyModeUsingWallpaper || !g_privacyModeWantsWallpaper ||
+                !KapiScrapIsSckOsSupported()) {
+                return;
+            }
+            if (!MacIsScreenLocked() && !g_wallpaperUpgradeInFlight &&
+                (g_eventTap != NULL || SetupEventTapOnMainThread()) &&
+                KapiScrapIsSckSupported()) {
+                g_unlockUpgradePollingActive = false;
+                ScheduleWallpaperUpgradeFromBlackout(expectedEpoch, 10);
+            } else {
+                StartWallpaperUpgradeAfterUnlockLocked(expectedEpoch, 240);
+            }
+        });
 }
 
 static void PostKapiTaggedKey(CGEventSourceRef src, CGKeyCode keyCode, CGEventFlags flags, bool keyDown) {
@@ -2663,7 +2736,7 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
         // Fail closed: if Wallpaper Mode was carried over onto Lock Screen (e.g. rapid
         // same-session reconnect during on_close's lock wait), re-enforce Gamma blackout
         // BEFORE waking the display or posting any keystrokes so bystanders never see Lock Screen.
-        if (!MacEnsureBlackoutForLockScreen(expectedEpoch)) {
+        if (!MacEnsureBlackoutForLockScreen(expectedEpoch, true)) {
             return -1;
         }
         NSString *username = NSUserName();
