@@ -14,13 +14,13 @@ const String kKapiPrivacyDisplayModeBlack = 'black';
 
 const String kKapiPrivacyExitHotkeyCtrlOptCmdP = 'ctrl+opt+cmd+p';
 const String kKapiPrivacyExitHotkeyCtrlOptCmdEsc = 'ctrl+opt+cmd+esc';
-const String kKapiPrivacyExitHotkeyOptCmdEsc = 'opt+cmd+esc';
+const String kKapiPrivacyExitHotkeyCtrlOptCmdX = 'ctrl+opt+cmd+x';
 const String kKapiPrivacyExitHotkeyNone = 'none';
 
 const List<String> kKapiPrivacyExitHotkeyPresets = [
   kKapiPrivacyExitHotkeyCtrlOptCmdP,
   kKapiPrivacyExitHotkeyCtrlOptCmdEsc,
-  kKapiPrivacyExitHotkeyOptCmdEsc,
+  kKapiPrivacyExitHotkeyCtrlOptCmdX,
   kKapiPrivacyExitHotkeyNone,
 ];
 
@@ -88,8 +88,8 @@ String formatKapiPrivacyExitHotkeyLabel(String preset, {required bool isZh}) {
       return '⌃⌥⌘P';
     case kKapiPrivacyExitHotkeyCtrlOptCmdEsc:
       return '⌃⌥⌘Esc';
-    case kKapiPrivacyExitHotkeyOptCmdEsc:
-      return '⌥⌘Esc';
+    case kKapiPrivacyExitHotkeyCtrlOptCmdX:
+      return '⌃⌥⌘X';
     case kKapiPrivacyExitHotkeyNone:
       return isZh ? '关闭' : 'Off';
     default:

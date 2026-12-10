@@ -1099,11 +1099,12 @@ async fn handle(data: Data, stream: &mut Connection) {
                     );
                     return;
                 }
-                let _ = tokio::task::spawn_blocking(
-                    crate::kapi_privacy_guard::sync_macos_privacy_preferences,
-                )
-                .await;
+                // Ack IPC immediately (update_option_strict uses a 1000ms timeout), then sync
+                // macOS privacy preferences & optional <=20MiB wallpaper decode off the tokio worker.
                 allow_err!(stream.send(&Data::Options(None)).await);
+                tokio::task::spawn_blocking(
+                    crate::kapi_privacy_guard::sync_macos_privacy_preferences,
+                );
             }
         },
         Data::NatType(_) => {

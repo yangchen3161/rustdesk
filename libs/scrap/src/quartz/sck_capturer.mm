@@ -90,11 +90,22 @@ struct SckCapturerBox {
     std::atomic<bool> alive{true};
     std::atomic<bool> frames_enabled{false};
     std::atomic<bool> stopped{false};
+    // Guarded by cb_mutex: retains the latest valid pre-enable frame so static desktops
+    // deliver an initial frame immediately when frames_enabled flips true (or discarded if
+    // the exclusion filter changed during startCaptureWithCompletionHandler:).
+    IOSurfaceRef pending_initial_surface = nullptr;
     // Immutable after construction (before publication in g_activeCapturers); released only
     // in ~SckCapturerBox() once every shared_ptr holder has dropped.
     id stream = nil; // SCStream *
     ScrapSckStreamDelegate *delegate = nil;
     dispatch_queue_t sample_queue = nil;
+
+    ~SckCapturerBox() {
+        if (pending_initial_surface != nullptr) {
+            CFRelease(pending_initial_surface);
+            pending_initial_surface = nullptr;
+        }
+    }
 };
 
 static std::mutex g_sckUpdateMutex;
@@ -119,6 +130,10 @@ static void AbortAndStopSckBox(const std::shared_ptr<SckCapturerBox> &box) {
         box->frame_cb = nullptr;
         box->stop_cb = nullptr;
         box->user_data = nullptr;
+        if (box->pending_initial_surface != nullptr) {
+            CFRelease(box->pending_initial_surface);
+            box->pending_initial_surface = nullptr;
+        }
     }
     if (@available(macOS 12.3, *)) {
         std::lock_guard<std::mutex> opLock(box->stream_op_mutex);
@@ -237,11 +252,12 @@ static id BuildContentFilter(id scDisplay, NSArray *excludedWindows) {
         return;
     }
     auto box = _box.lock();
-    if (!box || !box->alive.load(std::memory_order_acquire) ||
-        !box->frames_enabled.load(std::memory_order_acquire)) {
+    if (!box || !box->alive.load(std::memory_order_acquire)) {
         return;
     }
-    // Check SCFrameStatus attachment when available: only forward Complete (0) or Started (4).
+    // Check SCFrameStatus attachment when available:
+    // - 5 (SCFrameStatusStopped): mark stream stopped and notify stop_cb.
+    // - 0 (SCFrameStatusComplete) / 4 (SCFrameStatusStarted): valid frame.
     const auto &sck = GetSckSymbols();
     if (sck.frameInfoStatusKey != nil) {
         CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
@@ -254,6 +270,14 @@ static id BuildContentFilter(id scDisplay, NSArray *excludedWindows) {
                 if (statusVal != nullptr) {
                     NSNumber *statusNum = (__bridge NSNumber *)statusVal;
                     NSInteger status = [statusNum integerValue];
+                    if (status == 5 /* SCFrameStatusStopped */) {
+                        box->stopped.store(true, std::memory_order_release);
+                        std::lock_guard<std::mutex> lock(box->cb_mutex);
+                        if (box->alive.load(std::memory_order_acquire) && box->stop_cb != nullptr) {
+                            box->stop_cb(box->user_data);
+                        }
+                        return;
+                    }
                     if (status != 0 /* SCFrameStatusComplete */ &&
                         status != 4 /* SCFrameStatusStarted */) {
                         return;
@@ -276,7 +300,18 @@ static id BuildContentFilter(id scDisplay, NSArray *excludedWindows) {
         return;
     }
     std::lock_guard<std::mutex> lock(box->cb_mutex);
-    if (box->alive.load(std::memory_order_acquire) && box->frame_cb != nullptr) {
+    if (!box->alive.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!box->frames_enabled.load(std::memory_order_acquire)) {
+        if (box->pending_initial_surface != nullptr) {
+            CFRelease(box->pending_initial_surface);
+        }
+        CFRetain(surface);
+        box->pending_initial_surface = surface;
+        return;
+    }
+    if (box->frame_cb != nullptr) {
         box->frame_cb(box->user_data, surface);
     }
 }
@@ -405,7 +440,17 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                     std::lock_guard<std::mutex> lock(g_sckStateMutex);
                     latestExcluded = g_excludedWindowIDs;
                 }
+                bool filterReconciled = false;
                 if (latestExcluded != excludedCopy) {
+                    filterReconciled = true;
+                    // Discard any frame captured under the old filter before updating.
+                    {
+                        std::lock_guard<std::mutex> cbLock(box->cb_mutex);
+                        if (box->pending_initial_surface != nullptr) {
+                            CFRelease(box->pending_initial_surface);
+                            box->pending_initial_surface = nullptr;
+                        }
+                    }
                     id refreshedContent = FetchShareableContentSync(1500);
                     id refreshedDisp = FindDisplayInContent(refreshedContent, display_id);
                     size_t refreshedMatched = 0;
@@ -439,7 +484,6 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                                 !updOk) {
                                 if (!latestExcluded.empty()) {
                                     // Drop opLock before AbortAndStopSckBox re-acquires it.
-                                    // Scope via flag below.
                                     box->stopped.store(true, std::memory_order_release);
                                 }
                             }
@@ -448,6 +492,16 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                             !latestExcluded.empty()) {
                             AbortAndStopSckBox(box);
                             return nullptr;
+                        }
+                    }
+                    // Drain any pre-filter sample buffers already queued on sample_queue and
+                    // discard any buffered surface so zero pre-exclusion frames can leak.
+                    dispatch_sync(box->sample_queue, ^{});
+                    {
+                        std::lock_guard<std::mutex> cbLock(box->cb_mutex);
+                        if (box->pending_initial_surface != nullptr) {
+                            CFRelease(box->pending_initial_surface);
+                            box->pending_initial_surface = nullptr;
                         }
                     }
                 }
@@ -459,7 +513,19 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                     std::lock_guard<std::mutex> lock(g_sckStateMutex);
                     g_activeCapturers.push_back(box);
                 }
-                box->frames_enabled.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> cbLock(box->cb_mutex);
+                    box->frames_enabled.store(true, std::memory_order_release);
+                    IOSurfaceRef initSurf = box->pending_initial_surface;
+                    box->pending_initial_surface = nullptr;
+                    if (!filterReconciled && initSurf != nullptr &&
+                        box->alive.load(std::memory_order_acquire) && box->frame_cb != nullptr) {
+                        box->frame_cb(box->user_data, initSurf);
+                    }
+                    if (initSurf != nullptr) {
+                        CFRelease(initSurf);
+                    }
+                }
             }
 
             auto *holder = new std::shared_ptr<SckCapturerBox>(box);

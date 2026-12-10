@@ -329,6 +329,9 @@ static std::vector<CGDirectDisplayID> g_wallpaperCoveredDisplays;
 static bool g_wallpaperUpgradeInFlight = false;
 static bool g_unlockUpgradePollingActive = false;
 static uint64_t g_wallpaperGeneration = 0;
+// Monotonic epoch incremented on privacy mode start/stop so deferred main-queue
+// callbacks (such as Lock Screen EventTap retry) ignore stale generations.
+static uint64_t g_privacyModeEpoch = 0;
 
 static std::atomic<bool> g_exitHotkeyEnabled{true};
 static std::atomic<int32_t> g_exitHotkeyKeyCode{0x23}; // kVK_ANSI_P
@@ -338,6 +341,7 @@ static std::atomic<uint64_t> g_exitHotkeyModifiers{
 static std::atomic<uint64_t> g_privacyModeEpochAtomic{0};
 static std::atomic<uint64_t> g_wallpaperGenerationAtomic{0};
 static std::atomic<bool> g_wallpaperActiveOrPending{false};
+static std::atomic<uint64_t> g_privacyPresentationSeq{0};
 
 extern "C" bool KapiScrapIsSckOsSupported(void);
 extern "C" bool KapiScrapIsSckSupported(void);
@@ -717,16 +721,28 @@ static bool ExcludeWallpaperWindowsWithRetry(const std::vector<uint32_t> &window
 
 static void ClearExcludedWindowsAsync(uint64_t expectedGen) {
     dispatch_async(GetPrivacyExclusionQueue(), ^{
-        if (g_wallpaperGenerationAtomic.load(std::memory_order_acquire) != expectedGen) {
+        // Skip clearing ONLY if a newer wallpaper exclusion is actively shown or pending;
+        // otherwise always clear stale window IDs (including across multi-display reconfigs
+        // and fast reconnects into Lock Screen / pure blackout mode).
+        if (g_wallpaperGenerationAtomic.load(std::memory_order_acquire) != expectedGen &&
+            g_wallpaperActiveOrPending.load(std::memory_order_acquire)) {
             return;
         }
         KapiScrapSetExcludedWindowIDs(NULL, 0);
     });
 }
 
+extern "C" bool MacIsScreenLocked();
+static bool ApplyStrictGammaBlackoutLocked();
+static void ScheduleDelayedBlackoutReapplication(const char* reason);
+static void ScheduleAsyncPrivacyModeShutdown(const char* reason);
+static void ScheduleWallpaperUpgradeFromBlackout(uint64_t epoch, uint32_t retryAttempts);
+static void StartWallpaperUpgradeAfterUnlockLocked(uint64_t epoch, uint32_t attempts);
+
 extern "C" void MacConfigurePrivacyPresentation(bool useWallpaper,
                                                 const char *wallpaperPathUtf8,
                                                 const char *hotkeyLabelUtf8) {
+    uint64_t mySeq = g_privacyPresentationSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::string nextPath = (wallpaperPathUtf8 != NULL) ? std::string(wallpaperPathUtf8) : std::string();
     std::string nextLabel = (hotkeyLabelUtf8 != NULL) ? std::string(hotkeyLabelUtf8) : std::string();
 
@@ -744,20 +760,28 @@ extern "C" void MacConfigurePrivacyPresentation(bool useWallpaper,
     }
 
     NSImage *oldImageToRelease = nil;
-    bool needRefreshActiveViews = false;
+    bool needSyncActiveSession = false;
     {
         std::lock_guard<std::mutex> lock(g_privacyModeMutex);
-        g_privacyPrefUseWallpaper = useWallpaper;
-        g_privacyWallpaperPath = nextPath;
-        g_privacyHotkeyLabel = nextLabel;
-        if (shouldReloadImage) {
-            oldImageToRelease = g_cachedWallpaperImage;
-            g_cachedWallpaperImage = loadedImage;
+        if (g_privacyPresentationSeq.load(std::memory_order_acquire) != mySeq) {
+            // A newer presentation update superseded this call while loading disk bytes;
+            // discard our image so an older slow load can never overwrite newer preferences.
+            oldImageToRelease = loadedImage;
             loadedImage = nil;
-            g_cachedWallpaperImagePath = nextPath;
-        }
-        if (g_privacyModeActive && g_privacyModeUsingWallpaper && !g_wallpaperWindows.empty()) {
-            needRefreshActiveViews = true;
+        } else {
+            g_privacyPrefUseWallpaper = useWallpaper;
+            g_privacyWallpaperPath = nextPath;
+            g_privacyHotkeyLabel = nextLabel;
+            if (shouldReloadImage || nextPath != g_cachedWallpaperImagePath) {
+                oldImageToRelease = g_cachedWallpaperImage;
+                g_cachedWallpaperImage = loadedImage;
+                loadedImage = nil;
+                g_cachedWallpaperImagePath = nextPath;
+            }
+            if (g_privacyModeActive) {
+                g_privacyModeWantsWallpaper = useWallpaper;
+                needSyncActiveSession = true;
+            }
         }
     }
 
@@ -773,24 +797,55 @@ extern "C" void MacConfigurePrivacyPresentation(bool useWallpaper,
             [oldImg release];
         });
     }
-    if (needRefreshActiveViews) {
+    if (needSyncActiveSession) {
         dispatch_async(dispatch_get_main_queue(), ^{
             std::lock_guard<std::mutex> lock(g_privacyModeMutex);
-            if (!g_privacyModeActive || !g_privacyModeUsingWallpaper || g_wallpaperWindows.empty()) {
+            if (!g_privacyModeActive) {
                 return;
             }
-            NSImage *img = (g_cachedWallpaperImage != nil) ? [g_cachedWallpaperImage retain] : nil;
-            NSString *hint = !g_privacyHotkeyLabel.empty()
-                ? [[NSString alloc] initWithUTF8String:g_privacyHotkeyLabel.c_str()]
-                : nil;
-            for (NSWindow *win : g_wallpaperWindows) {
-                NSView *cv = [win contentView];
-                if ([cv isKindOfClass:[KapiPrivacyWallpaperView class]]) {
-                    [(KapiPrivacyWallpaperView *)cv updateImage:img hotkeyHint:hint];
+            if (!g_privacyModeWantsWallpaper) {
+                // Live switch: wallpaper -> strict Gamma blackout (zero desktop flash).
+                if (g_privacyModeUsingWallpaper || !g_wallpaperWindows.empty() ||
+                    g_wallpaperUpgradeInFlight) {
+                    uint64_t gen = BumpWallpaperGenerationLocked();
+                    g_wallpaperUpgradeInFlight = false;
+                    g_unlockUpgradePollingActive = false;
+                    if (ApplyStrictGammaBlackoutLocked()) {
+                        DestroyWallpaperWindowsOnMainThreadLocked();
+                        g_privacyModeUsingWallpaper = false;
+                        UpdateWallpaperActiveOrPendingLocked();
+                        ClearExcludedWindowsAsync(gen);
+                        ScheduleDelayedBlackoutReapplication("live switch wallpaper to blackout");
+                    } else {
+                        UpdateWallpaperActiveOrPendingLocked();
+                        ScheduleAsyncPrivacyModeShutdown("live switch to blackout failed");
+                    }
+                }
+                return;
+            }
+
+            // Live switch: wallpaper mode enabled.
+            if (g_privacyModeUsingWallpaper && !g_wallpaperWindows.empty()) {
+                NSImage *img = (g_cachedWallpaperImage != nil) ? [g_cachedWallpaperImage retain] : nil;
+                NSString *hint = !g_privacyHotkeyLabel.empty()
+                    ? [[NSString alloc] initWithUTF8String:g_privacyHotkeyLabel.c_str()]
+                    : nil;
+                for (NSWindow *win : g_wallpaperWindows) {
+                    NSView *cv = [win contentView];
+                    if ([cv isKindOfClass:[KapiPrivacyWallpaperView class]]) {
+                        [(KapiPrivacyWallpaperView *)cv updateImage:img hotkeyHint:hint];
+                    }
+                }
+                [img release];
+                [hint release];
+            } else if (!g_wallpaperUpgradeInFlight && KapiScrapIsSckOsSupported()) {
+                // Live switch: pure Gamma blackout -> wallpaper overlay.
+                if (MacIsScreenLocked() || !KapiScrapIsSckSupported()) {
+                    StartWallpaperUpgradeAfterUnlockLocked(g_privacyModeEpoch, 240);
+                } else {
+                    ScheduleWallpaperUpgradeFromBlackout(g_privacyModeEpoch, 8);
                 }
             }
-            [img release];
-            [hint release];
         });
     }
 }
@@ -815,10 +870,6 @@ static uint64_t g_lastReconfigTimestamp = 0;
 // Flag indicating whether a delayed blackout reapplication is already scheduled.
 // Prevents multiple concurrent delayed tasks from being created.
 static bool g_blackoutReapplicationScheduled = false;
-
-// Monotonic epoch incremented on privacy mode start/stop so deferred main-queue
-// callbacks (such as Lock Screen EventTap retry) ignore stale generations.
-static uint64_t g_privacyModeEpoch = 0;
 
 // Use CFStringRef (UUID) as key instead of CGDirectDisplayID for stability across reconnections
 // CGDirectDisplayID can change when displays are reconnected, but UUID remains stable
@@ -1590,6 +1641,9 @@ extern "C" void MacFallbackPrivacyWallpaperToBlackout() {
             UpdateWallpaperActiveOrPendingLocked();
             ClearExcludedWindowsAsync(gen);
             ScheduleDelayedBlackoutReapplication("fallback from wallpaper to blackout");
+            if (screenLocked && g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported()) {
+                StartWallpaperUpgradeAfterUnlockLocked(g_privacyModeEpoch, 240);
+            }
         } else {
             // Keep existing wallpaper shield & EventTap active while Rust performs fail-closed
             // shutdown (locking screen first if auto-unlocked) and syncs remote controller state.
@@ -1617,13 +1671,9 @@ static bool TurnOffPrivacyModeInternal() {
     // 2. Input - restore (tear down EventTap on main thread)
     TeardownEventTapOnMainThread();
 
-    // 3. Tear down any wallpaper overlay windows and clear ScreenCaptureKit exclusions
-    bool hadWallpaper = g_privacyModeUsingWallpaper || !g_wallpaperWindows.empty() || g_wallpaperUpgradeInFlight;
+    // 3. Tear down any wallpaper overlay windows
     DestroyWallpaperWindowsOnMainThreadLocked();
     uint64_t clearGen = BumpWallpaperGenerationLocked();
-    if (hadWallpaper) {
-        ClearExcludedWindowsAsync(clearGen);
-    }
 
     // 4. Gamma - restore if blackout was active or saved
     bool restoreSuccess = true;
@@ -1644,6 +1694,9 @@ static bool TurnOffPrivacyModeInternal() {
     g_lastReconfigTimestamp = 0;
     g_blackoutReapplicationScheduled = false;
     UpdateWallpaperActiveOrPendingLocked();
+
+    // Always clear any residual ScreenCaptureKit window exclusions on privacy teardown.
+    ClearExcludedWindowsAsync(clearGen);
 
     return restoreSuccess;
 }

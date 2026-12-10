@@ -1167,6 +1167,7 @@ impl Connection {
                 Some(data) = rx_from_authed.recv() => {
                     match data {
                         ipc::Data::Close => {
+                            conn.kapi_privacy_guard_active = false;
                             conn.send(crate::common::make_privacy_mode_msg(
                                 back_notification::PrivacyModeState::PrvOnByOther,
                                 String::new(),
@@ -2002,7 +2003,6 @@ impl Connection {
             && privacy_mode::is_privacy_mode_supported()
             && crate::kapi_privacy_guard::is_privacy_guard_enabled()
         {
-            self.kapi_privacy_guard_active = true;
             if privacy_mode::is_in_privacy_mode() {
                 if let Some(owner_conn_id) = privacy_mode::get_privacy_mode_conn_id() {
                     if owner_conn_id != self.inner.id()
@@ -2015,6 +2015,7 @@ impl Connection {
                             owner_conn_id,
                             self.inner.id(),
                         ) {
+                            self.kapi_privacy_guard_active = true;
                             crate::kapi_privacy_guard::transfer_session_auto_unlocked(
                                 owner_conn_id,
                                 self.inner.id(),
@@ -2328,11 +2329,11 @@ impl Connection {
             self.keyboard = false;
             self.send_permission(Permission::Keyboard, false).await;
         } else if sub_service {
-            // Apply host Privacy Guard BEFORE subscribing monitor services so privacy_mode_conn_id
-            // and macOS ScreenCaptureKit hooks are latched before the first capturer starts
-            // (preventing an immediate initial SWITCH storm and ensuring zero unshielded frame).
-            self.apply_kapi_privacy_guard_on_connect().await;
             if !wait_session_id_confirm {
+                // Apply host Privacy Guard BEFORE subscribing monitor services so privacy_mode_conn_id
+                // and macOS ScreenCaptureKit hooks are latched before the first capturer starts
+                // (preventing an immediate initial SWITCH storm and ensuring zero unshielded frame).
+                self.apply_kapi_privacy_guard_on_connect().await;
                 self.try_sub_monitor_services();
             }
         }
@@ -2346,7 +2347,6 @@ impl Connection {
         {
             return;
         }
-        self.kapi_privacy_guard_active = true;
 
         // Host-enforced Privacy Guard ignores client-permission `self.privacy_mode`
         // (e.g. view-only or remote strategy `enable-privacy-mode=N`) and uses the
@@ -2399,6 +2399,7 @@ impl Connection {
         }
         let privacy_active_for_me = privacy_mode::is_in_privacy_mode()
             && privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id());
+        self.kapi_privacy_guard_active = privacy_active_for_me;
         if privacy_active_for_me {
             privacy_mode::close_other_remote_connections_for_privacy(self.inner.id());
             let active_impl = privacy_mode::get_cur_impl_key()
@@ -4350,6 +4351,7 @@ impl Connection {
                             } else if self.view_camera {
                                 self.try_sub_camera_displays();
                             } else if !self.terminal {
+                                self.apply_kapi_privacy_guard_on_connect().await;
                                 self.try_sub_monitor_services();
                             }
                         }
@@ -5659,15 +5661,18 @@ impl Connection {
         let reconnected =
             raii::AuthedConnID::session_reconnected(self.inner.id(), &self.session_key());
         let auto_unlocked = crate::kapi_privacy_guard::is_session_auto_unlocked(self.inner.id());
-        let should_lock_on_close = crate::kapi_privacy_guard::should_lock_on_close(
-            self.authorized,
-            reconnected,
-            lock,
-            self.lock_after_session_end,
-            self.keyboard,
-            self.kapi_privacy_guard_active,
-            auto_unlocked,
-        );
+        let other_owns_privacy = privacy_mode::is_in_privacy_mode()
+            && privacy_mode::get_privacy_mode_conn_id() != Some(self.inner.id());
+        let should_lock_on_close = !other_owns_privacy
+            && crate::kapi_privacy_guard::should_lock_on_close(
+                self.authorized,
+                reconnected,
+                lock,
+                self.lock_after_session_end,
+                self.keyboard,
+                self.kapi_privacy_guard_active,
+                auto_unlocked,
+            );
         if reconnected {
             if auto_unlocked {
                 if let Some(newer_id) = raii::AuthedConnID::latest_session_remote_conn_id(

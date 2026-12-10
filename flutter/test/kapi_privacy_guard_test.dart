@@ -155,10 +155,10 @@ void main() {
       await tester
           .tap(find.byKey(const Key('desktop_safety_exit_hotkey_dropdown')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('⌥⌘Esc').last);
+      await tester.tap(find.text('⌃⌥⌘X').last);
       await tester.pumpAndSettle();
-      expect(
-          options[kOptionKapiPrivacyExitHotkey], kKapiPrivacyExitHotkeyOptCmdEsc);
+      expect(options[kOptionKapiPrivacyExitHotkey],
+          kKapiPrivacyExitHotkeyCtrlOptCmdX);
 
       // Turning Auto Privacy Guard OFF writes 'N', hides sub-controls, and stops Keychain reads.
       final readsBeforeOff = keychainReads;

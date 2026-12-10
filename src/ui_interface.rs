@@ -583,11 +583,7 @@ pub fn set_kapi_privacy_guard_option(key: String, value: String) -> hbb_common::
     {
         hbb_common::bail!("Auto-unlock password not configured");
     }
-    let res = set_kapi_trust_option(key, value);
-    if res.is_ok() {
-        crate::kapi_privacy_guard::sync_macos_privacy_preferences();
-    }
-    res
+    set_kapi_trust_option(key, value)
 }
 
 pub fn set_kapi_trust_option(key: String, value: String) -> hbb_common::ResultType<()> {

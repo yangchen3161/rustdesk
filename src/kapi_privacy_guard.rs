@@ -22,7 +22,7 @@ pub const OPTION_KAPI_PRIVACY_DISPLAY_MODE: &str = "kapi-privacy-display-mode";
 pub const OPTION_KAPI_PRIVACY_WALLPAPER_PATH: &str = "kapi-privacy-wallpaper-path";
 
 /// Host-local emergency exit hotkey preset during active Privacy Mode.
-/// Valid values: "" / "ctrl+opt+cmd+p" (default), "ctrl+opt+cmd+esc", "opt+cmd+esc", "none".
+/// Valid values: "" / "ctrl+opt+cmd+p" (default), "ctrl+opt+cmd+esc", "ctrl+opt+cmd+x", "none".
 pub const OPTION_KAPI_PRIVACY_EXIT_HOTKEY: &str = "kapi-privacy-exit-hotkey";
 
 /// Opt-in macOS lock-screen auto-unlock toggle ("Y" / "").
@@ -48,7 +48,7 @@ pub const PRIVACY_DISPLAY_MODE_BLACK: &str = "black";
 
 pub const PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_P: &str = "ctrl+opt+cmd+p";
 pub const PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_ESC: &str = "ctrl+opt+cmd+esc";
-pub const PRIVACY_EXIT_HOTKEY_OPT_CMD_ESC: &str = "opt+cmd+esc";
+pub const PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_X: &str = "ctrl+opt+cmd+x";
 pub const PRIVACY_EXIT_HOTKEY_NONE: &str = "none";
 
 pub const MAX_WALLPAPER_FILE_BYTES: u64 = 20 * 1024 * 1024;
@@ -99,6 +99,7 @@ const CG_FLAG_ALTERNATE: u64 = 0x0008_0000;
 const CG_FLAG_COMMAND: u64 = 0x0010_0000;
 // macOS virtual keycodes
 const MAC_VK_ANSI_P: i32 = 0x23;
+const MAC_VK_ANSI_X: i32 = 0x07;
 const MAC_VK_ESCAPE: i32 = 0x35;
 
 pub fn parse_exit_hotkey(raw: &str) -> PrivacyExitHotkeySpec {
@@ -117,12 +118,12 @@ pub fn parse_exit_hotkey(raw: &str) -> PrivacyExitHotkeySpec {
             enabled: true,
             label: "⌃⌥⌘Esc",
         },
-        PRIVACY_EXIT_HOTKEY_OPT_CMD_ESC => PrivacyExitHotkeySpec {
-            preset: PRIVACY_EXIT_HOTKEY_OPT_CMD_ESC,
-            key_code: MAC_VK_ESCAPE,
-            modifier_mask: CG_FLAG_ALTERNATE | CG_FLAG_COMMAND,
+        PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_X => PrivacyExitHotkeySpec {
+            preset: PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_X,
+            key_code: MAC_VK_ANSI_X,
+            modifier_mask: CG_FLAG_CONTROL | CG_FLAG_ALTERNATE | CG_FLAG_COMMAND,
             enabled: true,
-            label: "⌥⌘Esc",
+            label: "⌃⌥⌘X",
         },
         PRIVACY_EXIT_HOTKEY_NONE => PrivacyExitHotkeySpec {
             preset: PRIVACY_EXIT_HOTKEY_NONE,
@@ -247,7 +248,7 @@ pub fn validate_privacy_guard_option_value(key: &str, value: &str) -> ResultType
                 value,
                 "" | PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_P
                     | PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_ESC
-                    | PRIVACY_EXIT_HOTKEY_OPT_CMD_ESC
+                    | PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_X
                     | PRIVACY_EXIT_HOTKEY_NONE
             ) {
                 bail!("Invalid exit hotkey preset: {}", value);
@@ -771,10 +772,19 @@ mod tests {
         assert!(def.enabled);
         assert_eq!(def.label, "⌃⌥⌘P");
 
-        let esc = parse_exit_hotkey(PRIVACY_EXIT_HOTKEY_OPT_CMD_ESC);
-        assert_eq!(esc.key_code, MAC_VK_ESCAPE);
-        assert_eq!(esc.modifier_mask, CG_FLAG_ALTERNATE | CG_FLAG_COMMAND);
-        assert!(esc.enabled);
+        let alt_x = parse_exit_hotkey(PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_X);
+        assert_eq!(alt_x.key_code, MAC_VK_ANSI_X);
+        assert_eq!(
+            alt_x.modifier_mask,
+            CG_FLAG_CONTROL | CG_FLAG_ALTERNATE | CG_FLAG_COMMAND
+        );
+        assert!(alt_x.enabled);
+        assert_eq!(alt_x.label, "⌃⌥⌘X");
+
+        // Legacy reserved macOS Force Quit shortcut safely falls back to default ⌃⌥⌘P.
+        let legacy = parse_exit_hotkey("opt+cmd+esc");
+        assert_eq!(legacy.preset, PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_P);
+        assert_eq!(legacy.label, "⌃⌥⌘P");
 
         let none = parse_exit_hotkey(PRIVACY_EXIT_HOTKEY_NONE);
         assert!(!none.enabled);
