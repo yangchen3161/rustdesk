@@ -1625,6 +1625,8 @@ class FfiModel with ChangeNotifier {
       bind.sessionOnWaitingForImageDialogShow(sessionId: sessionId);
       return;
     }
+    // A second show under the same tag would orphan the first overlay: no dismiss can reach it.
+    clearWaitingForImage(dialogManager, sessionId);
     dialogManager.show(
       (setState, close, context) => CustomAlertDialog(
           title: null,

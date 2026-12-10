@@ -30,4 +30,5 @@ object FFI {
     external fun isServiceClipboardEnabled(): Boolean
     external fun registerVideoTextureManager(manager: Any?)
     external fun onAndroidVideoEvent(handle: Long, eventType: Int, arg1: Int, arg2: Int)
+    external fun setInputServiceOpen(open: Boolean)
 }
