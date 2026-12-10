@@ -1106,10 +1106,13 @@ pub fn main_get_options_sync() -> SyncReturn<String> {
 pub fn main_set_options(json: String) -> hbb_common::anyhow::Result<()> {
     let mut map: HashMap<String, String> = serde_json::from_str(&json).unwrap_or(HashMap::new());
     crate::kapi_privacy_guard::scrub_auto_unlock_secret_options(&mut map);
-    // Preserve live Privacy Guard toggles across bulk option writes instead of
+    // Preserve live Privacy Guard toggles & preferences across bulk option writes instead of
     // allowing callers to overwrite or silently clear them.
     for key in [
         crate::kapi_privacy_guard::OPTION_KAPI_PRIVACY_GUARD,
+        crate::kapi_privacy_guard::OPTION_KAPI_PRIVACY_DISPLAY_MODE,
+        crate::kapi_privacy_guard::OPTION_KAPI_PRIVACY_WALLPAPER_PATH,
+        crate::kapi_privacy_guard::OPTION_KAPI_PRIVACY_EXIT_HOTKEY,
         crate::kapi_privacy_guard::OPTION_KAPI_AUTO_UNLOCK_ENABLED,
     ] {
         let current = get_option(key.to_owned());

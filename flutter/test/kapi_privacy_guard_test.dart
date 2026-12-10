@@ -3,9 +3,19 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_bottom_dock.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/models/kapi_privacy_guard.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+class _NoopMacSink extends Fake implements MacGestureActionSink {
+  @override
+  bool get isCanvasLocked => false;
+
+  @override
+  void triggerHaptic(MacHapticType type) {}
+}
 
 class _TranslateFakeBinding extends Fake implements RustdeskImpl {
   @override
@@ -35,12 +45,13 @@ void main() {
 
   group('KapiPrivacyGuard model & settings card', () {
     testWidgets(
-        'enables Privacy Guard, verifies macOS password in Keychain, skips Keychain reads when hidden, and clears cleanly',
+        'defaults Auto Privacy Guard ON with wallpaper & hotkey, skips Keychain reads when turned OFF, picks/resets custom wallpaper, and verifies/clears Keychain password',
         (tester) async {
       final options = <String, String>{};
       var keychainHasPassword = false;
       var keychainReads = 0;
       String? storedPassword;
+      String? pickedWallpaper = '/Users/me/Pictures/office-bg.png';
 
       final bindings = KapiPrivacyGuardBindings(
         getOptionSync: (key) {
@@ -75,6 +86,7 @@ void main() {
           }
           options[key] = value;
         },
+        pickWallpaperPath: () async => pickedWallpaper,
       );
 
       await tester.pumpWidget(MaterialApp(
@@ -93,19 +105,77 @@ void main() {
         ),
       ));
 
-      // Initially Privacy Guard is off -> auto-unlock controls hidden and zero Keychain reads.
+      // Auto Privacy Guard defaults ON -> wallpaper style, hotkey, and auto-unlock are visible.
       expect(find.byKey(const Key('desktop_safety_privacy_guard')),
           findsOneWidget);
-      expect(find.byKey(const Key('desktop_safety_auto_unlock')), findsNothing);
-      expect(keychainReads, 0);
+      expect(find.byKey(const Key('desktop_safety_mode_wallpaper')),
+          findsOneWidget);
+      expect(find.byKey(const Key('desktop_safety_wallpaper_name')),
+          findsOneWidget);
+      expect(find.text('默认壁纸'), findsOneWidget);
+      expect(find.text('⌃⌥⌘P'), findsOneWidget);
+      expect(
+          find.byKey(const Key('desktop_safety_auto_unlock')), findsOneWidget);
+      expect(find.text('未配置本机密码'), findsOneWidget);
 
-      // Enable Privacy Guard -> auto-unlock toggle and unconfigured status appear.
+      // Pick a custom wallpaper image -> displays basename and enables reset button.
+      await tester
+          .tap(find.byKey(const Key('desktop_safety_wallpaper_pick_btn')));
+      await tester.pumpAndSettle();
+      expect(options[kOptionKapiPrivacyWallpaperPath],
+          '/Users/me/Pictures/office-bg.png');
+      expect(find.text('office-bg.png'), findsOneWidget);
+      expect(find.byKey(const Key('desktop_safety_wallpaper_reset_btn')),
+          findsOneWidget);
+
+      // Reset wallpaper back to default.
+      await tester
+          .tap(find.byKey(const Key('desktop_safety_wallpaper_reset_btn')));
+      await tester.pumpAndSettle();
+      expect(options[kOptionKapiPrivacyWallpaperPath], '');
+      expect(find.text('默认壁纸'), findsOneWidget);
+
+      // Switch shield style to pure black screen -> hides wallpaper file row.
+      await tester.tap(find.byKey(const Key('desktop_safety_mode_black')));
+      await tester.pumpAndSettle();
+      expect(options[kOptionKapiPrivacyDisplayMode],
+          kKapiPrivacyDisplayModeBlack);
+      expect(find.byKey(const Key('desktop_safety_wallpaper_row')),
+          findsNothing);
+
+      // Switch back to custom wallpaper.
+      await tester.tap(find.byKey(const Key('desktop_safety_mode_wallpaper')));
+      await tester.pumpAndSettle();
+      expect(options[kOptionKapiPrivacyDisplayMode],
+          kKapiPrivacyDisplayModeWallpaper);
+      expect(find.byKey(const Key('desktop_safety_wallpaper_row')),
+          findsOneWidget);
+
+      // Change exit hotkey preset.
+      await tester
+          .tap(find.byKey(const Key('desktop_safety_exit_hotkey_dropdown')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('⌥⌘Esc').last);
+      await tester.pumpAndSettle();
+      expect(
+          options[kOptionKapiPrivacyExitHotkey], kKapiPrivacyExitHotkeyOptCmdEsc);
+
+      // Turning Auto Privacy Guard OFF writes 'N', hides sub-controls, and stops Keychain reads.
+      final readsBeforeOff = keychainReads;
+      await tester.tap(find.byKey(const Key('desktop_safety_privacy_guard')));
+      await tester.pumpAndSettle();
+      expect(options[kOptionKapiPrivacyGuard], 'N');
+      expect(find.byKey(const Key('desktop_safety_auto_unlock')), findsNothing);
+      expect(find.byKey(const Key('desktop_safety_wallpaper_row')),
+          findsNothing);
+      expect(keychainReads, readsBeforeOff);
+
+      // Turn Auto Privacy Guard back ON -> writes 'Y' and restores sub-controls.
       await tester.tap(find.byKey(const Key('desktop_safety_privacy_guard')));
       await tester.pumpAndSettle();
       expect(options[kOptionKapiPrivacyGuard], 'Y');
       expect(
           find.byKey(const Key('desktop_safety_auto_unlock')), findsOneWidget);
-      expect(find.text('未配置本机密码'), findsOneWidget);
 
       // Enabling auto-unlock without Keychain password opens setup dialog immediately.
       await tester.tap(find.byKey(const Key('desktop_safety_auto_unlock')));
@@ -116,7 +186,8 @@ void main() {
       // Wrong password shows inline error and keeps dialog open without saving.
       await tester.enterText(
           find.byKey(const Key('kapi_auto_unlock_password_input')), 'wrong-pw');
-      await tester.tap(find.byKey(const Key('kapi_auto_unlock_password_save_btn')));
+      await tester
+          .tap(find.byKey(const Key('kapi_auto_unlock_password_save_btn')));
       await tester.pumpAndSettle();
       expect(find.text('Mac 登录密码不正确，请重新输入'), findsOneWidget);
       expect(keychainHasPassword, isFalse);
@@ -145,31 +216,98 @@ void main() {
       expect(find.text('未配置本机密码'), findsOneWidget);
     });
 
-    testWidgets('KapiPrivacyGuardCard disables all interactive controls when locked',
+    testWidgets(
+        'KapiPrivacyGuardCard disables all interactive controls when locked',
         (tester) async {
       var setCalls = 0;
+      var pickCalls = 0;
       final bindings = KapiPrivacyGuardBindings(
-        getOptionSync: (key) => 'Y',
+        getOptionSync: (key) => key == kOptionKapiPrivacyWallpaperPath
+            ? '/tmp/bg.png'
+            : (key == kOptionKapiPrivacyDisplayMode
+                ? kKapiPrivacyDisplayModeWallpaper
+                : (key == kOptionKapiPrivacyExitHotkey
+                    ? kKapiPrivacyExitHotkeyCtrlOptCmdP
+                    : 'Y')),
         setOption: (_, __) async => setCalls++,
+        pickWallpaperPath: () async {
+          pickCalls++;
+          return '/tmp/other.png';
+        },
       );
       await tester.pumpWidget(MaterialApp(
         home: Scaffold(
-          body: KapiPrivacyGuardCard(
-            isZh: true,
-            locked: true,
-            showAutoUnlockControls: true,
-            bindings: bindings,
+          body: SingleChildScrollView(
+            child: KapiPrivacyGuardCard(
+              isZh: true,
+              locked: true,
+              showAutoUnlockControls: true,
+              bindings: bindings,
+            ),
           ),
         ),
       ));
       await tester.tap(find.byKey(const Key('desktop_safety_privacy_guard')));
+      await tester.tap(find.byKey(const Key('desktop_safety_mode_black')));
+      await tester
+          .tap(find.byKey(const Key('desktop_safety_wallpaper_pick_btn')));
+      await tester
+          .tap(find.byKey(const Key('desktop_safety_wallpaper_reset_btn')));
       await tester.tap(find.byKey(const Key('desktop_safety_auto_unlock')));
-      await tester.tap(find.byKey(const Key('desktop_safety_auto_unlock_config_btn')));
-      await tester.tap(find.byKey(const Key('desktop_safety_auto_unlock_clear_btn')));
+      await tester
+          .tap(find.byKey(const Key('desktop_safety_auto_unlock_config_btn')));
+      await tester
+          .tap(find.byKey(const Key('desktop_safety_auto_unlock_clear_btn')));
       await tester.pumpAndSettle();
       expect(setCalls, 0);
+      expect(pickCalls, 0);
       expect(find.byKey(const Key('kapi_auto_unlock_password_dialog')),
           findsNothing);
+    });
+
+    testWidgets(
+        'MacActionDrawer exposes top 1-tap 解除防窥 / 开启防窥 function button',
+        (tester) async {
+      var toggleCalls = 0;
+      final sink = _NoopMacSink();
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => ElevatedButton(
+              onPressed: () => showMacActionDrawer(
+                context: context,
+                sink: sink,
+                sessionState: const MacActionDrawerSessionState(
+                  supportsPrivacyMode: true,
+                  isPrivacyModeOn: true,
+                ),
+                onToggleMute: () {},
+                onToggleLandscapeHandleSide: () {},
+                onOpenDisplayOptions: () {},
+                onOpenMoreActions: () {},
+                onTogglePrivacyMode: () => toggleCalls++,
+              ),
+              child: const Text('Open'),
+            ),
+          ),
+        ),
+      ));
+
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('drawer-quick-privacy')), findsOneWidget);
+      expect(find.text('解除防窥'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('drawer-quick-privacy')));
+      await tester.pumpAndSettle();
+      expect(toggleCalls, 1);
+      expect(find.text('开启防窥'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('drawer-quick-privacy')));
+      await tester.pumpAndSettle();
+      expect(toggleCalls, 2);
+      expect(find.text('解除防窥'), findsOneWidget);
     });
 
     test('formatKapiAutoUnlockError maps native error codes and non-password errors cleanly',

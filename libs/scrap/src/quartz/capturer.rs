@@ -1,23 +1,103 @@
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use block::{Block, ConcreteBlock};
 use hbb_common::libc::c_void;
-use std::sync::{Arc, Mutex};
 
 use super::config::Config;
 use super::display::Display;
 use super::ffi::*;
 use super::frame::Frame;
 
-pub struct Capturer {
-    stream: CGDisplayStreamRef,
-    queue: DispatchQueue,
+extern "C" {
+    fn ScrapSckIsSupported() -> bool;
+    fn ScrapSckCapturerCreate(
+        display_id: u32,
+        width: u32,
+        height: u32,
+        frame_cb: extern "C" fn(*mut c_void, IOSurfaceRef),
+        stop_cb: extern "C" fn(*mut c_void),
+        user_data: *mut c_void,
+    ) -> *mut c_void;
+    fn ScrapSckCapturerDestroy(handle: *mut c_void);
+    fn ScrapSckSetExcludedWindowIDs(window_ids: *const u32, count: u32) -> bool;
+}
 
+static ACTIVE_CG_CAPTURERS: AtomicUsize = AtomicUsize::new(0);
+static CG_FALLBACK_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
+
+pub fn is_sck_supported() -> bool {
+    unsafe { ScrapSckIsSupported() }
+}
+
+pub fn has_active_cg_capturers() -> bool {
+    ACTIVE_CG_CAPTURERS.load(Ordering::Acquire) > 0
+}
+
+pub fn set_cg_fallback_hook(hook: fn()) {
+    if let Ok(mut guard) = CG_FALLBACK_HOOK.lock() {
+        *guard = Some(hook);
+    }
+}
+
+pub fn set_excluded_window_ids(window_ids: &[u32]) -> bool {
+    if !is_sck_supported() {
+        return false;
+    }
+    if window_ids.is_empty() {
+        return unsafe { ScrapSckSetExcludedWindowIDs(ptr::null(), 0) };
+    }
+    // Fail closed if any active capturer is using legacy CGDisplayStream (which cannot exclude
+    // overlay windows), so callers fall back cleanly to Gamma blackout.
+    if has_active_cg_capturers() {
+        return false;
+    }
+    unsafe { ScrapSckSetExcludedWindowIDs(window_ids.as_ptr(), window_ids.len() as u32) }
+}
+
+struct SckCallbackContext {
+    handler: Box<dyn Fn(Frame)>,
+    stopped: Arc<AtomicBool>,
+}
+
+extern "C" fn sck_frame_trampoline(user_data: *mut c_void, surface: IOSurfaceRef) {
+    if user_data.is_null() || surface.is_null() {
+        return;
+    }
+    let ctx = unsafe { &*(user_data as *const SckCallbackContext) };
+    (ctx.handler)(unsafe { Frame::new(surface) });
+}
+
+extern "C" fn sck_stop_trampoline(user_data: *mut c_void) {
+    if user_data.is_null() {
+        return;
+    }
+    let ctx = unsafe { &*(user_data as *const SckCallbackContext) };
+    ctx.stopped.store(true, Ordering::Release);
+}
+
+enum CapturerBackend {
+    Sck {
+        handle: *mut c_void,
+        ctx: *mut SckCallbackContext,
+    },
+    Cg {
+        stream: CGDisplayStreamRef,
+        queue: DispatchQueue,
+        cg_stopped: Arc<Mutex<bool>>,
+    },
+}
+
+unsafe impl Send for CapturerBackend {}
+
+pub struct Capturer {
+    backend: CapturerBackend,
     width: usize,
     height: usize,
     format: PixelFormat,
     display: Display,
-    stopped: Arc<Mutex<bool>>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl Capturer {
@@ -29,20 +109,62 @@ impl Capturer {
         config: Config,
         handler: F,
     ) -> Result<Capturer, CGError> {
-        let stopped = Arc::new(Mutex::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let handler_arc = Arc::new(handler);
+
+        // Prefer ScreenCaptureKit (SCStream) on macOS 12.3+ for BGRA capture so privacy
+        // wallpaper windows can be natively excluded via SCContentFilter(excludingWindows:).
+        if matches!(format, PixelFormat::Argb8888) && is_sck_supported() {
+            let h = handler_arc.clone();
+            let ctx = Box::into_raw(Box::new(SckCallbackContext {
+                handler: Box::new(move |frame| h(frame)),
+                stopped: stopped.clone(),
+            }));
+            let handle = unsafe {
+                ScrapSckCapturerCreate(
+                    display.id(),
+                    width as u32,
+                    height as u32,
+                    sck_frame_trampoline,
+                    sck_stop_trampoline,
+                    ctx as *mut c_void,
+                )
+            };
+            if !handle.is_null() {
+                return Ok(Capturer {
+                    backend: CapturerBackend::Sck { handle, ctx },
+                    width,
+                    height,
+                    format,
+                    display,
+                    stopped,
+                });
+            }
+            unsafe {
+                drop(Box::from_raw(ctx));
+            }
+        }
+
+        // Fallback: legacy CGDisplayStream (macOS < 12.3 or prelogin/SCStream failure).
+        let cg_stopped = Arc::new(Mutex::new(false));
+        let cloned_cg_stopped = cg_stopped.clone();
         let cloned_stopped = stopped.clone();
-        let handler: FrameAvailableHandler = ConcreteBlock::new(move |status, _, surface, _| {
-            use self::CGDisplayStreamFrameStatus::*;
-            if status == Stopped {
-                let mut lock = cloned_stopped.lock().unwrap();
-                *lock = true;
-                return;
-            }
-            if status == FrameComplete {
-                handler(unsafe { Frame::new(surface) });
-            }
-        })
-        .copy();
+        let h = handler_arc.clone();
+        let block_handler: FrameAvailableHandler =
+            ConcreteBlock::new(move |status, _, surface, _| {
+                use self::CGDisplayStreamFrameStatus::*;
+                if status == Stopped {
+                    if let Ok(mut lock) = cloned_cg_stopped.lock() {
+                        *lock = true;
+                    }
+                    cloned_stopped.store(true, Ordering::Release);
+                    return;
+                }
+                if status == FrameComplete {
+                    h(unsafe { Frame::new(surface) });
+                }
+            })
+            .copy();
 
         let queue = unsafe {
             dispatch_queue_create(
@@ -52,32 +174,55 @@ impl Capturer {
         };
 
         let stream = unsafe {
-            let config = config.build();
+            let cfg_dict = config.build();
             let stream = CGDisplayStreamCreateWithDispatchQueue(
                 display.id(),
                 width,
                 height,
                 format,
-                config,
+                cfg_dict,
                 queue,
-                &*handler as *const Block<_, _> as *const c_void,
+                &*block_handler as *const Block<_, _> as *const c_void,
             );
-            CFRelease(config);
+            CFRelease(cfg_dict);
             stream
         };
 
         match unsafe { CGDisplayStreamStart(stream) } {
-            CGError::Success => Ok(Capturer {
-                stream,
-                queue,
-                width,
-                height,
-                format,
-                display,
-                stopped,
-            }),
-            x => Err(x),
+            CGError::Success => {
+                ACTIVE_CG_CAPTURERS.fetch_add(1, Ordering::AcqRel);
+                if let Ok(guard) = CG_FALLBACK_HOOK.lock() {
+                    if let Some(hook) = *guard {
+                        hook();
+                    }
+                }
+                Ok(Capturer {
+                    backend: CapturerBackend::Cg {
+                        stream,
+                        queue,
+                        cg_stopped,
+                    },
+                    width,
+                    height,
+                    format,
+                    display,
+                    stopped,
+                })
+            }
+            x => {
+                unsafe {
+                    if !stream.is_null() {
+                        CFRelease(stream);
+                    }
+                    dispatch_release(queue);
+                }
+                Err(x)
+            }
         }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 
     pub fn width(&self) -> usize {
@@ -96,16 +241,34 @@ impl Capturer {
 
 impl Drop for Capturer {
     fn drop(&mut self) {
-        unsafe {
-            let _ = CGDisplayStreamStop(self.stream);
-            loop {
-                if *self.stopped.lock().unwrap() {
-                    break;
+        match &self.backend {
+            CapturerBackend::Sck { handle, ctx } => unsafe {
+                // Destroy stops SCStream and waits for any in-flight callback under cb_mutex,
+                // guaranteeing `ctx` is never accessed after free.
+                ScrapSckCapturerDestroy(*handle);
+                drop(Box::from_raw(*ctx));
+            },
+            CapturerBackend::Cg {
+                stream,
+                queue,
+                cg_stopped,
+            } => {
+                unsafe {
+                    let _ = CGDisplayStreamStop(*stream);
+                    let wait_start = std::time::Instant::now();
+                    loop {
+                        if *cg_stopped.lock().unwrap()
+                            || wait_start.elapsed() > std::time::Duration::from_secs(2)
+                        {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                    }
+                    CFRelease(*stream);
+                    dispatch_release(*queue);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(30));
+                ACTIVE_CG_CAPTURERS.fetch_sub(1, Ordering::AcqRel);
             }
-            CFRelease(self.stream);
-            dispatch_release(self.queue);
         }
     }
 }

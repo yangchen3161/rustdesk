@@ -3632,8 +3632,14 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.update_privacy_mode(impl_key, false);
             }
             back_notification::PrivacyModeState::PrvOnSucceeded => {
-                self.handler
-                    .msgbox("custom-nocancel", "Privacy mode", "Enter privacy mode", "");
+                if details != crate::kapi_privacy_guard::KAPI_PRIVACY_SILENT_DETAILS {
+                    self.handler.msgbox(
+                        "custom-nocancel",
+                        "Privacy mode",
+                        "Enter privacy mode",
+                        "",
+                    );
+                }
                 self.update_privacy_mode(impl_key, true);
             }
             back_notification::PrivacyModeState::PrvOnFailedDenied => {
@@ -3656,8 +3662,14 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.update_privacy_mode(impl_key, false);
             }
             back_notification::PrivacyModeState::PrvOffSucceeded => {
-                self.handler
-                    .msgbox("custom-nocancel", "Privacy mode", "Exit privacy mode", "");
+                if details != crate::kapi_privacy_guard::KAPI_PRIVACY_SILENT_DETAILS {
+                    self.handler.msgbox(
+                        "custom-nocancel",
+                        "Privacy mode",
+                        "Exit privacy mode",
+                        "",
+                    );
+                }
                 self.update_privacy_mode(impl_key, false);
             }
             back_notification::PrivacyModeState::PrvOffByPeer => {

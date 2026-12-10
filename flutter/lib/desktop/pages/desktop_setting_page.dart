@@ -2809,14 +2809,35 @@ class KapiPrivacyGuardCard extends StatelessWidget {
     this.onError,
   });
 
+  Future<String?> _pickWallpaperImage() async {
+    if (bindings?.pickWallpaperPath != null) {
+      return bindings!.pickWallpaperPath!();
+    }
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const ['png', 'jpg', 'jpeg', 'webp', 'heic'],
+      allowMultiple: false,
+    );
+    return result?.files.single.path;
+  }
+
   @override
   Widget build(BuildContext context) {
     final guardEnabled = isKapiPrivacyGuardEnabled(bindings: bindings);
-    final showAutoUnlock = showAutoUnlockControls && guardEnabled;
+    final showMacControls = showAutoUnlockControls && guardEnabled;
+    final displayMode = showMacControls
+        ? getKapiPrivacyDisplayMode(bindings: bindings)
+        : kKapiPrivacyDisplayModeWallpaper;
+    final wallpaperPath = showMacControls
+        ? getKapiPrivacyWallpaperPath(bindings: bindings)
+        : '';
+    final exitHotkey = showMacControls
+        ? getKapiPrivacyExitHotkey(bindings: bindings)
+        : kKapiPrivacyExitHotkeyCtrlOptCmdP;
     final autoUnlockEnabled =
-        showAutoUnlock && isKapiAutoUnlockEnabled(bindings: bindings);
+        showMacControls && isKapiAutoUnlockEnabled(bindings: bindings);
     final hasPassword =
-        showAutoUnlock && hasKapiAutoUnlockPassword(bindings: bindings);
+        showMacControls && hasKapiAutoUnlockPassword(bindings: bindings);
     final theme = Theme.of(context);
 
     return _Card(
@@ -2828,9 +2849,7 @@ class KapiPrivacyGuardCard extends StatelessWidget {
           contentPadding: EdgeInsets.only(left: _kCheckBoxLeftMargin),
           controlAffinity: ListTileControlAffinity.leading,
           dense: true,
-          title: Text(isZh
-              ? '被控时自动黑屏防窥，断开后自动锁屏'
-              : 'Auto blackout on connect and lock screen on disconnect'),
+          title: Text(isZh ? '自动防窥' : 'Auto Privacy Guard'),
           value: guardEnabled,
           onChanged: locked
               ? null
@@ -2849,7 +2868,217 @@ class KapiPrivacyGuardCard extends StatelessWidget {
                   }
                 },
         ),
-        if (showAutoUnlockControls && guardEnabled) ...[
+        if (showMacControls) ...[
+          Padding(
+            padding: EdgeInsets.only(
+              left: _kCheckBoxLeftMargin + 36,
+              right: _kContentHMargin,
+              top: 4,
+              bottom: 6,
+            ),
+            child: Row(
+              key: const Key('desktop_safety_privacy_mode_row'),
+              children: [
+                Text(
+                  isZh ? '防窥画面' : 'Shield style',
+                  style: const TextStyle(fontSize: 13),
+                ),
+                const Spacer(),
+                ChoiceChip(
+                  key: const Key('desktop_safety_mode_wallpaper'),
+                  label: Text(isZh ? '自定义壁纸' : 'Wallpaper'),
+                  selected: displayMode == kKapiPrivacyDisplayModeWallpaper,
+                  onSelected: locked
+                      ? null
+                      : (selected) async {
+                          if (!selected) return;
+                          try {
+                            await setKapiPrivacyDisplayMode(
+                              kKapiPrivacyDisplayModeWallpaper,
+                              bindings: bindings,
+                            );
+                          } catch (e) {
+                            onError?.call(formatKapiAutoUnlockError(
+                              e,
+                              isZh: isZh,
+                              isPasswordVerification: false,
+                            ));
+                          } finally {
+                            onChanged?.call();
+                          }
+                        },
+                ),
+                const SizedBox(width: 8),
+                ChoiceChip(
+                  key: const Key('desktop_safety_mode_black'),
+                  label: Text(isZh ? '纯黑屏' : 'Black screen'),
+                  selected: displayMode == kKapiPrivacyDisplayModeBlack,
+                  onSelected: locked
+                      ? null
+                      : (selected) async {
+                          if (!selected) return;
+                          try {
+                            await setKapiPrivacyDisplayMode(
+                              kKapiPrivacyDisplayModeBlack,
+                              bindings: bindings,
+                            );
+                          } catch (e) {
+                            onError?.call(formatKapiAutoUnlockError(
+                              e,
+                              isZh: isZh,
+                              isPasswordVerification: false,
+                            ));
+                          } finally {
+                            onChanged?.call();
+                          }
+                        },
+                ),
+              ],
+            ),
+          ),
+          if (displayMode == kKapiPrivacyDisplayModeWallpaper)
+            Padding(
+              padding: EdgeInsets.only(
+                left: _kCheckBoxLeftMargin + 36,
+                right: _kContentHMargin,
+                bottom: 6,
+              ),
+              child: Row(
+                key: const Key('desktop_safety_wallpaper_row'),
+                children: [
+                  Icon(
+                    Icons.wallpaper_rounded,
+                    size: 15,
+                    color: theme.colorScheme.onSurface.withOpacity(0.65),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      formatKapiWallpaperDisplayName(
+                        wallpaperPath,
+                        isZh: isZh,
+                      ),
+                      key: const Key('desktop_safety_wallpaper_name'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: theme.colorScheme.onSurface.withOpacity(0.72),
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    key: const Key('desktop_safety_wallpaper_pick_btn'),
+                    onPressed: locked
+                        ? null
+                        : () async {
+                            try {
+                              final picked = await _pickWallpaperImage();
+                              if (picked == null || picked.trim().isEmpty) {
+                                return;
+                              }
+                              await setKapiPrivacyWallpaperPath(
+                                picked,
+                                bindings: bindings,
+                              );
+                            } catch (e) {
+                              onError?.call(formatKapiAutoUnlockError(
+                                e,
+                                isZh: isZh,
+                                isPasswordVerification: false,
+                              ));
+                            } finally {
+                              onChanged?.call();
+                            }
+                          },
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    child: Text(isZh ? '选择图片' : 'Choose image'),
+                  ),
+                  if (wallpaperPath.isNotEmpty)
+                    TextButton(
+                      key: const Key('desktop_safety_wallpaper_reset_btn'),
+                      onPressed: locked
+                          ? null
+                          : () async {
+                              try {
+                                await setKapiPrivacyWallpaperPath(
+                                  '',
+                                  bindings: bindings,
+                                );
+                              } catch (e) {
+                                onError?.call(formatKapiAutoUnlockError(
+                                  e,
+                                  isZh: isZh,
+                                  isPasswordVerification: false,
+                                ));
+                              } finally {
+                                onChanged?.call();
+                              }
+                            },
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      child: Text(isZh ? '恢复默认' : 'Reset'),
+                    ),
+                ],
+              ),
+            ),
+          Padding(
+            padding: EdgeInsets.only(
+              left: _kCheckBoxLeftMargin + 36,
+              right: _kContentHMargin,
+              bottom: 6,
+            ),
+            child: Row(
+              key: const Key('desktop_safety_exit_hotkey_row'),
+              children: [
+                Text(
+                  isZh ? '解除防窥功能键' : 'Exit shield hotkey',
+                  style: const TextStyle(fontSize: 13),
+                ),
+                const Spacer(),
+                DropdownButton<String>(
+                  key: const Key('desktop_safety_exit_hotkey_dropdown'),
+                  value: exitHotkey,
+                  isDense: true,
+                  underline: const SizedBox.shrink(),
+                  items: kKapiPrivacyExitHotkeyPresets
+                      .map((preset) => DropdownMenuItem<String>(
+                            value: preset,
+                            child: Text(
+                              formatKapiPrivacyExitHotkeyLabel(
+                                preset,
+                                isZh: isZh,
+                              ),
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                          ))
+                      .toList(),
+                  onChanged: locked
+                      ? null
+                      : (v) async {
+                          if (v == null) return;
+                          try {
+                            await setKapiPrivacyExitHotkey(
+                              v,
+                              bindings: bindings,
+                            );
+                          } catch (e) {
+                            onError?.call(formatKapiAutoUnlockError(
+                              e,
+                              isZh: isZh,
+                              isPasswordVerification: false,
+                            ));
+                          } finally {
+                            onChanged?.call();
+                          }
+                        },
+                ),
+              ],
+            ),
+          ),
           CheckboxListTile(
             key: const Key('desktop_safety_auto_unlock'),
             contentPadding: EdgeInsets.only(left: _kCheckBoxLeftMargin),

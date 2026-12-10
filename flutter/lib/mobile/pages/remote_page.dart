@@ -1476,9 +1476,17 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         unawaited(bind.sessionLockScreen(sessionId: sessionId));
       },
       onTogglePrivacyMode: () {
-        if (privacyMenus.isNotEmpty) {
-          privacyMenus.first.onChanged?.call(privacyModeState.isEmpty);
-        }
+        final currentMenus =
+            toolbarPrivacyMode(privacyModeState, context, widget.id, gFFI);
+        if (currentMenus.isEmpty) return;
+        final isOn = privacyModeState.isNotEmpty;
+        final target = isOn
+            ? currentMenus.firstWhere(
+                (item) => item.value,
+                orElse: () => currentMenus.first,
+              )
+            : currentMenus.first;
+        target.onChanged?.call(!isOn);
       },
       onSetViewOnly: (v) {
         unawaited(() async {

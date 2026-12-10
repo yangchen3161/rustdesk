@@ -41,6 +41,8 @@ impl PrivacyMode for PrivacyModeImpl {
         if self.check_on_conn_id(conn_id)? {
             return Ok(true);
         }
+        crate::kapi_privacy_guard::install_scrap_cg_fallback_hook();
+        crate::kapi_privacy_guard::sync_macos_privacy_preferences();
         let success = unsafe { MacSetPrivacyMode(true) };
         if !success {
             return Err(anyhow!("Failed to turn on privacy mode"));

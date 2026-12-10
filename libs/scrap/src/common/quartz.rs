@@ -46,6 +46,12 @@ impl Capturer {
 
 impl crate::TraitCapturer for Capturer {
     fn frame<'a>(&'a mut self, _timeout_ms: std::time::Duration) -> io::Result<Frame<'a>> {
+        if self.inner.is_stopped() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "macOS display capture stream stopped",
+            ));
+        }
         match self.frame.try_lock() {
             Ok(mut handle) => {
                 let mut frame = None;

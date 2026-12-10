@@ -3,18 +3,31 @@ use hbb_common::{
     config::Config,
     log, ResultType,
 };
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
-/// Host-side Privacy Guard toggle ("Y" / "").
-/// When enabled, incoming desktop remote sessions auto-enable local screen blackout
-/// (Privacy Mode) and auto-lock the host screen on disconnect.
+/// Host-side Auto Privacy Guard toggle ("Y" / "" = ON by default, "N" = OFF).
+/// When enabled, incoming desktop remote sessions auto-enable local privacy shield
+/// (custom wallpaper or black screen) and auto-lock the host screen on disconnect.
 pub const OPTION_KAPI_PRIVACY_GUARD: &str = "kapi-privacy-guard";
 
+/// Privacy display mode on supported desktop hosts ("wallpaper" / "" = wallpaper default, "black" = pure black screen).
+pub const OPTION_KAPI_PRIVACY_DISPLAY_MODE: &str = "kapi-privacy-display-mode";
+
+/// Optional absolute path to a user-selected local wallpaper image (PNG/JPG/JPEG/WebP/HEIC, <= 20 MiB).
+/// Empty string renders the built-in KapiDesk privacy shield wallpaper.
+pub const OPTION_KAPI_PRIVACY_WALLPAPER_PATH: &str = "kapi-privacy-wallpaper-path";
+
+/// Host-local emergency exit hotkey preset during active Privacy Mode.
+/// Valid values: "" / "ctrl+opt+cmd+p" (default), "ctrl+opt+cmd+esc", "opt+cmd+esc", "none".
+pub const OPTION_KAPI_PRIVACY_EXIT_HOTKEY: &str = "kapi-privacy-exit-hotkey";
+
 /// Opt-in macOS lock-screen auto-unlock toggle ("Y" / "").
-/// Requires OPTION_KAPI_PRIVACY_GUARD == "Y", a verified macOS Login Keychain password,
-/// active Privacy Mode blackout, and an authenticated owner Ed25519 connect ticket.
+/// Requires Privacy Guard enabled, a verified macOS Login Keychain password,
+/// active Privacy Mode shield, and an authenticated owner Ed25519 connect ticket.
 pub const OPTION_KAPI_AUTO_UNLOCK_ENABLED: &str = "kapi-auto-unlock-enabled";
 
 /// Write-only command key intercepted by FFI/UI option handlers to verify and store
@@ -26,11 +39,31 @@ pub const OPTION_KAPI_AUTO_UNLOCK_PASSWORD: &str = "kapi-auto-unlock-password";
 /// macOS Login Keychain, or "" otherwise. Never returns secret material.
 pub const OPTION_KAPI_AUTO_UNLOCK_PASSWORD_SET: &str = "kapi-auto-unlock-password-set";
 
+/// Sentinel details tag on PrivacyMode BackNotification so KapiDesk clients update
+/// PrivacyModeState silently without popping an intrusive 3s blocking modal.
+pub const KAPI_PRIVACY_SILENT_DETAILS: &str = "kapi_silent";
+
+pub const PRIVACY_DISPLAY_MODE_WALLPAPER: &str = "wallpaper";
+pub const PRIVACY_DISPLAY_MODE_BLACK: &str = "black";
+
+pub const PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_P: &str = "ctrl+opt+cmd+p";
+pub const PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_ESC: &str = "ctrl+opt+cmd+esc";
+pub const PRIVACY_EXIT_HOTKEY_OPT_CMD_ESC: &str = "opt+cmd+esc";
+pub const PRIVACY_EXIT_HOTKEY_NONE: &str = "none";
+
+pub const MAX_WALLPAPER_FILE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_WALLPAPER_PATH_BYTES: usize = 2048;
+
 /// Minimum interval between Keychain auto-unlock injection attempts so an outdated
 /// stored password can never trigger macOS login lockout.
 pub const AUTO_UNLOCK_COOLDOWN: Duration = Duration::from_secs(15);
 
 static LAST_AUTO_UNLOCK_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
+static AUTO_UNLOCKED_CONN_IDS: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
+static LAST_LOCAL_EXIT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+static INSTALL_SCRAP_HOOK_ONCE: Once = Once::new();
 
 #[cfg(target_os = "macos")]
 extern "C" {
@@ -38,14 +71,93 @@ extern "C" {
     fn MacLockScreenImmediate() -> bool;
     fn MacIsScreenLocked() -> bool;
     fn MacGetPrivacyModeEpoch() -> u64;
+    fn MacConfigurePrivacyPresentation(
+        use_wallpaper: bool,
+        wallpaper_path_utf8: *const std::os::raw::c_char,
+        hotkey_label_utf8: *const std::os::raw::c_char,
+    );
+    fn MacSetPrivacyExitHotkey(key_code: i32, modifier_mask: u64, enabled: bool);
+    fn MacFallbackPrivacyWallpaperToBlackout();
     fn MacVerifyAndStoreAutoUnlockPassword(password_utf8: *const std::os::raw::c_char) -> i32;
     fn MacClearAutoUnlockPassword() -> bool;
     fn MacHasAutoUnlockPassword() -> bool;
     fn MacPerformAutoUnlockFromKeychain(expected_epoch: u64) -> bool;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyExitHotkeySpec {
+    pub preset: &'static str,
+    pub key_code: i32,
+    pub modifier_mask: u64,
+    pub enabled: bool,
+    pub label: &'static str,
+}
+
+// macOS CGEventFlags masks
+const CG_FLAG_CONTROL: u64 = 0x0004_0000;
+const CG_FLAG_ALTERNATE: u64 = 0x0008_0000;
+const CG_FLAG_COMMAND: u64 = 0x0010_0000;
+// macOS virtual keycodes
+const MAC_VK_ANSI_P: i32 = 0x23;
+const MAC_VK_ESCAPE: i32 = 0x35;
+
+pub fn parse_exit_hotkey(raw: &str) -> PrivacyExitHotkeySpec {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_P => PrivacyExitHotkeySpec {
+            preset: PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_P,
+            key_code: MAC_VK_ANSI_P,
+            modifier_mask: CG_FLAG_CONTROL | CG_FLAG_ALTERNATE | CG_FLAG_COMMAND,
+            enabled: true,
+            label: "⌃⌥⌘P",
+        },
+        PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_ESC => PrivacyExitHotkeySpec {
+            preset: PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_ESC,
+            key_code: MAC_VK_ESCAPE,
+            modifier_mask: CG_FLAG_CONTROL | CG_FLAG_ALTERNATE | CG_FLAG_COMMAND,
+            enabled: true,
+            label: "⌃⌥⌘Esc",
+        },
+        PRIVACY_EXIT_HOTKEY_OPT_CMD_ESC => PrivacyExitHotkeySpec {
+            preset: PRIVACY_EXIT_HOTKEY_OPT_CMD_ESC,
+            key_code: MAC_VK_ESCAPE,
+            modifier_mask: CG_FLAG_ALTERNATE | CG_FLAG_COMMAND,
+            enabled: true,
+            label: "⌥⌘Esc",
+        },
+        PRIVACY_EXIT_HOTKEY_NONE => PrivacyExitHotkeySpec {
+            preset: PRIVACY_EXIT_HOTKEY_NONE,
+            key_code: -1,
+            modifier_mask: 0,
+            enabled: false,
+            label: "",
+        },
+        _ => PrivacyExitHotkeySpec {
+            preset: PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_P,
+            key_code: MAC_VK_ANSI_P,
+            modifier_mask: CG_FLAG_CONTROL | CG_FLAG_ALTERNATE | CG_FLAG_COMMAND,
+            enabled: true,
+            label: "⌃⌥⌘P",
+        },
+    }
+}
+
+pub fn parse_privacy_guard_enabled(raw: &str) -> bool {
+    !raw.trim().eq_ignore_ascii_case("N")
+}
+
+pub fn parse_privacy_display_uses_wallpaper(raw: &str) -> bool {
+    !raw.trim().eq_ignore_ascii_case(PRIVACY_DISPLAY_MODE_BLACK)
+}
+
 pub fn is_privacy_guard_config_option(key: &str) -> bool {
-    key == OPTION_KAPI_PRIVACY_GUARD || key == OPTION_KAPI_AUTO_UNLOCK_ENABLED
+    matches!(
+        key,
+        OPTION_KAPI_PRIVACY_GUARD
+            | OPTION_KAPI_PRIVACY_DISPLAY_MODE
+            | OPTION_KAPI_PRIVACY_WALLPAPER_PATH
+            | OPTION_KAPI_PRIVACY_EXIT_HOTKEY
+            | OPTION_KAPI_AUTO_UNLOCK_ENABLED
+    )
 }
 
 pub fn is_auto_unlock_secret_option(key: &str) -> bool {
@@ -69,25 +181,124 @@ pub fn scrub_auto_unlock_secret_options(map: &mut HashMap<String, String>) {
     map.remove(OPTION_KAPI_AUTO_UNLOCK_PASSWORD_SET);
 }
 
-pub fn validate_privacy_guard_toggle_value(key: &str, value: &str) -> ResultType<()> {
-    if value != "" && value != "Y" {
-        bail!("Invalid value for {}: expected '' or 'Y'", key);
+pub fn validate_wallpaper_path_value(value: &str, check_disk: bool) -> ResultType<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if value.len() > MAX_WALLPAPER_PATH_BYTES || value.as_bytes().contains(&0) {
+        bail!("Invalid wallpaper path");
+    }
+    let path = Path::new(value);
+    if !path.is_absolute() {
+        bail!("Wallpaper path must be absolute");
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "heic") {
+        bail!("Unsupported wallpaper image format: {}", ext);
+    }
+    if check_disk {
+        let meta = std::fs::metadata(path)
+            .map_err(|e| anyhow!("Wallpaper file is not readable: {}", e))?;
+        if !meta.is_file() {
+            bail!("Wallpaper path must be a regular file");
+        }
+        if meta.len() == 0 || meta.len() > MAX_WALLPAPER_FILE_BYTES {
+            bail!("Wallpaper file size must be between 1B and 20MB");
+        }
     }
     Ok(())
 }
 
+pub fn validate_privacy_guard_option_value(key: &str, value: &str) -> ResultType<()> {
+    match key {
+        OPTION_KAPI_PRIVACY_GUARD => {
+            if value != "" && value != "Y" && value != "N" {
+                bail!("Invalid value for {}: expected '', 'Y', or 'N'", key);
+            }
+            Ok(())
+        }
+        OPTION_KAPI_AUTO_UNLOCK_ENABLED => {
+            if value != "" && value != "Y" {
+                bail!("Invalid value for {}: expected '' or 'Y'", key);
+            }
+            Ok(())
+        }
+        OPTION_KAPI_PRIVACY_DISPLAY_MODE => {
+            if value != ""
+                && value != PRIVACY_DISPLAY_MODE_WALLPAPER
+                && value != PRIVACY_DISPLAY_MODE_BLACK
+            {
+                bail!(
+                    "Invalid value for {}: expected '', '{}', or '{}'",
+                    key,
+                    PRIVACY_DISPLAY_MODE_WALLPAPER,
+                    PRIVACY_DISPLAY_MODE_BLACK
+                );
+            }
+            Ok(())
+        }
+        OPTION_KAPI_PRIVACY_WALLPAPER_PATH => validate_wallpaper_path_value(value, true),
+        OPTION_KAPI_PRIVACY_EXIT_HOTKEY => {
+            if !matches!(
+                value,
+                "" | PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_P
+                    | PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_ESC
+                    | PRIVACY_EXIT_HOTKEY_OPT_CMD_ESC
+                    | PRIVACY_EXIT_HOTKEY_NONE
+            ) {
+                bail!("Invalid exit hotkey preset: {}", value);
+            }
+            Ok(())
+        }
+        _ => bail!("Unknown privacy guard option: {}", key),
+    }
+}
+
 pub fn is_privacy_guard_enabled() -> bool {
-    Config::get_option(OPTION_KAPI_PRIVACY_GUARD) == "Y"
+    parse_privacy_guard_enabled(&Config::get_option(OPTION_KAPI_PRIVACY_GUARD))
+}
+
+pub fn is_privacy_wallpaper_mode_enabled() -> bool {
+    parse_privacy_display_uses_wallpaper(&Config::get_option(OPTION_KAPI_PRIVACY_DISPLAY_MODE))
+}
+
+pub fn current_privacy_wallpaper_path() -> String {
+    Config::get_option(OPTION_KAPI_PRIVACY_WALLPAPER_PATH)
+}
+
+pub fn current_privacy_exit_hotkey() -> PrivacyExitHotkeySpec {
+    parse_exit_hotkey(&Config::get_option(OPTION_KAPI_PRIVACY_EXIT_HOTKEY))
 }
 
 pub fn is_auto_unlock_enabled() -> bool {
     is_privacy_guard_enabled() && Config::get_option(OPTION_KAPI_AUTO_UNLOCK_ENABLED) == "Y"
 }
 
+/// Decides whether the remote controller is allowed to disable host-enforced Privacy Guard
+/// via the "解除防窥" function key.
+/// - Same-account `owner` ticket (`Some("owner")`) and direct password sessions (`None`): ALLOWED.
+/// - Shared colleague ticket (`Some("shared")`): DENIED (colleague cannot lower owner's shield).
+pub fn can_client_disable_privacy_guard(
+    privacy_guard_active: bool,
+    ticket_scope: Option<&str>,
+) -> bool {
+    if !privacy_guard_active {
+        return true;
+    }
+    ticket_scope != Some("shared")
+}
+
 /// Decides whether `Connection::on_close` must lock the host screen.
-/// Under Privacy Guard, ANY disconnect of an authorized guarded session locks the
-/// host (including transport/video send errors with `lock == false`), EXCEPT when
-/// a newer reconnected remote connection of the same session has taken over.
+/// Locks whenever:
+/// - `privacy_guard_active` is still active at disconnect, OR
+/// - `auto_unlocked_session` is true (a Mac unlocked remotely from Lock Screen is ALWAYS
+///   re-locked on disconnect, even if the privacy screen was lifted mid-session), OR
+/// - upstream `lock_after_session_end` applies on a normal disconnect.
+/// Never locks if unauthorized or seamlessly taken over by a same-session reconnect.
 pub fn should_lock_on_close(
     authorized: bool,
     reconnected: bool,
@@ -95,11 +306,14 @@ pub fn should_lock_on_close(
     lock_after_session_end: bool,
     keyboard_enabled: bool,
     privacy_guard_active: bool,
+    auto_unlocked_session: bool,
 ) -> bool {
     if !authorized || reconnected {
         return false;
     }
-    privacy_guard_active || (lock_arg && lock_after_session_end && keyboard_enabled)
+    privacy_guard_active
+        || auto_unlocked_session
+        || (lock_arg && lock_after_session_end && keyboard_enabled)
 }
 
 /// Pure policy gate deciding whether an incoming desktop session may trigger
@@ -110,7 +324,7 @@ pub fn should_lock_on_close(
 /// 2. Auto-unlock is explicitly opted-in on host
 /// 3. Session authenticated via same-account `owner` Ed25519 connect ticket
 ///    (NEVER shared user, password-only, or click-approve)
-/// 4. Physical screen blackout (Privacy Mode) is ALREADY active for this session
+/// 4. Physical screen shield (Privacy Mode) is ALREADY active for this session
 /// 5. Host screen is currently locked (and NOT at FileVault/prelogin boot screen)
 /// 6. A verified password exists in the local macOS Login Keychain
 pub fn should_attempt_auto_unlock(
@@ -143,6 +357,132 @@ pub fn try_claim_auto_unlock_slot(
     }
     *last_attempt = Some(now);
     true
+}
+
+pub fn mark_session_auto_unlocked(conn_id: i32) {
+    if let Ok(mut guard) = AUTO_UNLOCKED_CONN_IDS.lock() {
+        guard.get_or_insert_with(HashSet::new).insert(conn_id);
+    }
+}
+
+pub fn is_session_auto_unlocked(conn_id: i32) -> bool {
+    AUTO_UNLOCKED_CONN_IDS
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.contains(&conn_id)))
+        .unwrap_or(false)
+}
+
+pub fn transfer_session_auto_unlocked(old_conn_id: i32, new_conn_id: i32) {
+    if let Ok(mut guard) = AUTO_UNLOCKED_CONN_IDS.lock() {
+        if let Some(set) = guard.as_mut() {
+            if set.remove(&old_conn_id) {
+                set.insert(new_conn_id);
+            }
+        }
+    }
+}
+
+pub fn clear_session_auto_unlocked(conn_id: i32) {
+    if let Ok(mut guard) = AUTO_UNLOCKED_CONN_IDS.lock() {
+        if let Some(set) = guard.as_mut() {
+            set.remove(&conn_id);
+        }
+    }
+}
+
+pub fn sync_macos_privacy_preferences() {
+    #[cfg(target_os = "macos")]
+    {
+        let use_wallpaper = is_privacy_wallpaper_mode_enabled();
+        let raw_path = current_privacy_wallpaper_path();
+        let safe_path = if validate_wallpaper_path_value(&raw_path, true).is_ok() {
+            raw_path
+        } else {
+            String::new()
+        };
+        let hotkey = current_privacy_exit_hotkey();
+        let c_path = std::ffi::CString::new(safe_path).unwrap_or_default();
+        let c_label = std::ffi::CString::new(hotkey.label).unwrap_or_default();
+        unsafe {
+            MacSetPrivacyExitHotkey(hotkey.key_code, hotkey.modifier_mask, hotkey.enabled);
+            MacConfigurePrivacyPresentation(use_wallpaper, c_path.as_ptr(), c_label.as_ptr());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn on_scrap_cg_fallback() {
+    unsafe {
+        MacFallbackPrivacyWallpaperToBlackout();
+    }
+}
+
+pub fn install_scrap_cg_fallback_hook() {
+    #[cfg(target_os = "macos")]
+    {
+        INSTALL_SCRAP_HOOK_ONCE.call_once(|| {
+            scrap::quartz::set_cg_fallback_hook(on_scrap_cg_fallback);
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn KapiScrapIsSckSupported() -> bool {
+    scrap::quartz::is_sck_supported() && !scrap::quartz::has_active_cg_capturers()
+}
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn KapiScrapSetExcludedWindowIDs(window_ids: *const u32, count: u32) -> bool {
+    if window_ids.is_null() || count == 0 {
+        return scrap::quartz::set_excluded_window_ids(&[]);
+    }
+    let slice = unsafe { std::slice::from_raw_parts(window_ids, count as usize) };
+    scrap::quartz::set_excluded_window_ids(slice)
+}
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn KapiOnLocalPrivacyExitHotkey(epoch: u64) {
+    if epoch == 0 {
+        return;
+    }
+    let prev = LAST_LOCAL_EXIT_EPOCH.swap(epoch, Ordering::AcqRel);
+    if prev == epoch {
+        return;
+    }
+    log::info!(
+        "Local privacy exit hotkey triggered on macOS host (epoch={})",
+        epoch
+    );
+    let owner_conn_id = crate::privacy_mode::get_privacy_mode_conn_id();
+    let Some(conn_id) = owner_conn_id else {
+        return;
+    };
+    if conn_id == crate::privacy_mode::INVALID_PRIVACY_MODE_CONN_ID {
+        return;
+    }
+    // Security invariant: if this session auto-unlocked the Mac from Lock Screen,
+    // pressing the local hotkey MUST lock the screen BEFORE lifting the shield so a
+    // physical bystander cannot gain unlocked desktop access.
+    if is_session_auto_unlocked(conn_id) {
+        if lock_screen_native() {
+            for _ in 0..12 {
+                if is_screen_locked_fast() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    let impl_key = crate::privacy_mode::get_cur_impl_key().unwrap_or_default();
+    if let Some(Err(e)) = crate::privacy_mode::turn_off_privacy(conn_id, None) {
+        log::error!("Failed to exit privacy mode via local hotkey: {}", e);
+        return;
+    }
+    crate::server::notify_privacy_mode_exited_locally(conn_id, impl_key);
 }
 
 pub fn wake_display() -> bool {
@@ -283,6 +623,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn privacy_guard_defaults_to_on_and_disables_only_on_explicit_n() {
+        assert!(parse_privacy_guard_enabled(""));
+        assert!(parse_privacy_guard_enabled("Y"));
+        assert!(parse_privacy_guard_enabled("y"));
+        assert!(!parse_privacy_guard_enabled("N"));
+        assert!(!parse_privacy_guard_enabled(" n "));
+    }
+
+    #[test]
+    fn privacy_display_mode_defaults_to_wallpaper() {
+        assert!(parse_privacy_display_uses_wallpaper(""));
+        assert!(parse_privacy_display_uses_wallpaper("wallpaper"));
+        assert!(!parse_privacy_display_uses_wallpaper("black"));
+        assert!(!parse_privacy_display_uses_wallpaper("BLACK"));
+    }
+
+    #[test]
+    fn client_disable_policy_allows_owner_and_direct_but_denies_shared() {
+        assert!(can_client_disable_privacy_guard(true, Some("owner")));
+        assert!(can_client_disable_privacy_guard(true, None));
+        assert!(!can_client_disable_privacy_guard(true, Some("shared")));
+        assert!(can_client_disable_privacy_guard(false, Some("shared")));
+    }
+
+    #[test]
+    fn exit_hotkey_presets_parse_deterministically() {
+        let def = parse_exit_hotkey("");
+        assert_eq!(def.preset, PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_P);
+        assert_eq!(def.key_code, MAC_VK_ANSI_P);
+        assert!(def.enabled);
+        assert_eq!(def.label, "⌃⌥⌘P");
+
+        let esc = parse_exit_hotkey(PRIVACY_EXIT_HOTKEY_OPT_CMD_ESC);
+        assert_eq!(esc.key_code, MAC_VK_ESCAPE);
+        assert_eq!(esc.modifier_mask, CG_FLAG_ALTERNATE | CG_FLAG_COMMAND);
+        assert!(esc.enabled);
+
+        let none = parse_exit_hotkey(PRIVACY_EXIT_HOTKEY_NONE);
+        assert!(!none.enabled);
+        assert_eq!(none.label, "");
+    }
+
+    #[test]
     fn auto_unlock_policy_enforces_all_seven_security_gates() {
         assert!(should_attempt_auto_unlock(
             true,
@@ -293,7 +676,6 @@ mod tests {
             false,
             true,
         ));
-        // Shared ticket, password-only, missing blackout, prelogin, unlocked, or missing opt-in/password MUST NOT unlock.
         assert!(!should_attempt_auto_unlock(
             true,
             true,
@@ -363,22 +745,38 @@ mod tests {
     }
 
     #[test]
-    fn lock_on_close_locks_even_on_stream_send_error_unless_reconnected() {
+    fn lock_on_close_locks_for_privacy_guard_or_auto_unlocked_session_unless_reconnected() {
         // Guarded session closing with lock=false (e.g. broken pipe / 12s video timeout) MUST still lock.
-        assert!(should_lock_on_close(true, false, false, false, false, true));
-        // Guarded session replaced by a silent reconnect MUST NOT lock.
-        assert!(!should_lock_on_close(true, true, true, true, true, true));
+        assert!(should_lock_on_close(
+            true, false, false, false, false, true, false
+        ));
+        // Auto-unlocked session MUST still lock on disconnect even if privacy shield was lifted mid-session.
+        assert!(should_lock_on_close(
+            true, false, false, false, false, false, true
+        ));
+        // Reconnected session MUST NOT lock.
+        assert!(!should_lock_on_close(
+            true, true, true, true, true, true, true
+        ));
         // Unauthorized session MUST NEVER lock.
-        assert!(!should_lock_on_close(false, false, true, true, true, true));
-        // Non-guarded session preserves upstream lock_after_session_end semantics.
-        assert!(should_lock_on_close(true, false, true, true, true, false));
-        assert!(!should_lock_on_close(true, false, false, true, true, false));
+        assert!(!should_lock_on_close(
+            false, false, true, true, true, true, true
+        ));
+        // Non-guarded, non-auto-unlocked session preserves upstream lock_after_session_end semantics.
+        assert!(should_lock_on_close(
+            true, false, true, true, true, false, false
+        ));
+        assert!(!should_lock_on_close(
+            true, false, false, true, true, false, false
+        ));
     }
 
     #[test]
     fn scrub_removes_secret_and_status_options_only() {
         let mut map = HashMap::from([
             (OPTION_KAPI_PRIVACY_GUARD.to_owned(), "Y".to_owned()),
+            (OPTION_KAPI_PRIVACY_DISPLAY_MODE.to_owned(), "wallpaper".to_owned()),
+            (OPTION_KAPI_PRIVACY_EXIT_HOTKEY.to_owned(), "ctrl+opt+cmd+p".to_owned()),
             (OPTION_KAPI_AUTO_UNLOCK_ENABLED.to_owned(), "Y".to_owned()),
             (OPTION_KAPI_AUTO_UNLOCK_PASSWORD.to_owned(), "secret".to_owned()),
             (OPTION_KAPI_AUTO_UNLOCK_PASSWORD_SET.to_owned(), "Y".to_owned()),
@@ -388,6 +786,10 @@ mod tests {
         assert!(!map.contains_key(OPTION_KAPI_AUTO_UNLOCK_PASSWORD));
         assert!(!map.contains_key(OPTION_KAPI_AUTO_UNLOCK_PASSWORD_SET));
         assert_eq!(map.get(OPTION_KAPI_PRIVACY_GUARD).map(String::as_str), Some("Y"));
+        assert_eq!(
+            map.get(OPTION_KAPI_PRIVACY_DISPLAY_MODE).map(String::as_str),
+            Some("wallpaper")
+        );
         assert_eq!(map.get("other").map(String::as_str), Some("v"));
     }
 
@@ -418,10 +820,27 @@ mod tests {
     }
 
     #[test]
-    fn toggle_value_validation_rejects_arbitrary_strings() {
-        assert!(validate_privacy_guard_toggle_value(OPTION_KAPI_PRIVACY_GUARD, "Y").is_ok());
-        assert!(validate_privacy_guard_toggle_value(OPTION_KAPI_PRIVACY_GUARD, "").is_ok());
-        assert!(validate_privacy_guard_toggle_value(OPTION_KAPI_PRIVACY_GUARD, "true").is_err());
-        assert!(validate_privacy_guard_toggle_value(OPTION_KAPI_PRIVACY_GUARD, "N").is_err());
+    fn option_validation_checks_privacy_guard_modes_hotkeys_and_wallpaper_paths() {
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_GUARD, "Y").is_ok());
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_GUARD, "N").is_ok());
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_GUARD, "").is_ok());
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_GUARD, "true").is_err());
+
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_AUTO_UNLOCK_ENABLED, "Y").is_ok());
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_AUTO_UNLOCK_ENABLED, "").is_ok());
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_AUTO_UNLOCK_ENABLED, "N").is_err());
+
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_DISPLAY_MODE, "wallpaper").is_ok());
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_DISPLAY_MODE, "black").is_ok());
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_DISPLAY_MODE, "blur").is_err());
+
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_EXIT_HOTKEY, "ctrl+opt+cmd+p").is_ok());
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_EXIT_HOTKEY, "none").is_ok());
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_EXIT_HOTKEY, "cmd+q").is_err());
+
+        assert!(validate_wallpaper_path_value("", false).is_ok());
+        assert!(validate_wallpaper_path_value("/Users/test/bg.png", false).is_ok());
+        assert!(validate_wallpaper_path_value("relative/bg.png", false).is_err());
+        assert!(validate_wallpaper_path_value("/Users/test/bg.svg", false).is_err());
     }
 }

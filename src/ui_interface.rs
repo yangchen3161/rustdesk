@@ -576,14 +576,18 @@ pub fn set_kapi_privacy_guard_option(key: String, value: String) -> hbb_common::
         }
         return crate::kapi_privacy_guard::verify_and_store_auto_unlock_password(&value);
     }
-    crate::kapi_privacy_guard::validate_privacy_guard_toggle_value(&key, &value)?;
+    crate::kapi_privacy_guard::validate_privacy_guard_option_value(&key, &value)?;
     if key == crate::kapi_privacy_guard::OPTION_KAPI_AUTO_UNLOCK_ENABLED
         && value == "Y"
         && !crate::kapi_privacy_guard::has_auto_unlock_password()
     {
         hbb_common::bail!("Auto-unlock password not configured");
     }
-    set_kapi_trust_option(key, value)
+    let res = set_kapi_trust_option(key, value);
+    if res.is_ok() {
+        crate::kapi_privacy_guard::sync_macos_privacy_preferences();
+    }
+    res
 }
 
 pub fn set_kapi_trust_option(key: String, value: String) -> hbb_common::ResultType<()> {

@@ -842,6 +842,12 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       state: widget.state,
       setFullscreen: _setFullscreen,
     ));
+    if (widget.ffi.connType == ConnType.defaultConn) {
+      toolbarItems.add(_PrivacyGuardToolbarButton(
+        id: widget.id,
+        ffi: widget.ffi,
+      ));
+    }
     // Do not show keyboard for camera connection type.
     if (widget.ffi.connType == ConnType.defaultConn) {
       toolbarItems.add(_KeyboardMenu(id: widget.id, ffi: widget.ffi));
@@ -2968,6 +2974,53 @@ class _VoiceCallMenu extends StatelessWidget {
       color: _ToolbarTheme.redColor,
       hoverColor: _ToolbarTheme.hoverRedColor,
     );
+  }
+}
+
+class _PrivacyGuardToolbarButton extends StatelessWidget {
+  final String id;
+  final FFI ffi;
+
+  const _PrivacyGuardToolbarButton({
+    Key? key,
+    required this.id,
+    required this.ffi,
+  }) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final ffiModel = Provider.of<FfiModel>(context);
+    final pi = ffiModel.pi;
+    final privacyModeState = PrivacyModeState.find(id);
+    return Obx(() {
+      final isOn = privacyModeState.isNotEmpty;
+      final canShow = (pi.features.privacyMode || isOn) &&
+          (ffiModel.keyboard || isOn);
+      if (!canShow) return const Offstage();
+      final items = toolbarPrivacyMode(privacyModeState, context, id, ffi);
+      if (items.isEmpty) return const Offstage();
+      final activeItem = isOn
+          ? items.firstWhere(
+              (item) => item.value,
+              orElse: () => items.first,
+            )
+          : items.first;
+      return _IconMenuButton(
+        key: const Key('toolbar_privacy_guard_toggle'),
+        icon: Icon(
+          isOn ? Icons.visibility_off_rounded : Icons.visibility_outlined,
+          color: Colors.white,
+          size: 16,
+        ),
+        tooltip: isOn ? 'Exit privacy mode' : 'Enter privacy mode',
+        onPressed: activeItem.onChanged == null
+            ? null
+            : () => activeItem.onChanged!(!isOn),
+        color: isOn ? _ToolbarTheme.redColor : _ToolbarTheme.blueColor,
+        hoverColor:
+            isOn ? _ToolbarTheme.hoverRedColor : _ToolbarTheme.hoverBlueColor,
+      );
+    });
   }
 }
 

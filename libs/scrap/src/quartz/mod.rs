@@ -1,4 +1,7 @@
-pub use self::capturer::Capturer;
+pub use self::capturer::{
+    has_active_cg_capturers, is_sck_supported, set_cg_fallback_hook, set_excluded_window_ids,
+    Capturer,
+};
 pub use self::config::Config;
 pub use self::display::Display;
 pub use self::ffi::{CGError, PixelFormat};

@@ -2,17 +2,37 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 
 const String kOptionKapiPrivacyGuard = 'kapi-privacy-guard';
+const String kOptionKapiPrivacyDisplayMode = 'kapi-privacy-display-mode';
+const String kOptionKapiPrivacyWallpaperPath = 'kapi-privacy-wallpaper-path';
+const String kOptionKapiPrivacyExitHotkey = 'kapi-privacy-exit-hotkey';
 const String kOptionKapiAutoUnlockEnabled = 'kapi-auto-unlock-enabled';
 const String kOptionKapiAutoUnlockPassword = 'kapi-auto-unlock-password';
 const String kOptionKapiAutoUnlockPasswordSet = 'kapi-auto-unlock-password-set';
 
+const String kKapiPrivacyDisplayModeWallpaper = 'wallpaper';
+const String kKapiPrivacyDisplayModeBlack = 'black';
+
+const String kKapiPrivacyExitHotkeyCtrlOptCmdP = 'ctrl+opt+cmd+p';
+const String kKapiPrivacyExitHotkeyCtrlOptCmdEsc = 'ctrl+opt+cmd+esc';
+const String kKapiPrivacyExitHotkeyOptCmdEsc = 'opt+cmd+esc';
+const String kKapiPrivacyExitHotkeyNone = 'none';
+
+const List<String> kKapiPrivacyExitHotkeyPresets = [
+  kKapiPrivacyExitHotkeyCtrlOptCmdP,
+  kKapiPrivacyExitHotkeyCtrlOptCmdEsc,
+  kKapiPrivacyExitHotkeyOptCmdEsc,
+  kKapiPrivacyExitHotkeyNone,
+];
+
 class KapiPrivacyGuardBindings {
   final String Function(String key) getOptionSync;
   final Future<void> Function(String key, String value) setOption;
+  final Future<String?> Function()? pickWallpaperPath;
 
   const KapiPrivacyGuardBindings({
     required this.getOptionSync,
     required this.setOption,
+    this.pickWallpaperPath,
   });
 
   static final KapiPrivacyGuardBindings live = KapiPrivacyGuardBindings(
@@ -27,14 +47,70 @@ KapiPrivacyGuardBindings? kapiPrivacyGuardBindingsOverride;
 KapiPrivacyGuardBindings _resolveBindings(KapiPrivacyGuardBindings? bindings) =>
     bindings ?? kapiPrivacyGuardBindingsOverride ?? KapiPrivacyGuardBindings.live;
 
+/// Auto Privacy Guard defaults to ON (`true`) unless explicitly disabled (`"N"`).
 bool isKapiPrivacyGuardEnabled({KapiPrivacyGuardBindings? bindings}) {
-  return _resolveBindings(bindings).getOptionSync(kOptionKapiPrivacyGuard) ==
-      'Y';
+  final raw =
+      _resolveBindings(bindings).getOptionSync(kOptionKapiPrivacyGuard).trim();
+  return raw.toUpperCase() != 'N';
+}
+
+/// Privacy display mode defaults to `wallpaper` unless explicitly set to `black`.
+String getKapiPrivacyDisplayMode({KapiPrivacyGuardBindings? bindings}) {
+  final raw = _resolveBindings(bindings)
+      .getOptionSync(kOptionKapiPrivacyDisplayMode)
+      .trim()
+      .toLowerCase();
+  return raw == kKapiPrivacyDisplayModeBlack
+      ? kKapiPrivacyDisplayModeBlack
+      : kKapiPrivacyDisplayModeWallpaper;
+}
+
+String getKapiPrivacyWallpaperPath({KapiPrivacyGuardBindings? bindings}) {
+  return _resolveBindings(bindings)
+      .getOptionSync(kOptionKapiPrivacyWallpaperPath)
+      .trim();
+}
+
+String getKapiPrivacyExitHotkey({KapiPrivacyGuardBindings? bindings}) {
+  final raw = _resolveBindings(bindings)
+      .getOptionSync(kOptionKapiPrivacyExitHotkey)
+      .trim()
+      .toLowerCase();
+  if (kKapiPrivacyExitHotkeyPresets.contains(raw)) {
+    return raw;
+  }
+  return kKapiPrivacyExitHotkeyCtrlOptCmdP;
+}
+
+String formatKapiPrivacyExitHotkeyLabel(String preset, {required bool isZh}) {
+  switch (preset) {
+    case kKapiPrivacyExitHotkeyCtrlOptCmdP:
+      return '⌃⌥⌘P';
+    case kKapiPrivacyExitHotkeyCtrlOptCmdEsc:
+      return '⌃⌥⌘Esc';
+    case kKapiPrivacyExitHotkeyOptCmdEsc:
+      return '⌥⌘Esc';
+    case kKapiPrivacyExitHotkeyNone:
+      return isZh ? '关闭' : 'Off';
+    default:
+      return '⌃⌥⌘P';
+  }
+}
+
+String formatKapiWallpaperDisplayName(String path, {required bool isZh}) {
+  final trimmed = path.trim();
+  if (trimmed.isEmpty) {
+    return isZh ? '默认壁纸' : 'Default wallpaper';
+  }
+  final normalized = trimmed.replaceAll('\\', '/');
+  final slashIdx = normalized.lastIndexOf('/');
+  final name = slashIdx >= 0 ? normalized.substring(slashIdx + 1) : normalized;
+  return name.isNotEmpty ? name : (isZh ? '默认壁纸' : 'Default wallpaper');
 }
 
 bool isKapiAutoUnlockEnabled({KapiPrivacyGuardBindings? bindings}) {
   final b = _resolveBindings(bindings);
-  return b.getOptionSync(kOptionKapiPrivacyGuard) == 'Y' &&
+  return isKapiPrivacyGuardEnabled(bindings: b) &&
       b.getOptionSync(kOptionKapiAutoUnlockEnabled) == 'Y';
 }
 
@@ -49,7 +125,37 @@ Future<void> setKapiPrivacyGuardEnabled(
   KapiPrivacyGuardBindings? bindings,
 }) {
   return _resolveBindings(bindings)
-      .setOption(kOptionKapiPrivacyGuard, enabled ? 'Y' : '');
+      .setOption(kOptionKapiPrivacyGuard, enabled ? 'Y' : 'N');
+}
+
+Future<void> setKapiPrivacyDisplayMode(
+  String mode, {
+  KapiPrivacyGuardBindings? bindings,
+}) {
+  final normalized = mode == kKapiPrivacyDisplayModeBlack
+      ? kKapiPrivacyDisplayModeBlack
+      : kKapiPrivacyDisplayModeWallpaper;
+  return _resolveBindings(bindings)
+      .setOption(kOptionKapiPrivacyDisplayMode, normalized);
+}
+
+Future<void> setKapiPrivacyWallpaperPath(
+  String path, {
+  KapiPrivacyGuardBindings? bindings,
+}) {
+  return _resolveBindings(bindings)
+      .setOption(kOptionKapiPrivacyWallpaperPath, path.trim());
+}
+
+Future<void> setKapiPrivacyExitHotkey(
+  String preset, {
+  KapiPrivacyGuardBindings? bindings,
+}) {
+  final normalized = kKapiPrivacyExitHotkeyPresets.contains(preset)
+      ? preset
+      : kKapiPrivacyExitHotkeyCtrlOptCmdP;
+  return _resolveBindings(bindings)
+      .setOption(kOptionKapiPrivacyExitHotkey, normalized);
 }
 
 Future<void> setKapiAutoUnlockEnabled(
@@ -97,6 +203,20 @@ String formatKapiAutoUnlockError(
     return isZh
         ? '请先配置当前 Mac 登录密码'
         : 'Please configure your macOS login password first';
+  }
+  if (raw.contains('Unsupported wallpaper image format')) {
+    return isZh
+        ? '仅支持 PNG / JPG / WebP / HEIC 图片'
+        : 'Only PNG / JPG / WebP / HEIC images are supported';
+  }
+  if (raw.contains('Wallpaper file size')) {
+    return isZh
+        ? '壁纸图片不能超过 20MB'
+        : 'Wallpaper image must be 20MB or smaller';
+  }
+  if (raw.contains('Wallpaper file is not readable') ||
+      raw.contains('Wallpaper path')) {
+    return isZh ? '壁纸文件不可读，请重新选择' : 'Wallpaper file is unreadable';
   }
   if (raw.contains('only supported on macOS')) {
     return isZh

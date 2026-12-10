@@ -1064,6 +1064,56 @@ Future<void> showMacActionDrawer({
             key: const ValueKey('drawer-page-root'),
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (sessionState.supportsPrivacyMode || localPrivacyMode) ...[
+                Material(
+                  color: localPrivacyMode
+                      ? const Color(0xFF2B6CB0)
+                      : const Color(0xFF2A2D36),
+                  borderRadius: BorderRadius.circular(10),
+                  child: InkWell(
+                    key: const ValueKey('drawer-quick-privacy'),
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () {
+                      setSheetState(
+                          () => localPrivacyMode = !localPrivacyMode);
+                      onTogglePrivacyMode?.call();
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 8),
+                      child: Row(
+                        children: [
+                          Icon(
+                            localPrivacyMode
+                                ? Icons.visibility_off_rounded
+                                : Icons.visibility_outlined,
+                            size: 18,
+                            color: Colors.white,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            localPrivacyMode ? '解除防窥' : '开启防窥',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const Spacer(),
+                          Text(
+                            localPrivacyMode ? '防窥保护中' : '已关闭',
+                            style: TextStyle(
+                              color: Colors.white.withOpacity(0.75),
+                              fontSize: 11.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
               // Tier 1: 5 compact instant action cards + compact control mode toggle.
               Row(
                 children: [
@@ -1679,8 +1729,8 @@ Future<void> showMacActionDrawer({
                       if (sessionState.supportsPrivacyMode ||
                           localPrivacyMode) ...[
                         _switchTile(
-                          title: '隐私模式',
-                          subtitle: '被控端黑屏防旁人偷窥',
+                          title: localPrivacyMode ? '防窥模式（点击解除）' : '防窥模式',
+                          subtitle: '被控端显示防窥壁纸或黑屏',
                           value: localPrivacyMode,
                           onChanged: (v) {
                             setSheetState(() => localPrivacyMode = v);
