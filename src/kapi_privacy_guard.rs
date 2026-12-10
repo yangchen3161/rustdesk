@@ -17,8 +17,11 @@ pub const OPTION_KAPI_PRIVACY_GUARD: &str = "kapi-privacy-guard";
 /// Privacy display mode on supported desktop hosts ("wallpaper" / "" = wallpaper default, "black" = pure black screen).
 pub const OPTION_KAPI_PRIVACY_DISPLAY_MODE: &str = "kapi-privacy-display-mode";
 
+/// Selected privacy wallpaper preset ("default", "update", "terminal", "capy", "clock", "aurora", "custom").
+pub const OPTION_KAPI_PRIVACY_WALLPAPER_PRESET: &str = "kapi-privacy-wallpaper-preset";
+
 /// Optional absolute path to a user-selected local wallpaper image (PNG/JPG/JPEG/WebP/HEIC, <= 20 MiB).
-/// Empty string renders the built-in KapiDesk privacy shield wallpaper.
+/// Empty string renders the selected built-in KapiDesk vector privacy wallpaper preset.
 pub const OPTION_KAPI_PRIVACY_WALLPAPER_PATH: &str = "kapi-privacy-wallpaper-path";
 
 /// Host-local emergency exit hotkey preset during active Privacy Mode.
@@ -45,6 +48,14 @@ pub const KAPI_PRIVACY_SILENT_DETAILS: &str = "kapi_silent";
 
 pub const PRIVACY_DISPLAY_MODE_WALLPAPER: &str = "wallpaper";
 pub const PRIVACY_DISPLAY_MODE_BLACK: &str = "black";
+
+pub const PRIVACY_WALLPAPER_PRESET_DEFAULT: &str = "default";
+pub const PRIVACY_WALLPAPER_PRESET_UPDATE: &str = "update";
+pub const PRIVACY_WALLPAPER_PRESET_TERMINAL: &str = "terminal";
+pub const PRIVACY_WALLPAPER_PRESET_CAPY: &str = "capy";
+pub const PRIVACY_WALLPAPER_PRESET_CLOCK: &str = "clock";
+pub const PRIVACY_WALLPAPER_PRESET_AURORA: &str = "aurora";
+pub const PRIVACY_WALLPAPER_PRESET_CUSTOM: &str = "custom";
 
 pub const PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_P: &str = "ctrl+opt+cmd+p";
 pub const PRIVACY_EXIT_HOTKEY_CTRL_OPT_CMD_ESC: &str = "ctrl+opt+cmd+esc";
@@ -73,6 +84,7 @@ extern "C" {
     fn MacGetPrivacyModeEpoch() -> u64;
     fn MacConfigurePrivacyPresentation(
         use_wallpaper: bool,
+        preset_utf8: *const std::os::raw::c_char,
         wallpaper_path_utf8: *const std::os::raw::c_char,
         hotkey_label_utf8: *const std::os::raw::c_char,
     );
@@ -150,11 +162,41 @@ pub fn parse_privacy_display_uses_wallpaper(raw: &str) -> bool {
     !raw.trim().eq_ignore_ascii_case(PRIVACY_DISPLAY_MODE_BLACK)
 }
 
+pub fn resolve_effective_wallpaper_preset(
+    raw_preset: &str,
+    has_valid_custom_path: bool,
+) -> &'static str {
+    match raw_preset.trim().to_ascii_lowercase().as_str() {
+        "" => {
+            if has_valid_custom_path {
+                PRIVACY_WALLPAPER_PRESET_CUSTOM
+            } else {
+                PRIVACY_WALLPAPER_PRESET_DEFAULT
+            }
+        }
+        PRIVACY_WALLPAPER_PRESET_CUSTOM => {
+            if has_valid_custom_path {
+                PRIVACY_WALLPAPER_PRESET_CUSTOM
+            } else {
+                PRIVACY_WALLPAPER_PRESET_DEFAULT
+            }
+        }
+        PRIVACY_WALLPAPER_PRESET_DEFAULT => PRIVACY_WALLPAPER_PRESET_DEFAULT,
+        PRIVACY_WALLPAPER_PRESET_UPDATE => PRIVACY_WALLPAPER_PRESET_UPDATE,
+        PRIVACY_WALLPAPER_PRESET_TERMINAL => PRIVACY_WALLPAPER_PRESET_TERMINAL,
+        PRIVACY_WALLPAPER_PRESET_CAPY => PRIVACY_WALLPAPER_PRESET_CAPY,
+        PRIVACY_WALLPAPER_PRESET_CLOCK => PRIVACY_WALLPAPER_PRESET_CLOCK,
+        PRIVACY_WALLPAPER_PRESET_AURORA => PRIVACY_WALLPAPER_PRESET_AURORA,
+        _ => PRIVACY_WALLPAPER_PRESET_DEFAULT,
+    }
+}
+
 pub fn is_privacy_guard_config_option(key: &str) -> bool {
     matches!(
         key,
         OPTION_KAPI_PRIVACY_GUARD
             | OPTION_KAPI_PRIVACY_DISPLAY_MODE
+            | OPTION_KAPI_PRIVACY_WALLPAPER_PRESET
             | OPTION_KAPI_PRIVACY_WALLPAPER_PATH
             | OPTION_KAPI_PRIVACY_EXIT_HOTKEY
             | OPTION_KAPI_AUTO_UNLOCK_ENABLED
@@ -242,6 +284,21 @@ pub fn validate_privacy_guard_option_value(key: &str, value: &str) -> ResultType
             }
             Ok(())
         }
+        OPTION_KAPI_PRIVACY_WALLPAPER_PRESET => {
+            if !matches!(
+                value,
+                "" | PRIVACY_WALLPAPER_PRESET_DEFAULT
+                    | PRIVACY_WALLPAPER_PRESET_UPDATE
+                    | PRIVACY_WALLPAPER_PRESET_TERMINAL
+                    | PRIVACY_WALLPAPER_PRESET_CAPY
+                    | PRIVACY_WALLPAPER_PRESET_CLOCK
+                    | PRIVACY_WALLPAPER_PRESET_AURORA
+                    | PRIVACY_WALLPAPER_PRESET_CUSTOM
+            ) {
+                bail!("Invalid wallpaper preset: {}", value);
+            }
+            Ok(())
+        }
         OPTION_KAPI_PRIVACY_WALLPAPER_PATH => validate_wallpaper_path_value(value, true),
         OPTION_KAPI_PRIVACY_EXIT_HOTKEY => {
             if !matches!(
@@ -265,6 +322,10 @@ pub fn is_privacy_guard_enabled() -> bool {
 
 pub fn is_privacy_wallpaper_mode_enabled() -> bool {
     parse_privacy_display_uses_wallpaper(&Config::get_option(OPTION_KAPI_PRIVACY_DISPLAY_MODE))
+}
+
+pub fn current_privacy_wallpaper_preset() -> String {
+    Config::get_option(OPTION_KAPI_PRIVACY_WALLPAPER_PRESET)
 }
 
 pub fn current_privacy_wallpaper_path() -> String {
@@ -396,18 +457,35 @@ pub fn sync_macos_privacy_preferences() {
     #[cfg(target_os = "macos")]
     {
         let use_wallpaper = is_privacy_wallpaper_mode_enabled();
-        let raw_path = current_privacy_wallpaper_path();
-        let safe_path = if validate_wallpaper_path_value(&raw_path, true).is_ok() {
-            raw_path
+        let raw_preset = current_privacy_wallpaper_preset();
+        let wants_custom = raw_preset.trim().is_empty()
+            || raw_preset
+                .trim()
+                .eq_ignore_ascii_case(PRIVACY_WALLPAPER_PRESET_CUSTOM);
+        let safe_path = if wants_custom {
+            let raw_path = current_privacy_wallpaper_path();
+            if validate_wallpaper_path_value(&raw_path, true).is_ok() {
+                raw_path
+            } else {
+                String::new()
+            }
         } else {
             String::new()
         };
+        let effective_preset =
+            resolve_effective_wallpaper_preset(&raw_preset, !safe_path.is_empty());
         let hotkey = current_privacy_exit_hotkey();
+        let c_preset = std::ffi::CString::new(effective_preset).unwrap_or_default();
         let c_path = std::ffi::CString::new(safe_path).unwrap_or_default();
         let c_label = std::ffi::CString::new(hotkey.label).unwrap_or_default();
         unsafe {
             MacSetPrivacyExitHotkey(hotkey.key_code, hotkey.modifier_mask, hotkey.enabled);
-            MacConfigurePrivacyPresentation(use_wallpaper, c_path.as_ptr(), c_label.as_ptr());
+            MacConfigurePrivacyPresentation(
+                use_wallpaper,
+                c_preset.as_ptr(),
+                c_path.as_ptr(),
+                c_label.as_ptr(),
+            );
         }
     }
 }
@@ -959,6 +1037,26 @@ mod tests {
         assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_DISPLAY_MODE, "wallpaper").is_ok());
         assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_DISPLAY_MODE, "black").is_ok());
         assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_DISPLAY_MODE, "blur").is_err());
+
+        for preset in ["", "default", "update", "terminal", "capy", "clock", "aurora", "custom"] {
+            assert!(validate_privacy_guard_option_value(
+                OPTION_KAPI_PRIVACY_WALLPAPER_PRESET,
+                preset
+            )
+            .is_ok());
+        }
+        assert!(validate_privacy_guard_option_value(
+            OPTION_KAPI_PRIVACY_WALLPAPER_PRESET,
+            "matrix"
+        )
+        .is_err());
+
+        assert_eq!(resolve_effective_wallpaper_preset("", false), "default");
+        assert_eq!(resolve_effective_wallpaper_preset("", true), "custom");
+        assert_eq!(resolve_effective_wallpaper_preset("custom", false), "default");
+        assert_eq!(resolve_effective_wallpaper_preset("custom", true), "custom");
+        assert_eq!(resolve_effective_wallpaper_preset("capy", true), "capy");
+        assert_eq!(resolve_effective_wallpaper_preset("clock", false), "clock");
 
         assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_EXIT_HOTKEY, "ctrl+opt+cmd+p").is_ok());
         assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_EXIT_HOTKEY, "none").is_ok());

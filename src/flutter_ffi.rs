@@ -1111,6 +1111,7 @@ pub fn main_set_options(json: String) -> hbb_common::anyhow::Result<()> {
     for key in [
         crate::kapi_privacy_guard::OPTION_KAPI_PRIVACY_GUARD,
         crate::kapi_privacy_guard::OPTION_KAPI_PRIVACY_DISPLAY_MODE,
+        crate::kapi_privacy_guard::OPTION_KAPI_PRIVACY_WALLPAPER_PRESET,
         crate::kapi_privacy_guard::OPTION_KAPI_PRIVACY_WALLPAPER_PATH,
         crate::kapi_privacy_guard::OPTION_KAPI_PRIVACY_EXIT_HOTKEY,
         crate::kapi_privacy_guard::OPTION_KAPI_AUTO_UNLOCK_ENABLED,

@@ -3,6 +3,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#import <ImageIO/ImageIO.h>
 #import <OpenDirectory/OpenDirectory.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
@@ -313,6 +314,30 @@ extern "C" bool MacSetMode(CGDirectDisplayID display, uint32_t width, uint32_t h
     return ret;
 }
 
+enum KapiWallpaperPreset {
+    kKapiPresetDefault = 0,
+    kKapiPresetUpdate = 1,
+    kKapiPresetTerminal = 2,
+    kKapiPresetCapy = 3,
+    kKapiPresetClock = 4,
+    kKapiPresetAurora = 5,
+    kKapiPresetCustom = 6,
+};
+
+static KapiWallpaperPreset ParseKapiWallpaperPreset(const char *presetUtf8) {
+    if (presetUtf8 == NULL || presetUtf8[0] == '\0') {
+        return kKapiPresetDefault;
+    }
+    std::string p(presetUtf8);
+    if (p == "update") return kKapiPresetUpdate;
+    if (p == "terminal") return kKapiPresetTerminal;
+    if (p == "capy") return kKapiPresetCapy;
+    if (p == "clock") return kKapiPresetClock;
+    if (p == "aurora") return kKapiPresetAurora;
+    if (p == "custom") return kKapiPresetCustom;
+    return kKapiPresetDefault;
+}
+
 static CFMachPortRef g_eventTap = NULL;
 static CFRunLoopSourceRef g_runLoopSource = NULL;
 static std::mutex g_privacyModeMutex;
@@ -320,12 +345,14 @@ static bool g_privacyModeActive = false;
 static bool g_privacyModeUsingWallpaper = false;
 static bool g_privacyModeWantsWallpaper = true;
 static bool g_privacyPrefUseWallpaper = true;
+static KapiWallpaperPreset g_privacyWallpaperPreset = kKapiPresetDefault;
 static std::string g_privacyWallpaperPath;
 static std::string g_privacyHotkeyLabel = "⌃⌥⌘P";
 static NSImage *g_cachedWallpaperImage = nil;
 static std::string g_cachedWallpaperImagePath;
 static std::vector<NSWindow *> g_wallpaperWindows;
 static std::vector<CGDirectDisplayID> g_wallpaperCoveredDisplays;
+static dispatch_source_t g_clockRefreshTimer = NULL;
 static bool g_wallpaperUpgradeInFlight = false;
 static bool g_unlockUpgradePollingActive = false;
 static uint64_t g_wallpaperGeneration = 0;
@@ -415,42 +442,139 @@ static NSImage *LoadValidatedWallpaperImageOffMainThread(const std::string &path
     @autoreleasepool {
         NSData *data = [[NSData alloc] initWithBytes:bytes.data() length:bytes.size()];
         if (data != nil) {
-            NSImage *img = [[NSImage alloc] initWithData:data];
-            [data release];
-            if (img != nil && img.size.width > 0 && img.size.height > 0) {
-                result = img; // +1 retained
-            } else {
-                [img release];
+            // Decode via ImageIO with kCGImageSourceCreateThumbnailWithTransform so iPhone
+            // portrait EXIF orientation is applied accurately, true pixel dimensions are used
+            // (immune to bogus DPI metadata), and huge decompression bombs are capped at 5120px.
+            CGImageSourceRef src = CGImageSourceCreateWithData((CFDataRef)data, NULL);
+            if (src != NULL) {
+                NSDictionary *opts = @{
+                    (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                    (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                    (id)kCGImageSourceThumbnailMaxPixelSize: @(5120),
+                    (id)kCGImageSourceShouldCacheImmediately: @YES,
+                };
+                CGImageRef cgImg =
+                    CGImageSourceCreateThumbnailAtIndex(src, 0, (CFDictionaryRef)opts);
+                if (cgImg == NULL) {
+                    cgImg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+                }
+                if (cgImg != NULL) {
+                    size_t pxW = CGImageGetWidth(cgImg);
+                    size_t pxH = CGImageGetHeight(cgImg);
+                    if (pxW > 0 && pxH > 0) {
+                        NSImage *img = [[NSImage alloc]
+                            initWithCGImage:cgImg
+                                       size:NSMakeSize((CGFloat)pxW, (CGFloat)pxH)];
+                        if (img != nil) {
+                            result = img; // +1 retained
+                        }
+                    }
+                    CGImageRelease(cgImg);
+                }
+                CFRelease(src);
             }
+            if (result == nil) {
+                NSImage *fallback = [[NSImage alloc] initWithData:data];
+                if (fallback != nil && fallback.size.width > 0 && fallback.size.height > 0) {
+                    result = fallback; // +1 retained
+                } else {
+                    [fallback release];
+                }
+            }
+            [data release];
         }
     }
     return result;
 }
 
+static CGFloat KapiClampFloat(CGFloat v, CGFloat lo, CGFloat hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static NSFont *KapiMonospaceFont(CGFloat size, NSFontWeight weight) {
+    if (@available(macOS 10.15, *)) {
+        return [NSFont monospacedSystemFontOfSize:size weight:weight];
+    }
+    NSFont *menlo = [NSFont fontWithName:(weight >= NSFontWeightSemibold ? @"Menlo-Bold" : @"Menlo")
+                                    size:size];
+    return menlo != nil ? menlo : [NSFont userFixedPitchFontOfSize:size];
+}
+
+static void DrawKapiPixelCapybara(NSRect box) {
+    // 24x24 pixel-art Capybara with a tangerine on its head relaxing in a hot spring.
+    CGFloat px = box.size.width / 24.0;
+    CGFloat py = box.size.height / 24.0;
+    auto fillRect = [&](CGFloat x, CGFloat yTop, CGFloat w, CGFloat h, NSColor *col, CGFloat radius) {
+        NSRect r = NSMakeRect(
+            box.origin.x + x * px,
+            box.origin.y + (24.0 - yTop - h) * py,
+            w * px,
+            h * py);
+        [col setFill];
+        if (radius > 0.0) {
+            [[NSBezierPath bezierPathWithRoundedRect:r xRadius:radius * px yRadius:radius * py] fill];
+        } else {
+            NSRectFill(r);
+        }
+    };
+
+    // Hot spring glow & water waves
+    fillRect(2.0, 18.0, 20.0, 4.0, [NSColor colorWithCalibratedRed:0.22 green:0.74 blue:0.97 alpha:0.42], 2.0);
+    fillRect(4.0, 19.0, 16.0, 2.0, [NSColor colorWithCalibratedRed:0.49 green:0.83 blue:0.99 alpha:0.55], 1.0);
+    // Ears
+    fillRect(6.0, 6.0, 2.0, 2.0, [NSColor colorWithCalibratedRed:0.47 green:0.29 blue:0.15 alpha:1.0], 0.4);
+    fillRect(16.0, 6.0, 2.0, 2.0, [NSColor colorWithCalibratedRed:0.47 green:0.29 blue:0.15 alpha:1.0], 0.4);
+    // Head & shoulders
+    fillRect(5.0, 7.0, 14.0, 10.0, [NSColor colorWithCalibratedRed:0.63 green:0.38 blue:0.21 alpha:1.0], 2.6);
+    fillRect(4.0, 11.0, 16.0, 8.0, [NSColor colorWithCalibratedRed:0.57 green:0.33 blue:0.17 alpha:1.0], 2.6);
+    // Snout
+    fillRect(8.0, 11.0, 8.0, 4.0, [NSColor colorWithCalibratedRed:0.47 green:0.26 blue:0.13 alpha:1.0], 1.4);
+    // Calm closed eyes & nose
+    NSColor *dark = [NSColor colorWithCalibratedRed:0.11 green:0.10 blue:0.09 alpha:1.0];
+    fillRect(7.0, 9.5, 2.3, 1.0, dark, 0.3);
+    fillRect(14.7, 9.5, 2.3, 1.0, dark, 0.3);
+    fillRect(10.4, 11.8, 1.1, 1.0, dark, 0.2);
+    fillRect(12.5, 11.8, 1.1, 1.0, dark, 0.2);
+    // Tangerine + green leaf on head
+    fillRect(10.0, 2.2, 4.0, 3.0, [NSColor colorWithCalibratedRed:0.98 green:0.57 blue:0.24 alpha:1.0], 1.1);
+    fillRect(11.0, 1.1, 2.0, 1.1, [NSColor colorWithCalibratedRed:0.29 green:0.87 blue:0.50 alpha:1.0], 0.3);
+}
+
 @interface KapiPrivacyWallpaperView : NSView {
+    KapiWallpaperPreset _preset;
     NSImage *_image;
     NSString *_hotkeyHint;
 }
 - (instancetype)initWithFrame:(NSRect)frameRect
+                       preset:(KapiWallpaperPreset)preset
                         image:(NSImage *)image
                    hotkeyHint:(NSString *)hotkeyHint;
-- (void)updateImage:(NSImage *)image hotkeyHint:(NSString *)hotkeyHint;
+- (void)updatePreset:(KapiWallpaperPreset)preset
+               image:(NSImage *)image
+          hotkeyHint:(NSString *)hotkeyHint;
 @end
 
 @implementation KapiPrivacyWallpaperView
 
 - (instancetype)initWithFrame:(NSRect)frameRect
+                       preset:(KapiWallpaperPreset)preset
                         image:(NSImage *)image
                    hotkeyHint:(NSString *)hotkeyHint {
     self = [super initWithFrame:frameRect];
     if (self) {
+        _preset = preset;
         _image = [image retain];
         _hotkeyHint = [hotkeyHint copy];
     }
     return self;
 }
 
-- (void)updateImage:(NSImage *)image hotkeyHint:(NSString *)hotkeyHint {
+- (void)updatePreset:(KapiWallpaperPreset)preset
+               image:(NSImage *)image
+          hotkeyHint:(NSString *)hotkeyHint {
+    _preset = preset;
     if (_image != image) {
         [_image release];
         _image = [image retain];
@@ -474,20 +598,26 @@ static NSImage *LoadValidatedWallpaperImageOffMainThread(const std::string &path
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect bounds = self.bounds;
-    [[NSColor colorWithCalibratedRed:0.043 green:0.063 blue:0.125 alpha:1.0] setFill];
+    CGFloat w = bounds.size.width;
+    CGFloat h = bounds.size.height;
+    CGFloat shortSide = KapiClampFloat(fmin(w, h), 320.0, 1800.0);
+
+    [[NSColor blackColor] setFill];
     NSRectFill(bounds);
 
-    if (_image != nil && _image.size.width > 0 && _image.size.height > 0) {
-        // Aspect-fill crop so the custom wallpaper covers 100% of the screen cleanly.
+    if (_preset == kKapiPresetCustom &&
+        _image != nil && _image.size.width > 0 && _image.size.height > 0) {
+        // Aspect-fill crop using normalized pixel dimensions so 16:10, 16:9, 21:9, and 9:16
+        // displays are covered 100% cleanly without distortion or letterboxing.
         NSSize imgSize = _image.size;
-        CGFloat scaleX = bounds.size.width / imgSize.width;
-        CGFloat scaleY = bounds.size.height / imgSize.height;
+        CGFloat scaleX = w / imgSize.width;
+        CGFloat scaleY = h / imgSize.height;
         CGFloat scale = (scaleX > scaleY) ? scaleX : scaleY;
         CGFloat drawW = imgSize.width * scale;
         CGFloat drawH = imgSize.height * scale;
         NSRect destRect = NSMakeRect(
-            (bounds.size.width - drawW) * 0.5,
-            (bounds.size.height - drawH) * 0.5,
+            (w - drawW) * 0.5,
+            (h - drawH) * 0.5,
             drawW,
             drawH);
         [NSGraphicsContext saveGraphicsState];
@@ -497,44 +627,320 @@ static NSImage *LoadValidatedWallpaperImageOffMainThread(const std::string &path
                  operation:NSCompositingOperationSourceOver
                   fraction:1.0];
         [NSGraphicsContext restoreGraphicsState];
+    } else if (_preset == kKapiPresetUpdate) {
+        // Minimalist software-update disguise screen.
+        [[NSColor blackColor] setFill];
+        NSRectFill(bounds);
+
+        CGFloat iconSize = KapiClampFloat(shortSide * 0.085, 44.0, 78.0);
+        CGFloat barW = KapiClampFloat(fmin(w * 0.28, shortSide * 0.42), 160.0, 320.0);
+        CGFloat barH = KapiClampFloat(shortSide * 0.007, 5.0, 8.0);
+        CGFloat centerY = h * 0.52;
+
+        // Sleek circular progress emblem above progress bar
+        NSRect ringRect = NSMakeRect(
+            (w - iconSize) * 0.5,
+            centerY + barH + KapiClampFloat(shortSide * 0.04, 20.0, 36.0),
+            iconSize,
+            iconSize);
+        NSBezierPath *ringTrack = [NSBezierPath bezierPathWithOvalInRect:ringRect];
+        [ringTrack setLineWidth:KapiClampFloat(iconSize * 0.09, 4.0, 7.0)];
+        [[NSColor colorWithCalibratedWhite:1.0 alpha:0.2] setStroke];
+        [ringTrack stroke];
+
+        NSBezierPath *ringArc = [NSBezierPath bezierPath];
+        [ringArc appendBezierPathWithArcWithCenter:NSMakePoint(NSMidX(ringRect), NSMidY(ringRect))
+                                            radius:iconSize * 0.5
+                                        startAngle:90.0
+                                          endAngle:-140.0
+                                         clockwise:YES];
+        [ringArc setLineWidth:KapiClampFloat(iconSize * 0.09, 4.0, 7.0)];
+        [ringArc setLineCapStyle:NSLineCapStyleRound];
+        [[NSColor whiteColor] setStroke];
+        [ringArc stroke];
+
+        NSRect barRect = NSMakeRect((w - barW) * 0.5, centerY, barW, barH);
+        [[NSColor colorWithCalibratedWhite:1.0 alpha:0.22] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:barRect xRadius:barH * 0.5 yRadius:barH * 0.5] fill];
+        NSRect fillBar = NSMakeRect(barRect.origin.x, barRect.origin.y, barW * 0.64, barH);
+        [[NSColor whiteColor] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:fillBar xRadius:barH * 0.5 yRadius:barH * 0.5] fill];
+
+        NSString *status = @"正在安装软件更新… 约剩 12 分钟";
+        CGFloat fontSize = KapiClampFloat(shortSide * 0.02, 12.0, 18.0);
+        NSDictionary *attrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:fontSize weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:1.0 alpha:0.64],
+        };
+        NSSize sz = [status sizeWithAttributes:attrs];
+        [status drawAtPoint:NSMakePoint((w - sz.width) * 0.5,
+                                        centerY - sz.height - KapiClampFloat(shortSide * 0.025, 14.0, 24.0))
+             withAttributes:attrs];
+    } else if (_preset == kKapiPresetTerminal) {
+        // Dark engineering build terminal disguise, safe below MacBook notch & clipped to width.
+        [[NSColor colorWithCalibratedRed:0.051 green:0.067 blue:0.090 alpha:1.0] setFill];
+        NSRectFill(bounds);
+
+        CGFloat fontSize = KapiClampFloat(fmin(shortSide * 0.02, w * 0.022), 11.0, 17.0);
+        CGFloat padX = KapiClampFloat(w * 0.05, 24.0, 72.0);
+        CGFloat topY = h - fmax(64.0, shortSide * 0.085);
+        CGFloat lineStep = fontSize * 1.85;
+
+        NSFont *monoBold = KapiMonospaceFont(fontSize, NSFontWeightSemibold);
+        NSFont *monoReg = KapiMonospaceFont(fontSize, NSFontWeightRegular);
+        NSArray<NSDictionary *> *lines = @[
+            @{@"text": @"$ cargo build --release --workspace",
+              @"font": monoBold,
+              @"color": [NSColor colorWithCalibratedRed:0.90 green:0.93 blue:0.95 alpha:1.0]},
+            @{@"text": @"   Compiling scrap v0.5.0 (ScreenCaptureKit)",
+              @"font": monoReg,
+              @"color": [NSColor colorWithCalibratedRed:0.35 green:0.65 blue:1.00 alpha:1.0]},
+            @{@"text": @"   Compiling hbb_common v0.1.0",
+              @"font": monoReg,
+              @"color": [NSColor colorWithCalibratedRed:0.35 green:0.65 blue:1.00 alpha:1.0]},
+            @{@"text": @"   Compiling kapidesk v1.5.3",
+              @"font": monoReg,
+              @"color": [NSColor colorWithCalibratedRed:0.35 green:0.65 blue:1.00 alpha:1.0]},
+            @{@"text": @"   Linking macos-arm64 release artifacts...",
+              @"font": monoReg,
+              @"color": [NSColor colorWithCalibratedRed:0.82 green:0.60 blue:0.13 alpha:1.0]},
+            @{@"text": @"   Running verification suite (798/798) _",
+              @"font": monoReg,
+              @"color": [NSColor colorWithCalibratedRed:0.25 green:0.73 blue:0.31 alpha:1.0]},
+        ];
+        NSMutableParagraphStyle *clipStyle = [[NSMutableParagraphStyle alloc] init];
+        [clipStyle setLineBreakMode:NSLineBreakByTruncatingTail];
+        CGFloat availW = fmax(120.0, w - padX * 2.0);
+        for (NSUInteger i = 0; i < lines.count; i++) {
+            NSDictionary *entry = lines[i];
+            NSDictionary *attrs = @{
+                NSFontAttributeName: entry[@"font"],
+                NSForegroundColorAttributeName: entry[@"color"],
+                NSParagraphStyleAttributeName: clipStyle,
+            };
+            NSRect lineRect = NSMakeRect(padX, topY - (CGFloat)i * lineStep - fontSize * 1.4, availW, fontSize * 1.6);
+            [(NSString *)entry[@"text"] drawInRect:lineRect withAttributes:attrs];
+        }
+        [clipStyle release];
+    } else if (_preset == kKapiPresetCapy) {
+        // Warm espresso backdrop + pixel-art Capybara relaxing in a hot spring.
+        NSGradient *bgGrad = [[NSGradient alloc]
+            initWithStartingColor:[NSColor colorWithCalibratedRed:0.169 green:0.141 blue:0.114 alpha:1.0]
+                      endingColor:[NSColor colorWithCalibratedRed:0.078 green:0.067 blue:0.055 alpha:1.0]];
+        [bgGrad drawInRect:bounds relativeCenterPosition:NSMakePoint(0.0, 0.12)];
+        [bgGrad release];
+
+        CGFloat artSize = KapiClampFloat(shortSide * 0.23, 112.0, 224.0);
+        CGFloat titleSize = KapiClampFloat(shortSide * 0.032, 18.0, 32.0);
+        CGFloat subSize = KapiClampFloat(shortSide * 0.019, 12.0, 17.0);
+        CGFloat totalH = artSize + titleSize * 1.5 + subSize * 1.5 + 20.0;
+        CGFloat blockBottom = (h - totalH) * 0.5 + 16.0;
+
+        NSRect artBox = NSMakeRect((w - artSize) * 0.5, blockBottom + totalH - artSize, artSize, artSize);
+        DrawKapiPixelCapybara(artBox);
+
+        NSString *title = @"咔皮正在值班";
+        NSDictionary *titleAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:titleSize weight:NSFontWeightBold],
+            NSForegroundColorAttributeName: [NSColor colorWithCalibratedRed:0.996 green:0.953 blue:0.780 alpha:1.0],
+        };
+        NSSize tSz = [title sizeWithAttributes:titleAttrs];
+        CGFloat titleY = artBox.origin.y - tSz.height - 10.0;
+        [title drawAtPoint:NSMakePoint((w - tSz.width) * 0.5, titleY) withAttributes:titleAttrs];
+
+        NSString *sub = @"远程处理中 · 请勿操作本机";
+        NSDictionary *subAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:subSize weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName: [NSColor colorWithCalibratedRed:0.996 green:0.953 blue:0.780 alpha:0.62],
+        };
+        NSSize sSz = [sub sizeWithAttributes:subAttrs];
+        [sub drawAtPoint:NSMakePoint((w - sSz.width) * 0.5, titleY - sSz.height - 6.0)
+          withAttributes:subAttrs];
+    } else if (_preset == kKapiPresetClock) {
+        // StandBy-inspired minimalist flip clock (live minute updates via g_clockRefreshTimer).
+        NSGradient *bgGrad = [[NSGradient alloc]
+            initWithStartingColor:[NSColor colorWithCalibratedRed:0.086 green:0.098 blue:0.133 alpha:1.0]
+                      endingColor:[NSColor colorWithCalibratedRed:0.027 green:0.031 blue:0.043 alpha:1.0]];
+        [bgGrad drawInRect:bounds relativeCenterPosition:NSMakePoint(0.0, 0.0)];
+        [bgGrad release];
+
+        NSDate *now = [NSDate date];
+        NSCalendar *cal = [NSCalendar currentCalendar];
+        NSDateComponents *comp = [cal components:(NSCalendarUnitMonth | NSCalendarUnitDay |
+                                                  NSCalendarUnitWeekday | NSCalendarUnitHour |
+                                                  NSCalendarUnitMinute)
+                                        fromDate:now];
+        NSString *hhStr = [NSString stringWithFormat:@"%02ld", (long)comp.hour];
+        NSString *mmStr = [NSString stringWithFormat:@"%02ld", (long)comp.minute];
+        static NSString *const kWeekdays[7] = {
+            @"星期日", @"星期一", @"星期二", @"星期三", @"星期四", @"星期五", @"星期六"
+        };
+        NSInteger wdIdx = (comp.weekday >= 1 && comp.weekday <= 7) ? (comp.weekday - 1) : 0;
+        NSString *dateStr = [NSString stringWithFormat:@"%ld月%ld日 · %@",
+                             (long)comp.month, (long)comp.day, kWeekdays[wdIdx]];
+
+        // Scale digits off both shortSide and width so narrow 9:16 portrait displays never clip.
+        CGFloat digitSize = KapiClampFloat(fmin(shortSide * 0.17, w * 0.15), 42.0, 144.0);
+        NSFont *digitFont = [NSFont monospacedDigitSystemFontOfSize:digitSize weight:NSFontWeightBold];
+        NSDictionary *digitAttrs = @{
+            NSFontAttributeName: digitFont,
+            NSForegroundColorAttributeName: [NSColor colorWithCalibratedRed:0.97 green:0.98 blue:0.99 alpha:1.0],
+        };
+        NSSize sampleSz = [@"88" sizeWithAttributes:digitAttrs];
+        CGFloat cardPadX = KapiClampFloat(digitSize * 0.24, 12.0, 32.0);
+        CGFloat cardPadY = KapiClampFloat(digitSize * 0.16, 8.0, 22.0);
+        CGFloat cardW = sampleSz.width + cardPadX * 2.0;
+        CGFloat cardH = sampleSz.height + cardPadY * 2.0;
+        CGFloat colonGap = KapiClampFloat(digitSize * 0.32, 14.0, 42.0);
+        CGFloat totalW = cardW * 2.0 + colonGap;
+        CGFloat startX = (w - totalW) * 0.5;
+        CGFloat cardY = (h - cardH) * 0.5 + KapiClampFloat(shortSide * 0.025, 10.0, 24.0);
+        CGFloat cardRadius = KapiClampFloat(digitSize * 0.16, 10.0, 22.0);
+
+        auto drawFlipCard = [&](NSRect cardRect, NSString *text) {
+            NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:cardRect
+                                                                 xRadius:cardRadius
+                                                                 yRadius:cardRadius];
+            NSGradient *cardGrad = [[NSGradient alloc]
+                initWithStartingColor:[NSColor colorWithCalibratedRed:0.13 green:0.15 blue:0.19 alpha:1.0]
+                          endingColor:[NSColor colorWithCalibratedRed:0.08 green:0.09 blue:0.12 alpha:1.0]];
+            [cardGrad drawInBezierPath:path angle:-90.0];
+            [cardGrad release];
+
+            [[NSColor colorWithCalibratedWhite:1.0 alpha:0.08] setStroke];
+            [path setLineWidth:1.0];
+            [path stroke];
+
+            NSSize sz = [text sizeWithAttributes:digitAttrs];
+            [text drawAtPoint:NSMakePoint(cardRect.origin.x + (cardRect.size.width - sz.width) * 0.5,
+                                          cardRect.origin.y + (cardRect.size.height - sz.height) * 0.5)
+               withAttributes:digitAttrs];
+
+            // Center split seam
+            [[NSColor colorWithCalibratedWhite:0.0 alpha:0.42] setFill];
+            NSRectFill(NSMakeRect(cardRect.origin.x, NSMidY(cardRect) - 1.0, cardRect.size.width, 2.0));
+        };
+
+        drawFlipCard(NSMakeRect(startX, cardY, cardW, cardH), hhStr);
+        drawFlipCard(NSMakeRect(startX + cardW + colonGap, cardY, cardW, cardH), mmStr);
+
+        NSDictionary *colonAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:digitSize * 0.72 weight:NSFontWeightBold],
+            NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:1.0 alpha:0.42],
+        };
+        NSSize colSz = [@":" sizeWithAttributes:colonAttrs];
+        [@":" drawAtPoint:NSMakePoint(startX + cardW + (colonGap - colSz.width) * 0.5,
+                                      cardY + (cardH - colSz.height) * 0.52)
+           withAttributes:colonAttrs];
+
+        CGFloat dateSize = KapiClampFloat(shortSide * 0.022, 12.0, 20.0);
+        NSDictionary *dateAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:dateSize weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:1.0 alpha:0.54],
+        };
+        NSSize dSz = [dateStr sizeWithAttributes:dateAttrs];
+        [dateStr drawAtPoint:NSMakePoint((w - dSz.width) * 0.5,
+                                         cardY - dSz.height - KapiClampFloat(shortSide * 0.025, 14.0, 26.0))
+              withAttributes:dateAttrs];
+    } else if (_preset == kKapiPresetAurora) {
+        // Pure textless ambient aurora gradient (blends naturally like a macOS screensaver).
+        NSGradient *base = [[NSGradient alloc]
+            initWithStartingColor:[NSColor colorWithCalibratedRed:0.008 green:0.024 blue:0.090 alpha:1.0]
+                      endingColor:[NSColor colorWithCalibratedRed:0.043 green:0.075 blue:0.169 alpha:1.0]];
+        [base drawInRect:bounds angle:145.0];
+        [base release];
+
+        NSGradient *cyanGlow = [[NSGradient alloc]
+            initWithStartingColor:[NSColor colorWithCalibratedRed:0.055 green:0.647 blue:0.914 alpha:0.48]
+                      endingColor:[NSColor colorWithCalibratedRed:0.055 green:0.647 blue:0.914 alpha:0.0]];
+        [cyanGlow drawInRect:bounds relativeCenterPosition:NSMakePoint(-0.55, 0.50)];
+        [cyanGlow release];
+
+        NSGradient *emeraldGlow = [[NSGradient alloc]
+            initWithStartingColor:[NSColor colorWithCalibratedRed:0.063 green:0.725 blue:0.506 alpha:0.42]
+                      endingColor:[NSColor colorWithCalibratedRed:0.063 green:0.725 blue:0.506 alpha:0.0]];
+        [emeraldGlow drawInRect:bounds relativeCenterPosition:NSMakePoint(0.55, 0.35)];
+        [emeraldGlow release];
+
+        NSGradient *indigoGlow = [[NSGradient alloc]
+            initWithStartingColor:[NSColor colorWithCalibratedRed:0.388 green:0.400 blue:0.945 alpha:0.38]
+                      endingColor:[NSColor colorWithCalibratedRed:0.388 green:0.400 blue:0.945 alpha:0.0]];
+        [indigoGlow drawInRect:bounds relativeCenterPosition:NSMakePoint(0.0, -0.65)];
+        [indigoGlow release];
     } else {
-        // Sleek built-in KapiDesk privacy shield gradient wallpaper.
+        // Default: Sleek built-in KapiDesk privacy shield gradient + vector shield emblem.
         NSGradient *gradient = [[NSGradient alloc]
-            initWithStartingColor:[NSColor colorWithCalibratedRed:0.043 green:0.067 blue:0.137 alpha:1.0]
-                      endingColor:[NSColor colorWithCalibratedRed:0.086 green:0.129 blue:0.239 alpha:1.0]];
-        [gradient drawInRect:bounds angle:135.0];
+            initWithStartingColor:[NSColor colorWithCalibratedRed:0.094 green:0.157 blue:0.306 alpha:1.0]
+                      endingColor:[NSColor colorWithCalibratedRed:0.043 green:0.067 blue:0.137 alpha:1.0]];
+        [gradient drawInRect:bounds relativeCenterPosition:NSMakePoint(0.0, 0.20)];
         [gradient release];
 
+        CGFloat badgeSize = KapiClampFloat(shortSide * 0.085, 44.0, 74.0);
+        CGFloat titleSize = KapiClampFloat(shortSide * 0.032, 18.0, 32.0);
         NSString *title = @"KapiDesk 防窥保护中";
         NSDictionary *titleAttrs = @{
-            NSFontAttributeName: [NSFont systemFontOfSize:26 weight:NSFontWeightSemibold],
+            NSFontAttributeName: [NSFont systemFontOfSize:titleSize weight:NSFontWeightSemibold],
             NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:1.0 alpha:0.92],
         };
-        NSSize titleSize = [title sizeWithAttributes:titleAttrs];
-        NSPoint titlePt = NSMakePoint(
-            (bounds.size.width - titleSize.width) * 0.5,
-            (bounds.size.height - titleSize.height) * 0.5 + 14.0);
-        [title drawAtPoint:titlePt withAttributes:titleAttrs];
+        NSSize tSz = [title sizeWithAttributes:titleAttrs];
+        CGFloat gap = KapiClampFloat(shortSide * 0.025, 14.0, 22.0);
+        CGFloat totalH = badgeSize + gap + tSz.height;
+        CGFloat titleY = (h - totalH) * 0.5 + 10.0;
+        NSRect badgeRect = NSMakeRect((w - badgeSize) * 0.5, titleY + tSz.height + gap, badgeSize, badgeSize);
+
+        NSBezierPath *badgeBg = [NSBezierPath bezierPathWithRoundedRect:badgeRect
+                                                                xRadius:badgeSize * 0.28
+                                                                yRadius:badgeSize * 0.28];
+        [[NSColor colorWithCalibratedRed:0.23 green:0.51 blue:0.96 alpha:0.22] setFill];
+        [badgeBg fill];
+        [[NSColor colorWithCalibratedRed:0.58 green:0.77 blue:0.99 alpha:0.36] setStroke];
+        [badgeBg setLineWidth:1.2];
+        [badgeBg stroke];
+
+        // Vector shield glyph centered inside badge
+        CGFloat sw = badgeSize * 0.44;
+        CGFloat sh = badgeSize * 0.50;
+        CGFloat cx = NSMidX(badgeRect);
+        CGFloat cy = NSMidY(badgeRect);
+        NSBezierPath *shield = [NSBezierPath bezierPath];
+        [shield moveToPoint:NSMakePoint(cx, cy + sh * 0.5)];
+        [shield lineToPoint:NSMakePoint(cx + sw * 0.5, cy + sh * 0.28)];
+        [shield lineToPoint:NSMakePoint(cx + sw * 0.44, cy - sh * 0.14)];
+        [shield curveToPoint:NSMakePoint(cx, cy - sh * 0.5)
+               controlPoint1:NSMakePoint(cx + sw * 0.34, cy - sh * 0.36)
+               controlPoint2:NSMakePoint(cx + sw * 0.14, cy - sh * 0.46)];
+        [shield curveToPoint:NSMakePoint(cx - sw * 0.44, cy - sh * 0.14)
+               controlPoint1:NSMakePoint(cx - sw * 0.14, cy - sh * 0.46)
+               controlPoint2:NSMakePoint(cx - sw * 0.34, cy - sh * 0.36)];
+        [shield lineToPoint:NSMakePoint(cx - sw * 0.5, cy + sh * 0.28)];
+        [shield closePath];
+        [[NSColor colorWithCalibratedRed:0.58 green:0.77 blue:0.99 alpha:0.92] setStroke];
+        [shield setLineWidth:KapiClampFloat(badgeSize * 0.055, 2.0, 3.2)];
+        [shield stroke];
+
+        [title drawAtPoint:NSMakePoint((w - tSz.width) * 0.5, titleY) withAttributes:titleAttrs];
     }
 
     if (_hotkeyHint != nil && _hotkeyHint.length > 0) {
         NSString *hintText = [NSString stringWithFormat:@"按 %@ 解除防窥", _hotkeyHint];
+        CGFloat pillFontSize = KapiClampFloat(shortSide * 0.017, 11.0, 15.0);
         NSDictionary *hintAttrs = @{
-            NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightMedium],
+            NSFontAttributeName: [NSFont systemFontOfSize:pillFontSize weight:NSFontWeightMedium],
             NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:1.0 alpha:0.78],
         };
         NSSize textSize = [hintText sizeWithAttributes:hintAttrs];
-        CGFloat padX = 16.0;
-        CGFloat padY = 7.0;
+        CGFloat padX = KapiClampFloat(pillFontSize * 1.15, 12.0, 20.0);
+        CGFloat padY = KapiClampFloat(pillFontSize * 0.52, 5.0, 9.0);
+        CGFloat pillBottom = KapiClampFloat(shortSide * 0.05, 26.0, 56.0);
         NSRect pillRect = NSMakeRect(
-            (bounds.size.width - textSize.width) * 0.5 - padX,
-            42.0,
+            (w - textSize.width) * 0.5 - padX,
+            pillBottom,
             textSize.width + padX * 2.0,
             textSize.height + padY * 2.0);
         NSBezierPath *pillPath = [NSBezierPath bezierPathWithRoundedRect:pillRect
                                                                  xRadius:pillRect.size.height * 0.5
                                                                  yRadius:pillRect.size.height * 0.5];
-        [[NSColor colorWithCalibratedWhite:0.0 alpha:0.42] setFill];
+        [[NSColor colorWithCalibratedWhite:0.0 alpha:0.44] setFill];
         [pillPath fill];
         [hintText drawAtPoint:NSMakePoint(pillRect.origin.x + padX, pillRect.origin.y + padY)
                withAttributes:hintAttrs];
@@ -556,7 +962,54 @@ static NSImage *LoadValidatedWallpaperImageOffMainThread(const std::string &path
 @end
 
 // Must be called on the main thread while holding g_privacyModeMutex.
+static void StopClockRefreshTimerLocked() {
+    if (g_clockRefreshTimer != NULL) {
+        dispatch_source_cancel(g_clockRefreshTimer);
+        dispatch_release(g_clockRefreshTimer);
+        g_clockRefreshTimer = NULL;
+    }
+}
+
+// Starts or stops the 15s live flip-clock refresh timer on the main thread.
+// Must be called on the main thread while holding g_privacyModeMutex.
+static void SyncClockRefreshTimerLocked() {
+    bool shouldRun = g_privacyModeActive &&
+                     g_privacyModeUsingWallpaper &&
+                     g_privacyWallpaperPreset == kKapiPresetClock &&
+                     !g_wallpaperWindows.empty();
+    if (!shouldRun) {
+        StopClockRefreshTimerLocked();
+        return;
+    }
+    if (g_clockRefreshTimer != NULL) {
+        return;
+    }
+    g_clockRefreshTimer = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(
+        g_clockRefreshTimer,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
+        (uint64_t)(15 * NSEC_PER_SEC),
+        (uint64_t)(2 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(g_clockRefreshTimer, ^{
+        std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+        if (!g_privacyModeActive || !g_privacyModeUsingWallpaper ||
+            g_privacyWallpaperPreset != kKapiPresetClock || g_wallpaperWindows.empty()) {
+            StopClockRefreshTimerLocked();
+            return;
+        }
+        for (NSWindow *win : g_wallpaperWindows) {
+            if (win != nil) {
+                [[win contentView] setNeedsDisplay:YES];
+            }
+        }
+    });
+    dispatch_resume(g_clockRefreshTimer);
+}
+
+// Must be called on the main thread while holding g_privacyModeMutex.
 static void DestroyWallpaperWindowsOnMainThreadLocked() {
+    StopClockRefreshTimerLocked();
     for (NSWindow *win : g_wallpaperWindows) {
         if (win != nil) {
             [win orderOut:nil];
@@ -669,6 +1122,7 @@ static bool CreateWallpaperWindowsOnMainThreadLocked(std::vector<uint32_t> &outW
 
         KapiPrivacyWallpaperView *view = [[KapiPrivacyWallpaperView alloc]
             initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)
+                   preset:g_privacyWallpaperPreset
                     image:customImage
                hotkeyHint:hotkeyHint];
         [win setContentView:view];
@@ -740,14 +1194,18 @@ static void ScheduleWallpaperUpgradeFromBlackout(uint64_t epoch, uint32_t retryA
 static void StartWallpaperUpgradeAfterUnlockLocked(uint64_t epoch, uint32_t attempts);
 
 extern "C" void MacConfigurePrivacyPresentation(bool useWallpaper,
+                                                const char *presetUtf8,
                                                 const char *wallpaperPathUtf8,
                                                 const char *hotkeyLabelUtf8) {
     uint64_t mySeq = g_privacyPresentationSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
-    std::string nextPath = (wallpaperPathUtf8 != NULL) ? std::string(wallpaperPathUtf8) : std::string();
+    KapiWallpaperPreset nextPreset = ParseKapiWallpaperPreset(presetUtf8);
+    std::string nextPath = (nextPreset == kKapiPresetCustom && wallpaperPathUtf8 != NULL)
+        ? std::string(wallpaperPathUtf8)
+        : std::string();
     std::string nextLabel = (hotkeyLabelUtf8 != NULL) ? std::string(hotkeyLabelUtf8) : std::string();
 
     // Load & validate any custom wallpaper bytes off the main thread and outside g_privacyModeMutex
-    // (using O_NOFOLLOW + fstat regular-file <=20MiB check to prevent TOCTOU/main-thread I/O).
+    // (using O_NOFOLLOW + fstat regular-file <=20MiB check + ImageIO EXIF/5120px normalization).
     bool shouldReloadImage = false;
     {
         std::lock_guard<std::mutex> lock(g_privacyModeMutex);
@@ -770,6 +1228,7 @@ extern "C" void MacConfigurePrivacyPresentation(bool useWallpaper,
             loadedImage = nil;
         } else {
             g_privacyPrefUseWallpaper = useWallpaper;
+            g_privacyWallpaperPreset = nextPreset;
             g_privacyWallpaperPath = nextPath;
             g_privacyHotkeyLabel = nextLabel;
             if (shouldReloadImage || nextPath != g_cachedWallpaperImagePath) {
@@ -833,11 +1292,14 @@ extern "C" void MacConfigurePrivacyPresentation(bool useWallpaper,
                 for (NSWindow *win : g_wallpaperWindows) {
                     NSView *cv = [win contentView];
                     if ([cv isKindOfClass:[KapiPrivacyWallpaperView class]]) {
-                        [(KapiPrivacyWallpaperView *)cv updateImage:img hotkeyHint:hint];
+                        [(KapiPrivacyWallpaperView *)cv updatePreset:g_privacyWallpaperPreset
+                                                               image:img
+                                                          hotkeyHint:hint];
                     }
                 }
                 [img release];
                 [hint release];
+                SyncClockRefreshTimerLocked();
             } else if (!g_wallpaperUpgradeInFlight && KapiScrapIsSckOsSupported()) {
                 // Live switch: pure Gamma blackout -> wallpaper overlay.
                 if (MacIsScreenLocked() || !KapiScrapIsSckSupported()) {
@@ -1508,6 +1970,7 @@ static void ScheduleWallpaperUpgradeFromBlackout(uint64_t epoch, uint32_t retryA
             g_privacyModeUsingWallpaper = true;
             g_blackoutReapplicationScheduled = false;
             UpdateWallpaperActiveOrPendingLocked();
+            SyncClockRefreshTimerLocked();
 
             // Wait one display frame for WindowServer to composite the opaque wallpaper
             // before lifting Gamma blackout, verifying generation & full display coverage again

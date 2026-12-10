@@ -105,37 +105,59 @@ void main() {
         ),
       ));
 
-      // Auto Privacy Guard defaults ON -> wallpaper style, hotkey, and auto-unlock are visible.
+      // Auto Privacy Guard defaults ON -> wallpaper preset gallery, hotkey, and auto-unlock are visible.
       expect(find.byKey(const Key('desktop_safety_privacy_guard')),
           findsOneWidget);
       expect(find.byKey(const Key('desktop_safety_mode_wallpaper')),
           findsOneWidget);
-      expect(find.byKey(const Key('desktop_safety_wallpaper_name')),
-          findsOneWidget);
-      expect(find.text('默认壁纸'), findsOneWidget);
+      for (final preset in kKapiPrivacyBuiltInWallpaperPresets) {
+        expect(find.byKey(Key('desktop_safety_preset_$preset')), findsOneWidget);
+      }
+      expect(find.text('默认守护'), findsOneWidget);
+      expect(find.text('咔皮值班'), findsOneWidget);
+      expect(find.text('翻页时钟'), findsOneWidget);
       expect(find.text('⌃⌥⌘P'), findsOneWidget);
       expect(
           find.byKey(const Key('desktop_safety_auto_unlock')), findsOneWidget);
       expect(find.text('未配置本机密码'), findsOneWidget);
 
-      // Pick a custom wallpaper image -> displays basename and enables reset button.
+      // Select a built-in vector preset (e.g. capy).
+      await tester.tap(find.byKey(const Key('desktop_safety_preset_capy')));
+      await tester.pumpAndSettle();
+      expect(options[kOptionKapiPrivacyWallpaperPreset],
+          kKapiPrivacyWallpaperPresetCapy);
+
+      // Pick a custom wallpaper image -> sets path + custom preset and displays thumbnail tile.
+      await tester.ensureVisible(
+          find.byKey(const Key('desktop_safety_wallpaper_pick_btn')));
       await tester
           .tap(find.byKey(const Key('desktop_safety_wallpaper_pick_btn')));
       await tester.pumpAndSettle();
       expect(options[kOptionKapiPrivacyWallpaperPath],
           '/Users/me/Pictures/office-bg.png');
+      expect(options[kOptionKapiPrivacyWallpaperPreset],
+          kKapiPrivacyWallpaperPresetCustom);
+      expect(find.byKey(const Key('desktop_safety_preset_custom')),
+          findsOneWidget);
       expect(find.text('office-bg.png'), findsOneWidget);
       expect(find.byKey(const Key('desktop_safety_wallpaper_reset_btn')),
           findsOneWidget);
 
-      // Reset wallpaper back to default.
+      // Reset custom wallpaper -> clears path and reverts preset to default.
+      await tester.ensureVisible(
+          find.byKey(const Key('desktop_safety_wallpaper_reset_btn')));
       await tester
           .tap(find.byKey(const Key('desktop_safety_wallpaper_reset_btn')));
       await tester.pumpAndSettle();
       expect(options[kOptionKapiPrivacyWallpaperPath], '');
-      expect(find.text('默认壁纸'), findsOneWidget);
+      expect(options[kOptionKapiPrivacyWallpaperPreset],
+          kKapiPrivacyWallpaperPresetDefault);
+      expect(find.byKey(const Key('desktop_safety_preset_custom')),
+          findsNothing);
 
-      // Switch shield style to pure black screen -> hides wallpaper file row.
+      // Switch shield style to pure black screen -> hides wallpaper gallery.
+      await tester.ensureVisible(
+          find.byKey(const Key('desktop_safety_mode_black')));
       await tester.tap(find.byKey(const Key('desktop_safety_mode_black')));
       await tester.pumpAndSettle();
       expect(options[kOptionKapiPrivacyDisplayMode],
@@ -143,7 +165,7 @@ void main() {
       expect(find.byKey(const Key('desktop_safety_wallpaper_row')),
           findsNothing);
 
-      // Switch back to custom wallpaper.
+      // Switch back to wallpaper gallery.
       await tester.tap(find.byKey(const Key('desktop_safety_mode_wallpaper')));
       await tester.pumpAndSettle();
       expect(options[kOptionKapiPrivacyDisplayMode],
@@ -152,6 +174,8 @@ void main() {
           findsOneWidget);
 
       // Change exit hotkey preset.
+      await tester.ensureVisible(
+          find.byKey(const Key('desktop_safety_exit_hotkey_dropdown')));
       await tester
           .tap(find.byKey(const Key('desktop_safety_exit_hotkey_dropdown')));
       await tester.pumpAndSettle();
@@ -162,6 +186,8 @@ void main() {
 
       // Turning Auto Privacy Guard OFF writes 'N', hides sub-controls, and stops Keychain reads.
       final readsBeforeOff = keychainReads;
+      await tester.ensureVisible(
+          find.byKey(const Key('desktop_safety_privacy_guard')));
       await tester.tap(find.byKey(const Key('desktop_safety_privacy_guard')));
       await tester.pumpAndSettle();
       expect(options[kOptionKapiPrivacyGuard], 'N');
@@ -178,6 +204,8 @@ void main() {
           find.byKey(const Key('desktop_safety_auto_unlock')), findsOneWidget);
 
       // Enabling auto-unlock without Keychain password opens setup dialog immediately.
+      await tester
+          .ensureVisible(find.byKey(const Key('desktop_safety_auto_unlock')));
       await tester.tap(find.byKey(const Key('desktop_safety_auto_unlock')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('kapi_auto_unlock_password_dialog')),
@@ -207,6 +235,8 @@ void main() {
       expect(find.text('已存入本机钥匙串'), findsOneWidget);
 
       // Clearing removes Keychain password and disables auto-unlock cleanly.
+      await tester.ensureVisible(
+          find.byKey(const Key('desktop_safety_auto_unlock_clear_btn')));
       await tester
           .tap(find.byKey(const Key('desktop_safety_auto_unlock_clear_btn')));
       await tester.pumpAndSettle();
@@ -224,11 +254,13 @@ void main() {
       final bindings = KapiPrivacyGuardBindings(
         getOptionSync: (key) => key == kOptionKapiPrivacyWallpaperPath
             ? '/tmp/bg.png'
-            : (key == kOptionKapiPrivacyDisplayMode
-                ? kKapiPrivacyDisplayModeWallpaper
-                : (key == kOptionKapiPrivacyExitHotkey
-                    ? kKapiPrivacyExitHotkeyCtrlOptCmdP
-                    : 'Y')),
+            : (key == kOptionKapiPrivacyWallpaperPreset
+                ? kKapiPrivacyWallpaperPresetCustom
+                : (key == kOptionKapiPrivacyDisplayMode
+                    ? kKapiPrivacyDisplayModeWallpaper
+                    : (key == kOptionKapiPrivacyExitHotkey
+                        ? kKapiPrivacyExitHotkeyCtrlOptCmdP
+                        : 'Y'))),
         setOption: (_, __) async => setCalls++,
         pickWallpaperPath: () async {
           pickCalls++;
@@ -247,17 +279,20 @@ void main() {
           ),
         ),
       ));
-      await tester.tap(find.byKey(const Key('desktop_safety_privacy_guard')));
-      await tester.tap(find.byKey(const Key('desktop_safety_mode_black')));
-      await tester
-          .tap(find.byKey(const Key('desktop_safety_wallpaper_pick_btn')));
-      await tester
-          .tap(find.byKey(const Key('desktop_safety_wallpaper_reset_btn')));
-      await tester.tap(find.byKey(const Key('desktop_safety_auto_unlock')));
-      await tester
-          .tap(find.byKey(const Key('desktop_safety_auto_unlock_config_btn')));
-      await tester
-          .tap(find.byKey(const Key('desktop_safety_auto_unlock_clear_btn')));
+      for (final key in const [
+        Key('desktop_safety_privacy_guard'),
+        Key('desktop_safety_mode_black'),
+        Key('desktop_safety_preset_clock'),
+        Key('desktop_safety_preset_custom'),
+        Key('desktop_safety_wallpaper_pick_btn'),
+        Key('desktop_safety_wallpaper_reset_btn'),
+        Key('desktop_safety_auto_unlock'),
+        Key('desktop_safety_auto_unlock_config_btn'),
+        Key('desktop_safety_auto_unlock_clear_btn'),
+      ]) {
+        await tester.ensureVisible(find.byKey(key));
+        await tester.tap(find.byKey(key));
+      }
       await tester.pumpAndSettle();
       expect(setCalls, 0);
       expect(pickCalls, 0);

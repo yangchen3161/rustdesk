@@ -3,6 +3,7 @@ import 'package:flutter_hbb/models/platform_model.dart';
 
 const String kOptionKapiPrivacyGuard = 'kapi-privacy-guard';
 const String kOptionKapiPrivacyDisplayMode = 'kapi-privacy-display-mode';
+const String kOptionKapiPrivacyWallpaperPreset = 'kapi-privacy-wallpaper-preset';
 const String kOptionKapiPrivacyWallpaperPath = 'kapi-privacy-wallpaper-path';
 const String kOptionKapiPrivacyExitHotkey = 'kapi-privacy-exit-hotkey';
 const String kOptionKapiAutoUnlockEnabled = 'kapi-auto-unlock-enabled';
@@ -11,6 +12,23 @@ const String kOptionKapiAutoUnlockPasswordSet = 'kapi-auto-unlock-password-set';
 
 const String kKapiPrivacyDisplayModeWallpaper = 'wallpaper';
 const String kKapiPrivacyDisplayModeBlack = 'black';
+
+const String kKapiPrivacyWallpaperPresetDefault = 'default';
+const String kKapiPrivacyWallpaperPresetUpdate = 'update';
+const String kKapiPrivacyWallpaperPresetTerminal = 'terminal';
+const String kKapiPrivacyWallpaperPresetCapy = 'capy';
+const String kKapiPrivacyWallpaperPresetClock = 'clock';
+const String kKapiPrivacyWallpaperPresetAurora = 'aurora';
+const String kKapiPrivacyWallpaperPresetCustom = 'custom';
+
+const List<String> kKapiPrivacyBuiltInWallpaperPresets = [
+  kKapiPrivacyWallpaperPresetDefault,
+  kKapiPrivacyWallpaperPresetUpdate,
+  kKapiPrivacyWallpaperPresetTerminal,
+  kKapiPrivacyWallpaperPresetCapy,
+  kKapiPrivacyWallpaperPresetClock,
+  kKapiPrivacyWallpaperPresetAurora,
+];
 
 const String kKapiPrivacyExitHotkeyCtrlOptCmdP = 'ctrl+opt+cmd+p';
 const String kKapiPrivacyExitHotkeyCtrlOptCmdEsc = 'ctrl+opt+cmd+esc';
@@ -69,6 +87,47 @@ String getKapiPrivacyWallpaperPath({KapiPrivacyGuardBindings? bindings}) {
   return _resolveBindings(bindings)
       .getOptionSync(kOptionKapiPrivacyWallpaperPath)
       .trim();
+}
+
+String getKapiPrivacyWallpaperPreset({KapiPrivacyGuardBindings? bindings}) {
+  final b = _resolveBindings(bindings);
+  final raw =
+      b.getOptionSync(kOptionKapiPrivacyWallpaperPreset).trim().toLowerCase();
+  final hasCustom = getKapiPrivacyWallpaperPath(bindings: b).isNotEmpty;
+  if (raw.isEmpty) {
+    return hasCustom
+        ? kKapiPrivacyWallpaperPresetCustom
+        : kKapiPrivacyWallpaperPresetDefault;
+  }
+  if (raw == kKapiPrivacyWallpaperPresetCustom) {
+    return hasCustom
+        ? kKapiPrivacyWallpaperPresetCustom
+        : kKapiPrivacyWallpaperPresetDefault;
+  }
+  if (kKapiPrivacyBuiltInWallpaperPresets.contains(raw)) {
+    return raw;
+  }
+  return kKapiPrivacyWallpaperPresetDefault;
+}
+
+String formatKapiWallpaperPresetLabel(String preset, {required bool isZh}) {
+  switch (preset) {
+    case kKapiPrivacyWallpaperPresetUpdate:
+      return isZh ? '系统更新' : 'Updating';
+    case kKapiPrivacyWallpaperPresetTerminal:
+      return isZh ? '编译终端' : 'Build Log';
+    case kKapiPrivacyWallpaperPresetCapy:
+      return isZh ? '咔皮值班' : 'Capy Duty';
+    case kKapiPrivacyWallpaperPresetClock:
+      return isZh ? '翻页时钟' : 'Flip Clock';
+    case kKapiPrivacyWallpaperPresetAurora:
+      return isZh ? '极光无字' : 'Aurora';
+    case kKapiPrivacyWallpaperPresetCustom:
+      return isZh ? '本地图片' : 'Local Image';
+    case kKapiPrivacyWallpaperPresetDefault:
+    default:
+      return isZh ? '默认守护' : 'Default';
+  }
 }
 
 String getKapiPrivacyExitHotkey({KapiPrivacyGuardBindings? bindings}) {
@@ -137,6 +196,18 @@ Future<void> setKapiPrivacyDisplayMode(
       : kKapiPrivacyDisplayModeWallpaper;
   return _resolveBindings(bindings)
       .setOption(kOptionKapiPrivacyDisplayMode, normalized);
+}
+
+Future<void> setKapiPrivacyWallpaperPreset(
+  String preset, {
+  KapiPrivacyGuardBindings? bindings,
+}) {
+  final normalized = (preset == kKapiPrivacyWallpaperPresetCustom ||
+          kKapiPrivacyBuiltInWallpaperPresets.contains(preset))
+      ? preset
+      : kKapiPrivacyWallpaperPresetDefault;
+  return _resolveBindings(bindings)
+      .setOption(kOptionKapiPrivacyWallpaperPreset, normalized);
 }
 
 Future<void> setKapiPrivacyWallpaperPath(

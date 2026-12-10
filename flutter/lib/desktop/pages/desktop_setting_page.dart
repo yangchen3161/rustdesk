@@ -2831,6 +2831,9 @@ class KapiPrivacyGuardCard extends StatelessWidget {
     final displayMode = showMacControls
         ? getKapiPrivacyDisplayMode(bindings: bindings)
         : kKapiPrivacyDisplayModeWallpaper;
+    final wallpaperPreset = showMacControls
+        ? getKapiPrivacyWallpaperPreset(bindings: bindings)
+        : kKapiPrivacyWallpaperPresetDefault;
     final wallpaperPath = showMacControls
         ? getKapiPrivacyWallpaperPath(bindings: bindings)
         : '';
@@ -2889,7 +2892,7 @@ class KapiPrivacyGuardCard extends StatelessWidget {
                 const Spacer(),
                 ChoiceChip(
                   key: const Key('desktop_safety_mode_wallpaper'),
-                  label: Text(isZh ? '自定义壁纸' : 'Wallpaper'),
+                  label: Text(isZh ? '防窥壁纸' : 'Wallpaper'),
                   selected: displayMode == kKapiPrivacyDisplayModeWallpaper,
                   onSelected: locked
                       ? null
@@ -2944,88 +2947,76 @@ class KapiPrivacyGuardCard extends StatelessWidget {
               padding: EdgeInsets.only(
                 left: _kCheckBoxLeftMargin + 36,
                 right: _kContentHMargin,
-                bottom: 6,
+                bottom: 8,
               ),
-              child: Row(
+              child: _KapiWallpaperGallery(
                 key: const Key('desktop_safety_wallpaper_row'),
-                children: [
-                  Icon(
-                    Icons.wallpaper_rounded,
-                    size: 15,
-                    color: theme.colorScheme.onSurface.withOpacity(0.65),
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      formatKapiWallpaperDisplayName(
-                        wallpaperPath,
-                        isZh: isZh,
-                      ),
-                      key: const Key('desktop_safety_wallpaper_name'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: theme.colorScheme.onSurface.withOpacity(0.72),
-                      ),
-                    ),
-                  ),
-                  TextButton(
-                    key: const Key('desktop_safety_wallpaper_pick_btn'),
-                    onPressed: locked
-                        ? null
-                        : () async {
-                            try {
-                              final picked = await _pickWallpaperImage();
-                              if (picked == null || picked.trim().isEmpty) {
-                                return;
-                              }
-                              await setKapiPrivacyWallpaperPath(
-                                picked,
-                                bindings: bindings,
-                              );
-                            } catch (e) {
-                              onError?.call(formatKapiAutoUnlockError(
-                                e,
-                                isZh: isZh,
-                                isPasswordVerification: false,
-                              ));
-                            } finally {
-                              onChanged?.call();
-                            }
-                          },
-                    style: TextButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    child: Text(isZh ? '选择图片' : 'Choose image'),
-                  ),
-                  if (wallpaperPath.isNotEmpty)
-                    TextButton(
-                      key: const Key('desktop_safety_wallpaper_reset_btn'),
-                      onPressed: locked
-                          ? null
-                          : () async {
-                              try {
-                                await setKapiPrivacyWallpaperPath(
-                                  '',
-                                  bindings: bindings,
-                                );
-                              } catch (e) {
-                                onError?.call(formatKapiAutoUnlockError(
-                                  e,
-                                  isZh: isZh,
-                                  isPasswordVerification: false,
-                                ));
-                              } finally {
-                                onChanged?.call();
-                              }
-                            },
-                      style: TextButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                      ),
-                      child: Text(isZh ? '恢复默认' : 'Reset'),
-                    ),
-                ],
+                isZh: isZh,
+                locked: locked,
+                selectedPreset: wallpaperPreset,
+                customWallpaperPath: wallpaperPath,
+                onSelectPreset: (preset) async {
+                  try {
+                    await setKapiPrivacyWallpaperPreset(
+                      preset,
+                      bindings: bindings,
+                    );
+                  } catch (e) {
+                    onError?.call(formatKapiAutoUnlockError(
+                      e,
+                      isZh: isZh,
+                      isPasswordVerification: false,
+                    ));
+                  } finally {
+                    onChanged?.call();
+                  }
+                },
+                onPickCustomImage: () async {
+                  try {
+                    final picked = await _pickWallpaperImage();
+                    if (picked == null || picked.trim().isEmpty) {
+                      return;
+                    }
+                    await setKapiPrivacyWallpaperPath(
+                      picked,
+                      bindings: bindings,
+                    );
+                    await setKapiPrivacyWallpaperPreset(
+                      kKapiPrivacyWallpaperPresetCustom,
+                      bindings: bindings,
+                    );
+                  } catch (e) {
+                    onError?.call(formatKapiAutoUnlockError(
+                      e,
+                      isZh: isZh,
+                      isPasswordVerification: false,
+                    ));
+                  } finally {
+                    onChanged?.call();
+                  }
+                },
+                onClearCustomImage: () async {
+                  try {
+                    await setKapiPrivacyWallpaperPath(
+                      '',
+                      bindings: bindings,
+                    );
+                    if (wallpaperPreset == kKapiPrivacyWallpaperPresetCustom) {
+                      await setKapiPrivacyWallpaperPreset(
+                        kKapiPrivacyWallpaperPresetDefault,
+                        bindings: bindings,
+                      );
+                    }
+                  } catch (e) {
+                    onError?.call(formatKapiAutoUnlockError(
+                      e,
+                      isZh: isZh,
+                      isPasswordVerification: false,
+                    ));
+                  } finally {
+                    onChanged?.call();
+                  }
+                },
               ),
             ),
           Padding(
@@ -3206,6 +3197,442 @@ class KapiPrivacyGuardCard extends StatelessWidget {
           ),
         ],
       ],
+    );
+  }
+}
+
+class _KapiWallpaperGallery extends StatelessWidget {
+  final bool isZh;
+  final bool locked;
+  final String selectedPreset;
+  final String customWallpaperPath;
+  final ValueChanged<String> onSelectPreset;
+  final VoidCallback onPickCustomImage;
+  final VoidCallback onClearCustomImage;
+
+  const _KapiWallpaperGallery({
+    super.key,
+    required this.isZh,
+    required this.locked,
+    required this.selectedPreset,
+    required this.customWallpaperPath,
+    required this.onSelectPreset,
+    required this.onPickCustomImage,
+    required this.onClearCustomImage,
+  });
+
+  Widget _buildPresetPreview(String preset) {
+    switch (preset) {
+      case kKapiPrivacyWallpaperPresetUpdate:
+        return Container(
+          color: Colors.black,
+          child: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.sync_rounded, color: Colors.white, size: 15),
+                const SizedBox(height: 5),
+                Container(
+                  width: 44,
+                  height: 3,
+                  decoration: BoxDecoration(
+                    color: Colors.white24,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                  alignment: Alignment.centerLeft,
+                  child: Container(
+                    width: 28,
+                    height: 3,
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      case kKapiPrivacyWallpaperPresetTerminal:
+        return Container(
+          color: const Color(0xFF0D1117),
+          padding: const EdgeInsets.fromLTRB(7, 6, 6, 16),
+          alignment: Alignment.topLeft,
+          child: const Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                '\$ cargo build',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: Color(0xFFE6EDF3),
+                  fontSize: 7.5,
+                  fontFamily: 'monospace',
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              Text(
+                'Compiling...',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: Color(0xFF58A6FF),
+                  fontSize: 7,
+                  fontFamily: 'monospace',
+                ),
+              ),
+              Text(
+                '798/798 OK',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: Color(0xFF3FB950),
+                  fontSize: 7,
+                  fontFamily: 'monospace',
+                ),
+              ),
+            ],
+          ),
+        );
+      case kKapiPrivacyWallpaperPresetCapy:
+        return Container(
+          decoration: const BoxDecoration(
+            gradient: RadialGradient(
+              center: Alignment(0, -0.15),
+              radius: 0.9,
+              colors: [Color(0xFF2B241D), Color(0xFF14110E)],
+            ),
+          ),
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 14,
+                    height: 10,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFB923C),
+                      borderRadius: BorderRadius.circular(5),
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Container(
+                    width: 30,
+                    height: 16,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFA16236),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      case kKapiPrivacyWallpaperPresetClock:
+        return Container(
+          color: const Color(0xFF0A0C10),
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF1E222D),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: const Text(
+                      '11',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 2),
+                    child: Text(
+                      ':',
+                      style: TextStyle(
+                        color: Colors.white54,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF1E222D),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: const Text(
+                      '38',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      case kKapiPrivacyWallpaperPresetAurora:
+        return Container(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [
+                Color(0xFF0EA5E9),
+                Color(0xFF0B132B),
+                Color(0xFF10B981),
+                Color(0xFF4F46E5),
+              ],
+            ),
+          ),
+        );
+      case kKapiPrivacyWallpaperPresetDefault:
+      default:
+        return Container(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xFF18284E), Color(0xFF0B1123)],
+            ),
+          ),
+          child: const Center(
+            child: Padding(
+              padding: EdgeInsets.only(bottom: 10),
+              child: Icon(
+                Icons.shield_outlined,
+                color: Color(0xFF93C5FD),
+                size: 18,
+              ),
+            ),
+          ),
+        );
+    }
+  }
+
+  Widget _buildTile({
+    required Key tileKey,
+    required Widget preview,
+    required String label,
+    Key? labelKey,
+    required bool selected,
+    required VoidCallback? onTap,
+    Widget? topLeftAction,
+    required Color primaryColor,
+  }) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        key: tileKey,
+        borderRadius: BorderRadius.circular(8),
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: selected ? primaryColor : Colors.black26,
+              width: selected ? 2.0 : 1.0,
+            ),
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(6.5),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                preview,
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+                    decoration: const BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [Colors.transparent, Color(0xCC000000)],
+                      ),
+                    ),
+                    child: Text(
+                      label,
+                      key: labelKey,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+                if (selected)
+                  Positioned(
+                    top: 4,
+                    right: 4,
+                    child: Container(
+                      width: 16,
+                      height: 16,
+                      decoration: BoxDecoration(
+                        color: primaryColor,
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(
+                        Icons.check_rounded,
+                        color: Colors.white,
+                        size: 11,
+                      ),
+                    ),
+                  ),
+                if (topLeftAction != null)
+                  Positioned(
+                    top: 3,
+                    left: 3,
+                    child: topLeftAction,
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final primaryColor = theme.colorScheme.primary;
+    final hasCustom = customWallpaperPath.isNotEmpty;
+
+    final tiles = <Widget>[
+      for (final preset in kKapiPrivacyBuiltInWallpaperPresets)
+        _buildTile(
+          tileKey: Key('desktop_safety_preset_$preset'),
+          preview: _buildPresetPreview(preset),
+          label: formatKapiWallpaperPresetLabel(preset, isZh: isZh),
+          selected: selectedPreset == preset,
+          onTap: locked ? null : () => onSelectPreset(preset),
+          primaryColor: primaryColor,
+        ),
+      if (hasCustom)
+        _buildTile(
+          tileKey: const Key('desktop_safety_preset_custom'),
+          preview: Image.file(
+            File(customWallpaperPath),
+            fit: BoxFit.cover,
+            cacheWidth: 240,
+            errorBuilder: (_, __, ___) => Container(
+              color: const Color(0xFF1F2937),
+              child: const Center(
+                child: Icon(
+                  Icons.wallpaper_rounded,
+                  color: Colors.white70,
+                  size: 18,
+                ),
+              ),
+            ),
+          ),
+          label: formatKapiWallpaperDisplayName(
+            customWallpaperPath,
+            isZh: isZh,
+          ),
+          labelKey: const Key('desktop_safety_wallpaper_name'),
+          selected: selectedPreset == kKapiPrivacyWallpaperPresetCustom,
+          onTap: locked
+              ? null
+              : () => onSelectPreset(kKapiPrivacyWallpaperPresetCustom),
+          topLeftAction: InkWell(
+            key: const Key('desktop_safety_wallpaper_reset_btn'),
+            onTap: locked ? null : onClearCustomImage,
+            borderRadius: BorderRadius.circular(10),
+            child: Container(
+              width: 17,
+              height: 17,
+              decoration: const BoxDecoration(
+                color: Color(0xB3000000),
+                shape: BoxShape.circle,
+              ),
+              child: const Icon(
+                Icons.close_rounded,
+                color: Colors.white,
+                size: 11,
+              ),
+            ),
+          ),
+          primaryColor: primaryColor,
+        ),
+      Material(
+        color: Colors.transparent,
+        child: InkWell(
+          key: const Key('desktop_safety_wallpaper_pick_btn'),
+          borderRadius: BorderRadius.circular(8),
+          onTap: locked ? null : onPickCustomImage,
+          child: Container(
+            decoration: BoxDecoration(
+              color: theme.colorScheme.onSurface.withOpacity(0.04),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: theme.colorScheme.onSurface.withOpacity(0.22),
+              ),
+            ),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(
+                  Icons.add_photo_alternate_outlined,
+                  size: 17,
+                  color: theme.colorScheme.onSurface.withOpacity(0.7),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  isZh ? '本地图片' : 'Local Image',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: theme.colorScheme.onSurface.withOpacity(0.75),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    ];
+
+    return Opacity(
+      opacity: locked ? 0.55 : 1.0,
+      child: GridView.count(
+        crossAxisCount: 3,
+        shrinkWrap: true,
+        physics: const NeverScrollableScrollPhysics(),
+        mainAxisSpacing: 8,
+        crossAxisSpacing: 8,
+        childAspectRatio: 1.6,
+        children: tiles,
+      ),
     );
   }
 }
