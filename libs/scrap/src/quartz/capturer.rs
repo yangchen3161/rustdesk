@@ -1,5 +1,5 @@
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use block::{Block, ConcreteBlock};
@@ -26,6 +26,7 @@ extern "C" {
 }
 
 static ACTIVE_CG_CAPTURERS: AtomicUsize = AtomicUsize::new(0);
+static CG_UPGRADE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static CG_FALLBACK_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
 
 pub fn is_sck_supported() -> bool {
@@ -34,6 +35,12 @@ pub fn is_sck_supported() -> bool {
 
 pub fn has_active_cg_capturers() -> bool {
     ACTIVE_CG_CAPTURERS.load(Ordering::Acquire) > 0
+}
+
+pub fn request_cg_capturers_upgrade_to_sck() {
+    if is_sck_supported() && has_active_cg_capturers() {
+        CG_UPGRADE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 pub fn set_cg_fallback_hook(hook: fn()) {
@@ -87,6 +94,7 @@ enum CapturerBackend {
         stream: CGDisplayStreamRef,
         queue: DispatchQueue,
         cg_stopped: Arc<Mutex<bool>>,
+        created_upgrade_gen: u64,
     },
 }
 
@@ -193,6 +201,7 @@ impl Capturer {
         // Register legacy CGDisplayStream fallback and synchronously downgrade any active
         // privacy wallpaper to Gamma blackout BEFORE starting capture so zero wallpaper frames
         // can leak to remote viewers.
+        let created_upgrade_gen = CG_UPGRADE_GENERATION.load(Ordering::Acquire);
         ACTIVE_CG_CAPTURERS.fetch_add(1, Ordering::AcqRel);
         if let Ok(guard) = CG_FALLBACK_HOOK.lock() {
             if let Some(hook) = *guard {
@@ -206,6 +215,7 @@ impl Capturer {
                     stream,
                     queue,
                     cg_stopped,
+                    created_upgrade_gen,
                 },
                 width,
                 height,
@@ -227,7 +237,16 @@ impl Capturer {
     }
 
     pub fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
+        if self.stopped.load(Ordering::Acquire) {
+            return true;
+        }
+        match &self.backend {
+            CapturerBackend::Cg {
+                created_upgrade_gen,
+                ..
+            } => CG_UPGRADE_GENERATION.load(Ordering::Acquire) != *created_upgrade_gen,
+            CapturerBackend::Sck { .. } => false,
+        }
     }
 
     pub fn width(&self) -> usize {
@@ -257,6 +276,7 @@ impl Drop for Capturer {
                 stream,
                 queue,
                 cg_stopped,
+                ..
             } => {
                 unsafe {
                     let _ = CGDisplayStreamStop(*stream);

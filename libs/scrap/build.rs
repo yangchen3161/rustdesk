@@ -264,6 +264,7 @@ fn main() {
         {
             let sck_file = "src/quartz/sck_capturer.mm";
             cc::Build::new()
+                .cpp(true)
                 .flag("-std=c++17")
                 .flag("-fobjc-arc")
                 .file(sck_file)

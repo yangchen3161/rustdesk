@@ -1350,8 +1350,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       privacyListenable: privacyNotifier,
       readPrivacyModeOn: () => privacyModeState.isNotEmpty,
       readSupportsPrivacyMode: () =>
-          (gFFI.ffiModel.pi.features.privacyMode && gFFI.ffiModel.keyboard) ||
+          (gFFI.ffiModel.pi.features.privacyMode &&
+              gFFI.ffiModel.keyboard &&
+              gFFI.ffiModel.permissions['privacy_mode'] != false) ||
           privacyModeState.isNotEmpty,
+      readCanTogglePrivacyMode: () =>
+          !gFFI.ffiModel.viewOnly &&
+          gFFI.ffiModel.keyboard &&
+          gFFI.ffiModel.permissions['privacy_mode'] != false,
       readViewOnly: () => gFFI.ffiModel.viewOnly,
       onSwitchDisplay: (i) {
         if (i == gFFI.ffiModel.pi.currentDisplay) return;

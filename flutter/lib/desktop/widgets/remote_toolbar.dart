@@ -3005,20 +3005,22 @@ class _PrivacyGuardToolbarButton extends StatelessWidget {
               orElse: () => items.first,
             )
           : items.first;
-      return _IconMenuButton(
-        key: const Key('toolbar_privacy_guard_toggle'),
-        icon: Icon(
-          isOn ? Icons.visibility_off_rounded : Icons.visibility_outlined,
-          color: Colors.white,
-          size: 16,
+      final isDisabled = activeItem.onChanged == null;
+      return Opacity(
+        opacity: isDisabled ? 0.45 : 1.0,
+        child: _IconMenuButton(
+          key: const Key('toolbar_privacy_guard_toggle'),
+          icon: Icon(
+            isOn ? Icons.visibility_off_rounded : Icons.visibility_outlined,
+            color: Colors.white,
+            size: 16,
+          ),
+          tooltip: isOn ? 'Exit privacy mode' : 'Enter privacy mode',
+          onPressed: isDisabled ? null : () => activeItem.onChanged!(!isOn),
+          color: isOn ? _ToolbarTheme.redColor : _ToolbarTheme.blueColor,
+          hoverColor:
+              isOn ? _ToolbarTheme.hoverRedColor : _ToolbarTheme.hoverBlueColor,
         ),
-        tooltip: isOn ? 'Exit privacy mode' : 'Enter privacy mode',
-        onPressed: activeItem.onChanged == null
-            ? null
-            : () => activeItem.onChanged!(!isOn),
-        color: isOn ? _ToolbarTheme.redColor : _ToolbarTheme.blueColor,
-        hoverColor:
-            isOn ? _ToolbarTheme.hoverRedColor : _ToolbarTheme.hoverBlueColor,
       );
     });
   }

@@ -1,6 +1,6 @@
 pub use self::capturer::{
-    has_active_cg_capturers, is_sck_supported, set_cg_fallback_hook, set_excluded_window_ids,
-    Capturer,
+    has_active_cg_capturers, is_sck_supported, request_cg_capturers_upgrade_to_sck,
+    set_cg_fallback_hook, set_excluded_window_ids, Capturer,
 };
 pub use self::config::Config;
 pub use self::display::Display;

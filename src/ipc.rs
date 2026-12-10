@@ -1099,7 +1099,10 @@ async fn handle(data: Data, stream: &mut Connection) {
                     );
                     return;
                 }
-                crate::kapi_privacy_guard::sync_macos_privacy_preferences();
+                let _ = tokio::task::spawn_blocking(
+                    crate::kapi_privacy_guard::sync_macos_privacy_preferences,
+                )
+                .await;
                 allow_err!(stream.send(&Data::Options(None)).await);
             }
         },

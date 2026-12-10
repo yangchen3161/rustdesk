@@ -86,6 +86,7 @@ struct SckCapturerBox {
     ScrapSckStopCallback stop_cb = nullptr;
     void *user_data = nullptr;
     std::mutex cb_mutex;
+    std::mutex stream_op_mutex;
     std::atomic<bool> alive{true};
     std::atomic<bool> frames_enabled{false};
     std::atomic<bool> stopped{false};
@@ -120,6 +121,7 @@ static void AbortAndStopSckBox(const std::shared_ptr<SckCapturerBox> &box) {
         box->user_data = nullptr;
     }
     if (@available(macOS 12.3, *)) {
+        std::lock_guard<std::mutex> opLock(box->stream_op_mutex);
         @autoreleasepool {
             SCStream *stream = (SCStream *)box->stream;
             if (stream != nil) {
@@ -379,11 +381,8 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
             }
             box->stream = stream;
 
-            {
-                std::lock_guard<std::mutex> lock(g_sckStateMutex);
-                g_activeCapturers.push_back(box);
-            }
-
+            // Start the stream BEFORE publishing into g_activeCapturers so ScrapSckSetExcludedWindowIDs
+            // never calls updateContentFilter: concurrently with startCaptureWithCompletionHandler:.
             __block BOOL startedOk = NO;
             dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
             [stream startCaptureWithCompletionHandler:^(NSError *_Nullable error) {
@@ -396,69 +395,73 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                 return nullptr;
             }
 
-            // Re-check excluded windows in case ScrapSckSetExcludedWindowIDs ran concurrently
-            // while startCaptureWithCompletionHandler was in flight. Fail closed if a non-empty
-            // exclusion list cannot be fully matched and applied.
-            for (int attempt = 0; attempt < 2; attempt++) {
+            // Serialize post-start filter reconciliation and publication with ScrapSckSetExcludedWindowIDs
+            // so g_excludedWindowIDs cannot drift between check and publication, and no two
+            // updateContentFilter: calls ever overlap on the same stream.
+            {
+                std::lock_guard<std::mutex> updateLock(g_sckUpdateMutex);
                 std::vector<uint32_t> latestExcluded;
                 {
                     std::lock_guard<std::mutex> lock(g_sckStateMutex);
                     latestExcluded = g_excludedWindowIDs;
                 }
-                if (latestExcluded == excludedCopy) {
-                    break;
-                }
-                id refreshedContent = FetchShareableContentSync(1500);
-                id refreshedDisp = FindDisplayInContent(refreshedContent, display_id);
-                size_t refreshedMatched = 0;
-                NSArray *refreshedExcluded = CollectExcludedWindows(
-                    refreshedContent, latestExcluded, &refreshedMatched);
-                if (!refreshedDisp ||
-                    (!latestExcluded.empty() && refreshedMatched < latestExcluded.size())) {
-                    if (!latestExcluded.empty()) {
-                        AbortAndStopSckBox(box);
-                        return nullptr;
+                if (latestExcluded != excludedCopy) {
+                    id refreshedContent = FetchShareableContentSync(1500);
+                    id refreshedDisp = FindDisplayInContent(refreshedContent, display_id);
+                    size_t refreshedMatched = 0;
+                    NSArray *refreshedExcluded = CollectExcludedWindows(
+                        refreshedContent, latestExcluded, &refreshedMatched);
+                    if (!refreshedDisp ||
+                        (!latestExcluded.empty() && refreshedMatched < latestExcluded.size())) {
+                        if (!latestExcluded.empty()) {
+                            AbortAndStopSckBox(box);
+                            return nullptr;
+                        }
+                    } else {
+                        id refreshedFilter = BuildContentFilter(refreshedDisp, refreshedExcluded);
+                        if (!refreshedFilter) {
+                            if (!latestExcluded.empty()) {
+                                AbortAndStopSckBox(box);
+                                return nullptr;
+                            }
+                        } else {
+                            std::lock_guard<std::mutex> opLock(box->stream_op_mutex);
+                            __block BOOL updOk = NO;
+                            dispatch_semaphore_t updSem = dispatch_semaphore_create(0);
+                            [stream updateContentFilter:(SCContentFilter *)refreshedFilter
+                                      completionHandler:^(NSError *_Nullable error) {
+                                          updOk = (error == nil);
+                                          dispatch_semaphore_signal(updSem);
+                                      }];
+                            if (dispatch_semaphore_wait(
+                                    updSem,
+                                    dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC)) != 0 ||
+                                !updOk) {
+                                if (!latestExcluded.empty()) {
+                                    // Drop opLock before AbortAndStopSckBox re-acquires it.
+                                    // Scope via flag below.
+                                    box->stopped.store(true, std::memory_order_release);
+                                }
+                            }
+                        }
+                        if (box->stopped.load(std::memory_order_acquire) &&
+                            !latestExcluded.empty()) {
+                            AbortAndStopSckBox(box);
+                            return nullptr;
+                        }
                     }
-                    break;
                 }
-                id refreshedFilter = BuildContentFilter(refreshedDisp, refreshedExcluded);
-                if (!refreshedFilter) {
-                    if (!latestExcluded.empty()) {
-                        AbortAndStopSckBox(box);
-                        return nullptr;
-                    }
-                    break;
-                }
-                __block BOOL updOk = NO;
-                dispatch_semaphore_t updSem = dispatch_semaphore_create(0);
-                [stream updateContentFilter:(SCContentFilter *)refreshedFilter
-                          completionHandler:^(NSError *_Nullable error) {
-                              updOk = (error == nil);
-                              dispatch_semaphore_signal(updSem);
-                          }];
-                if (dispatch_semaphore_wait(
-                        updSem, dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC)) != 0 ||
-                    !updOk) {
-                    if (!latestExcluded.empty()) {
-                        AbortAndStopSckBox(box);
-                        return nullptr;
-                    }
-                    break;
-                }
-                excludedCopy = latestExcluded;
-            }
-
-            // Final check: if a new non-empty exclusion list arrived during the last loop pass,
-            // fail closed so no frame is ever delivered with an un-excluded wallpaper.
-            {
-                std::lock_guard<std::mutex> lock(g_sckStateMutex);
-                if (!g_excludedWindowIDs.empty() && g_excludedWindowIDs != excludedCopy) {
+                if (box->stopped.load(std::memory_order_acquire)) {
                     AbortAndStopSckBox(box);
                     return nullptr;
                 }
+                {
+                    std::lock_guard<std::mutex> lock(g_sckStateMutex);
+                    g_activeCapturers.push_back(box);
+                }
+                box->frames_enabled.store(true, std::memory_order_release);
             }
 
-            box->frames_enabled.store(true, std::memory_order_release);
             auto *holder = new std::shared_ptr<SckCapturerBox>(box);
             return static_cast<void *>(holder);
         }
@@ -514,7 +517,12 @@ extern "C" bool ScrapSckSetExcludedWindowIDs(const uint32_t *window_ids, uint32_
                 }
                 bool allOk = true;
                 for (const auto &box : snapshot) {
-                    if (!box || !box->alive.load(std::memory_order_acquire)) {
+                    if (!box) {
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> opLock(box->stream_op_mutex);
+                    if (!box->alive.load(std::memory_order_acquire) ||
+                        box->stopped.load(std::memory_order_acquire)) {
                         continue;
                     }
                     SCStream *stream = (SCStream *)box->stream;
@@ -541,7 +549,8 @@ extern "C" bool ScrapSckSetExcludedWindowIDs(const uint32_t *window_ids, uint32_
                     dispatch_time_t deadline =
                         dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC);
                     if (dispatch_semaphore_wait(sem, deadline) != 0 || !ok) {
-                        if (box->alive.load(std::memory_order_acquire)) {
+                        if (box->alive.load(std::memory_order_acquire) &&
+                            !box->stopped.load(std::memory_order_acquire)) {
                             allOk = false;
                         }
                     }
@@ -575,7 +584,12 @@ extern "C" bool ScrapSckSetExcludedWindowIDs(const uint32_t *window_ids, uint32_
 
             bool allOk = true;
             for (const auto &box : snapshot) {
-                if (!box || !box->alive.load(std::memory_order_acquire)) {
+                if (!box) {
+                    continue;
+                }
+                std::lock_guard<std::mutex> opLock(box->stream_op_mutex);
+                if (!box->alive.load(std::memory_order_acquire) ||
+                    box->stopped.load(std::memory_order_acquire)) {
                     continue;
                 }
                 SCStream *stream = (SCStream *)box->stream;
@@ -601,15 +615,10 @@ extern "C" bool ScrapSckSetExcludedWindowIDs(const uint32_t *window_ids, uint32_
                           }];
                 dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC);
                 if (dispatch_semaphore_wait(sem, deadline) != 0 || !ok) {
-                    if (box->alive.load(std::memory_order_acquire)) {
+                    if (box->alive.load(std::memory_order_acquire) &&
+                        !box->stopped.load(std::memory_order_acquire)) {
                         allOk = false;
                     }
-                }
-            }
-            if (!allOk) {
-                std::lock_guard<std::mutex> lock(g_sckStateMutex);
-                if (g_excludedWindowIDs == nextIds) {
-                    g_excludedWindowIDs.clear();
                 }
             }
             return allOk;

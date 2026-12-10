@@ -339,9 +339,12 @@ static std::atomic<uint64_t> g_privacyModeEpochAtomic{0};
 static std::atomic<uint64_t> g_wallpaperGenerationAtomic{0};
 static std::atomic<bool> g_wallpaperActiveOrPending{false};
 
+extern "C" bool KapiScrapIsSckOsSupported(void);
 extern "C" bool KapiScrapIsSckSupported(void);
+extern "C" void KapiScrapRequestCgUpgradeToSck(void);
 extern "C" bool KapiScrapSetExcludedWindowIDs(const uint32_t *window_ids, uint32_t count);
 extern "C" void KapiOnLocalPrivacyExitHotkey(uint64_t epoch);
+extern "C" void KapiOnNativePrivacyModeErrorShutdown(uint64_t epoch);
 
 static dispatch_queue_t GetPrivacyExclusionQueue() {
     static dispatch_queue_t q = NULL;
@@ -652,7 +655,9 @@ static bool CreateWallpaperWindowsOnMainThreadLocked(std::vector<uint32_t> &outW
                                    NSWindowCollectionBehaviorStationary |
                                    NSWindowCollectionBehaviorIgnoresCycle];
         [win setIgnoresMouseEvents:YES];
-        [win setSharingType:NSWindowSharingNone];
+        // Keep default NSWindowSharingReadOnly (do NOT set NSWindowSharingNone) so replayd /
+        // SCShareableContent reliably enumerates this window's CGWindowID for explicit exclusion
+        // via SCContentFilter(display:excludingWindows:).
         [win setHasShadow:NO];
         [win setOpaque:YES];
         [win setBackgroundColor:[NSColor blackColor]];
@@ -917,28 +922,20 @@ static bool ApplyBlackoutToDisplay(CGDirectDisplayID display) {
 // Must be called while holding g_privacyModeMutex
 static bool TurnOffPrivacyModeInternal();
 
-// Helper function to schedule asynchronous shutdown of privacy mode.
-// This is called from DisplayReconfigurationCallback when an error occurs,
-// instead of calling TurnOffPrivacyModeInternal() directly. This avoids
-// potential issues with unregistering a callback from within itself.
-// Note: This function should be called while holding g_privacyModeMutex.
+// Helper function to schedule asynchronous fail-closed shutdown of privacy mode.
+// Routes through Rust so auto-unlocked sessions confirm screen lock BEFORE lifting the shield,
+// Rust PrivacyModeImpl state resets cleanly, and the remote controller UI stays synchronized.
+// Note: Must be called while holding g_privacyModeMutex.
 static void ScheduleAsyncPrivacyModeShutdown(const char* reason) {
-    if (g_privacyModeShutdownRequested) {
-        // Already requested, no need to schedule again
+    if (!g_privacyModeActive) {
         return;
     }
+    uint64_t epoch = g_privacyModeEpoch;
     g_privacyModeShutdownRequested = true;
-    NSLog(@"Privacy mode shutdown requested: %s", reason);
-    
-    // Schedule the actual shutdown on the main queue asynchronously
-    // This ensures we're outside the callback when we unregister it
-    dispatch_async(dispatch_get_main_queue(), ^{
-        std::lock_guard<std::mutex> lock(g_privacyModeMutex);
-        if (g_privacyModeShutdownRequested && g_privacyModeActive) {
-            NSLog(@"Executing deferred privacy mode shutdown");
-            TurnOffPrivacyModeInternal();
-        }
-        g_privacyModeShutdownRequested = false;
+    NSLog(@"Privacy mode safe shutdown requested (epoch=%llu): %s",
+          (unsigned long long)epoch, reason);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        KapiOnNativePrivacyModeErrorShutdown(epoch);
     });
 }
 
@@ -1484,9 +1481,12 @@ static void ScheduleWallpaperUpgradeFromBlackout(uint64_t epoch, uint32_t retryA
     });
 }
 
-// Polls while at Lock Screen so that as soon as the desktop unlocks (via Keychain auto-unlock
-// or remote login), Gamma blackout smoothly transitions into the custom wallpaper overlay.
-static void ScheduleWallpaperUpgradeAfterUnlockStep(uint64_t epoch, uint32_t remainingAttempts) {
+// Polls while at Lock Screen (or while a Lock-Screen CGDisplayStream capturer is upgrading back
+// to ScreenCaptureKit) so Gamma blackout smoothly transitions into the custom wallpaper overlay.
+static void ScheduleWallpaperUpgradeAfterUnlockStep(uint64_t epoch,
+                                                    uint32_t remainingAttempts,
+                                                    bool requestedCgUpgrade,
+                                                    uint32_t cgUpgradeWaitAttempts) {
     if (remainingAttempts == 0) {
         std::lock_guard<std::mutex> lock(g_privacyModeMutex);
         if (g_privacyModeEpoch == epoch) {
@@ -1500,11 +1500,13 @@ static void ScheduleWallpaperUpgradeAfterUnlockStep(uint64_t epoch, uint32_t rem
         ^{
             std::unique_lock<std::mutex> lock(g_privacyModeMutex, std::try_to_lock);
             if (!lock.owns_lock()) {
-                ScheduleWallpaperUpgradeAfterUnlockStep(epoch, remainingAttempts);
+                ScheduleWallpaperUpgradeAfterUnlockStep(
+                    epoch, remainingAttempts, requestedCgUpgrade, cgUpgradeWaitAttempts);
                 return;
             }
             if (!g_privacyModeActive || g_privacyModeEpoch != epoch ||
-                g_privacyModeUsingWallpaper || !g_privacyModeWantsWallpaper) {
+                g_privacyModeUsingWallpaper || !g_privacyModeWantsWallpaper ||
+                !KapiScrapIsSckOsSupported()) {
                 if (g_privacyModeEpoch == epoch) {
                     g_unlockUpgradePollingActive = false;
                 }
@@ -1512,12 +1514,33 @@ static void ScheduleWallpaperUpgradeAfterUnlockStep(uint64_t epoch, uint32_t rem
             }
             if (MacIsScreenLocked()) {
                 lock.unlock();
-                ScheduleWallpaperUpgradeAfterUnlockStep(epoch, remainingAttempts - 1);
+                ScheduleWallpaperUpgradeAfterUnlockStep(
+                    epoch, remainingAttempts - 1, requestedCgUpgrade, cgUpgradeWaitAttempts);
                 return;
             }
             if (g_eventTap == NULL && !SetupEventTapOnMainThread()) {
                 lock.unlock();
-                ScheduleWallpaperUpgradeAfterUnlockStep(epoch, remainingAttempts - 1);
+                ScheduleWallpaperUpgradeAfterUnlockStep(
+                    epoch, remainingAttempts - 1, requestedCgUpgrade, cgUpgradeWaitAttempts);
+                return;
+            }
+            if (!KapiScrapIsSckSupported()) {
+                // OS supports ScreenCaptureKit, but a Lock-Screen fallback CGDisplayStream is
+                // still active. Request a one-shot upgrade back to SCStream and wait briefly.
+                if (!requestedCgUpgrade) {
+                    KapiScrapRequestCgUpgradeToSck();
+                    lock.unlock();
+                    ScheduleWallpaperUpgradeAfterUnlockStep(
+                        epoch, remainingAttempts - 1, true, 12);
+                    return;
+                }
+                if (cgUpgradeWaitAttempts > 0) {
+                    lock.unlock();
+                    ScheduleWallpaperUpgradeAfterUnlockStep(
+                        epoch, remainingAttempts - 1, true, cgUpgradeWaitAttempts - 1);
+                    return;
+                }
+                g_unlockUpgradePollingActive = false;
                 return;
             }
             g_unlockUpgradePollingActive = false;
@@ -1531,7 +1554,7 @@ static void StartWallpaperUpgradeAfterUnlockLocked(uint64_t epoch, uint32_t atte
         return;
     }
     g_unlockUpgradePollingActive = true;
-    ScheduleWallpaperUpgradeAfterUnlockStep(epoch, attempts);
+    ScheduleWallpaperUpgradeAfterUnlockStep(epoch, attempts, false, 0);
 }
 
 // Called if scrap falls back to legacy CGDisplayStream at runtime while wallpaper mode is active
@@ -1547,14 +1570,19 @@ extern "C" void MacFallbackPrivacyWallpaperToBlackout() {
             UpdateWallpaperActiveOrPendingLocked();
             return;
         }
+        bool screenLocked = MacIsScreenLocked();
         if (!g_privacyModeUsingWallpaper && g_wallpaperWindows.empty() && !g_wallpaperUpgradeInFlight) {
-            g_privacyModeWantsWallpaper = false;
+            if (!screenLocked) {
+                g_privacyModeWantsWallpaper = false;
+            }
             UpdateWallpaperActiveOrPendingLocked();
             return;
         }
         NSLog(@"KapiPrivacyWallpaper: Falling back to Gamma blackout because CGDisplayStream became active");
         uint64_t gen = BumpWallpaperGenerationLocked();
-        g_privacyModeWantsWallpaper = false;
+        if (!screenLocked) {
+            g_privacyModeWantsWallpaper = false;
+        }
         g_wallpaperUpgradeInFlight = false;
         if (ApplyStrictGammaBlackoutLocked()) {
             DestroyWallpaperWindowsOnMainThreadLocked();
@@ -1563,7 +1591,10 @@ extern "C" void MacFallbackPrivacyWallpaperToBlackout() {
             ClearExcludedWindowsAsync(gen);
             ScheduleDelayedBlackoutReapplication("fallback from wallpaper to blackout");
         } else {
-            TurnOffPrivacyModeInternal();
+            // Keep existing wallpaper shield & EventTap active while Rust performs fail-closed
+            // shutdown (locking screen first if auto-unlocked) and syncs remote controller state.
+            UpdateWallpaperActiveOrPendingLocked();
+            ScheduleAsyncPrivacyModeShutdown("fallback blackout failed");
         }
     };
     if ([NSThread isMainThread]) {
@@ -1657,8 +1688,8 @@ static bool EnablePrivacyModeOnMainThreadLocked() {
     if (!tapReady) {
         ScheduleEventTapRetryOnMainThread(g_privacyModeEpoch, 120);
     }
-    if (g_privacyModeWantsWallpaper && KapiScrapIsSckSupported()) {
-        if (locked) {
+    if (g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported()) {
+        if (locked || !KapiScrapIsSckSupported()) {
             StartWallpaperUpgradeAfterUnlockLocked(g_privacyModeEpoch, 240);
         } else {
             ScheduleWallpaperUpgradeFromBlackout(g_privacyModeEpoch, 8);
@@ -2029,7 +2060,7 @@ extern "C" bool MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch) {
             std::lock_guard<std::mutex> lock(g_privacyModeMutex);
             if (g_privacyModeActive && g_privacyModeEpoch == expectedEpoch && !g_privacyModeUsingWallpaper) {
                 ScheduleDelayedBlackoutReapplication("after auto-unlock transition");
-                if (g_privacyModeWantsWallpaper && KapiScrapIsSckSupported()) {
+                if (g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported()) {
                     StartWallpaperUpgradeAfterUnlockLocked(expectedEpoch, 80);
                 }
             }

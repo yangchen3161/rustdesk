@@ -1253,8 +1253,8 @@ List<TToggleMenu> toolbarPrivacyMode(
 
   getDefaultMenu(Future<void> Function(SessionID sid, String opt) toggleFunc,
       String targetImplKey) {
-    final enabled = !ffiModel.viewOnly &&
-        (hasPrivacyModePermission || privacyModeState.isNotEmpty);
+    final isReadOnly = ffiModel.viewOnly || !ffiModel.keyboard;
+    final enabled = !isReadOnly && hasPrivacyModePermission;
     return TToggleMenu(
         value: privacyModeState.isNotEmpty,
         onChanged: enabled
@@ -1304,8 +1304,8 @@ List<TToggleMenu> toolbarPrivacyMode(
     return visibleImpls.map((e) {
       final implKey = (e as List<dynamic>)[0] as String;
       final implName = (e)[1] as String;
-      final enabled = !ffiModel.viewOnly &&
-          (hasPrivacyModePermission || privacyModeState.value == implKey);
+      final isReadOnly = ffiModel.viewOnly || !ffiModel.keyboard;
+      final enabled = !isReadOnly && hasPrivacyModePermission;
       return TToggleMenu(
           child: Text(translate(implName)),
           value: privacyModeState.value == implKey,

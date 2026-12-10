@@ -895,6 +895,7 @@ Future<void> showMacActionDrawer({
   Listenable? privacyListenable,
   bool Function()? readPrivacyModeOn,
   bool Function()? readSupportsPrivacyMode,
+  bool Function()? readCanTogglePrivacyMode,
   bool Function()? readViewOnly,
   ValueChanged<int>? onSwitchDisplay,
   void Function(int display, int width, int height)? onChangeResolution,
@@ -1047,11 +1048,14 @@ Future<void> showMacActionDrawer({
         bool currentSupportsPrivacyMode() =>
             readSupportsPrivacyMode?.call() ?? sessionState.supportsPrivacyMode;
         bool currentViewOnly() => readViewOnly?.call() ?? localViewOnly;
+        bool currentCanTogglePrivacyMode() =>
+            readCanTogglePrivacyMode?.call() ?? !currentViewOnly();
 
         Widget buildRootContent(MacActionDrawerMonitorSnapshot monitorSnap) {
           final isPrivacyOn = currentPrivacyModeOn();
           final supportsPrivacy = currentSupportsPrivacyMode();
           final isViewOnly = currentViewOnly();
+          final canTogglePrivacy = currentCanTogglePrivacyMode();
           final securitySummary = formatSecurityDrawerSummary(
             autoUnlock: localAutoUnlock,
             autoLock: localAutoLock,
@@ -1079,7 +1083,7 @@ Future<void> showMacActionDrawer({
             children: [
               if (supportsPrivacy || isPrivacyOn) ...[
                 Opacity(
-                  opacity: isViewOnly ? 0.5 : 1.0,
+                  opacity: canTogglePrivacy ? 1.0 : 0.5,
                   child: Material(
                     color: isPrivacyOn
                         ? const Color(0xFF2B6CB0)
@@ -1088,7 +1092,7 @@ Future<void> showMacActionDrawer({
                     child: InkWell(
                       key: const ValueKey('drawer-quick-privacy'),
                       borderRadius: BorderRadius.circular(10),
-                      onTap: isViewOnly
+                      onTap: !canTogglePrivacy
                           ? null
                           : () {
                               if (readPrivacyModeOn == null) {
@@ -1120,8 +1124,8 @@ Future<void> showMacActionDrawer({
                             ),
                             const Spacer(),
                             Text(
-                              isViewOnly
-                                  ? '仅观看'
+                              !canTogglePrivacy
+                                  ? (isViewOnly ? '仅观看' : '受被控端限制')
                                   : (isPrivacyOn ? '防窥保护中' : '已关闭'),
                               style: TextStyle(
                                 color: Colors.white.withOpacity(0.75),
@@ -1755,11 +1759,13 @@ Future<void> showMacActionDrawer({
                           title: currentPrivacyModeOn()
                               ? '防窥模式（点击解除）'
                               : '防窥模式',
-                          subtitle: currentViewOnly()
-                              ? '仅观看模式下不可切换'
+                          subtitle: !currentCanTogglePrivacyMode()
+                              ? (currentViewOnly()
+                                  ? '仅观看模式下不可切换'
+                                  : '当前权限下不可切换')
                               : '被控端显示防窥壁纸或黑屏',
                           value: currentPrivacyModeOn(),
-                          onChanged: currentViewOnly()
+                          onChanged: !currentCanTogglePrivacyMode()
                               ? null
                               : (v) {
                                   if (readPrivacyModeOn == null) {

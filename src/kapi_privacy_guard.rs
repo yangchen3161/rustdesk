@@ -201,9 +201,9 @@ pub fn validate_wallpaper_path_value(value: &str, check_disk: bool) -> ResultTyp
         bail!("Unsupported wallpaper image format: {}", ext);
     }
     if check_disk {
-        let meta = std::fs::metadata(path)
+        let meta = std::fs::symlink_metadata(path)
             .map_err(|e| anyhow!("Wallpaper file is not readable: {}", e))?;
-        if !meta.is_file() {
+        if !meta.file_type().is_file() {
             bail!("Wallpaper path must be a regular file");
         }
         if meta.len() == 0 || meta.len() > MAX_WALLPAPER_FILE_BYTES {
@@ -429,8 +429,20 @@ pub fn install_scrap_cg_fallback_hook() {
 
 #[cfg(target_os = "macos")]
 #[no_mangle]
+pub extern "C" fn KapiScrapIsSckOsSupported() -> bool {
+    scrap::quartz::is_sck_supported()
+}
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
 pub extern "C" fn KapiScrapIsSckSupported() -> bool {
     scrap::quartz::is_sck_supported() && !scrap::quartz::has_active_cg_capturers()
+}
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn KapiScrapRequestCgUpgradeToSck() {
+    scrap::quartz::request_cg_capturers_upgrade_to_sck();
 }
 
 #[cfg(target_os = "macos")]
@@ -444,8 +456,11 @@ pub extern "C" fn KapiScrapSetExcludedWindowIDs(window_ids: *const u32, count: u
 }
 
 #[cfg(target_os = "macos")]
-#[no_mangle]
-pub extern "C" fn KapiOnLocalPrivacyExitHotkey(epoch: u64) {
+fn exit_macos_privacy_mode_safely(
+    epoch: u64,
+    reason: &str,
+    notify_state: crate::privacy_mode::PrivacyModeState,
+) {
     if epoch == 0 || current_privacy_mode_epoch() != epoch {
         return;
     }
@@ -454,11 +469,11 @@ pub extern "C" fn KapiOnLocalPrivacyExitHotkey(epoch: u64) {
         return;
     }
     log::info!(
-        "Local privacy exit hotkey triggered on macOS host (epoch={})",
+        "macOS host privacy exit triggered ({}, epoch={})",
+        reason,
         epoch
     );
-    let owner_conn_id = crate::privacy_mode::get_privacy_mode_conn_id();
-    let Some(conn_id) = owner_conn_id else {
+    let Some(initial_conn_id) = crate::privacy_mode::get_privacy_mode_conn_id() else {
         let _ = LAST_LOCAL_EXIT_EPOCH.compare_exchange(
             epoch,
             0,
@@ -467,7 +482,7 @@ pub extern "C" fn KapiOnLocalPrivacyExitHotkey(epoch: u64) {
         );
         return;
     };
-    if conn_id == crate::privacy_mode::INVALID_PRIVACY_MODE_CONN_ID {
+    if initial_conn_id == crate::privacy_mode::INVALID_PRIVACY_MODE_CONN_ID {
         let _ = LAST_LOCAL_EXIT_EPOCH.compare_exchange(
             epoch,
             0,
@@ -477,13 +492,14 @@ pub extern "C" fn KapiOnLocalPrivacyExitHotkey(epoch: u64) {
         return;
     }
     // Security invariant (fail closed): if this session auto-unlocked the Mac from Lock Screen,
-    // pressing the local hotkey MUST confirm the screen is locked BEFORE lifting the shield so a
-    // physical bystander cannot gain unlocked desktop access.
-    if is_session_auto_unlocked(conn_id) {
+    // exiting privacy mode (whether via local hotkey or native error shutdown) MUST confirm the
+    // screen is locked BEFORE lifting the shield so bystanders never gain unlocked desktop access.
+    if is_session_auto_unlocked(initial_conn_id) {
         if !lock_screen_native() {
             log::error!(
-                "Local privacy exit hotkey refused to lift shield: SACLockScreenImmediate failed for auto-unlocked session (conn_id={}, epoch={})",
-                conn_id,
+                "macOS privacy exit ({}) refused to lift shield: SACLockScreenImmediate failed for auto-unlocked session (conn_id={}, epoch={})",
+                reason,
+                initial_conn_id,
                 epoch
             );
             let _ = LAST_LOCAL_EXIT_EPOCH.compare_exchange(
@@ -507,8 +523,9 @@ pub extern "C" fn KapiOnLocalPrivacyExitHotkey(epoch: u64) {
         }
         if !locked_confirmed {
             log::error!(
-                "Local privacy exit hotkey refused to lift shield: screen lock not confirmed within 2.5s for auto-unlocked session (conn_id={}, epoch={})",
-                conn_id,
+                "macOS privacy exit ({}) refused to lift shield: screen lock not confirmed within 2.5s for auto-unlocked session (conn_id={}, epoch={})",
+                reason,
+                initial_conn_id,
                 epoch
             );
             let _ = LAST_LOCAL_EXIT_EPOCH.compare_exchange(
@@ -523,9 +540,25 @@ pub extern "C" fn KapiOnLocalPrivacyExitHotkey(epoch: u64) {
     if current_privacy_mode_epoch() != epoch {
         return;
     }
-    let impl_key = crate::privacy_mode::get_cur_impl_key().unwrap_or_default();
-    if let Some(Err(e)) = crate::privacy_mode::turn_off_privacy(conn_id, None) {
-        log::error!("Failed to exit privacy mode via local hotkey: {}", e);
+    // Re-fetch active privacy owner after lock confirmation in case a same-session reconnect
+    // transferred ownership (old_conn_id -> new_conn_id) on the same epoch during the wait.
+    let Some(current_conn_id) = crate::privacy_mode::get_privacy_mode_conn_id()
+        .filter(|&id| id != crate::privacy_mode::INVALID_PRIVACY_MODE_CONN_ID)
+    else {
+        let _ = LAST_LOCAL_EXIT_EPOCH.compare_exchange(
+            epoch,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        return;
+    };
+    if is_session_auto_unlocked(current_conn_id) && !is_screen_locked_fast() {
+        log::error!(
+            "macOS privacy exit ({}) refused to lift shield: current owner conn_id={} is auto-unlocked and screen is not locked",
+            reason,
+            current_conn_id
+        );
         let _ = LAST_LOCAL_EXIT_EPOCH.compare_exchange(
             epoch,
             0,
@@ -534,7 +567,38 @@ pub extern "C" fn KapiOnLocalPrivacyExitHotkey(epoch: u64) {
         );
         return;
     }
-    crate::server::notify_privacy_mode_exited_locally(conn_id, impl_key);
+    let impl_key = crate::privacy_mode::get_cur_impl_key().unwrap_or_default();
+    if let Some(Err(e)) = crate::privacy_mode::turn_off_privacy(current_conn_id, None) {
+        log::error!("Failed to exit privacy mode ({}): {}", reason, e);
+        let _ = LAST_LOCAL_EXIT_EPOCH.compare_exchange(
+            epoch,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        return;
+    }
+    crate::server::notify_privacy_mode_exited_locally(current_conn_id, impl_key, notify_state);
+}
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn KapiOnLocalPrivacyExitHotkey(epoch: u64) {
+    exit_macos_privacy_mode_safely(
+        epoch,
+        "local hotkey",
+        crate::privacy_mode::PrivacyModeState::OffByPeer,
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn KapiOnNativePrivacyModeErrorShutdown(epoch: u64) {
+    exit_macos_privacy_mode_safely(
+        epoch,
+        "native error shutdown",
+        crate::privacy_mode::PrivacyModeState::OffUnknown,
+    );
 }
 
 pub fn wake_display() -> bool {
@@ -894,5 +958,22 @@ mod tests {
         assert!(validate_wallpaper_path_value("/Users/test/bg.png", false).is_ok());
         assert!(validate_wallpaper_path_value("relative/bg.png", false).is_err());
         assert!(validate_wallpaper_path_value("/Users/test/bg.svg", false).is_err());
+
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "kapi_wallpaper_test_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let real_img = dir.join("real.png");
+            let link_img = dir.join("link.png");
+            std::fs::write(&real_img, b"fake-png-bytes").unwrap();
+            std::os::unix::fs::symlink(&real_img, &link_img).unwrap();
+            assert!(validate_wallpaper_path_value(real_img.to_str().unwrap(), true).is_ok());
+            assert!(validate_wallpaper_path_value(link_img.to_str().unwrap(), true).is_err());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

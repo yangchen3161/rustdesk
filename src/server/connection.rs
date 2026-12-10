@@ -883,10 +883,13 @@ impl Connection {
                                 conn.send_permission(Permission::BlockInput, enabled).await;
                             } else if &name == "privacy_mode" {
                                 // Keep permission state and runtime state consistent:
-                                // when revoking the permission, try to leave privacy mode first.
-                                // Otherwise we could end up in an inconsistent state where
-                                // permission looks disabled while privacy mode is still active.
-                                if !enabled && privacy_mode::is_in_privacy_mode() {
+                                // when revoking the permission, try to leave client-initiated
+                                // privacy mode first — but never drop host-enforced Privacy Guard
+                                // simply because the remote client's toggle permission was revoked.
+                                if !enabled
+                                    && privacy_mode::is_in_privacy_mode()
+                                    && !conn.kapi_privacy_guard_active
+                                {
                                     if let Some(conn_id) = privacy_mode::get_privacy_mode_conn_id() {
                                         if conn_id == conn.inner.id() {
                                             let impl_key =
@@ -954,6 +957,7 @@ impl Connection {
                             }
                         }
                         ipc::Data::PrivacyModeState((_, state, impl_key)) => {
+                            conn.kapi_privacy_guard_active = false;
                             let msg_out = match state {
                                 privacy_mode::PrivacyModeState::OffSucceeded => {
                                     crate::common::make_privacy_mode_msg(
@@ -1170,18 +1174,33 @@ impl Connection {
                             conn.on_close("privacy mode", false).await;
                             break;
                         }
-                        ipc::Data::PrivacyModeState((
-                            _,
-                            crate::privacy_mode::PrivacyModeState::OffByPeer,
-                            impl_key,
-                        )) => {
+                        ipc::Data::PrivacyModeState((_, state, impl_key)) => {
                             conn.kapi_privacy_guard_active = false;
-                            conn.send(crate::common::make_privacy_mode_msg_with_details(
-                                back_notification::PrivacyModeState::PrvOffSucceeded,
-                                crate::kapi_privacy_guard::KAPI_PRIVACY_SILENT_DETAILS.to_owned(),
-                                impl_key,
-                            ))
-                            .await;
+                            let msg_out = match state {
+                                crate::privacy_mode::PrivacyModeState::OffByPeer => {
+                                    crate::common::make_privacy_mode_msg_with_details(
+                                        back_notification::PrivacyModeState::PrvOffSucceeded,
+                                        crate::kapi_privacy_guard::KAPI_PRIVACY_SILENT_DETAILS
+                                            .to_owned(),
+                                        impl_key,
+                                    )
+                                }
+                                crate::privacy_mode::PrivacyModeState::OffUnknown => {
+                                    crate::common::make_privacy_mode_msg(
+                                        back_notification::PrivacyModeState::PrvOffUnknown,
+                                        impl_key,
+                                    )
+                                }
+                                crate::privacy_mode::PrivacyModeState::OffSucceeded => {
+                                    crate::common::make_privacy_mode_msg_with_details(
+                                        back_notification::PrivacyModeState::PrvOffSucceeded,
+                                        crate::kapi_privacy_guard::KAPI_PRIVACY_SILENT_DETAILS
+                                            .to_owned(),
+                                        impl_key,
+                                    )
+                                }
+                            };
+                            conn.send(msg_out).await;
                         }
                         #[cfg(all(target_os = "windows", feature = "flutter"))]
                         ipc::Data::PrinterData(data) => {
@@ -2309,10 +2328,13 @@ impl Connection {
             self.keyboard = false;
             self.send_permission(Permission::Keyboard, false).await;
         } else if sub_service {
+            // Apply host Privacy Guard BEFORE subscribing monitor services so privacy_mode_conn_id
+            // and macOS ScreenCaptureKit hooks are latched before the first capturer starts
+            // (preventing an immediate initial SWITCH storm and ensuring zero unshielded frame).
+            self.apply_kapi_privacy_guard_on_connect().await;
             if !wait_session_id_confirm {
                 self.try_sub_monitor_services();
             }
-            self.apply_kapi_privacy_guard_on_connect().await;
         }
         true
     }
@@ -5437,9 +5459,7 @@ impl Connection {
     }
 
     async fn turn_on_privacy(&mut self, impl_key: String) {
-        if !self.is_authed_remote_conn()
-            || (!self.privacy_mode && !crate::kapi_privacy_guard::is_privacy_guard_enabled())
-        {
+        if !self.is_authed_remote_conn() || !self.peer_keyboard_enabled() || !self.privacy_mode {
             let msg_out = crate::common::make_privacy_mode_msg(
                 back_notification::PrivacyModeState::PrvOnFailedDenied,
                 impl_key,
@@ -5549,10 +5569,14 @@ impl Connection {
     }
 
     async fn turn_off_privacy(&mut self, impl_key: String) {
-        if !crate::kapi_privacy_guard::can_client_disable_privacy_guard(
-            self.kapi_privacy_guard_active,
-            self.kapi_ticket_scope.as_deref(),
-        ) {
+        if !self.is_authed_remote_conn()
+            || !self.peer_keyboard_enabled()
+            || !self.privacy_mode
+            || !crate::kapi_privacy_guard::can_client_disable_privacy_guard(
+                self.kapi_privacy_guard_active,
+                self.kapi_ticket_scope.as_deref(),
+            )
+        {
             let msg_out = crate::common::make_privacy_mode_msg_with_details(
                 back_notification::PrivacyModeState::PrvOffFailed,
                 "Privacy mode is enforced by host".to_string(),
@@ -7252,14 +7276,16 @@ pub fn get_control_permission_state(
 }
 
 #[cfg(target_os = "macos")]
-pub fn notify_privacy_mode_exited_locally(conn_id: i32, impl_key: String) {
+pub fn notify_privacy_mode_exited_locally(
+    conn_id: i32,
+    impl_key: String,
+    state: crate::privacy_mode::PrivacyModeState,
+) {
     let conns = AUTHED_CONNS.lock().unwrap();
     if let Some(c) = conns.iter().find(|c| c.conn_id == conn_id) {
-        let _ = c.sender.send(ipc::Data::PrivacyModeState((
-            conn_id,
-            crate::privacy_mode::PrivacyModeState::OffByPeer,
-            impl_key,
-        )));
+        let _ = c
+            .sender
+            .send(ipc::Data::PrivacyModeState((conn_id, state, impl_key)));
     }
 }
 
