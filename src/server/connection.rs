@@ -1309,9 +1309,10 @@ impl Connection {
             try_stop_record_cursor_pos();
         }
         conn.on_close("End", true).await;
-        // Remove `id` from `AUTHED_CONNS` BEFORE inspecting `PRIVACY_MODE` so atomic
-        // `PRIVACY_MODE -> AUTHED_CONNS` push-handovers from older siblings are strictly
-        // linearizable: either the handover beat this drop (and we observe `Some(id)` below)
+        // Remove `id` from `AUTHED_CONNS` BEFORE inspecting `PRIVACY_MODE` and
+        // `AUTO_UNLOCKED_CONN_IDS` so atomic `PRIVACY_MODE -> AUTHED_CONNS ->
+        // AUTO_UNLOCKED_CONN_IDS` push-handovers from older siblings are strictly
+        // linearizable: either the handover beat this drop (and we observe it below)
         // or this drop beat the handover (so the older sibling cannot target `id`).
         conn.authed_conn_id = None;
         if let Some(video_privacy_conn_id) = privacy_mode::get_privacy_mode_conn_id() {
@@ -1323,15 +1324,14 @@ impl Connection {
                     || conn.kapi_privacy_guard_active
                     || crate::kapi_privacy_guard::is_session_auto_unlocked(id);
                 if keep_shield {
-                    if let Some(newer_id) = privacy_mode::transfer_privacy_to_latest_session_remote(
+                    if privacy_mode::transfer_privacy_to_latest_session_remote(
                         id,
                         &conn.session_key(),
-                    ) {
+                        false,
+                    )
+                    .is_some()
+                    {
                         transferred_on_exit = true;
-                        if crate::kapi_privacy_guard::is_session_auto_unlocked(id) {
-                            crate::kapi_privacy_guard::mark_session_auto_unlocked(newer_id);
-                            crate::kapi_privacy_guard::clear_session_auto_unlocked(id);
-                        }
                     }
                 }
                 if !transferred_on_exit {
@@ -1347,7 +1347,6 @@ impl Connection {
                                 guard_active,
                                 false,
                                 false,
-                                true,
                             )
                         })
                         .await
@@ -1369,6 +1368,43 @@ impl Connection {
                     {
                         let _ = Self::turn_off_privacy_to_msg(id, String::new());
                     }
+                }
+            }
+        }
+        // Symmetric linearizable cleanup for `AUTO_UNLOCKED_CONN_IDS`: if an older sibling
+        // handed off `auto_unlocked` to `id` right before `conn.authed_conn_id = None` (e.g.
+        // after lifting privacy mode mid-session), either pass it to an even newer live sibling
+        // or enforce fail-closed screen lock before exiting.
+        if crate::kapi_privacy_guard::is_session_auto_unlocked(id) {
+            if raii::AuthedConnID::transfer_auto_unlocked_to_latest_session_remote(
+                id,
+                &conn.session_key(),
+                true,
+            )
+            .is_none()
+            {
+                #[cfg(target_os = "macos")]
+                {
+                    let sk = conn.session_key();
+                    let need_fallback_lock = tokio::task::spawn_blocking(move || {
+                        Self::macos_close_privacy_serialized(id, &sk, false, true, true)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if need_fallback_lock {
+                        lock_screen().await;
+                    }
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+                {
+                    crate::kapi_privacy_guard::clear_session_auto_unlocked(id);
+                    if conn.authorized {
+                        lock_screen().await;
+                    }
+                }
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                {
+                    crate::kapi_privacy_guard::clear_session_auto_unlocked(id);
                 }
             }
         }
@@ -2376,15 +2412,11 @@ impl Connection {
                         );
                     }
                 }
-                if let Some(newer_id) = privacy_mode::transfer_privacy_to_latest_session_remote(
+                let _ = privacy_mode::transfer_privacy_to_latest_session_remote(
                     self.inner.id(),
                     &self.session_key(),
-                ) {
-                    if crate::kapi_privacy_guard::is_session_auto_unlocked(self.inner.id()) {
-                        crate::kapi_privacy_guard::mark_session_auto_unlocked(newer_id);
-                        crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
-                    }
-                }
+                    false,
+                );
                 self.kapi_privacy_guard_active = privacy_mode::is_in_privacy_mode()
                     && privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id());
                 displays_res = super::display_service::update_get_sync_displays_on_login().await;
@@ -2476,7 +2508,9 @@ impl Connection {
                 // Apply host Privacy Guard BEFORE subscribing monitor services so privacy_mode_conn_id
                 // and macOS ScreenCaptureKit hooks are latched before the first capturer starts
                 // (preventing an immediate initial SWITCH storm and ensuring zero unshielded frame).
-                self.apply_kapi_privacy_guard_on_connect().await;
+                if !self.apply_kapi_privacy_guard_on_connect().await {
+                    return false;
+                }
                 if privacy_mode::get_privacy_mode_conn_id().map_or(true, |id| {
                     id == privacy_mode::INVALID_PRIVACY_MODE_CONN_ID || id == self.inner.id()
                 }) {
@@ -2487,38 +2521,36 @@ impl Connection {
         true
     }
 
-    async fn apply_kapi_privacy_guard_on_connect(&mut self) {
+    // Returns `false` when this connection has been superseded by a newer live same-session
+    // sibling and MUST abort immediately without subscribing monitor services.
+    async fn apply_kapi_privacy_guard_on_connect(&mut self) -> bool {
         if !self.is_authed_remote_conn()
             || !privacy_mode::is_privacy_mode_supported()
             || !crate::kapi_privacy_guard::is_privacy_guard_enabled()
         {
-            return;
+            return true;
         }
-        // Never allow an older superseded connection to steal Privacy Mode backwards from
-        // or close a newer live same-session sibling.
-        if let Some(newer_id) = privacy_mode::transfer_privacy_to_latest_session_remote(
+        // Never allow an older superseded connection to steal Privacy Mode backwards from,
+        // close, or stream alongside a newer live same-session sibling.
+        if privacy_mode::transfer_privacy_to_latest_session_remote(
             self.inner.id(),
             &self.session_key(),
-        ) {
-            if crate::kapi_privacy_guard::is_session_auto_unlocked(self.inner.id()) {
-                crate::kapi_privacy_guard::mark_session_auto_unlocked(newer_id);
-                crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
-            }
+            false,
+        )
+        .is_some()
+        {
             self.kapi_privacy_guard_active = false;
-            return;
+            return false;
         }
-        if let Some(newer_id) = raii::AuthedConnID::latest_session_remote_conn_id(
+        if raii::AuthedConnID::transfer_auto_unlocked_to_latest_session_remote(
             self.inner.id(),
             &self.session_key(),
-        ) {
-            if crate::kapi_privacy_guard::is_session_auto_unlocked(self.inner.id()) {
-                crate::kapi_privacy_guard::mark_session_auto_unlocked(newer_id);
-                if privacy_mode::get_privacy_mode_conn_id() != Some(self.inner.id()) {
-                    crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
-                }
-            }
+            false,
+        )
+        .is_some()
+        {
             self.kapi_privacy_guard_active = false;
-            return;
+            return false;
         }
 
         // Host-enforced Privacy Guard ignores client-permission `self.privacy_mode`
@@ -2554,8 +2586,15 @@ impl Connection {
         #[cfg(target_os = "macos")]
         let mut preemptively_blacked_out = false;
         if !transferred {
-            if raii::AuthedConnID::session_reconnected(self.inner.id(), &self.session_key()) {
-                return;
+            if raii::AuthedConnID::transfer_auto_unlocked_to_latest_session_remote(
+                self.inner.id(),
+                &self.session_key(),
+                false,
+            )
+            .is_some()
+            {
+                self.kapi_privacy_guard_active = false;
+                return false;
             }
             let impl_key = privacy_mode::DEFAULT_PRIVACY_MODE_IMPL.clone();
             let first_res = privacy_mode::turn_on_privacy(&impl_key, self.inner.id()).await;
@@ -2578,16 +2617,15 @@ impl Connection {
             }
             // If a newer same-session connection arrived while `turn_on_privacy` was running,
             // atomically transfer Privacy Mode ownership to it instead of closing our sibling.
-            if let Some(newer_id) = privacy_mode::transfer_privacy_to_latest_session_remote(
+            if privacy_mode::transfer_privacy_to_latest_session_remote(
                 self.inner.id(),
                 &self.session_key(),
-            ) {
-                if crate::kapi_privacy_guard::is_session_auto_unlocked(self.inner.id()) {
-                    crate::kapi_privacy_guard::mark_session_auto_unlocked(newer_id);
-                    crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
-                }
+                false,
+            )
+            .is_some()
+            {
                 self.kapi_privacy_guard_active = false;
-                return;
+                return false;
             }
         } else {
             #[cfg(target_os = "macos")]
@@ -2643,16 +2681,15 @@ impl Connection {
             0
         };
         if privacy_active_for_me {
-            if let Some(newer_id) = privacy_mode::transfer_privacy_to_latest_session_remote(
+            if privacy_mode::transfer_privacy_to_latest_session_remote(
                 self.inner.id(),
                 &self.session_key(),
-            ) {
-                if crate::kapi_privacy_guard::is_session_auto_unlocked(self.inner.id()) {
-                    crate::kapi_privacy_guard::mark_session_auto_unlocked(newer_id);
-                    crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
-                }
+                false,
+            )
+            .is_some()
+            {
                 self.kapi_privacy_guard_active = false;
-                return;
+                return false;
             }
             privacy_mode::close_other_remote_connections_for_privacy(self.inner.id());
             let active_impl = privacy_mode::get_cur_impl_key()
@@ -2813,25 +2850,17 @@ impl Connection {
 
                         let propagate_auto_unlocked = |orig_conn_id: i32, sk: &SessionKey| {
                             crate::kapi_privacy_guard::commit_epoch_auto_unlock(initial_epoch);
-                            let target_id =
-                                raii::AuthedConnID::latest_session_remote_conn_id(orig_conn_id, sk)
-                                    .or_else(|| {
-                                        privacy_mode::get_privacy_mode_conn_id().filter(|&id| {
-                                            id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID
-                                                && id != orig_conn_id
-                                                && raii::AuthedConnID::conn_matches_session(id, sk)
-                                        })
-                                    });
-                            if let Some(target_id) = target_id {
-                                crate::kapi_privacy_guard::mark_session_auto_unlocked(target_id);
-                                if privacy_mode::get_privacy_mode_conn_id() != Some(orig_conn_id) {
-                                    crate::kapi_privacy_guard::clear_session_auto_unlocked(
-                                        orig_conn_id,
-                                    );
-                                }
-                            } else {
-                                crate::kapi_privacy_guard::mark_session_auto_unlocked(orig_conn_id);
+                            if privacy_mode::get_privacy_mode_conn_id() != Some(orig_conn_id)
+                                && raii::AuthedConnID::transfer_auto_unlocked_to_latest_session_remote(
+                                    orig_conn_id,
+                                    sk,
+                                    true,
+                                )
+                                .is_some()
+                            {
+                                return;
                             }
+                            crate::kapi_privacy_guard::mark_session_auto_unlocked(orig_conn_id);
                         };
 
                         match unlock_outcome {
@@ -2888,6 +2917,7 @@ impl Connection {
                 }
             }
         }
+        true
     }
 
     fn try_sub_camera_displays(&mut self) {
@@ -4774,7 +4804,9 @@ impl Connection {
                             } else if self.view_camera {
                                 self.try_sub_camera_displays();
                             } else if !self.terminal {
-                                self.apply_kapi_privacy_guard_on_connect().await;
+                                if !self.apply_kapi_privacy_guard_on_connect().await {
+                                    return false;
+                                }
                                 if privacy_mode::get_privacy_mode_conn_id().map_or(true, |id| {
                                     id == privacy_mode::INVALID_PRIVACY_MODE_CONN_ID
                                         || id == self.inner.id()
@@ -6084,75 +6116,58 @@ impl Connection {
         guard_active: bool,
         auto_unlocked_hint: bool,
         lock_required: bool,
-        allow_transfer_to_newer: bool,
     ) -> bool {
         crate::kapi_privacy_guard::run_serialized_with_auto_unlock(|| {
             let cur_epoch = crate::kapi_privacy_guard::current_privacy_mode_epoch();
-            let now_other_owns_privacy = privacy_mode::get_privacy_mode_conn_id().map_or(
-                false,
-                |id| id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID && id != conn_id,
-            );
-            let was_auto_unlocked = auto_unlocked_hint
-                || crate::kapi_privacy_guard::is_session_auto_unlocked(conn_id)
-                || (cur_epoch != 0
-                    && !now_other_owns_privacy
-                    && (crate::kapi_privacy_guard::is_epoch_auto_unlocked(cur_epoch)
-                        || crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(cur_epoch)));
-            let handoff_to_newer = || -> bool {
-                let owns_now = privacy_mode::get_privacy_mode_conn_id() == Some(conn_id);
-                if owns_now {
-                    let should_keep_shield = allow_transfer_to_newer
-                        && (crate::kapi_privacy_guard::is_privacy_guard_enabled()
-                            || guard_active
-                            || was_auto_unlocked);
-                    if should_keep_shield {
-                        let Some(newer_id) =
-                            privacy_mode::transfer_privacy_to_latest_session_remote(
-                                conn_id,
-                                session_key,
-                            )
-                        else {
-                            return false;
-                        };
-                        if was_auto_unlocked {
-                            crate::kapi_privacy_guard::mark_session_auto_unlocked(newer_id);
-                        }
-                        crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
-                        return true;
-                    } else if let Some(newer_id) =
-                        raii::AuthedConnID::latest_session_remote_conn_id(conn_id, session_key)
-                    {
-                        // Manual privacy mode (`kapi-privacy-guard=N`, `!guard_active && !was_auto_unlocked`):
-                        // turn off cleanly so dead `conn_id` never remains orphaned in `PRIVACY_MODE`.
-                        privacy_mode::macos::turn_off_before_lock(conn_id);
-                        if was_auto_unlocked {
-                            crate::kapi_privacy_guard::mark_session_auto_unlocked(newer_id);
-                        }
-                        crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
-                        return true;
-                    }
-                    return false;
-                }
-                let Some(newer_id) =
-                    raii::AuthedConnID::latest_session_remote_conn_id(conn_id, session_key)
-                else {
-                    return false;
-                };
-                if was_auto_unlocked {
-                    crate::kapi_privacy_guard::mark_session_auto_unlocked(newer_id);
-                }
-                crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
-                true
-            };
             let other_owns_now = || -> bool {
                 privacy_mode::get_privacy_mode_conn_id().map_or(false, |id| {
                     id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID && id != conn_id
                 })
             };
+            let was_auto_unlocked = auto_unlocked_hint
+                || crate::kapi_privacy_guard::is_session_auto_unlocked(conn_id)
+                || (cur_epoch != 0
+                    && !other_owns_now()
+                    && (crate::kapi_privacy_guard::is_epoch_auto_unlocked(cur_epoch)
+                        || crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(cur_epoch)));
+            let handoff_to_newer = || -> bool {
+                let owns_now = privacy_mode::get_privacy_mode_conn_id() == Some(conn_id);
+                if owns_now {
+                    let should_keep_shield = crate::kapi_privacy_guard::is_privacy_guard_enabled()
+                        || guard_active
+                        || was_auto_unlocked;
+                    if should_keep_shield {
+                        return privacy_mode::transfer_privacy_to_latest_session_remote(
+                            conn_id,
+                            session_key,
+                            was_auto_unlocked,
+                        )
+                        .is_some();
+                    } else if raii::AuthedConnID::latest_session_remote_conn_id(
+                        conn_id,
+                        session_key,
+                    )
+                    .is_some()
+                    {
+                        // Manual privacy mode (`kapi-privacy-guard=N`, `!guard_active && !was_auto_unlocked`):
+                        // turn off cleanly so dead `conn_id` never remains orphaned in `PRIVACY_MODE`.
+                        privacy_mode::macos::turn_off_before_lock(conn_id);
+                        crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
+                        return true;
+                    }
+                    return false;
+                }
+                raii::AuthedConnID::transfer_auto_unlocked_to_latest_session_remote(
+                    conn_id,
+                    session_key,
+                    was_auto_unlocked,
+                )
+                .is_some()
+            };
             if handoff_to_newer() {
                 return false;
             }
-            if now_other_owns_privacy {
+            if other_owns_now() {
                 crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
                 return false;
             }
@@ -6235,8 +6250,11 @@ impl Connection {
         // But it's not necessary now and we have to consider two audio services(client, server).
         crate::audio_service::set_voice_call_input_device(None, true);
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
-        let owns_privacy = privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id());
-        let initial_other_owns = privacy_mode::is_in_privacy_mode() && !owns_privacy;
+        let privacy_owner_snapshot = privacy_mode::get_privacy_mode_conn_id();
+        let owns_privacy = privacy_owner_snapshot == Some(self.inner.id());
+        let initial_other_owns = privacy_owner_snapshot.map_or(false, |id| {
+            id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID && id != self.inner.id()
+        });
         let effective_guard_active = self.kapi_privacy_guard_active
             || (owns_privacy && crate::kapi_privacy_guard::is_privacy_guard_enabled());
         let owns_or_had_privacy = effective_guard_active || owns_privacy;
@@ -6248,39 +6266,56 @@ impl Connection {
                     || crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
                         cur_privacy_epoch,
                     )));
-        // Resolve newer sibling and execute handover ONCE before computing `should_lock_on_close`,
-        // eliminating the TOCTOU window where a sibling exits between `session_reconnected` and
-        // `latest_session_remote_conn_id`.
+        // Resolve newer sibling and execute atomic handover ONCE before computing
+        // `should_lock_on_close`, eliminating the TOCTOU window where a sibling exits
+        // between `session_reconnected` and `latest_session_remote_conn_id`.
         let mut handed_off = false;
         let keep_shield = crate::kapi_privacy_guard::is_privacy_guard_enabled()
             || effective_guard_active
             || auto_unlocked;
-        if owns_privacy && keep_shield {
-            if let Some(newer_id) = privacy_mode::transfer_privacy_to_latest_session_remote(
+        if owns_privacy {
+            if keep_shield {
+                if privacy_mode::transfer_privacy_to_latest_session_remote(
+                    self.inner.id(),
+                    &self.session_key(),
+                    auto_unlocked,
+                )
+                .is_some()
+                {
+                    handed_off = true;
+                }
+            } else if raii::AuthedConnID::latest_session_remote_conn_id(
                 self.inner.id(),
                 &self.session_key(),
-            ) {
-                if auto_unlocked {
-                    crate::kapi_privacy_guard::mark_session_auto_unlocked(newer_id);
+            )
+            .is_some()
+            {
+                // Manual privacy mode (`kapi-privacy-guard=N`, `!effective_guard_active && !auto_unlocked`):
+                // turn off old conn's manual shield without locking the active reconnected sibling.
+                #[cfg(target_os = "macos")]
+                privacy_mode::macos::turn_off_before_lock(self.inner.id());
+                #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+                if privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id()) {
+                    let _ = privacy_mode::turn_off_privacy(self.inner.id(), None);
                 }
                 crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
                 handed_off = true;
             }
         }
         if !handed_off && privacy_mode::get_privacy_mode_conn_id() != Some(self.inner.id()) {
-            if let Some(newer_id) = raii::AuthedConnID::latest_session_remote_conn_id(
+            if raii::AuthedConnID::transfer_auto_unlocked_to_latest_session_remote(
                 self.inner.id(),
                 &self.session_key(),
-            ) {
-                if auto_unlocked {
-                    crate::kapi_privacy_guard::mark_session_auto_unlocked(newer_id);
-                }
-                crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
+                auto_unlocked,
+            )
+            .is_some()
+            {
                 handed_off = true;
             }
         }
-        let other_owns_privacy = privacy_mode::is_in_privacy_mode()
-            && privacy_mode::get_privacy_mode_conn_id() != Some(self.inner.id());
+        let other_owns_privacy = privacy_mode::get_privacy_mode_conn_id().map_or(false, |id| {
+            id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID && id != self.inner.id()
+        });
         let should_lock_on_close = !other_owns_privacy
             && crate::kapi_privacy_guard::should_lock_on_close(
                 self.authorized,
@@ -6306,7 +6341,6 @@ impl Connection {
                         &session_key,
                         guard_active,
                         auto_unlocked,
-                        true,
                         true,
                     )
                 })
@@ -7990,6 +8024,24 @@ mod raii {
                 .filter(|c| Self::is_newer_session_remote(c, id, key))
                 .map(|c| c.conn_id)
                 .max()
+        }
+
+        /// Atomically finds the newest live same-session remote sibling (`conn_id > id`) and
+        /// propagates `AUTO_UNLOCKED_CONN_IDS` while holding `AUTHED_CONNS` (matching canonical
+        /// lock order `PRIVACY_MODE -> AUTHED_CONNS -> AUTO_UNLOCKED_CONN_IDS`).
+        pub fn transfer_auto_unlocked_to_latest_session_remote(
+            id: i32,
+            key: &SessionKey,
+            force_mark: bool,
+        ) -> Option<i32> {
+            let conns = AUTHED_CONNS.lock().unwrap();
+            let newer_id = conns
+                .iter()
+                .filter(|c| Self::is_newer_session_remote(c, id, key))
+                .map(|c| c.conn_id)
+                .max()?;
+            crate::kapi_privacy_guard::propagate_session_auto_unlocked(id, newer_id, force_mark);
+            Some(newer_id)
         }
 
         pub fn new(

@@ -230,15 +230,17 @@ pub fn turn_on_privacy_transfer_conn_id(old_conn_id: i32, new_conn_id: i32) -> b
     false
 }
 
-/// Atomically transfers Privacy Mode ownership from `old_conn_id` to the newest live
-/// same-session `AuthConnType::Remote` connection (`conn_id > old_conn_id`) while holding
-/// `PRIVACY_MODE -> AUTHED_CONNS` simultaneously (matching `close_other_remote_connections_for_privacy`
-/// lock order). Eliminates the 2-mutex TOCTOU where a newer sibling drops `AuthedConnID`
-/// right between reading `AUTHED_CONNS` and transferring `PRIVACY_MODE`.
+/// Atomically transfers Privacy Mode ownership (and `AUTO_UNLOCKED_CONN_IDS`) from
+/// `old_conn_id` to the newest live same-session `AuthConnType::Remote` connection
+/// (`conn_id > old_conn_id`) while holding `PRIVACY_MODE -> AUTHED_CONNS` simultaneously
+/// (matching `close_other_remote_connections_for_privacy` lock order). Eliminates the
+/// 2-mutex TOCTOU where a newer sibling drops `AuthedConnID` right between reading
+/// `AUTHED_CONNS` and transferring `PRIVACY_MODE` / `AUTO_UNLOCKED_CONN_IDS`.
 #[cfg(not(target_os = "ios"))]
 pub(crate) fn transfer_privacy_to_latest_session_remote(
     old_conn_id: i32,
     session_key: &crate::server::SessionKey,
+    force_mark_auto_unlocked: bool,
 ) -> Option<i32> {
     use crate::server::{AuthConnType, AUTHED_CONNS};
 
@@ -261,6 +263,11 @@ pub(crate) fn transfer_privacy_to_latest_session_remote(
         .map(|c| c.conn_id)
         .max()?;
     if mode.transfer_conn_id(old_conn_id, newer_id) {
+        crate::kapi_privacy_guard::propagate_session_auto_unlocked(
+            old_conn_id,
+            newer_id,
+            force_mark_auto_unlocked,
+        );
         Some(newer_id)
     } else {
         None

@@ -578,6 +578,19 @@ pub fn clear_session_auto_unlocked(conn_id: i32) {
     }
 }
 
+/// Atomically transfers/propagates `old_conn_id`'s auto-unlocked mark to `new_conn_id`
+/// under a single `AUTO_UNLOCKED_CONN_IDS` lock acquisition (pure leaf lock).
+pub fn propagate_session_auto_unlocked(old_conn_id: i32, new_conn_id: i32, force_mark: bool) {
+    let mut guard = AUTO_UNLOCKED_CONN_IDS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let set = guard.get_or_insert_with(HashSet::new);
+    let was_marked = set.remove(&old_conn_id);
+    if force_mark || was_marked {
+        set.insert(new_conn_id);
+    }
+}
+
 pub fn begin_epoch_auto_unlock(epoch: u64) {
     if epoch == 0 {
         return;
