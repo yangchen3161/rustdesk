@@ -274,6 +274,72 @@ pub(crate) fn transfer_privacy_to_latest_session_remote(
     }
 }
 
+/// Atomically pulls Privacy Mode ownership (and `AUTO_UNLOCKED_CONN_IDS`) from a strictly
+/// older same-session `AuthConnType::Remote` connection (`owner < new_conn_id`) into
+/// `new_conn_id` while holding `PRIVACY_MODE -> AUTHED_CONNS -> AUTO_UNLOCKED_CONN_IDS`
+/// (refusing if an even newer same-session remote sibling `> new_conn_id` already exists).
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn transfer_privacy_from_older_session_remote(
+    new_conn_id: i32,
+    session_key: &crate::server::SessionKey,
+) -> bool {
+    use crate::server::{AuthConnType, AUTHED_CONNS};
+
+    if new_conn_id == INVALID_PRIVACY_MODE_CONN_ID {
+        return false;
+    }
+    let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
+    let Some(mode) = privacy_mode_lock.as_mut() else {
+        return false;
+    };
+    let owner_id = mode.pre_conn_id();
+    if owner_id == INVALID_PRIVACY_MODE_CONN_ID || owner_id >= new_conn_id {
+        return false;
+    }
+    let authed_conns = AUTHED_CONNS.lock().unwrap();
+    if authed_conns.iter().any(|c| {
+        c.conn_type == AuthConnType::Remote
+            && c.conn_id > new_conn_id
+            && &c.session_key == session_key
+    }) {
+        return false;
+    }
+    let owner_matches = authed_conns.iter().any(|c| {
+        c.conn_type == AuthConnType::Remote
+            && c.conn_id == owner_id
+            && &c.session_key == session_key
+    });
+    if !owner_matches {
+        return false;
+    }
+    if mode.transfer_conn_id(owner_id, new_conn_id) {
+        crate::kapi_privacy_guard::propagate_session_auto_unlocked(owner_id, new_conn_id, false);
+        true
+    } else {
+        false
+    }
+}
+
+/// If Privacy Mode is currently owned by another connection (`owner != conn_id`), atomically
+/// propagates `conn_id`'s `auto_unlocked` mark to that active owner under
+/// `PRIVACY_MODE -> AUTO_UNLOCKED_CONN_IDS` and returns `true`.
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn propagate_auto_unlocked_to_other_privacy_owner(
+    conn_id: i32,
+    force_mark: bool,
+) -> bool {
+    let privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
+    let Some(owner_id) = privacy_mode_lock
+        .as_ref()
+        .map(|m| m.pre_conn_id())
+        .filter(|&id| id != INVALID_PRIVACY_MODE_CONN_ID && id != conn_id)
+    else {
+        return false;
+    };
+    crate::kapi_privacy_guard::propagate_session_auto_unlocked(conn_id, owner_id, force_mark);
+    true
+}
+
 pub async fn turn_on_privacy(impl_key: &str, conn_id: i32) -> Option<ResultType<bool>> {
     if is_async_privacy_mode() {
         turn_on_privacy_async(impl_key.to_string(), conn_id).await

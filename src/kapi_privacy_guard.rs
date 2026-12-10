@@ -557,24 +557,25 @@ pub fn reset_auto_unlock_failure_cooldown() {
 }
 
 pub fn mark_session_auto_unlocked(conn_id: i32) {
-    if let Ok(mut guard) = AUTO_UNLOCKED_CONN_IDS.lock() {
-        guard.get_or_insert_with(HashSet::new).insert(conn_id);
-    }
+    let mut guard = AUTO_UNLOCKED_CONN_IDS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    guard.get_or_insert_with(HashSet::new).insert(conn_id);
 }
 
 pub fn is_session_auto_unlocked(conn_id: i32) -> bool {
-    AUTO_UNLOCKED_CONN_IDS
+    let guard = AUTO_UNLOCKED_CONN_IDS
         .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|s| s.contains(&conn_id)))
-        .unwrap_or(false)
+        .unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().map_or(false, |s| s.contains(&conn_id))
 }
 
 pub fn clear_session_auto_unlocked(conn_id: i32) {
-    if let Ok(mut guard) = AUTO_UNLOCKED_CONN_IDS.lock() {
-        if let Some(set) = guard.as_mut() {
-            set.remove(&conn_id);
-        }
+    let mut guard = AUTO_UNLOCKED_CONN_IDS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(set) = guard.as_mut() {
+        set.remove(&conn_id);
     }
 }
 
