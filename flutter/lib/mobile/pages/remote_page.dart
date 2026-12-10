@@ -1334,6 +1334,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         bind.mainGetLocalOption(key: kOptionHideRecordingButton) != 'Y' &&
             (gFFI.recordingModel.start || perms['recording'] != false);
 
+    final privacyNotifier = ValueNotifier<bool>(privacyModeState.isNotEmpty);
+    final privacySub = privacyModeState.listen((val) {
+      privacyNotifier.value = val.isNotEmpty;
+    });
+
     _openOwnedPopupCount++;
     try {
       await showMacActionDrawer(
@@ -1342,6 +1347,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       initialPage: initialPage,
       monitorListenable: gFFI.ffiModel,
       readMonitorSnapshot: _readMonitorSnapshot,
+      privacyListenable: privacyNotifier,
+      readPrivacyModeOn: () => privacyModeState.isNotEmpty,
+      readSupportsPrivacyMode: () =>
+          (gFFI.ffiModel.pi.features.privacyMode && gFFI.ffiModel.keyboard) ||
+          privacyModeState.isNotEmpty,
+      readViewOnly: () => gFFI.ffiModel.viewOnly,
       onSwitchDisplay: (i) {
         if (i == gFFI.ffiModel.pi.currentDisplay) return;
         openMonitorInTheSameTab(i, gFFI, gFFI.ffiModel.pi);
@@ -1522,6 +1533,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       },
     );
     } finally {
+      await privacySub.cancel();
+      privacyNotifier.dispose();
       _openOwnedPopupCount--;
     }
   }

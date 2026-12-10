@@ -446,7 +446,7 @@ pub extern "C" fn KapiScrapSetExcludedWindowIDs(window_ids: *const u32, count: u
 #[cfg(target_os = "macos")]
 #[no_mangle]
 pub extern "C" fn KapiOnLocalPrivacyExitHotkey(epoch: u64) {
-    if epoch == 0 {
+    if epoch == 0 || current_privacy_mode_epoch() != epoch {
         return;
     }
     let prev = LAST_LOCAL_EXIT_EPOCH.swap(epoch, Ordering::AcqRel);
@@ -459,27 +459,79 @@ pub extern "C" fn KapiOnLocalPrivacyExitHotkey(epoch: u64) {
     );
     let owner_conn_id = crate::privacy_mode::get_privacy_mode_conn_id();
     let Some(conn_id) = owner_conn_id else {
+        let _ = LAST_LOCAL_EXIT_EPOCH.compare_exchange(
+            epoch,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         return;
     };
     if conn_id == crate::privacy_mode::INVALID_PRIVACY_MODE_CONN_ID {
+        let _ = LAST_LOCAL_EXIT_EPOCH.compare_exchange(
+            epoch,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         return;
     }
-    // Security invariant: if this session auto-unlocked the Mac from Lock Screen,
-    // pressing the local hotkey MUST lock the screen BEFORE lifting the shield so a
+    // Security invariant (fail closed): if this session auto-unlocked the Mac from Lock Screen,
+    // pressing the local hotkey MUST confirm the screen is locked BEFORE lifting the shield so a
     // physical bystander cannot gain unlocked desktop access.
     if is_session_auto_unlocked(conn_id) {
-        if lock_screen_native() {
-            for _ in 0..12 {
-                if is_screen_locked_fast() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+        if !lock_screen_native() {
+            log::error!(
+                "Local privacy exit hotkey refused to lift shield: SACLockScreenImmediate failed for auto-unlocked session (conn_id={}, epoch={})",
+                conn_id,
+                epoch
+            );
+            let _ = LAST_LOCAL_EXIT_EPOCH.compare_exchange(
+                epoch,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return;
         }
+        let mut locked_confirmed = false;
+        for _ in 0..50 {
+            if current_privacy_mode_epoch() != epoch {
+                return;
+            }
+            if is_screen_locked_fast() {
+                locked_confirmed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !locked_confirmed {
+            log::error!(
+                "Local privacy exit hotkey refused to lift shield: screen lock not confirmed within 2.5s for auto-unlocked session (conn_id={}, epoch={})",
+                conn_id,
+                epoch
+            );
+            let _ = LAST_LOCAL_EXIT_EPOCH.compare_exchange(
+                epoch,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return;
+        }
+    }
+    if current_privacy_mode_epoch() != epoch {
+        return;
     }
     let impl_key = crate::privacy_mode::get_cur_impl_key().unwrap_or_default();
     if let Some(Err(e)) = crate::privacy_mode::turn_off_privacy(conn_id, None) {
         log::error!("Failed to exit privacy mode via local hotkey: {}", e);
+        let _ = LAST_LOCAL_EXIT_EPOCH.compare_exchange(
+            epoch,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         return;
     }
     crate::server::notify_privacy_mode_exited_locally(conn_id, impl_key);

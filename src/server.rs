@@ -71,6 +71,7 @@ pub mod input_service {
 }
 
 mod connection;
+#[cfg(target_os = "macos")]
 pub(crate) use connection::notify_privacy_mode_exited_locally;
 mod login_failure_check;
 pub(crate) mod port_forward_mux;

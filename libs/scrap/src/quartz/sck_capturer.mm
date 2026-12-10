@@ -33,38 +33,36 @@ struct SckRuntimeSymbols {
     NSString *frameInfoStatusKey = nil;
 };
 
-static std::mutex g_sckInitMutex;
+static std::once_flag g_sckInitOnce;
 static SckRuntimeSymbols g_sck;
 
 static const SckRuntimeSymbols &GetSckSymbols() {
-    std::lock_guard<std::mutex> lock(g_sckInitMutex);
-    if (g_sck.initialized) {
-        return g_sck;
-    }
-    g_sck.initialized = true;
-    if (@available(macOS 12.3, *)) {
-        g_sck.handle = dlopen(
-            "/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit",
-            RTLD_LAZY | RTLD_LOCAL);
-        if (!g_sck.handle) {
-            return g_sck;
+    std::call_once(g_sckInitOnce, []() {
+        g_sck.initialized = true;
+        if (@available(macOS 12.3, *)) {
+            g_sck.handle = dlopen(
+                "/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit",
+                RTLD_LAZY | RTLD_LOCAL);
+            if (!g_sck.handle) {
+                return;
+            }
+            g_sck.clsShareableContent = NSClassFromString(@"SCShareableContent");
+            g_sck.clsContentFilter = NSClassFromString(@"SCContentFilter");
+            g_sck.clsStreamConfiguration = NSClassFromString(@"SCStreamConfiguration");
+            g_sck.clsStream = NSClassFromString(@"SCStream");
+            auto *statusKeyPtr = reinterpret_cast<NSString *const *>(
+                dlsym(g_sck.handle, "SCStreamFrameInfoStatus"));
+            if (statusKeyPtr != nullptr) {
+                g_sck.frameInfoStatusKey = *statusKeyPtr;
+            }
+            if (g_sck.clsShareableContent != Nil &&
+                g_sck.clsContentFilter != Nil &&
+                g_sck.clsStreamConfiguration != Nil &&
+                g_sck.clsStream != Nil) {
+                g_sck.supported = true;
+            }
         }
-        g_sck.clsShareableContent = NSClassFromString(@"SCShareableContent");
-        g_sck.clsContentFilter = NSClassFromString(@"SCContentFilter");
-        g_sck.clsStreamConfiguration = NSClassFromString(@"SCStreamConfiguration");
-        g_sck.clsStream = NSClassFromString(@"SCStream");
-        auto *statusKeyPtr = reinterpret_cast<NSString *const *>(
-            dlsym(g_sck.handle, "SCStreamFrameInfoStatus"));
-        if (statusKeyPtr != nullptr) {
-            g_sck.frameInfoStatusKey = *statusKeyPtr;
-        }
-        if (g_sck.clsShareableContent != Nil &&
-            g_sck.clsContentFilter != Nil &&
-            g_sck.clsStreamConfiguration != Nil &&
-            g_sck.clsStream != Nil) {
-            g_sck.supported = true;
-        }
-    }
+    });
     return g_sck;
 }
 
@@ -89,15 +87,53 @@ struct SckCapturerBox {
     void *user_data = nullptr;
     std::mutex cb_mutex;
     std::atomic<bool> alive{true};
+    std::atomic<bool> frames_enabled{false};
     std::atomic<bool> stopped{false};
+    // Immutable after construction (before publication in g_activeCapturers); released only
+    // in ~SckCapturerBox() once every shared_ptr holder has dropped.
     id stream = nil; // SCStream *
     ScrapSckStreamDelegate *delegate = nil;
     dispatch_queue_t sample_queue = nil;
 };
 
+static std::mutex g_sckUpdateMutex;
 static std::mutex g_sckStateMutex;
 static std::vector<uint32_t> g_excludedWindowIDs;
 static std::vector<std::shared_ptr<SckCapturerBox>> g_activeCapturers;
+
+static void AbortAndStopSckBox(const std::shared_ptr<SckCapturerBox> &box) {
+    if (!box) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_sckStateMutex);
+        g_activeCapturers.erase(
+            std::remove(g_activeCapturers.begin(), g_activeCapturers.end(), box),
+            g_activeCapturers.end());
+    }
+    {
+        std::lock_guard<std::mutex> lock(box->cb_mutex);
+        box->frames_enabled.store(false, std::memory_order_release);
+        box->alive.store(false, std::memory_order_release);
+        box->frame_cb = nullptr;
+        box->stop_cb = nullptr;
+        box->user_data = nullptr;
+    }
+    if (@available(macOS 12.3, *)) {
+        @autoreleasepool {
+            SCStream *stream = (SCStream *)box->stream;
+            if (stream != nil) {
+                dispatch_semaphore_t stopSem = dispatch_semaphore_create(0);
+                [stream stopCaptureWithCompletionHandler:^(NSError *_Nullable error) {
+                    (void)error;
+                    dispatch_semaphore_signal(stopSem);
+                }];
+                dispatch_semaphore_wait(
+                    stopSem, dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC));
+            }
+        }
+    }
+}
 
 static id FetchShareableContentSync(int64_t timeoutMs) {
     const auto &sck = GetSckSymbols();
@@ -199,7 +235,8 @@ static id BuildContentFilter(id scDisplay, NSArray *excludedWindows) {
         return;
     }
     auto box = _box.lock();
-    if (!box || !box->alive.load(std::memory_order_acquire)) {
+    if (!box || !box->alive.load(std::memory_order_acquire) ||
+        !box->frames_enabled.load(std::memory_order_acquire)) {
         return;
     }
     // Check SCFrameStatus attachment when available: only forward Complete (0) or Started (4).
@@ -265,6 +302,7 @@ extern "C" bool ScrapSckIsSupported(void) {
 extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                                         uint32_t width,
                                         uint32_t height,
+                                        bool show_cursor,
                                         ScrapSckFrameCallback frame_cb,
                                         ScrapSckStopCallback stop_cb,
                                         void *user_data) {
@@ -292,6 +330,11 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
             }
             size_t matched = 0;
             NSArray *excludedWindows = CollectExcludedWindows(content, excludedCopy, &matched);
+            if (!excludedCopy.empty() && matched < excludedCopy.size()) {
+                // Fail closed: never start an SCStream that cannot exclude every active privacy
+                // wallpaper window, otherwise remote viewers would see the wallpaper.
+                return nullptr;
+            }
             id filter = BuildContentFilter(scDisplay, excludedWindows);
             if (!filter) {
                 return nullptr;
@@ -302,7 +345,7 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
             cfg.width = width;
             cfg.height = height;
             cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-            cfg.showsCursor = YES;
+            cfg.showsCursor = show_cursor ? YES : NO;
             cfg.scalesToFit = YES;
             cfg.queueDepth = 3;
             cfg.minimumFrameInterval = CMTimeMake(1, 60);
@@ -349,44 +392,73 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
             }];
             dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 2500 * NSEC_PER_MSEC);
             if (dispatch_semaphore_wait(startSem, deadline) != 0 || !startedOk) {
-                box->alive.store(false, std::memory_order_release);
-                {
-                    std::lock_guard<std::mutex> lock(g_sckStateMutex);
-                    g_activeCapturers.erase(
-                        std::remove(g_activeCapturers.begin(), g_activeCapturers.end(), box),
-                        g_activeCapturers.end());
-                }
-                [stream stopCaptureWithCompletionHandler:nil];
+                AbortAndStopSckBox(box);
                 return nullptr;
             }
 
             // Re-check excluded windows in case ScrapSckSetExcludedWindowIDs ran concurrently
-            // while startCaptureWithCompletionHandler was in flight.
-            std::vector<uint32_t> latestExcluded;
-            {
-                std::lock_guard<std::mutex> lock(g_sckStateMutex);
-                latestExcluded = g_excludedWindowIDs;
-            }
-            if (latestExcluded != excludedCopy) {
+            // while startCaptureWithCompletionHandler was in flight. Fail closed if a non-empty
+            // exclusion list cannot be fully matched and applied.
+            for (int attempt = 0; attempt < 2; attempt++) {
+                std::vector<uint32_t> latestExcluded;
+                {
+                    std::lock_guard<std::mutex> lock(g_sckStateMutex);
+                    latestExcluded = g_excludedWindowIDs;
+                }
+                if (latestExcluded == excludedCopy) {
+                    break;
+                }
                 id refreshedContent = FetchShareableContentSync(1500);
                 id refreshedDisp = FindDisplayInContent(refreshedContent, display_id);
-                if (refreshedDisp) {
-                    NSArray *refreshedExcluded =
-                        CollectExcludedWindows(refreshedContent, latestExcluded, nullptr);
-                    id refreshedFilter = BuildContentFilter(refreshedDisp, refreshedExcluded);
-                    if (refreshedFilter) {
-                        dispatch_semaphore_t updSem = dispatch_semaphore_create(0);
-                        [stream updateContentFilter:(SCContentFilter *)refreshedFilter
-                                  completionHandler:^(NSError *_Nullable error) {
-                                      (void)error;
-                                      dispatch_semaphore_signal(updSem);
-                                  }];
-                        dispatch_semaphore_wait(
-                            updSem, dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC));
+                size_t refreshedMatched = 0;
+                NSArray *refreshedExcluded = CollectExcludedWindows(
+                    refreshedContent, latestExcluded, &refreshedMatched);
+                if (!refreshedDisp ||
+                    (!latestExcluded.empty() && refreshedMatched < latestExcluded.size())) {
+                    if (!latestExcluded.empty()) {
+                        AbortAndStopSckBox(box);
+                        return nullptr;
                     }
+                    break;
+                }
+                id refreshedFilter = BuildContentFilter(refreshedDisp, refreshedExcluded);
+                if (!refreshedFilter) {
+                    if (!latestExcluded.empty()) {
+                        AbortAndStopSckBox(box);
+                        return nullptr;
+                    }
+                    break;
+                }
+                __block BOOL updOk = NO;
+                dispatch_semaphore_t updSem = dispatch_semaphore_create(0);
+                [stream updateContentFilter:(SCContentFilter *)refreshedFilter
+                          completionHandler:^(NSError *_Nullable error) {
+                              updOk = (error == nil);
+                              dispatch_semaphore_signal(updSem);
+                          }];
+                if (dispatch_semaphore_wait(
+                        updSem, dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC)) != 0 ||
+                    !updOk) {
+                    if (!latestExcluded.empty()) {
+                        AbortAndStopSckBox(box);
+                        return nullptr;
+                    }
+                    break;
+                }
+                excludedCopy = latestExcluded;
+            }
+
+            // Final check: if a new non-empty exclusion list arrived during the last loop pass,
+            // fail closed so no frame is ever delivered with an un-excluded wallpaper.
+            {
+                std::lock_guard<std::mutex> lock(g_sckStateMutex);
+                if (!g_excludedWindowIDs.empty() && g_excludedWindowIDs != excludedCopy) {
+                    AbortAndStopSckBox(box);
+                    return nullptr;
                 }
             }
 
+            box->frames_enabled.store(true, std::memory_order_release);
             auto *holder = new std::shared_ptr<SckCapturerBox>(box);
             return static_cast<void *>(holder);
         }
@@ -401,39 +473,7 @@ extern "C" void ScrapSckCapturerDestroy(void *handle) {
     auto *holder = static_cast<std::shared_ptr<SckCapturerBox> *>(handle);
     std::shared_ptr<SckCapturerBox> box = *holder;
     delete holder;
-    if (!box) {
-        return;
-    }
-    {
-        std::lock_guard<std::mutex> lock(g_sckStateMutex);
-        g_activeCapturers.erase(
-            std::remove(g_activeCapturers.begin(), g_activeCapturers.end(), box),
-            g_activeCapturers.end());
-    }
-    {
-        std::lock_guard<std::mutex> lock(box->cb_mutex);
-        box->alive.store(false, std::memory_order_release);
-        box->frame_cb = nullptr;
-        box->stop_cb = nullptr;
-        box->user_data = nullptr;
-    }
-    if (@available(macOS 12.3, *)) {
-        @autoreleasepool {
-            SCStream *stream = (SCStream *)box->stream;
-            if (stream != nil) {
-                dispatch_semaphore_t stopSem = dispatch_semaphore_create(0);
-                [stream stopCaptureWithCompletionHandler:^(NSError *_Nullable error) {
-                    (void)error;
-                    dispatch_semaphore_signal(stopSem);
-                }];
-                dispatch_semaphore_wait(
-                    stopSem, dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC));
-            }
-            box->stream = nil;
-            box->delegate = nil;
-            box->sample_queue = nil;
-        }
-    }
+    AbortAndStopSckBox(box);
 }
 
 extern "C" bool ScrapSckSetExcludedWindowIDs(const uint32_t *window_ids, uint32_t count) {
@@ -441,6 +481,12 @@ extern "C" bool ScrapSckSetExcludedWindowIDs(const uint32_t *window_ids, uint32_
     if (!sck.supported) {
         return false;
     }
+    if ([NSThread isMainThread]) {
+        // Never synchronously wait on SCShareableContent/updateContentFilter on the main thread
+        // or mutate g_excludedWindowIDs from a rejected main-thread call.
+        return false;
+    }
+
     std::vector<uint32_t> nextIds;
     if (window_ids != nullptr && count > 0) {
         nextIds.assign(window_ids, window_ids + count);
@@ -448,20 +494,62 @@ extern "C" bool ScrapSckSetExcludedWindowIDs(const uint32_t *window_ids, uint32_
         nextIds.erase(std::unique(nextIds.begin(), nextIds.end()), nextIds.end());
     }
 
-    std::vector<std::shared_ptr<SckCapturerBox>> snapshot;
-    {
-        std::lock_guard<std::mutex> lock(g_sckStateMutex);
-        g_excludedWindowIDs = nextIds;
-        snapshot = g_activeCapturers;
-    }
+    std::lock_guard<std::mutex> updateLock(g_sckUpdateMutex);
 
-    if ([NSThread isMainThread]) {
-        // Never synchronously wait on SCShareableContent/updateContentFilter on the main thread.
+    if (nextIds.empty()) {
+        std::vector<std::shared_ptr<SckCapturerBox>> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(g_sckStateMutex);
+            g_excludedWindowIDs.clear();
+            snapshot = g_activeCapturers;
+        }
+        if (snapshot.empty()) {
+            return true;
+        }
+        if (@available(macOS 12.3, *)) {
+            @autoreleasepool {
+                id content = FetchShareableContentSync(2000);
+                if (!content) {
+                    return false;
+                }
+                bool allOk = true;
+                for (const auto &box : snapshot) {
+                    if (!box || !box->alive.load(std::memory_order_acquire)) {
+                        continue;
+                    }
+                    SCStream *stream = (SCStream *)box->stream;
+                    if (!stream) {
+                        continue;
+                    }
+                    id scDisplay = FindDisplayInContent(content, box->display_id);
+                    if (!scDisplay) {
+                        allOk = false;
+                        continue;
+                    }
+                    id filter = BuildContentFilter(scDisplay, @[]);
+                    if (!filter) {
+                        allOk = false;
+                        continue;
+                    }
+                    __block BOOL ok = NO;
+                    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                    [stream updateContentFilter:(SCContentFilter *)filter
+                              completionHandler:^(NSError *_Nullable error) {
+                                  ok = (error == nil);
+                                  dispatch_semaphore_signal(sem);
+                              }];
+                    dispatch_time_t deadline =
+                        dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC);
+                    if (dispatch_semaphore_wait(sem, deadline) != 0 || !ok) {
+                        if (box->alive.load(std::memory_order_acquire)) {
+                            allOk = false;
+                        }
+                    }
+                }
+                return allOk;
+            }
+        }
         return false;
-    }
-
-    if (snapshot.empty() && nextIds.empty()) {
-        return true;
     }
 
     if (@available(macOS 12.3, *)) {
@@ -472,10 +560,17 @@ extern "C" bool ScrapSckSetExcludedWindowIDs(const uint32_t *window_ids, uint32_
             }
             size_t matched = 0;
             NSArray *excludedWindows = CollectExcludedWindows(content, nextIds, &matched);
-            if (!nextIds.empty() && matched < nextIds.size()) {
+            if (matched < nextIds.size()) {
                 // Fail closed: every privacy wallpaper window MUST be matched in SCShareableContent
-                // before we allow making it opaque, otherwise remote viewers would see the wallpaper.
+                // before committing g_excludedWindowIDs or allowing opaque reveal.
                 return false;
+            }
+
+            std::vector<std::shared_ptr<SckCapturerBox>> snapshot;
+            {
+                std::lock_guard<std::mutex> lock(g_sckStateMutex);
+                g_excludedWindowIDs = nextIds;
+                snapshot = g_activeCapturers;
             }
 
             bool allOk = true;
@@ -509,6 +604,12 @@ extern "C" bool ScrapSckSetExcludedWindowIDs(const uint32_t *window_ids, uint32_
                     if (box->alive.load(std::memory_order_acquire)) {
                         allOk = false;
                     }
+                }
+            }
+            if (!allOk) {
+                std::lock_guard<std::mutex> lock(g_sckStateMutex);
+                if (g_excludedWindowIDs == nextIds) {
+                    g_excludedWindowIDs.clear();
                 }
             }
             return allOk;

@@ -1968,6 +1968,17 @@ impl Connection {
         // skip locking, and still tear down blackout while we are suspended in display
         // sync / enrollment / LoginResponse awaits — or leave the desktop unlocked if
         // this handshake aborts before `apply_kapi_privacy_guard_on_connect()`.
+        if auth_conn_type == AuthConnType::Remote {
+            for prev_conn_id in raii::AuthedConnID::existing_session_remote_conn_ids(
+                self.inner.id(),
+                &self.session_key(),
+            ) {
+                crate::kapi_privacy_guard::transfer_session_auto_unlocked(
+                    prev_conn_id,
+                    self.inner.id(),
+                );
+            }
+        }
         if auth_conn_type == AuthConnType::Remote
             && privacy_mode::is_privacy_mode_supported()
             && crate::kapi_privacy_guard::is_privacy_guard_enabled()
@@ -2397,12 +2408,35 @@ impl Connection {
                     );
                 if should_unlock {
                     let conn_id = self.inner.id();
+                    let session_key = self.session_key();
                     tokio::task::spawn_blocking(move || {
+                        // Mark before posting keystrokes/Return so even a local hotkey or
+                        // reconnect racing with the Return keystroke enforces fail-closed locking.
+                        crate::kapi_privacy_guard::mark_session_auto_unlocked(conn_id);
                         if crate::kapi_privacy_guard::perform_auto_unlock_from_keychain(epoch) {
-                            let target_id = privacy_mode::get_privacy_mode_conn_id()
-                                .filter(|&id| id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID)
-                                .unwrap_or(conn_id);
-                            crate::kapi_privacy_guard::mark_session_auto_unlocked(target_id);
+                            if let Some(newer_id) =
+                                raii::AuthedConnID::latest_session_remote_conn_id(
+                                    conn_id,
+                                    &session_key,
+                                )
+                            {
+                                crate::kapi_privacy_guard::transfer_session_auto_unlocked(
+                                    conn_id,
+                                    newer_id,
+                                );
+                            } else if let Some(owner_id) = privacy_mode::get_privacy_mode_conn_id()
+                                .filter(|&id| {
+                                    id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID
+                                        && id != conn_id
+                                })
+                            {
+                                crate::kapi_privacy_guard::transfer_session_auto_unlocked(
+                                    conn_id,
+                                    owner_id,
+                                );
+                            }
+                        } else if crate::kapi_privacy_guard::is_screen_locked_fast() {
+                            crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
                         }
                     });
                 }
@@ -5424,6 +5458,22 @@ impl Connection {
             let is_pre_privacy_on = privacy_mode::is_in_privacy_mode();
             let pre_impl_key = privacy_mode::get_cur_impl_key();
 
+            if is_pre_privacy_on
+                && !crate::kapi_privacy_guard::can_client_disable_privacy_guard(
+                    self.kapi_privacy_guard_active,
+                    self.kapi_ticket_scope.as_deref(),
+                )
+            {
+                let active_impl = pre_impl_key.unwrap_or(impl_key);
+                let msg_out = crate::common::make_privacy_mode_msg_with_details(
+                    back_notification::PrivacyModeState::PrvOnSucceeded,
+                    crate::kapi_privacy_guard::KAPI_PRIVACY_SILENT_DETAILS.to_owned(),
+                    active_impl,
+                );
+                self.send(msg_out).await;
+                return;
+            }
+
             if is_pre_privacy_on {
                 if let Some(pre_impl_key) = pre_impl_key {
                     if !privacy_mode::is_current_privacy_mode_impl(&pre_impl_key) {
@@ -5594,7 +5644,21 @@ impl Connection {
             self.kapi_privacy_guard_active,
             auto_unlocked,
         );
-        if !reconnected {
+        if reconnected {
+            if auto_unlocked {
+                if let Some(newer_id) = raii::AuthedConnID::latest_session_remote_conn_id(
+                    self.inner.id(),
+                    &self.session_key(),
+                ) {
+                    crate::kapi_privacy_guard::transfer_session_auto_unlocked(
+                        self.inner.id(),
+                        newer_id,
+                    );
+                } else {
+                    crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
+                }
+            }
+        } else {
             crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
         }
         if should_lock_on_close {
@@ -7187,6 +7251,7 @@ pub fn get_control_permission_state(
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn notify_privacy_mode_exited_locally(conn_id: i32, impl_key: String) {
     let conns = AUTHED_CONNS.lock().unwrap();
     if let Some(c) = conns.iter().find(|c| c.conn_id == conn_id) {
@@ -7251,6 +7316,31 @@ mod raii {
             conns.iter().any(|c| {
                 c.conn_id == conn_id && c.conn_type == AuthConnType::Remote && &c.session_key == key
             })
+        }
+
+        pub fn existing_session_remote_conn_ids(
+            exclude_conn_id: i32,
+            key: &SessionKey,
+        ) -> Vec<i32> {
+            let conns = AUTHED_CONNS.lock().unwrap();
+            conns
+                .iter()
+                .filter(|c| {
+                    c.conn_id != exclude_conn_id
+                        && c.conn_type == AuthConnType::Remote
+                        && &c.session_key == key
+                })
+                .map(|c| c.conn_id)
+                .collect()
+        }
+
+        pub fn latest_session_remote_conn_id(id: i32, key: &SessionKey) -> Option<i32> {
+            let conns = AUTHED_CONNS.lock().unwrap();
+            conns
+                .iter()
+                .filter(|c| Self::is_newer_session_remote(c, id, key))
+                .map(|c| c.conn_id)
+                .max()
         }
 
         pub fn new(

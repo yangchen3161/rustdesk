@@ -16,6 +16,7 @@ extern "C" {
         display_id: u32,
         width: u32,
         height: u32,
+        show_cursor: bool,
         frame_cb: extern "C" fn(*mut c_void, IOSurfaceRef),
         stop_cb: extern "C" fn(*mut c_void),
         user_data: *mut c_void,
@@ -125,6 +126,7 @@ impl Capturer {
                     display.id(),
                     width as u32,
                     height as u32,
+                    config.cursor,
                     sck_frame_trampoline,
                     sck_stop_trampoline,
                     ctx as *mut c_void,
@@ -188,28 +190,31 @@ impl Capturer {
             stream
         };
 
-        match unsafe { CGDisplayStreamStart(stream) } {
-            CGError::Success => {
-                ACTIVE_CG_CAPTURERS.fetch_add(1, Ordering::AcqRel);
-                if let Ok(guard) = CG_FALLBACK_HOOK.lock() {
-                    if let Some(hook) = *guard {
-                        hook();
-                    }
-                }
-                Ok(Capturer {
-                    backend: CapturerBackend::Cg {
-                        stream,
-                        queue,
-                        cg_stopped,
-                    },
-                    width,
-                    height,
-                    format,
-                    display,
-                    stopped,
-                })
+        // Register legacy CGDisplayStream fallback and synchronously downgrade any active
+        // privacy wallpaper to Gamma blackout BEFORE starting capture so zero wallpaper frames
+        // can leak to remote viewers.
+        ACTIVE_CG_CAPTURERS.fetch_add(1, Ordering::AcqRel);
+        if let Ok(guard) = CG_FALLBACK_HOOK.lock() {
+            if let Some(hook) = *guard {
+                hook();
             }
+        }
+
+        match unsafe { CGDisplayStreamStart(stream) } {
+            CGError::Success => Ok(Capturer {
+                backend: CapturerBackend::Cg {
+                    stream,
+                    queue,
+                    cg_stopped,
+                },
+                width,
+                height,
+                format,
+                display,
+                stopped,
+            }),
             x => {
+                ACTIVE_CG_CAPTURERS.fetch_sub(1, Ordering::AcqRel);
                 unsafe {
                     if !stream.is_null() {
                         CFRelease(stream);

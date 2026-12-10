@@ -1045,7 +1045,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
           }),
           primaryChildren: [
             kapiPasswordlessAccess(context),
-            kapiPrivacyGuard(context),
+            if (isMacOS || isWindows) kapiPrivacyGuard(context),
             password(context),
           ],
           advancedTitle: isZh ? '高级安全设置' : 'Advanced Security',
@@ -2818,7 +2818,10 @@ class KapiPrivacyGuardCard extends StatelessWidget {
       allowedExtensions: const ['png', 'jpg', 'jpeg', 'webp', 'heic'],
       allowMultiple: false,
     );
-    return result?.files.single.path;
+    if (result == null || result.files.isEmpty) {
+      return null;
+    }
+    return result.files.first.path;
   }
 
   @override

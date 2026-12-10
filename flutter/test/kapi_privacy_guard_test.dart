@@ -310,6 +310,69 @@ void main() {
       expect(find.text('解除防窥'), findsOneWidget);
     });
 
+    testWidgets(
+        'MacActionDrawer tracks live privacy state without optimistic inversion and respects view-only',
+        (tester) async {
+      final privacyOn = ValueNotifier<bool>(true);
+      final viewOnly = ValueNotifier<bool>(false);
+      addTearDown(privacyOn.dispose);
+      addTearDown(viewOnly.dispose);
+      var toggleCalls = 0;
+      final sink = _NoopMacSink();
+
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => ElevatedButton(
+              onPressed: () => showMacActionDrawer(
+                context: context,
+                sink: sink,
+                monitorListenable: viewOnly,
+                privacyListenable: privacyOn,
+                readPrivacyModeOn: () => privacyOn.value,
+                readSupportsPrivacyMode: () => true,
+                readViewOnly: () => viewOnly.value,
+                sessionState: const MacActionDrawerSessionState(
+                  supportsPrivacyMode: true,
+                  isPrivacyModeOn: true,
+                ),
+                onToggleMute: () {},
+                onToggleLandscapeHandleSide: () {},
+                onOpenDisplayOptions: () {},
+                onOpenMoreActions: () {},
+                onTogglePrivacyMode: () => toggleCalls++,
+              ),
+              child: const Text('OpenLive'),
+            ),
+          ),
+        ),
+      ));
+
+      await tester.tap(find.text('OpenLive'));
+      await tester.pumpAndSettle();
+      expect(find.text('解除防窥'), findsOneWidget);
+
+      // Simulate shared-session denial: tapping triggers request, host keeps privacy ON,
+      // UI MUST remain 解除防窥 instead of optimistically flipping to 开启防窥.
+      await tester.tap(find.byKey(const ValueKey('drawer-quick-privacy')));
+      await tester.pumpAndSettle();
+      expect(toggleCalls, 1);
+      expect(find.text('解除防窥'), findsOneWidget);
+
+      // Simulate host local hotkey exit (OffByPeer): drawer updates live to 开启防窥.
+      privacyOn.value = false;
+      await tester.pumpAndSettle();
+      expect(find.text('开启防窥'), findsOneWidget);
+
+      // Simulate view-only mode: tap is disabled and does not invoke callback.
+      viewOnly.value = true;
+      await tester.pumpAndSettle();
+      expect(find.text('仅观看'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('drawer-quick-privacy')));
+      await tester.pumpAndSettle();
+      expect(toggleCalls, 1);
+    });
+
     test('formatKapiAutoUnlockError maps native error codes and non-password errors cleanly',
         () {
       expect(

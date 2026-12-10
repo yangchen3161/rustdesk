@@ -892,6 +892,10 @@ Future<void> showMacActionDrawer({
   MacActionDrawerPage initialPage = MacActionDrawerPage.root,
   Listenable? monitorListenable,
   MacActionDrawerMonitorSnapshot Function()? readMonitorSnapshot,
+  Listenable? privacyListenable,
+  bool Function()? readPrivacyModeOn,
+  bool Function()? readSupportsPrivacyMode,
+  bool Function()? readViewOnly,
   ValueChanged<int>? onSwitchDisplay,
   void Function(int display, int width, int height)? onChangeResolution,
   ValueChanged<String>? onSetImageQuality,
@@ -1038,7 +1042,16 @@ Future<void> showMacActionDrawer({
           setSheetState(() {});
         }
 
+        bool currentPrivacyModeOn() =>
+            readPrivacyModeOn?.call() ?? localPrivacyMode;
+        bool currentSupportsPrivacyMode() =>
+            readSupportsPrivacyMode?.call() ?? sessionState.supportsPrivacyMode;
+        bool currentViewOnly() => readViewOnly?.call() ?? localViewOnly;
+
         Widget buildRootContent(MacActionDrawerMonitorSnapshot monitorSnap) {
+          final isPrivacyOn = currentPrivacyModeOn();
+          final supportsPrivacy = currentSupportsPrivacyMode();
+          final isViewOnly = currentViewOnly();
           final securitySummary = formatSecurityDrawerSummary(
             autoUnlock: localAutoUnlock,
             autoLock: localAutoLock,
@@ -1064,50 +1077,59 @@ Future<void> showMacActionDrawer({
             key: const ValueKey('drawer-page-root'),
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (sessionState.supportsPrivacyMode || localPrivacyMode) ...[
-                Material(
-                  color: localPrivacyMode
-                      ? const Color(0xFF2B6CB0)
-                      : const Color(0xFF2A2D36),
-                  borderRadius: BorderRadius.circular(10),
-                  child: InkWell(
-                    key: const ValueKey('drawer-quick-privacy'),
+              if (supportsPrivacy || isPrivacyOn) ...[
+                Opacity(
+                  opacity: isViewOnly ? 0.5 : 1.0,
+                  child: Material(
+                    color: isPrivacyOn
+                        ? const Color(0xFF2B6CB0)
+                        : const Color(0xFF2A2D36),
                     borderRadius: BorderRadius.circular(10),
-                    onTap: () {
-                      setSheetState(
-                          () => localPrivacyMode = !localPrivacyMode);
-                      onTogglePrivacyMode?.call();
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 8),
-                      child: Row(
-                        children: [
-                          Icon(
-                            localPrivacyMode
-                                ? Icons.visibility_off_rounded
-                                : Icons.visibility_outlined,
-                            size: 18,
-                            color: Colors.white,
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            localPrivacyMode ? '解除防窥' : '开启防窥',
-                            style: const TextStyle(
+                    child: InkWell(
+                      key: const ValueKey('drawer-quick-privacy'),
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: isViewOnly
+                          ? null
+                          : () {
+                              if (readPrivacyModeOn == null) {
+                                setSheetState(
+                                    () => localPrivacyMode = !localPrivacyMode);
+                              }
+                              onTogglePrivacyMode?.call();
+                            },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 8),
+                        child: Row(
+                          children: [
+                            Icon(
+                              isPrivacyOn
+                                  ? Icons.visibility_off_rounded
+                                  : Icons.visibility_outlined,
+                              size: 18,
                               color: Colors.white,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
                             ),
-                          ),
-                          const Spacer(),
-                          Text(
-                            localPrivacyMode ? '防窥保护中' : '已关闭',
-                            style: TextStyle(
-                              color: Colors.white.withOpacity(0.75),
-                              fontSize: 11.5,
+                            const SizedBox(width: 8),
+                            Text(
+                              isPrivacyOn ? '解除防窥' : '开启防窥',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
-                          ),
-                        ],
+                            const Spacer(),
+                            Text(
+                              isViewOnly
+                                  ? '仅观看'
+                                  : (isPrivacyOn ? '防窥保护中' : '已关闭'),
+                              style: TextStyle(
+                                color: Colors.white.withOpacity(0.75),
+                                fontSize: 11.5,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -1726,23 +1748,32 @@ Future<void> showMacActionDrawer({
                   ),
                   child: Column(
                     children: [
-                      if (sessionState.supportsPrivacyMode ||
-                          localPrivacyMode) ...[
+                      if (currentSupportsPrivacyMode() ||
+                          currentPrivacyModeOn()) ...[
                         _switchTile(
-                          title: localPrivacyMode ? '防窥模式（点击解除）' : '防窥模式',
-                          subtitle: '被控端显示防窥壁纸或黑屏',
-                          value: localPrivacyMode,
-                          onChanged: (v) {
-                            setSheetState(() => localPrivacyMode = v);
-                            onTogglePrivacyMode?.call();
-                          },
+                          switchKey: const ValueKey('drawer-security-privacy'),
+                          title: currentPrivacyModeOn()
+                              ? '防窥模式（点击解除）'
+                              : '防窥模式',
+                          subtitle: currentViewOnly()
+                              ? '仅观看模式下不可切换'
+                              : '被控端显示防窥壁纸或黑屏',
+                          value: currentPrivacyModeOn(),
+                          onChanged: currentViewOnly()
+                              ? null
+                              : (v) {
+                                  if (readPrivacyModeOn == null) {
+                                    setSheetState(() => localPrivacyMode = v);
+                                  }
+                                  onTogglePrivacyMode?.call();
+                                },
                         ),
                         _divider(),
                       ],
                       _switchTile(
                         title: '仅观看模式',
                         subtitle: '禁用远程键鼠输入防误触',
-                        value: localViewOnly,
+                        value: currentViewOnly(),
                         onChanged: (v) {
                           setSheetState(() => localViewOnly = v);
                           onSetViewOnly?.call(v);
@@ -2622,9 +2653,16 @@ Future<void> showMacActionDrawer({
             );
           }
 
-          if (monitorListenable != null) {
+          final listenables = <Listenable>[
+            if (monitorListenable != null) monitorListenable,
+            if (privacyListenable != null) privacyListenable,
+          ];
+          if (listenables.isNotEmpty) {
+            final combined = listenables.length == 1
+                ? listenables.first
+                : Listenable.merge(listenables);
             return AnimatedBuilder(
-              animation: monitorListenable,
+              animation: combined,
               builder: (_, __) => buildSheetShell(
                   readMonitorSnapshot?.call() ?? sessionState.monitors),
             );
@@ -3521,7 +3559,7 @@ Widget _switchTile({
   required String title,
   String? subtitle,
   required bool value,
-  required ValueChanged<bool> onChanged,
+  required ValueChanged<bool>? onChanged,
 }) {
   return Padding(
     padding: EdgeInsets.symmetric(
