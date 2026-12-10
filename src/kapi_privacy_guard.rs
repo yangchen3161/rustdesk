@@ -516,6 +516,13 @@ pub fn recent_lock_on_close_elapsed() -> Option<Duration> {
     }
 }
 
+pub fn record_lock_on_close_now() {
+    let mut guard = LAST_LOCK_ON_CLOSE_AT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    *guard = Some(Instant::now());
+}
+
 pub fn clear_recent_lock_on_close_before(before: Instant) {
     let mut guard = LAST_LOCK_ON_CLOSE_AT
         .lock()

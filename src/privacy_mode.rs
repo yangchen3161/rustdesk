@@ -230,6 +230,43 @@ pub fn turn_on_privacy_transfer_conn_id(old_conn_id: i32, new_conn_id: i32) -> b
     false
 }
 
+/// Atomically transfers Privacy Mode ownership from `old_conn_id` to the newest live
+/// same-session `AuthConnType::Remote` connection (`conn_id > old_conn_id`) while holding
+/// `PRIVACY_MODE -> AUTHED_CONNS` simultaneously (matching `close_other_remote_connections_for_privacy`
+/// lock order). Eliminates the 2-mutex TOCTOU where a newer sibling drops `AuthedConnID`
+/// right between reading `AUTHED_CONNS` and transferring `PRIVACY_MODE`.
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn transfer_privacy_to_latest_session_remote(
+    old_conn_id: i32,
+    session_key: &crate::server::SessionKey,
+) -> Option<i32> {
+    use crate::server::{AuthConnType, AUTHED_CONNS};
+
+    if old_conn_id == INVALID_PRIVACY_MODE_CONN_ID {
+        return None;
+    }
+    let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
+    let mode = privacy_mode_lock.as_mut()?;
+    if mode.pre_conn_id() != old_conn_id {
+        return None;
+    }
+    let authed_conns = AUTHED_CONNS.lock().unwrap();
+    let newer_id = authed_conns
+        .iter()
+        .filter(|c| {
+            c.conn_type == AuthConnType::Remote
+                && c.conn_id > old_conn_id
+                && &c.session_key == session_key
+        })
+        .map(|c| c.conn_id)
+        .max()?;
+    if mode.transfer_conn_id(old_conn_id, newer_id) {
+        Some(newer_id)
+    } else {
+        None
+    }
+}
+
 pub async fn turn_on_privacy(impl_key: &str, conn_id: i32) -> Option<ResultType<bool>> {
     if is_async_privacy_mode() {
         turn_on_privacy_async(impl_key.to_string(), conn_id).await
