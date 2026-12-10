@@ -2851,6 +2851,8 @@ class _KapiPrivacyGuardCardState extends State<KapiPrivacyGuardCard> {
     final onError = widget.onError;
 
     final guardEnabled = isKapiPrivacyGuardEnabled(bindings: bindings);
+    final lockOnExitEnabled =
+        guardEnabled && isKapiPrivacyLockOnExitEnabled(bindings: bindings);
     final showMacControls = showAutoUnlockControls && guardEnabled;
     final displayMode = showMacControls
         ? getKapiPrivacyDisplayMode(bindings: bindings)
@@ -2898,6 +2900,44 @@ class _KapiPrivacyGuardCardState extends State<KapiPrivacyGuardCard> {
                   }
                 },
         ),
+        if (guardEnabled)
+          CheckboxListTile(
+            key: const Key('desktop_safety_privacy_lock_on_exit'),
+            contentPadding: EdgeInsets.only(left: _kCheckBoxLeftMargin),
+            controlAffinity: ListTileControlAffinity.leading,
+            dense: true,
+            title: Text(isZh
+                ? '防窥退出时自动锁屏'
+                : 'Auto-lock screen when exiting privacy mode'),
+            subtitle: lockOnExitEnabled
+                ? null
+                : Text(
+                    isZh
+                        ? '关闭后，断开远控将直接撤除防窥画面并恢复桌面'
+                        : 'When off, disconnecting lifts the shield without locking',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+            value: lockOnExitEnabled,
+            onChanged: locked
+                ? null
+                : (v) async {
+                    if (v == null) return;
+                    try {
+                      await setKapiPrivacyLockOnExitEnabled(
+                        v,
+                        bindings: bindings,
+                      );
+                    } catch (e) {
+                      onError?.call(formatKapiAutoUnlockError(
+                        e,
+                        isZh: isZh,
+                        isPasswordVerification: false,
+                      ));
+                    } finally {
+                      onChanged?.call();
+                    }
+                  },
+          ),
         if (showMacControls) ...[
           Padding(
             padding: EdgeInsets.only(

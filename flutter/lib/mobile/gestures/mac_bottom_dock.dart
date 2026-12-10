@@ -389,6 +389,7 @@ class MacLandscapeEdgeHandle extends StatefulWidget {
   final VoidCallback onOpenActions;
   final VoidCallback? onOpenMonitors;
   final VoidCallback onToggleRotation;
+  final VoidCallback? onDisconnect;
 
   const MacLandscapeEdgeHandle({
     super.key,
@@ -400,6 +401,7 @@ class MacLandscapeEdgeHandle extends StatefulWidget {
     required this.onOpenActions,
     this.onOpenMonitors,
     required this.onToggleRotation,
+    this.onDisconnect,
   });
 
   @override
@@ -733,33 +735,66 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
               widget.onToggleRotation();
             },
           ),
+          if (widget.onDisconnect != null) ...[
+            Container(
+              width: 72,
+              height: 0.7,
+              margin: const EdgeInsets.symmetric(vertical: 4),
+              color: Colors.white.withOpacity(0.12),
+            ),
+            _railAction(
+              key: const ValueKey('landscape-edge-disconnect-btn'),
+              icon: Icons.exit_to_app_rounded,
+              label: '退出远控',
+              danger: true,
+              onTap: () {
+                setState(() => _expanded = false);
+                _scheduleIdleDim();
+                widget.onDisconnect!();
+              },
+            ),
+          ],
         ],
       ),
     );
   }
 
   Widget _railAction({
+    Key? key,
     IconData? icon,
     Widget? iconWidget,
     required String label,
     required VoidCallback onTap,
+    bool danger = false,
   }) {
+    final fg = danger ? const Color(0xFFFF7B88) : Colors.white;
     return InkWell(
+      key: key,
       onTap: () {
         widget.sink.triggerHaptic(MacHapticType.selection);
         onTap();
       },
       borderRadius: BorderRadius.circular(8),
-      child: Padding(
+      child: Container(
+        decoration: danger
+            ? BoxDecoration(
+                color: const Color(0xFFFF5D6C).withOpacity(0.12),
+                borderRadius: BorderRadius.circular(8),
+              )
+            : null,
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            iconWidget ?? Icon(icon, color: Colors.white, size: 16),
+            iconWidget ?? Icon(icon, color: fg, size: 16),
             const SizedBox(width: 5),
             Text(
               label,
-              style: const TextStyle(color: Colors.white, fontSize: 11.5),
+              style: TextStyle(
+                color: fg,
+                fontSize: 11.5,
+                fontWeight: danger ? FontWeight.w600 : FontWeight.w400,
+              ),
             ),
           ],
         ),
@@ -917,6 +952,7 @@ Future<void> showMacActionDrawer({
   VoidCallback? onToggleRecording,
   VoidCallback? onToggleDisableClipboard,
   ValueChanged<bool>? onLocalTextInputActiveChanged,
+  VoidCallback? onDisconnect,
   MacGestureConfigStore? configStore,
 }) {
   final store = configStore ?? MacGestureConfigStore.instance;
@@ -1198,42 +1234,344 @@ Future<void> showMacActionDrawer({
                   ),
                 ],
               ),
-              const SizedBox(height: 10),
-              _sectionTitle('操控模式'),
-              const SizedBox(height: 6),
+              const SizedBox(height: 8),
+              // Prominent elevated Touchpad & Virtual Mouse control zone,
+              // clearly differentiated from the lower utility cards.
               Container(
-                padding: const EdgeInsets.all(3),
+                key: const ValueKey('drawer-touch-control-zone'),
+                padding: const EdgeInsets.fromLTRB(9, 8, 9, 8),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF2A2D36),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Row(
-                  children: [
-                    _segmentTab(
-                      label: '直觉触屏',
-                      selected: isDirect,
-                      verticalPadding: 7.0,
-                      onTap: () {
-                        unawaited(store.update(cfg.copyWith(
-                            preset: MacGesturePreset.directTouchScroll)));
-                        setSheetState(() {});
-                      },
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      const Color(0xFF3378FF)
+                          .withOpacity(cfg.showVirtualMouseButtons ? 0.22 : 0.14),
+                      const Color(0xFF1F2536),
+                      const Color(0xFF1A1E2B),
+                    ],
+                  ),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: const Color(0xFF60A5FA)
+                        .withOpacity(cfg.showVirtualMouseButtons ? 0.62 : 0.36),
+                    width: 1.0,
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withOpacity(0.28),
+                      blurRadius: 12,
+                      offset: const Offset(0, 4),
                     ),
-                    _segmentTab(
-                      label: '增强妙控板',
-                      selected: !isDirect,
-                      verticalPadding: 7.0,
-                      onTap: () {
-                        unawaited(store.update(cfg.copyWith(
-                            preset: MacGesturePreset.enhancedTrackpad)));
-                        setSheetState(() {});
-                      },
+                  ],
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: const BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: Color(0xFF5B9DFF),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        const Text(
+                          '触控板与鼠标操控',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: Color(0xFFE8F1FF),
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 7, vertical: 2),
+                              decoration: BoxDecoration(
+                                color:
+                                    const Color(0xFF3B82FF).withOpacity(0.20),
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                  color: const Color(0xFF60A5FA)
+                                      .withOpacity(0.32),
+                                  width: 0.7,
+                                ),
+                              ),
+                              child: Text(
+                                cfg.showVirtualMouseButtons
+                                    ? '${isDirect ? "触屏" : "妙控板"} · 鼠标开'
+                                    : (isDirect ? '直觉触屏' : '增强妙控板'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Color(0xFF9BC5FF),
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Container(
+                      padding: const EdgeInsets.all(2.5),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF0C0F18).withOpacity(0.75),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: Colors.white.withOpacity(0.07),
+                          width: 0.7,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          _segmentTab(
+                            label: '直觉触屏',
+                            selected: isDirect,
+                            verticalPadding: 6.0,
+                            onTap: () {
+                              unawaited(store.update(cfg.copyWith(
+                                  preset: MacGesturePreset.directTouchScroll)));
+                              setSheetState(() {});
+                            },
+                          ),
+                          _segmentTab(
+                            label: '增强妙控板',
+                            selected: !isDirect,
+                            verticalPadding: 6.0,
+                            onTap: () {
+                              unawaited(store.update(cfg.copyWith(
+                                  preset: MacGesturePreset.enhancedTrackpad)));
+                              setSheetState(() {});
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (isDirect) ...[
+                      const SizedBox(height: 5),
+                      Container(
+                        key: const ValueKey('direct-touch-layout-row'),
+                        padding: const EdgeInsets.all(2.5),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF141824).withOpacity(0.85),
+                          borderRadius: BorderRadius.circular(9),
+                          border: Border.all(
+                            color: Colors.white.withOpacity(0.08),
+                            width: 0.7,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            _segmentTab(
+                              label: '单指移屏 · 双指滚动',
+                              selected: cfg.directTouchLayout ==
+                                  DirectTouchScrollLayout
+                                      .singleFingerPanTwoFingerScroll,
+                              verticalPadding: 4.5,
+                              onTap: () {
+                                unawaited(store.update(cfg.copyWith(
+                                  directTouchLayout: DirectTouchScrollLayout
+                                      .singleFingerPanTwoFingerScroll,
+                                )));
+                                setSheetState(() {});
+                              },
+                            ),
+                            _segmentTab(
+                              label: '单指滚动 · 双指移屏',
+                              selected: cfg.directTouchLayout ==
+                                  DirectTouchScrollLayout
+                                      .singleFingerScrollTwoFingerPan,
+                              verticalPadding: 4.5,
+                              onTap: () {
+                                unawaited(store.update(cfg.copyWith(
+                                  directTouchLayout: DirectTouchScrollLayout
+                                      .singleFingerScrollTwoFingerPan,
+                                )));
+                                setSheetState(() {});
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 6),
+                    Material(
+                      color: cfg.showVirtualMouseButtons
+                          ? const Color(0xFF2D6CF4).withOpacity(0.18)
+                          : const Color(0xFF0E121C).withOpacity(0.62),
+                      borderRadius: BorderRadius.circular(11),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(11),
+                        onTap: () {
+                          unawaited(store.update(
+                            cfg.copyWith(
+                              showVirtualMouseButtons:
+                                  !cfg.showVirtualMouseButtons,
+                            ),
+                          ));
+                          setSheetState(() {});
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 9, vertical: 5),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(11),
+                            border: Border.all(
+                              color: cfg.showVirtualMouseButtons
+                                  ? const Color(0xFF60A5FA).withOpacity(0.55)
+                                  : Colors.white.withOpacity(0.08),
+                              width: 0.8,
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 32,
+                                height: 32,
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(9),
+                                  gradient: LinearGradient(
+                                    begin: Alignment.topLeft,
+                                    end: Alignment.bottomRight,
+                                    colors: cfg.showVirtualMouseButtons
+                                        ? const [
+                                            Color(0xFF4B90FF),
+                                            Color(0xFF2563EB),
+                                          ]
+                                        : [
+                                            const Color(0xFF3B82FF)
+                                                .withOpacity(0.24),
+                                            const Color(0xFF20273B),
+                                          ],
+                                  ),
+                                  border: Border.all(
+                                    color: const Color(0xFF93C5FD).withOpacity(
+                                        cfg.showVirtualMouseButtons
+                                            ? 0.65
+                                            : 0.30),
+                                    width: 0.7,
+                                  ),
+                                ),
+                                child: const Icon(
+                                  Icons.mouse_outlined,
+                                  color: Colors.white,
+                                  size: 17,
+                                ),
+                              ),
+                              const SizedBox(width: 9),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Wrap(
+                                      spacing: 5,
+                                      runSpacing: 2,
+                                      crossAxisAlignment:
+                                          WrapCrossAlignment.center,
+                                      children: [
+                                        const Text(
+                                          '悬浮虚拟鼠标',
+                                          style: TextStyle(
+                                            color: Color(0xFFF0F5FF),
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 5, vertical: 1),
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFF60A5FA)
+                                                .withOpacity(0.20),
+                                            borderRadius:
+                                                BorderRadius.circular(5),
+                                          ),
+                                          child: const Text(
+                                            '三键 · 四向滚屏',
+                                            style: TextStyle(
+                                              color: Color(0xFF9BC5FF),
+                                              fontSize: 9.5,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 1),
+                                    Text(
+                                      '左 / 中 / 右键 · 长按中键四向滚屏',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: const Color(0xFFB6C4DE)
+                                            .withOpacity(0.82),
+                                        fontSize: 10.5,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Transform.scale(
+                                scale: 0.82,
+                                child: Switch(
+                                  key: const ValueKey(
+                                      'switch-virtual-mouse-buttons'),
+                                  value: cfg.showVirtualMouseButtons,
+                                  activeColor: const Color(0xFF4C8DFF),
+                                  materialTapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  onChanged: (v) {
+                                    unawaited(store.update(
+                                      cfg.copyWith(showVirtualMouseButtons: v),
+                                    ));
+                                    setSheetState(() {});
+                                  },
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   ],
                 ),
               ),
-              const SizedBox(height: 10),
-              // Tier 2: 2x2 Level-2 category card grid fitting cleanly within 50% height.
+              const SizedBox(height: 9),
+              // Subtle labeled divider separating Touch/Mouse zone from lower utility cards.
+              Row(
+                children: [
+                  Text(
+                    '其他功能与设置',
+                    style: TextStyle(
+                      color: Colors.white.withOpacity(0.50),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Container(
+                      height: 0.7,
+                      color: Colors.white.withOpacity(0.08),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              // Tier 2: 2x2 Level-2 category card grid.
               Row(
                 children: [
                   Expanded(
@@ -1286,11 +1624,8 @@ Future<void> showMacActionDrawer({
                   ),
                 ],
               ),
-              const SizedBox(height: 12),
-              // Tier 3: Scrollable fine-tuning section peeking below Tier 2.
-              _sectionTitle('操控微调'),
               if (hasMultiDisplays) ...[
-                const SizedBox(height: 8),
+                const SizedBox(height: 12),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
@@ -1332,86 +1667,6 @@ Future<void> showMacActionDrawer({
                   ),
                 ),
               ],
-              if (isDirect) ...[
-                const SizedBox(height: 8),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    _sectionTitle('触屏滑动方式'),
-                    const Text(
-                      '双指捏合始终为纯缩放',
-                      style: TextStyle(
-                        color: Color(0xFF60A5FA),
-                        fontSize: 11,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Container(
-                  key: const ValueKey('direct-touch-layout-row'),
-                  padding: const EdgeInsets.all(3),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF2A2D36),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                      color: const Color(0xFF3378FF).withOpacity(0.45),
-                      width: 0.9,
-                    ),
-                  ),
-                  child: Row(
-                    children: [
-                      _segmentTab(
-                        label: '单指移屏 · 双指滚动',
-                        selected: cfg.directTouchLayout ==
-                            DirectTouchScrollLayout
-                                .singleFingerPanTwoFingerScroll,
-                        verticalPadding: 7.0,
-                        onTap: () {
-                          unawaited(store.update(cfg.copyWith(
-                            directTouchLayout: DirectTouchScrollLayout
-                                .singleFingerPanTwoFingerScroll,
-                          )));
-                          setSheetState(() {});
-                        },
-                      ),
-                      _segmentTab(
-                        label: '单指滚动 · 双指移屏',
-                        selected: cfg.directTouchLayout ==
-                            DirectTouchScrollLayout
-                                .singleFingerScrollTwoFingerPan,
-                        verticalPadding: 7.0,
-                        onTap: () {
-                          unawaited(store.update(cfg.copyWith(
-                            directTouchLayout: DirectTouchScrollLayout
-                                .singleFingerScrollTwoFingerPan,
-                          )));
-                          setSheetState(() {});
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-              const SizedBox(height: 10),
-              Container(
-                decoration: BoxDecoration(
-                  color: const Color(0xFF23262F),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: _switchTile(
-                  switchKey: const ValueKey('switch-virtual-mouse-buttons'),
-                  title: '悬浮虚拟鼠标键',
-                  subtitle: '独立左/右键，支持按住左键拖拽选字',
-                  value: cfg.showVirtualMouseButtons,
-                  onChanged: (v) {
-                    unawaited(store.update(
-                      cfg.copyWith(showVirtualMouseButtons: v),
-                    ));
-                    setSheetState(() {});
-                  },
-                ),
-              ),
             ],
           );
         }
@@ -2612,6 +2867,64 @@ Future<void> showMacActionDrawer({
                           child: buildAnimatedBody(monitorSnap),
                         ),
                       ),
+                      if (onDisconnect != null)
+                        Container(
+                          padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+                          decoration: BoxDecoration(
+                            border: Border(
+                              top: BorderSide(
+                                color: Colors.white.withOpacity(0.08),
+                                width: 0.6,
+                              ),
+                            ),
+                          ),
+                          child: Material(
+                            color: const Color(0xFFFF5D6C).withOpacity(0.14),
+                            borderRadius: BorderRadius.circular(10),
+                            child: InkWell(
+                              key: const ValueKey(
+                                  'drawer-landscape-disconnect-btn'),
+                              borderRadius: BorderRadius.circular(10),
+                              onTap: () {
+                                sink.triggerHaptic(MacHapticType.selection);
+                                Navigator.of(sheetCtx).pop();
+                                onDisconnect();
+                              },
+                              child: Container(
+                                width: double.infinity,
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 9),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: const Color(0xFFFF5D6C)
+                                        .withOpacity(0.32),
+                                    width: 0.8,
+                                  ),
+                                ),
+                                child: const Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Icon(
+                                      Icons.exit_to_app_rounded,
+                                      size: 16,
+                                      color: Color(0xFFFF7B88),
+                                    ),
+                                    SizedBox(width: 6),
+                                    Text(
+                                      '退出远控',
+                                      style: TextStyle(
+                                        color: Color(0xFFFF7B88),
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                     ],
                   ),
                 ),

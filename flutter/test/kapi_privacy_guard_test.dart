@@ -770,5 +770,70 @@ void main() {
       expect(find.text('自动解锁未生效，请手动输入密码'), findsNothing);
       expect(ffi.ffiModel.silentResumeReconnecting.value, isTrue);
     });
+
+    test('isKapiPrivacyLockOnExitEnabled defaults to ON and persists Y/N',
+        () async {
+      final opts = <String, String>{};
+      final bindings = KapiPrivacyGuardBindings(
+        getOptionSync: (k) => opts[k] ?? '',
+        setOption: (k, v) async => opts[k] = v,
+      );
+
+      expect(isKapiPrivacyLockOnExitEnabled(bindings: bindings), isTrue);
+      await setKapiPrivacyLockOnExitEnabled(false, bindings: bindings);
+      expect(opts[kOptionKapiPrivacyLockOnExit], 'N');
+      expect(isKapiPrivacyLockOnExitEnabled(bindings: bindings), isFalse);
+
+      await setKapiPrivacyLockOnExitEnabled(true, bindings: bindings);
+      expect(opts[kOptionKapiPrivacyLockOnExit], 'Y');
+      expect(isKapiPrivacyLockOnExitEnabled(bindings: bindings), isTrue);
+    });
+
+    testWidgets(
+        'KapiPrivacyGuardCard toggles privacy lock-on-exit checkbox and hides it when guard is off',
+        (tester) async {
+      final opts = <String, String>{};
+      final bindings = KapiPrivacyGuardBindings(
+        getOptionSync: (k) => opts[k] ?? '',
+        setOption: (k, v) async => opts[k] = v,
+      );
+
+      late StateSetter hostSetState;
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) {
+              hostSetState = setState;
+              return SingleChildScrollView(
+                child: KapiPrivacyGuardCard(
+                  isZh: true,
+                  locked: false,
+                  showAutoUnlockControls: true,
+                  bindings: bindings,
+                  onChanged: () => hostSetState(() {}),
+                ),
+              );
+            },
+          ),
+        ),
+      ));
+
+      final lockTile =
+          find.byKey(const Key('desktop_safety_privacy_lock_on_exit'));
+      expect(lockTile, findsOneWidget);
+      expect(tester.widget<CheckboxListTile>(lockTile).value, isTrue);
+      expect(find.text('防窥退出时自动锁屏'), findsOneWidget);
+
+      await tester.tap(lockTile);
+      await tester.pumpAndSettle();
+      expect(opts[kOptionKapiPrivacyLockOnExit], 'N');
+      expect(tester.widget<CheckboxListTile>(lockTile).value, isFalse);
+      expect(find.textContaining('直接撤除防窥画面并恢复桌面'), findsOneWidget);
+
+      // Disabling Auto Privacy Guard hides lock-on-exit child toggle.
+      await tester.tap(find.byKey(const Key('desktop_safety_privacy_guard')));
+      await tester.pumpAndSettle();
+      expect(lockTile, findsNothing);
+    });
   });
 }

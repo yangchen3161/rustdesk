@@ -1938,7 +1938,9 @@ void main() {
       expect(find.text('退出远控'), findsNothing);
       expect(find.text('旋转屏幕'), findsNothing);
       expect(find.text('已静音'), findsOneWidget);
-      expect(find.text('操控微调'), findsOneWidget);
+      expect(
+          find.byKey(const ValueKey('drawer-touch-control-zone')), findsOneWidget);
+      expect(find.text('触控板与鼠标操控'), findsOneWidget);
       expect(find.byKey(const ValueKey('drawer-entry-display')), findsOneWidget);
       expect(find.byKey(const ValueKey('drawer-entry-security')), findsOneWidget);
       expect(
@@ -1965,11 +1967,16 @@ void main() {
       expect(shortRect.top, closeTo(moreRect.top, 1.0));
       expect(moreRect.bottom, lessThanOrEqualTo(rootShellRect.bottom));
 
-      // Scroll-more hint appears when root content overflows 50% cap.
-      expect(find.byKey(const ValueKey('drawer-scroll-more-hint')), findsOneWidget);
-      expect(find.text('下滑查看更多'), findsOneWidget);
+      // All promoted touch/mouse controls and the 2x2 category grid fit cleanly
+      // inside the 50% portrait cap without requiring scrolling on single-monitor peers.
+      expect(find.byKey(const ValueKey('drawer-scroll-more-hint')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('switch-virtual-mouse-buttons')),
+        findsOneWidget,
+      );
 
-      // In direct touch mode, second-tier sub-row is visible/scrollable under 操控微调.
+      // In direct touch mode, second-tier sub-row is directly visible inside the
+      // elevated 触控板与鼠标操控 card.
       final directTouchRow =
           find.byKey(const ValueKey('direct-touch-layout-row'));
       expect(directTouchRow, findsOneWidget);
@@ -2842,6 +2849,300 @@ void main() {
         ),
         isNull,
       );
+    });
+
+    test('computeVirtualMouseScrollSample maps 4 directions, deadzone, axis-lock, and nonlinear speed', () {
+      // Within deadzone -> zero scroll
+      final dead = computeVirtualMouseScrollSample(const Offset(4, 6));
+      expect(dead.direction, VirtualMouseScrollDir.none);
+      expect(dead.speedTier, 0);
+      expect(dead.scrollDeltaPx, Offset.zero);
+
+      // Push DOWN with diagonal offset -> strictly pure vertical (dx == 0, never combined!)
+      final downSlow = computeVirtualMouseScrollSample(const Offset(18, 26));
+      final downFast = computeVirtualMouseScrollSample(const Offset(30, 62));
+      expect(downSlow.direction, VirtualMouseScrollDir.down);
+      expect(downSlow.scrollDeltaPx.dx, 0.0);
+      expect(downSlow.scrollDeltaPx.dy, lessThan(0));
+      expect(downSlow.puckOffset.dx, 0.0);
+      expect(downFast.direction, VirtualMouseScrollDir.down);
+      expect(downFast.speedTier, 3);
+      expect(downFast.scrollDeltaPx.dx, 0.0);
+      expect(downFast.puckOffset.dx, 0.0);
+      expect(downFast.scrollDeltaPx.dy.abs(), greaterThan(downSlow.scrollDeltaPx.dy.abs() * 2.5));
+
+      // Push UP with diagonal offset -> strictly pure vertical (dx == 0)
+      final up = computeVirtualMouseScrollSample(const Offset(-25, -48));
+      expect(up.direction, VirtualMouseScrollDir.up);
+      expect(up.scrollDeltaPx.dx, 0.0);
+      expect(up.scrollDeltaPx.dy, greaterThan(0));
+      expect(up.puckOffset.dx, 0.0);
+
+      // Push RIGHT with diagonal offset -> strictly pure horizontal (dy == 0)
+      final right = computeVirtualMouseScrollSample(const Offset(52, 28));
+      expect(right.direction, VirtualMouseScrollDir.right);
+      expect(right.scrollDeltaPx.dx, lessThan(0));
+      expect(right.scrollDeltaPx.dy, 0.0);
+      expect(right.puckOffset.dy, 0.0);
+
+      // Push LEFT with diagonal offset -> strictly pure horizontal (dy == 0)
+      final left = computeVirtualMouseScrollSample(const Offset(-52, -28));
+      expect(left.direction, VirtualMouseScrollDir.left);
+      expect(left.scrollDeltaPx.dx, greaterThan(0));
+      expect(left.scrollDeltaPx.dy, 0.0);
+      expect(left.puckOffset.dy, 0.0);
+
+      // Edge anti-clipping keeps cross inside viewport
+      final clamped = clampScrollCrossCenter(
+        const Offset(380, 385),
+        const Size(400, 400),
+      );
+      expect(clamped.dx, lessThanOrEqualTo(400 - 94 - 10));
+      expect(clamped.dy, lessThanOrEqualTo(400 - 94 - 10));
+    });
+
+    testWidgets(
+        'MacVirtualMouseOverlay middle short tap clicks wheel and long-press/drag scrolls 4 ways cleanly',
+        (tester) async {
+      final sink = _RecordingSink();
+      final bus = MacTouchFeedbackBus();
+      final store = MacGestureConfigStore.instance;
+      await store.update(const MacGestureConfig(showVirtualMouseButtons: true));
+      try {
+        await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 800,
+              height: 400,
+              child: MacVirtualMouseOverlay(
+                sink: sink,
+                configStore: store,
+                feedback: bus,
+                clickPulseDuration: const Duration(milliseconds: 20),
+                scrollLongPressDuration: const Duration(milliseconds: 160),
+              ),
+            ),
+          ),
+        ));
+
+        final middleBtn = find.byKey(const ValueKey('virtual-mouse-middle-btn'));
+        expect(middleBtn, findsOneWidget);
+        expect(find.byKey(const ValueKey('virtual-mouse-scroll-pad')), findsNothing);
+
+        // 1) Short tap on middle wheel -> atomic MouseButtons.wheel click, no scroll pad.
+        await tester.tap(middleBtn);
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(find.byKey(const ValueKey('virtual-mouse-scroll-pad')), findsNothing);
+        expect(
+          sink.mouseEvents,
+          [('down', MouseButtons.wheel), ('up', MouseButtons.wheel)],
+        );
+        expect(sink.trackpadScrolls, isEmpty);
+        sink.mouseEvents.clear();
+
+        // 2) Long-press on middle wheel -> expands 4-way scroll pad & scrolls DOWN then RIGHT.
+        final center = tester.getCenter(middleBtn);
+        final g = await tester.startGesture(center);
+        await tester.pump(const Duration(milliseconds: 180));
+        expect(find.byKey(const ValueKey('virtual-mouse-scroll-pad')), findsOneWidget);
+        expect(sink.mouseEvents, isEmpty);
+
+        // Slide down-diagonal -> emits strictly pure vertical (dx == 0, dy < 0)
+        await g.moveTo(center + const Offset(18, 48));
+        await tester.pump(const Duration(milliseconds: 70));
+        expect(sink.trackpadScrolls, isNotEmpty);
+        expect(
+          sink.trackpadScrolls.every((e) => e.$1 == 0 && e.$2 < 0),
+          isTrue,
+        );
+        sink.trackpadScrolls.clear();
+
+        // Slide right-diagonal -> emits strictly pure horizontal (dx < 0, dy == 0)
+        await g.moveTo(center + const Offset(52, 18));
+        await tester.pump(const Duration(milliseconds: 70));
+        expect(sink.trackpadScrolls, isNotEmpty);
+        expect(
+          sink.trackpadScrolls.every((e) => e.$1 < 0 && e.$2 == 0),
+          isTrue,
+        );
+
+        // Release -> collapses scroll pad, halts periodic scrolling, and never emits middle click.
+        await g.up();
+        await tester.pump();
+        expect(find.byKey(const ValueKey('virtual-mouse-scroll-pad')), findsNothing);
+        expect(sink.mouseEvents, isEmpty);
+        final countAtRelease = sink.trackpadScrolls.length;
+        await tester.pump(const Duration(milliseconds: 80));
+        expect(sink.trackpadScrolls.length, countAtRelease);
+      } finally {
+        bus.resetAll();
+        await store.update(const MacGestureConfig());
+      }
+    });
+
+    testWidgets(
+        'MacLandscapeEdgeHandle and landscape action drawer expose 退出远控 and highlighted 触控板与鼠标操控 zone',
+        (tester) async {
+      final sink = _RecordingSink();
+      final store = MacGestureConfigStore.instance;
+      await store.update(const MacGestureConfig());
+      addTearDown(() => store.update(const MacGestureConfig()));
+      var railDisconnects = 0;
+      var drawerDisconnects = 0;
+
+      // Landscape viewport
+      tester.view.physicalSize = const Size(844, 390);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => Stack(
+              children: [
+                MacLandscapeEdgeHandle(
+                  sink: sink,
+                  configStore: store,
+                  onToggleKeyboard: () {},
+                  onOpenActions: () {
+                    showMacActionDrawer(
+                      context: context,
+                      sink: sink,
+                      configStore: store,
+                      onToggleMute: () {},
+                      onToggleLandscapeHandleSide: () {},
+                      onOpenDisplayOptions: () {},
+                      onOpenMoreActions: () {},
+                      onDisconnect: () => drawerDisconnects++,
+                    );
+                  },
+                  onToggleRotation: () {},
+                  onDisconnect: () => railDisconnects++,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ));
+
+      // Expand landscape quick rail and tap 退出远控
+      await tester.tap(find.byIcon(Icons.chevron_left));
+      await tester.pumpAndSettle();
+      final railExit =
+          find.byKey(const ValueKey('landscape-edge-disconnect-btn'));
+      expect(railExit, findsOneWidget);
+      await tester.tap(railExit);
+      await tester.pumpAndSettle();
+      expect(railDisconnects, 1);
+
+      // Re-expand rail -> open landscape side drawer
+      await tester.tap(find.byIcon(Icons.chevron_left));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('操作'));
+      await tester.pumpAndSettle();
+
+      // Highlighted Touchpad & Mouse zone contains the virtual mouse switch directly
+      expect(
+        find.byKey(const ValueKey('drawer-touch-control-zone')),
+        findsOneWidget,
+      );
+      expect(find.text('触控板与鼠标操控'), findsOneWidget);
+      expect(find.text('悬浮虚拟鼠标'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('switch-virtual-mouse-buttons')),
+        findsOneWidget,
+      );
+
+      // Landscape drawer pinned footer also exposes 退出远控
+      final drawerExit =
+          find.byKey(const ValueKey('drawer-landscape-disconnect-btn'));
+      expect(drawerExit, findsOneWidget);
+      await tester.tap(drawerExit);
+      await tester.pumpAndSettle();
+      expect(drawerDisconnects, 1);
+    });
+
+    test('MacPerFrameInputCoalescer keeps orthogonal single-axis scrolls strictly separated', () {
+      final emitted = <(int, int)>[];
+      void Function()? pendingFlush;
+      final coalescer = MacPerFrameInputCoalescer(
+        onEmitDeltaMove: (_, __) async {},
+        onEmitTrackpadScroll: (dx, dy) => emitted.add((dx, dy)),
+        scheduleFlush: (fn) => pendingFlush = fn,
+      );
+
+      // Same-axis events still coalesce
+      coalescer.enqueueTrackpadScroll(0, -6);
+      coalescer.enqueueTrackpadScroll(0, -8);
+      // Orthogonal switch flushes pending vertical cleanly before buffering horizontal
+      coalescer.enqueueTrackpadScroll(-10, 0);
+      coalescer.enqueueTrackpadScroll(-5, 0);
+      pendingFlush?.call();
+
+      expect(emitted, [(0, -14), (-15, 0)]);
+      expect(emitted.every((e) => e.$1 == 0 || e.$2 == 0), isTrue);
+    });
+
+    testWidgets(
+        'MacVirtualMouseOverlay tears down active 4-way scroll when viewport shrinks below pill height',
+        (tester) async {
+      final sink = _RecordingSink();
+      final bus = MacTouchFeedbackBus();
+      final store = MacGestureConfigStore.instance;
+      await store.update(const MacGestureConfig(showVirtualMouseButtons: true));
+      final viewportHeight = ValueNotifier<double>(400.0);
+
+      try {
+        await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+            body: ValueListenableBuilder<double>(
+              valueListenable: viewportHeight,
+              builder: (context, h, _) => SizedBox(
+                width: 800,
+                height: h,
+                child: MacVirtualMouseOverlay(
+                  sink: sink,
+                  configStore: store,
+                  feedback: bus,
+                  scrollLongPressDuration: const Duration(milliseconds: 120),
+                ),
+              ),
+            ),
+          ),
+        ));
+
+        final middleBtn = find.byKey(const ValueKey('virtual-mouse-middle-btn'));
+        final center = tester.getCenter(middleBtn);
+        final g = await tester.startGesture(center);
+        await tester.pump(const Duration(milliseconds: 150));
+        await g.moveTo(center + const Offset(0, 48));
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.byKey(const ValueKey('virtual-mouse-scroll-pad')), findsOneWidget);
+        expect(sink.trackpadScrolls, isNotEmpty);
+
+        // Shrink viewport below pill height while scrolling -> must stop timers immediately.
+        viewportHeight.value = 30.0;
+        await tester.pump();
+        final countAfterShrink = sink.trackpadScrolls.length;
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(sink.trackpadScrolls.length, countAfterShrink);
+
+        await g.up();
+        // Expand viewport back -> middle button must remain responsive (not stuck).
+        viewportHeight.value = 400.0;
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('virtual-mouse-middle-btn')));
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(
+          sink.mouseEvents,
+          [('down', MouseButtons.wheel), ('up', MouseButtons.wheel)],
+        );
+      } finally {
+        viewportHeight.dispose();
+        bus.resetAll();
+        await store.update(const MacGestureConfig());
+      }
     });
   });
 }

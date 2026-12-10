@@ -1114,6 +1114,7 @@ pub fn main_set_options(json: String) -> hbb_common::anyhow::Result<()> {
         crate::kapi_privacy_guard::OPTION_KAPI_PRIVACY_WALLPAPER_PRESET,
         crate::kapi_privacy_guard::OPTION_KAPI_PRIVACY_WALLPAPER_PATH,
         crate::kapi_privacy_guard::OPTION_KAPI_PRIVACY_EXIT_HOTKEY,
+        crate::kapi_privacy_guard::OPTION_KAPI_PRIVACY_LOCK_ON_EXIT,
         crate::kapi_privacy_guard::OPTION_KAPI_AUTO_UNLOCK_ENABLED,
     ] {
         let current = get_option(key.to_owned());

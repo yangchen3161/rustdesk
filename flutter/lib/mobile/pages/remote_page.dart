@@ -1537,6 +1537,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         unawaited(bind.sessionToggleOption(
             sessionId: sessionId, value: 'disable-clipboard'));
       },
+      onDisconnect: () => clientClose(sessionId, gFFI),
     );
     } finally {
       await privacySub.cancel();
@@ -1759,6 +1760,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                             ffi: gFFI,
                             child: MacVirtualMouseOverlay(
                               sink: _macDockSink,
+                              peerPlatform: gFFI.ffiModel.pi.platform,
                               silentResume: gFFI.ffiModel.silentResumeReconnecting,
                             ),
                           ),
@@ -1777,6 +1779,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                     initialPage: MacActionDrawerPage.monitors,
                                   ),
                                   onToggleRotation: _toggleForcedRotation,
+                                  onDisconnect: () => clientClose(sessionId, gFFI),
                                 ),
                               ],
                             ),

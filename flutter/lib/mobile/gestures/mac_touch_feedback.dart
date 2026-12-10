@@ -67,6 +67,13 @@ class _NativeButtonPress {
     await _sendUp(target);
   }
 
+  void interruptPulse() {
+    _ending = true;
+    _timer?.cancel();
+    final pulse = _pulse;
+    if (pulse != null && !pulse.isCompleted) pulse.complete();
+  }
+
   Future<void> endNow([MacGestureActionSink? fallback]) {
     _ending = true;
     _timer?.cancel();
@@ -163,6 +170,8 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   _RightHoldToken? _activeRightToken;
   final _queuedRightTokens = <_RightHoldToken>{};
 
+  final _queuedMiddleTokens = <_RightHoldToken>{};
+
   Timer? _reticleFadeTimer;
 
   List<MacTouchRipple> get ripples => List.unmodifiable(_ripples);
@@ -180,6 +189,8 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   bool get virtualRightButtonActive =>
       _activeRightToken != null ||
       _queuedRightTokens.any((token) => !token.teardown);
+  bool get virtualMiddleButtonActive =>
+      _queuedMiddleTokens.any((token) => !token.teardown);
 
   Future<void> _queueForSink(
       MacGestureActionSink? sink, Future<void> Function() action) {
@@ -400,6 +411,45 @@ class MacTouchFeedbackBus extends ChangeNotifier {
       unawaited(token.native?.endNow());
     }
     unawaited(releaseRightHold());
+  }
+
+  /// Sends an atomic middle-button click (`down` -> minHoldDuration -> `up`)
+  /// serialized with IME + cursor motion (same `ime.queue` -> `_input` order as
+  /// left holds), while remaining abortable via [forceReleaseMiddleHold].
+  Future<void> tapMiddle(
+    MacGestureActionSink sink, {
+    Duration minHoldDuration = Duration.zero,
+  }) {
+    final token = _RightHoldToken();
+    _queuedMiddleTokens.add(token);
+    notifyListeners();
+    return _queueForSink(sink, () async {
+      try {
+        await Future<void>.value();
+        if (token.teardown) return;
+        final press =
+            token.native = _NativeButtonPress(MouseButtons.wheel, sink);
+        try {
+          await press.down();
+        } finally {
+          if (token.teardown) {
+            await press.endNow();
+          } else {
+            await press.release(minHoldDuration);
+          }
+        }
+      } finally {
+        _queuedMiddleTokens.remove(token);
+        notifyListeners();
+      }
+    });
+  }
+
+  void forceReleaseMiddleHold() {
+    for (final token in _queuedMiddleTokens) {
+      token.teardown = true;
+      token.native?.interruptPulse();
+    }
   }
 
   void moveHeldCursor(MacGestureActionSink sink, Offset delta,

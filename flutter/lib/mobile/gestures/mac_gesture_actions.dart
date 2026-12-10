@@ -299,6 +299,22 @@ class MacPerFrameInputCoalescer {
     if (dx == 0 && dy == 0) return;
     rawEventCount++;
     onStats?.call(1, 0);
+    // Keep pure single-axis scrolls strictly single-axis across orthogonal axis
+    // transitions within the same display frame instead of coalescing into a
+    // diagonal `(dx != 0, dy != 0)` wire event.
+    final incomingSingleAxis = (dx == 0) != (dy == 0);
+    final orthogonalToPending = incomingSingleAxis &&
+        ((dx != 0 && _pendingScrollDx == 0 && _pendingScrollDy != 0) ||
+            (dy != 0 && _pendingScrollDy == 0 && _pendingScrollDx != 0));
+    if (orthogonalToPending) {
+      final prevDx = _pendingScrollDx;
+      final prevDy = _pendingScrollDy;
+      _pendingScrollDx = 0;
+      _pendingScrollDy = 0;
+      onEmitTrackpadScroll(prevDx, prevDy);
+      sentEventCount++;
+      onStats?.call(0, 1);
+    }
     _pendingScrollDx += dx;
     _pendingScrollDy += dy;
     _ensureScheduled();

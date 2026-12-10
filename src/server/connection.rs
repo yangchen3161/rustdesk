@@ -1338,8 +1338,9 @@ impl Connection {
                     #[cfg(target_os = "macos")]
                     {
                         let sk = conn.session_key();
-                        let guard_active = conn.kapi_privacy_guard_active
-                            || crate::kapi_privacy_guard::is_privacy_guard_enabled();
+                        let guard_active = conn.authorized
+                            && (conn.kapi_privacy_guard_active
+                                || crate::kapi_privacy_guard::is_privacy_guard_enabled());
                         let need_fallback_lock = tokio::task::spawn_blocking(move || {
                             Self::macos_close_privacy_serialized(
                                 id,
@@ -1357,10 +1358,14 @@ impl Connection {
                     }
                     #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
                     {
-                        let guard_active = conn.kapi_privacy_guard_active
-                            || crate::kapi_privacy_guard::is_privacy_guard_enabled();
+                        let guard_active = conn.authorized
+                            && (conn.kapi_privacy_guard_active
+                                || crate::kapi_privacy_guard::is_privacy_guard_enabled());
                         let _ = Self::turn_off_privacy_to_msg(id, String::new());
-                        if guard_active && conn.authorized {
+                        if guard_active
+                            && conn.authorized
+                            && crate::kapi_privacy_guard::is_privacy_lock_on_exit_enabled()
+                        {
                             lock_screen().await;
                         }
                     }
@@ -1386,8 +1391,9 @@ impl Connection {
                 #[cfg(target_os = "macos")]
                 {
                     let sk = conn.session_key();
+                    let authorized = conn.authorized;
                     let need_fallback_lock = tokio::task::spawn_blocking(move || {
-                        Self::macos_close_privacy_serialized(id, &sk, false, true, true)
+                        Self::macos_close_privacy_serialized(id, &sk, false, authorized, false)
                     })
                     .await
                     .unwrap_or(false);
@@ -1398,7 +1404,9 @@ impl Connection {
                 #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
                 {
                     crate::kapi_privacy_guard::clear_session_auto_unlocked(id);
-                    if conn.authorized {
+                    if conn.authorized
+                        && crate::kapi_privacy_guard::is_privacy_lock_on_exit_enabled()
+                    {
                         lock_screen().await;
                     }
                 }
@@ -6166,7 +6174,9 @@ impl Connection {
             ) {
                 return false;
             }
-            if !lock_required && !guard_active && !was_auto_unlocked {
+            let lock_for_privacy = crate::kapi_privacy_guard::is_privacy_lock_on_exit_enabled();
+            if !lock_required && (!lock_for_privacy || (!guard_active && !was_auto_unlocked)) {
+                crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
                 privacy_mode::macos::turn_off_before_lock(conn_id);
                 return false;
             }
@@ -6320,6 +6330,7 @@ impl Connection {
         let other_owns_privacy = privacy_mode::get_privacy_mode_conn_id().map_or(false, |id| {
             id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID && id != self.inner.id()
         });
+        let privacy_lock_on_exit = crate::kapi_privacy_guard::is_privacy_lock_on_exit_enabled();
         let should_lock_on_close = !other_owns_privacy
             && crate::kapi_privacy_guard::should_lock_on_close(
                 self.authorized,
@@ -6329,6 +6340,7 @@ impl Connection {
                 self.keyboard,
                 effective_guard_active,
                 auto_unlocked,
+                privacy_lock_on_exit,
             );
         if should_lock_on_close {
             #[cfg(target_os = "macos")]
@@ -6374,13 +6386,40 @@ impl Connection {
                     self.inner.id(),
                     auto_unlocked,
                 );
-            }
-            if effective_guard_active && !handed_off {
-                #[cfg(target_os = "macos")]
-                privacy_mode::macos::turn_off_before_lock(self.inner.id());
-                #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
-                if privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id()) {
-                    let _ = privacy_mode::turn_off_privacy(self.inner.id(), None);
+            } else if !handed_off {
+                if effective_guard_active || owns_privacy || auto_unlocked {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let conn_id = self.inner.id();
+                        let session_key = self.session_key();
+                        let guard_active = self.authorized && effective_guard_active;
+                        let auto_unlocked_auth = self.authorized && auto_unlocked;
+                        let need_fallback_lock = tokio::task::spawn_blocking(move || {
+                            Self::macos_close_privacy_serialized(
+                                conn_id,
+                                &session_key,
+                                guard_active,
+                                auto_unlocked_auth,
+                                false,
+                            )
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if need_fallback_lock {
+                            lock_screen().await;
+                        }
+                    }
+                    #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+                    {
+                        crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
+                        if privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id()) {
+                            let _ = privacy_mode::turn_off_privacy(self.inner.id(), None);
+                        }
+                    }
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    {
+                        crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
+                    }
                 }
             }
         }

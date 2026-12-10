@@ -6,6 +6,7 @@ const String kOptionKapiPrivacyDisplayMode = 'kapi-privacy-display-mode';
 const String kOptionKapiPrivacyWallpaperPreset = 'kapi-privacy-wallpaper-preset';
 const String kOptionKapiPrivacyWallpaperPath = 'kapi-privacy-wallpaper-path';
 const String kOptionKapiPrivacyExitHotkey = 'kapi-privacy-exit-hotkey';
+const String kOptionKapiPrivacyLockOnExit = 'kapi-privacy-lock-on-exit';
 const String kOptionKapiAutoUnlockEnabled = 'kapi-auto-unlock-enabled';
 const String kOptionKapiAutoUnlockPassword = 'kapi-auto-unlock-password';
 const String kOptionKapiAutoUnlockPasswordSet = 'kapi-auto-unlock-password-set';
@@ -72,6 +73,15 @@ KapiPrivacyGuardBindings _resolveBindings(KapiPrivacyGuardBindings? bindings) =>
 bool isKapiPrivacyGuardEnabled({KapiPrivacyGuardBindings? bindings}) {
   final raw =
       _resolveBindings(bindings).getOptionSync(kOptionKapiPrivacyGuard).trim();
+  return raw.toUpperCase() != 'N';
+}
+
+/// Auto-lock screen when exiting Privacy Guard / remote session defaults to ON
+/// (`true`) unless explicitly disabled (`"N"`).
+bool isKapiPrivacyLockOnExitEnabled({KapiPrivacyGuardBindings? bindings}) {
+  final raw = _resolveBindings(bindings)
+      .getOptionSync(kOptionKapiPrivacyLockOnExit)
+      .trim();
   return raw.toUpperCase() != 'N';
 }
 
@@ -188,6 +198,14 @@ Future<void> setKapiPrivacyGuardEnabled(
 }) {
   return _resolveBindings(bindings)
       .setOption(kOptionKapiPrivacyGuard, enabled ? 'Y' : 'N');
+}
+
+Future<void> setKapiPrivacyLockOnExitEnabled(
+  bool enabled, {
+  KapiPrivacyGuardBindings? bindings,
+}) {
+  return _resolveBindings(bindings)
+      .setOption(kOptionKapiPrivacyLockOnExit, enabled ? 'Y' : 'N');
 }
 
 Future<void> setKapiPrivacyDisplayMode(

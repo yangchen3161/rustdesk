@@ -30,6 +30,10 @@ pub const OPTION_KAPI_PRIVACY_WALLPAPER_PATH: &str = "kapi-privacy-wallpaper-pat
 /// Valid values: "" / "ctrl+opt+cmd+p" (default), "ctrl+opt+cmd+esc", "ctrl+opt+cmd+x", "none".
 pub const OPTION_KAPI_PRIVACY_EXIT_HOTKEY: &str = "kapi-privacy-exit-hotkey";
 
+/// Whether ending a Privacy Guard / auto-unlocked session automatically locks the host screen
+/// ("Y" / "" = ON by default, "N" = OFF, restoring the desktop after lifting the shield).
+pub const OPTION_KAPI_PRIVACY_LOCK_ON_EXIT: &str = "kapi-privacy-lock-on-exit";
+
 /// Opt-in macOS lock-screen auto-unlock toggle ("Y" / "").
 /// Requires Privacy Guard enabled, a verified macOS Login Keychain password,
 /// active Privacy Mode shield, and an authenticated owner Ed25519 connect ticket.
@@ -243,6 +247,7 @@ pub fn is_privacy_guard_config_option(key: &str) -> bool {
             | OPTION_KAPI_PRIVACY_WALLPAPER_PRESET
             | OPTION_KAPI_PRIVACY_WALLPAPER_PATH
             | OPTION_KAPI_PRIVACY_EXIT_HOTKEY
+            | OPTION_KAPI_PRIVACY_LOCK_ON_EXIT
             | OPTION_KAPI_AUTO_UNLOCK_ENABLED
     )
 }
@@ -302,7 +307,7 @@ pub fn validate_wallpaper_path_value(value: &str, check_disk: bool) -> ResultTyp
 
 pub fn validate_privacy_guard_option_value(key: &str, value: &str) -> ResultType<()> {
     match key {
-        OPTION_KAPI_PRIVACY_GUARD => {
+        OPTION_KAPI_PRIVACY_GUARD | OPTION_KAPI_PRIVACY_LOCK_ON_EXIT => {
             if value != "" && value != "Y" && value != "N" {
                 bail!("Invalid value for {}: expected '', 'Y', or 'N'", key);
             }
@@ -364,6 +369,14 @@ pub fn is_privacy_guard_enabled() -> bool {
     parse_privacy_guard_enabled(&Config::get_option(OPTION_KAPI_PRIVACY_GUARD))
 }
 
+pub fn parse_privacy_lock_on_exit_enabled(raw: &str) -> bool {
+    !raw.trim().eq_ignore_ascii_case("N")
+}
+
+pub fn is_privacy_lock_on_exit_enabled() -> bool {
+    parse_privacy_lock_on_exit_enabled(&Config::get_option(OPTION_KAPI_PRIVACY_LOCK_ON_EXIT))
+}
+
 pub fn is_privacy_wallpaper_mode_enabled() -> bool {
     parse_privacy_display_uses_wallpaper(&Config::get_option(OPTION_KAPI_PRIVACY_DISPLAY_MODE))
 }
@@ -400,10 +413,9 @@ pub fn can_client_disable_privacy_guard(
 
 /// Decides whether `Connection::on_close` must lock the host screen.
 /// Locks whenever:
-/// - `privacy_guard_active` is still active at disconnect, OR
-/// - `auto_unlocked_session` is true (a Mac unlocked remotely from Lock Screen is ALWAYS
-///   re-locked on disconnect, even if the privacy screen was lifted mid-session), OR
-/// - upstream `lock_after_session_end` applies on a normal disconnect.
+/// - `privacy_lock_on_exit` is enabled AND (`privacy_guard_active` is active at disconnect OR
+///   `auto_unlocked_session` is true), OR
+/// - upstream `lock_after_session_end` applies on a normal disconnect (controller-requested).
 /// Never locks if unauthorized or seamlessly taken over by a same-session reconnect.
 pub fn should_lock_on_close(
     authorized: bool,
@@ -413,12 +425,12 @@ pub fn should_lock_on_close(
     keyboard_enabled: bool,
     privacy_guard_active: bool,
     auto_unlocked_session: bool,
+    privacy_lock_on_exit: bool,
 ) -> bool {
     if !authorized || reconnected {
         return false;
     }
-    privacy_guard_active
-        || auto_unlocked_session
+    ((privacy_guard_active || auto_unlocked_session) && privacy_lock_on_exit)
         || (lock_arg && lock_after_session_end && keyboard_enabled)
 }
 
@@ -1278,29 +1290,58 @@ mod tests {
 
     #[test]
     fn lock_on_close_locks_for_privacy_guard_or_auto_unlocked_session_unless_reconnected() {
-        // Guarded session closing with lock=false (e.g. broken pipe / 12s video timeout) MUST still lock.
+        // Default privacy_lock_on_exit=true: guarded session closing with lock=false MUST still lock.
         assert!(should_lock_on_close(
-            true, false, false, false, false, true, false
+            true, false, false, false, false, true, false, true
         ));
-        // Auto-unlocked session MUST still lock on disconnect even if privacy shield was lifted mid-session.
+        // Default privacy_lock_on_exit=true: auto-unlocked session MUST still lock on disconnect.
         assert!(should_lock_on_close(
-            true, false, false, false, false, false, true
+            true, false, false, false, false, false, true, true
+        ));
+        // When user explicitly disables privacy_lock_on_exit=false: privacy guard and auto-unlocked
+        // sessions lift the shield without locking the screen on disconnect.
+        assert!(!should_lock_on_close(
+            true, false, false, false, false, true, false, false
+        ));
+        assert!(!should_lock_on_close(
+            true, false, false, false, false, false, true, false
+        ));
+        assert!(!should_lock_on_close(
+            true, false, false, false, false, true, true, false
+        ));
+        // Controller-requested lock_after_session_end still works even when privacy_lock_on_exit=false.
+        assert!(should_lock_on_close(
+            true, false, true, true, true, true, false, false
         ));
         // Reconnected session MUST NOT lock.
         assert!(!should_lock_on_close(
-            true, true, true, true, true, true, true
+            true, true, true, true, true, true, true, true
         ));
         // Unauthorized session MUST NEVER lock.
         assert!(!should_lock_on_close(
-            false, false, true, true, true, true, true
+            false, false, true, true, true, true, true, true
         ));
         // Non-guarded, non-auto-unlocked session preserves upstream lock_after_session_end semantics.
         assert!(should_lock_on_close(
-            true, false, true, true, true, false, false
+            true, false, true, true, true, false, false, true
         ));
         assert!(!should_lock_on_close(
-            true, false, false, true, true, false, false
+            true, false, false, true, true, false, false, true
         ));
+    }
+
+    #[test]
+    fn parse_and_validate_privacy_lock_on_exit_option() {
+        assert!(parse_privacy_lock_on_exit_enabled(""));
+        assert!(parse_privacy_lock_on_exit_enabled("Y"));
+        assert!(parse_privacy_lock_on_exit_enabled("y"));
+        assert!(!parse_privacy_lock_on_exit_enabled("N"));
+        assert!(!parse_privacy_lock_on_exit_enabled(" n "));
+        assert!(is_privacy_guard_config_option(OPTION_KAPI_PRIVACY_LOCK_ON_EXIT));
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_LOCK_ON_EXIT, "").is_ok());
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_LOCK_ON_EXIT, "Y").is_ok());
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_LOCK_ON_EXIT, "N").is_ok());
+        assert!(validate_privacy_guard_option_value(OPTION_KAPI_PRIVACY_LOCK_ON_EXIT, "false").is_err());
     }
 
     #[test]
