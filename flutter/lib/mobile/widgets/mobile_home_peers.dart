@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
+import 'package:flutter_hbb/common/widgets/kapi_device_manage_dialogs.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
 import 'package:flutter_hbb/mobile/peer_transfer.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
@@ -31,10 +32,12 @@ class MobileSharedPeerInput {
 
 enum MobilePeerMenuAction {
   fileTransfer,
+  shareDevice,
   toggleFavorite,
   addToMyDevices,
   rename,
   forgetPassword,
+  unbindDevice,
   remove,
 }
 
@@ -66,6 +69,8 @@ List<MobilePeerMenuItemSpec> buildMobilePeerMenuSpecs({
   required bool isZh,
   required bool canAddToMyDevices,
   required bool hasSavedPassword,
+  bool canShare = false,
+  bool canUnbind = false,
   bool canRename = true,
   bool canRemove = true,
 }) {
@@ -74,6 +79,11 @@ List<MobilePeerMenuItemSpec> buildMobilePeerMenuSpecs({
       action: MobilePeerMenuAction.fileTransfer,
       label: isZh ? '传输文件' : 'Transfer file',
     ),
+    if (canShare)
+      MobilePeerMenuItemSpec(
+        action: MobilePeerMenuAction.shareDevice,
+        label: isZh ? '共享给同事' : 'Share with colleague',
+      ),
     if (canAddToMyDevices)
       MobilePeerMenuItemSpec(
         action: MobilePeerMenuAction.addToMyDevices,
@@ -96,12 +106,19 @@ List<MobilePeerMenuItemSpec> buildMobilePeerMenuSpecs({
         action: MobilePeerMenuAction.forgetPassword,
         label: isZh ? '忘记密码' : 'Forget Password',
       ),
+    if (canUnbind)
+      MobilePeerMenuItemSpec(
+        action: MobilePeerMenuAction.unbindDevice,
+        label: isZh ? '解绑设备' : 'Unbind device',
+        isDestructive: true,
+        dividerBefore: true,
+      ),
     if (canRemove)
       MobilePeerMenuItemSpec(
         action: MobilePeerMenuAction.remove,
         label: isZh ? '移除' : 'Remove',
         isDestructive: true,
-        dividerBefore: true,
+        dividerBefore: !canUnbind,
       ),
   ];
 }
@@ -112,6 +129,8 @@ List<PopupMenuEntry<MobilePeerMenuAction>> buildMobilePeerPopupMenuEntries({
   required bool isZh,
   required bool canAddToMyDevices,
   required bool hasSavedPassword,
+  bool canShare = false,
+  bool canUnbind = false,
   bool canRename = true,
   bool canRemove = true,
 }) {
@@ -121,6 +140,8 @@ List<PopupMenuEntry<MobilePeerMenuAction>> buildMobilePeerPopupMenuEntries({
     isZh: isZh,
     canAddToMyDevices: canAddToMyDevices,
     hasSavedPassword: hasSavedPassword,
+    canShare: canShare,
+    canUnbind: canUnbind,
     canRename: canRename,
     canRemove: canRemove,
   );
@@ -945,7 +966,8 @@ class MobileHomeSectionsList extends StatelessWidget {
                               ),
                             ),
                           ],
-                          if (peer.ownedByMe && !entry.isShared) ...[
+                          if (peer.ownedByMe ||
+                              peer.passwordlessScope == 'shared') ...[
                             const SizedBox(width: 6),
                             Container(
                               key: Key(
@@ -2578,12 +2600,23 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     }
     if (!_canUseEntry(entry, sessionKey)) return;
 
+    final canShare = gFFI.userModel.isLogin &&
+        entry.isSyncedPersonal &&
+        !entry.isShared &&
+        peer.ownedByMe;
+    final canUnbind = gFFI.userModel.isLogin &&
+        entry.isSyncedPersonal &&
+        !entry.isShared &&
+        peer.ownedByMe;
+
     final items = buildMobilePeerPopupMenuEntries(
       context: context,
       entry: entry,
       isZh: isZh,
       canAddToMyDevices: canAddToMyDevices,
       hasSavedPassword: hasSavedPassword,
+      canShare: canShare,
+      canUnbind: canUnbind,
       canRename: canRename,
       canRemove: canRemove,
     );
@@ -2605,6 +2638,34 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     switch (selected) {
       case MobilePeerMenuAction.fileTransfer:
         await _handleTapPeer(entry, sessionKey, isFileTransfer: true);
+        break;
+      case MobilePeerMenuAction.shareDevice:
+        await showKapiShareDeviceDialog(
+          context,
+          peer: peer,
+          isZh: isZh,
+        );
+        break;
+      case MobilePeerMenuAction.unbindDevice:
+        final isSelf = !isIOS &&
+            _myId.isNotEmpty &&
+            normalizePeerId(peer.id) == _myId;
+        final unbound = await showKapiUnbindDeviceDialog(
+          context,
+          peer: peer,
+          isSelf: isSelf,
+          isZh: isZh,
+          onUnbound: () async {
+            if (isSelf) {
+              await clearKapiAccountTrust();
+            }
+            await gFFI.userModel.refreshCurrentUser(refreshOtherModels: false);
+            await _loadAllPeers(force: true);
+          },
+        );
+        if (unbound) {
+          showToast(isZh ? '已解绑设备' : 'Device unbound');
+        }
         break;
       case MobilePeerMenuAction.toggleFavorite:
         await _handleToggleFavorite(entry, sessionKey);
