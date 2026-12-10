@@ -765,14 +765,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // State.dispose must reach super.dispose synchronously. Only the native
     // close waits when a peer audio preference still needs to be written.
     bool mayClose() => owner && _ownsStart;
-    final bind = (
-      sessionGetToggleOptionSync: native.sessionGetToggleOptionSync,
-      sessionLockScreen: native.sessionLockScreen,
-      sessionClose: ({required SessionID sessionId}) async {
-        if (restore != null) await restore;
-        if (mayClose()) await native.sessionClose(sessionId: sessionId);
-      },
-    );
     unawaited(AndroidSessionKeepalive.endSession(_keepaliveToken));
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
@@ -791,20 +783,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final sid = sessionId;
     unawaited(MobileBackgroundKeepalive.endSession(sid.toString()));
     gFFI.ffiModel.clearSilentResumeReconnect(leavingSession: true);
-    final shouldAutoLockOnClose = gFFI.ffiModel.pi.isSet.isTrue &&
-        gFFI.ffiModel.waitForFirstImage.isFalse &&
-        mayClose() &&
-        gFFI.ffiModel.keyboard &&
-        !gFFI.ffiModel.viewOnly &&
-        !gFFI.ffiModel.isPeerAndroid &&
-        ownsNativeSession &&
-        bind.sessionGetToggleOptionSync(
-            sessionId: sid, arg: 'lock-after-session-end');
     if (ownsNativeSession) {
-      unawaited(gFFI.closeRegisteredNativeSession(
-          _attemptToken,
-          () => closeMobileRemoteSession(sid,
-              lockOnClose: shouldAutoLockOnClose)));
+      unawaited(gFFI.closeRegisteredNativeSession(_attemptToken, () async {
+        if (restore != null) await restore;
+        await native.sessionClose(sessionId: sid);
+      }));
     }
     // https://github.com/flutter/flutter/issues/64935
     super.dispose();
@@ -838,8 +821,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
     clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
     inputModel.keyboardInputAllowed = true;
-    await gFFI.closeAttempt(
-        closeSession: !shouldAutoLockOnClose, attemptToken: _attemptToken);
+    await gFFI.closeAttempt(closeSession: true, attemptToken: _attemptToken);
     _timer?.cancel();
     if (!mayClose()) {
       _completeKeepaliveHandoff(false);
@@ -1299,13 +1281,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             kRemoteImageQualityBalanced;
     final viewStyle = await bind.sessionGetViewStyle(sessionId: sessionId) ??
         kRemoteViewStyleAdaptive;
-    final osPassword =
-        await bind.sessionGetOption(sessionId: sessionId, arg: 'os-password') ??
-            '';
-    final autoUnlock = (await bind.sessionGetOption(
-                sessionId: sessionId, arg: 'auto-login') ??
-            '')
-        .isNotEmpty;
     if (!mounted) return;
 
     final pi = gFFI.ffiModel.pi;
@@ -1316,8 +1291,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         sessionId: sessionId, arg: 'show-quality-monitor');
     final followCursor = bind.sessionGetToggleOptionSync(
         sessionId: sessionId, arg: 'follow-remote-cursor');
-    final autoLock = bind.sessionGetToggleOptionSync(
-        sessionId: sessionId, arg: 'lock-after-session-end');
     final disableClipboard = bind.sessionGetToggleOptionSync(
         sessionId: sessionId, arg: 'disable-clipboard');
     final privacyModeState = PrivacyModeState.find(widget.id);
@@ -1330,9 +1303,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         (pi.platform == kPeerPlatformLinux ||
             pi.platform == kPeerPlatformWindows ||
             pi.platform == kPeerPlatformMacOS);
-    final canRecord =
-        bind.mainGetLocalOption(key: kOptionHideRecordingButton) != 'Y' &&
-            (gFFI.recordingModel.start || perms['recording'] != false);
+    final canSendCtrlAltDel = !gFFI.ffiModel.viewOnly &&
+        gFFI.ffiModel.keyboard &&
+        (pi.platform == kPeerPlatformLinux || pi.sasEnabled);
 
     final privacyNotifier = ValueNotifier<bool>(privacyModeState.isNotEmpty);
     final privacySub = privacyModeState.listen((val) {
@@ -1382,16 +1355,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         viewStyle: viewStyle,
         showQualityMonitor: showQM,
         followRemoteCursor: followCursor,
-        autoUnlockOnConnect: autoUnlock,
-        autoLockOnDisconnect: autoLock,
-        osPassword: osPassword,
         supportsPrivacyMode: privacyMenus.isNotEmpty,
         isPrivacyModeOn: privacyModeState.isNotEmpty,
         isViewOnly: gFFI.ffiModel.viewOnly,
         isClipboardDisabled: disableClipboard,
-        isRecording: gFFI.recordingModel.start,
         canRestartRemote: canRestart,
-        canToggleRecording: canRecord,
+        canSendCtrlAltDel: canSendCtrlAltDel,
         monitors: _readMonitorSnapshot(),
       ),
       onToggleMute: () {
@@ -1400,14 +1369,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       },
       onToggleLandscapeHandleSide: () {
         setState(() => _landscapeHandleOnLeft = !_landscapeHandleOnLeft);
-      },
-      onOpenDisplayOptions: () {
-        setState(() => _showEdit = false);
-        showOptions(context, widget.id, gFFI.dialogManager);
-      },
-      onOpenMoreActions: () {
-        setState(() => _showEdit = false);
-        showActions(widget.id);
       },
       onSetImageQuality: (value) {
         unawaited(
@@ -1431,63 +1392,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       onToggleFollowRemoteCursor: () {
         unawaited(bind.sessionToggleOption(
             sessionId: sessionId, value: 'follow-remote-cursor'));
-      },
-      onSetAutoUnlock: (enabled) {
-        unawaited(bind.sessionPeerOption(
-          sessionId: sessionId,
-          name: 'auto-login',
-          value: enabled ? 'Y' : '',
-        ));
-      },
-      onSaveOsPassword: (pwd) {
-        unawaited(bind.sessionPeerOption(
-          sessionId: sessionId,
-          name: 'os-password',
-          value: pwd,
-        ));
-      },
-      onSetAutoLock: (enabled) {
-        final current = bind.sessionGetToggleOptionSync(
-            sessionId: sessionId, arg: 'lock-after-session-end');
-        if (current != enabled) {
-          unawaited(bind.sessionToggleOption(
-              sessionId: sessionId, value: 'lock-after-session-end'));
-        }
-      },
-      onLocalTextInputActiveChanged: (active) {
-        _macLocalDialogInputActive = active;
-        if (active) {
-          _timer?.cancel();
-          if (mounted) {
-            _mobileFocusNode.unfocus();
-            _physicalFocusNode.unfocus();
-            _mobileFocusNode.canRequestFocus = false;
-            _physicalFocusNode.canRequestFocus = false;
-          }
-          if (isAndroid) {
-            unawaited(gFFI.invokeMethod("enable_soft_keyboard", true));
-          }
-        } else {
-          if (mounted) {
-            _mobileFocusNode.canRequestFocus = true;
-            _physicalFocusNode.canRequestFocus = true;
-          }
-          unawaited(SystemChannels.textInput.invokeMethod('TextInput.hide'));
-          SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-              overlays: []);
-          if (isAndroid &&
-              !_showEdit &&
-              gFFI.chatModel.chatWindowOverlayEntry == null &&
-              gFFI.ffiModel.pi.version.isNotEmpty) {
-            unawaited(gFFI.invokeMethod("enable_soft_keyboard", false));
-          }
-          if (mounted) {
-            _physicalFocusNode.requestFocus();
-          }
-        }
-      },
-      onUnlockNow: (pwd) {
-        unawaited(bind.sessionInputOsPassword(sessionId: sessionId, value: pwd));
       },
       onLockNow: () {
         unawaited(bind.sessionLockScreen(sessionId: sessionId));
@@ -1524,14 +1428,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       onRefreshVideo: () {
         sessionRefreshVideo(sessionId, pi);
       },
+      onSendCtrlAltDel: () {
+        unawaited(bind.sessionCtrlAltDel(sessionId: sessionId));
+      },
       onRestartRemote: () {
         showRestartRemoteDevice(pi, widget.id, sessionId, gFFI.dialogManager);
-      },
-      onOpenChat: () {
-        onPressedTextChat(widget.id);
-      },
-      onToggleRecording: () {
-        gFFI.recordingModel.toggle();
       },
       onToggleDisableClipboard: () {
         unawaited(bind.sessionToggleOption(
@@ -1893,25 +1794,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                     () => _showGestureHelp = !_showGestureHelp),
                               ),
                             ]) +
-                  (isWeb
-                      ? []
-                      : <Widget>[
-                          futureBuilder(
-                              future: gFFI.invokeMethod(
-                                  "get_value", "KEY_IS_SUPPORT_VOICE_CALL"),
-                              hasData: (isSupportVoiceCall) => IconButton(
-                                    color: Colors.white,
-                                    icon: isAndroid && isSupportVoiceCall
-                                        ? SvgPicture.asset('assets/chat.svg',
-                                            colorFilter: ColorFilter.mode(
-                                                Colors.white, BlendMode.srcIn))
-                                        : Icon(Icons.message),
-                                    onPressed: () =>
-                                        isAndroid && isSupportVoiceCall
-                                            ? showChatOptions(widget.id)
-                                            : onPressedTextChat(widget.id),
-                                  ))
-                        ]) +
                   [
                     IconButton(
                       color: Colors.white,
@@ -2125,9 +2007,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   void _registerMobileChatShortcut() {
-    if (!isMobile) return;
-    gFFI.shortcutModel.register(kShortcutActionToggleChat,
-        () => onPressedTextChat(widget.id, requestSoftKeyboard: false));
+    // Text chat overlay is disabled in KapiDesk.
+    gFFI.shortcutModel.unregister(kShortcutActionToggleChat);
   }
 
   onPressedTextChat(String id, {bool requestSoftKeyboard = true}) {

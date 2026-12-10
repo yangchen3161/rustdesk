@@ -835,13 +835,13 @@ bool isSafeOsLoginPeer(String peerPlatform, String peerVersion) {
 
 /// Formats the compact status summary shown on the Level-1 "安全" menu row.
 String formatSecurityDrawerSummary({
-  required bool autoUnlock,
-  required bool autoLock,
+  bool isPrivacyOn = false,
+  bool isViewOnly = false,
 }) {
-  if (autoUnlock && autoLock) return '自动解锁 · 自动锁屏';
-  if (autoUnlock) return '已开自动解锁';
-  if (autoLock) return '已开自动锁屏';
-  return '未开启';
+  if (isPrivacyOn && isViewOnly) return '防窥中 · 仅观看';
+  if (isPrivacyOn) return '防窥保护中';
+  if (isViewOnly) return '仅观看中';
+  return '锁屏 · 仅观看';
 }
 
 /// Lightweight `(width, height)` resolution descriptor decoupled from FFI models.

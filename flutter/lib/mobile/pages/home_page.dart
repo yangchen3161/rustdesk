@@ -2,12 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/kapi_app_updater.dart';
 import 'package:flutter_hbb/common/widgets/kapi_update_widgets.dart';
 import 'package:flutter_hbb/mobile/mobile_connect_warmup.dart';
-import 'package:flutter_hbb/mobile/pages/server_page.dart';
 import 'package:flutter_hbb/mobile/pages/settings_page.dart';
 import 'package:flutter_hbb/web/settings_page.dart';
 import 'package:get/get.dart';
 import '../../common.dart';
-import '../../common/widgets/chat_page.dart';
 import '../../models/platform_model.dart';
 import '../../models/state_model.dart';
 import '../widgets/mobile_sso_action.dart';
@@ -34,10 +32,8 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final List<PageShape> _pages = [];
   final GlobalKey<ConnectionPageState> _connectionPageKey =
       GlobalKey<ConnectionPageState>();
-  int _chatPageTabIndex = -1;
-  bool get isChatPageCurrentTab => isAndroid
-      ? _selectedIndex == _chatPageTabIndex
-      : false; // change this when ios have chat page
+  // KapiDesk mobile unifies Android and iOS as a 2-tab controller (Connection + Settings).
+  bool get isChatPageCurrentTab => false;
 
   void refreshPages() {
     setState(() {
@@ -97,11 +93,10 @@ class HomePageState extends State<HomePage> with WidgetsBindingObserver {
             : [],
       ));
     }
-    if (isAndroid && !bind.isOutgoingOnly()) {
-      _chatPageTabIndex = _pages.length;
-      _pages.addAll([ChatPage(type: ChatPageType.mobileMain), ServerPage()]);
-    }
     _pages.add(SettingsPage());
+    if (_selectedIndex >= _pages.length) {
+      _selectedIndex = 0;
+    }
   }
 
   @override

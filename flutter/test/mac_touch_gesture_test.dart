@@ -1895,10 +1895,8 @@ void main() {
             DirectTouchScrollLayout.singleFingerPanTwoFingerScroll,
       ));
 
-      var savedPwd = '';
-      var autoUnlockState = false;
-      final autoLockValues = <bool>[];
-      final localInputStates = <bool>[];
+      var lockNowCalls = 0;
+      final viewOnlyValues = <bool>[];
 
       await tester.pumpWidget(
         MaterialApp(
@@ -1915,12 +1913,8 @@ void main() {
                   ),
                   onToggleMute: () {},
                   onToggleLandscapeHandleSide: () {},
-                  onOpenDisplayOptions: () {},
-                  onOpenMoreActions: () {},
-                  onSaveOsPassword: (p) => savedPwd = p,
-                  onSetAutoUnlock: (v) => autoUnlockState = v,
-                  onSetAutoLock: (v) => autoLockValues.add(v),
-                  onLocalTextInputActiveChanged: (v) => localInputStates.add(v),
+                  onLockNow: () => lockNowCalls++,
+                  onSetViewOnly: (v) => viewOnlyValues.add(v),
                   configStore: store,
                 ),
                 child: const Text('open'),
@@ -2001,7 +1995,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('direct-touch-layout-row')), findsNothing);
 
-      // Navigate into "安全" Level-2 subpage and verify decoupled auto-unlock & auto-lock
+      // Navigate into "安全" Level-2 subpage and verify streamlined KapiDesk
+      // controls (one-tap lock + view-only; legacy auto-unlock/auto-lock/OS-password removed)
       // while remaining strictly within the 50% portrait height cap.
       final securityEntry = find.byKey(const ValueKey('drawer-entry-security'));
       await tester.ensureVisible(securityEntry);
@@ -2014,30 +2009,19 @@ void main() {
             .height,
         lessThanOrEqualTo(430.5),
       );
-      expect(find.text('远程开始，自动解锁'), findsOneWidget);
-      expect(find.text('远程结束，自动锁屏'), findsOneWidget);
+      expect(find.byKey(const ValueKey('btn-lock-now')), findsOneWidget);
+      expect(find.byKey(const ValueKey('switch-view-only')), findsOneWidget);
+      expect(find.byKey(const ValueKey('switch-auto-unlock')), findsNothing);
+      expect(find.byKey(const ValueKey('switch-auto-lock')), findsNothing);
+      expect(find.byKey(const ValueKey('row-os-password')), findsNothing);
+      expect(find.byKey(const ValueKey('btn-unlock-now')), findsNothing);
+      expect(find.text('远程开始，自动解锁'), findsNothing);
+      expect(find.text('远程结束，自动锁屏'), findsNothing);
 
-      // Turning on auto-unlock with no saved password prompts the dark password dialog
-      // and notifies the host page so Android IME can open without focus theft.
-      await tester.tap(find.byKey(const ValueKey('switch-auto-unlock')));
-      await tester.pumpAndSettle();
-      expect(localInputStates, [true]);
-      expect(find.byKey(const ValueKey('os-password-field')), findsOneWidget);
-      await tester.enterText(
-          find.byKey(const ValueKey('os-password-field')), 'secret123');
-      await tester.tap(find.byKey(const ValueKey('os-password-save-btn')));
-      await tester.pumpAndSettle();
-      expect(localInputStates, [true, false]);
-      expect(savedPwd, 'secret123');
-      expect(autoUnlockState, isTrue);
-      expect(autoLockValues, isEmpty);
-
-      // Toggling auto-lock works completely independently of auto-unlock and
-      // passes the explicit boolean state.
-      await tester.tap(find.byKey(const ValueKey('switch-auto-lock')));
+      // Toggling view-only updates local state cleanly.
+      await tester.tap(find.byKey(const ValueKey('switch-view-only')));
       await tester.pump();
-      expect(autoLockValues, [true]);
-      expect(autoUnlockState, isTrue);
+      expect(viewOnlyValues, [true]);
 
       // Dragging slightly or triggering a route rebuild must NOT reset the
       // drawer back to Level-1 root or wipe local toggle state.
@@ -2054,7 +2038,14 @@ void main() {
       // Returning to Level-1 shows live summary on "安全" row.
       await tester.tap(find.byKey(const ValueKey('drawer-back-btn')));
       await tester.pumpAndSettle();
-      expect(find.text('自动解锁 · 自动锁屏'), findsOneWidget);
+      expect(find.text('仅观看中'), findsOneWidget);
+
+      // Re-entering Security and tapping "立即锁屏" triggers lock callback & closes drawer.
+      await tester.tap(find.byKey(const ValueKey('drawer-entry-security')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('btn-lock-now')));
+      await tester.pumpAndSettle();
+      expect(lockNowCalls, 1);
 
       // Reset store to defaults so other tests are unaffected.
       await store.update(const MacGestureConfig());
@@ -2274,11 +2265,7 @@ void main() {
           (tester) async {
         await openDrawer(tester, size);
         await tapDrawerControl(tester, 'drawer-entry-security');
-        await tapDrawerControl(tester, 'switch-auto-unlock');
-        await tester.enterText(
-            find.byKey(const ValueKey('os-password-field')), 'rotation-test');
-        await tapDrawerControl(tester, 'os-password-save-btn');
-        await tapDrawerControl(tester, 'switch-auto-lock');
+        await tapDrawerControl(tester, 'switch-view-only');
 
         tester.view.physicalSize = Size(size.height, size.width);
         await tester.pumpAndSettle();
@@ -2295,11 +2282,11 @@ void main() {
         }
         expect(
             find.byKey(const ValueKey('drawer-page-security')), findsOneWidget);
-        expect(find.text('已保存 ••••••'), findsOneWidget);
-        for (final key in ['switch-auto-unlock', 'switch-auto-lock']) {
-          expect(
-              tester.widget<Switch>(find.byKey(ValueKey(key))).value, isTrue);
-        }
+        expect(
+            tester
+                .widget<Switch>(find.byKey(const ValueKey('switch-view-only')))
+                .value,
+            isTrue);
         await tester.tapAt(const Offset(10, 10));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('mac-action-drawer-shell')),
@@ -2326,7 +2313,7 @@ void main() {
                   : 'drawer-entry-$page');
           expect(find.byKey(ValueKey('drawer-page-$page')), findsOneWidget);
           if (page == 'security') {
-            expect(find.text('✓ 1.5.3 锁屏安全检测'), findsOneWidget);
+            expect(find.byKey(const ValueKey('btn-lock-now')), findsOneWidget);
           }
           expect(tester.takeException(), isNull, reason: page);
           await tapDrawerControl(tester, 'drawer-back-btn');
@@ -2341,20 +2328,20 @@ void main() {
       expect(isSafeOsLoginPeer(kPeerPlatformMacOS, '1.5.0'), isFalse);
       expect(isSafeOsLoginPeer(kPeerPlatformLinux, '1.5.3'), isFalse);
       expect(
-        formatSecurityDrawerSummary(autoUnlock: false, autoLock: false),
-        '未开启',
+        formatSecurityDrawerSummary(isPrivacyOn: false, isViewOnly: false),
+        '锁屏 · 仅观看',
       );
       expect(
-        formatSecurityDrawerSummary(autoUnlock: true, autoLock: false),
-        '已开自动解锁',
+        formatSecurityDrawerSummary(isPrivacyOn: true, isViewOnly: false),
+        '防窥保护中',
       );
       expect(
-        formatSecurityDrawerSummary(autoUnlock: false, autoLock: true),
-        '已开自动锁屏',
+        formatSecurityDrawerSummary(isPrivacyOn: false, isViewOnly: true),
+        '仅观看中',
       );
       expect(
-        formatSecurityDrawerSummary(autoUnlock: true, autoLock: true),
-        '自动解锁 · 自动锁屏',
+        formatSecurityDrawerSummary(isPrivacyOn: true, isViewOnly: true),
+        '防窥中 · 仅观看',
       );
     });
 

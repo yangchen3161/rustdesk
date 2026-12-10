@@ -412,17 +412,18 @@ pub fn can_client_disable_privacy_guard(
 }
 
 /// Decides whether `Connection::on_close` must lock the host screen.
-/// Locks whenever:
-/// - `privacy_lock_on_exit` is enabled AND (`privacy_guard_active` is active at disconnect OR
-///   `auto_unlocked_session` is true), OR
-/// - upstream `lock_after_session_end` applies on a normal disconnect (controller-requested).
+/// Locks ONLY when host-side `privacy_lock_on_exit` is enabled AND
+/// (`privacy_guard_active` is active at disconnect OR `auto_unlocked_session` is true).
+/// Legacy controller-side `lock_after_session_end` is intentionally ignored so
+/// host policy is the single source of truth (explicit one-shot `Insert Lock`
+/// via `Misc::LockScreen` remains unaffected).
 /// Never locks if unauthorized or seamlessly taken over by a same-session reconnect.
 pub fn should_lock_on_close(
     authorized: bool,
     reconnected: bool,
-    lock_arg: bool,
-    lock_after_session_end: bool,
-    keyboard_enabled: bool,
+    _lock_arg: bool,
+    _lock_after_session_end: bool,
+    _keyboard_enabled: bool,
     privacy_guard_active: bool,
     auto_unlocked_session: bool,
     privacy_lock_on_exit: bool,
@@ -430,8 +431,7 @@ pub fn should_lock_on_close(
     if !authorized || reconnected {
         return false;
     }
-    ((privacy_guard_active || auto_unlocked_session) && privacy_lock_on_exit)
-        || (lock_arg && lock_after_session_end && keyboard_enabled)
+    (privacy_guard_active || auto_unlocked_session) && privacy_lock_on_exit
 }
 
 /// Pure policy gate deciding whether an incoming desktop session may trigger
@@ -1309,8 +1309,9 @@ mod tests {
         assert!(!should_lock_on_close(
             true, false, false, false, false, true, true, false
         ));
-        // Controller-requested lock_after_session_end still works even when privacy_lock_on_exit=false.
-        assert!(should_lock_on_close(
+        // Legacy controller-requested lock_after_session_end MUST NOT override
+        // host privacy_lock_on_exit=false.
+        assert!(!should_lock_on_close(
             true, false, true, true, true, true, false, false
         ));
         // Reconnected session MUST NOT lock.
@@ -1321,8 +1322,9 @@ mod tests {
         assert!(!should_lock_on_close(
             false, false, true, true, true, true, true, true
         ));
-        // Non-guarded, non-auto-unlocked session preserves upstream lock_after_session_end semantics.
-        assert!(should_lock_on_close(
+        // Non-guarded, non-auto-unlocked session does NOT lock via legacy
+        // controller lock_after_session_end either (explicit LockScreen only).
+        assert!(!should_lock_on_close(
             true, false, true, true, true, false, false, true
         ));
         assert!(!should_lock_on_close(
