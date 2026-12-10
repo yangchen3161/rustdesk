@@ -1084,13 +1084,12 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
 }
 
 pub fn check_software_update() {
-    if is_custom_client() {
-        return;
-    }
-    let opt = LocalConfig::get_option(keys::OPTION_ENABLE_CHECK_UPDATE);
-    if config::option2bool(keys::OPTION_ENABLE_CHECK_UPDATE, &opt) {
-        std::thread::spawn(move || allow_err!(do_check_software_update()));
-    }
+    // KapiDesk manages updates exclusively via KapiAppUpdateController against
+    // https://123.kapi.work/downloads/kapidesk/channels/stable/manifest.json.
+    // Never query upstream https://api.rustdesk.com/version/latest, which
+    // advertises upstream RustDesk releases incompatible with KapiDesk.app's
+    // bundle name, signing identity, and custom features.
+    clear_software_update_url();
 }
 
 pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String> {
@@ -1199,10 +1198,18 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
     Ok(())
 }
 
-// No need to check `danger_accept_invalid_cert` for now.
-// Because the url is always `https://api.rustdesk.com/version/latest`.
+// KapiDesk manages updates exclusively via KapiAppUpdateController against
+// https://123.kapi.work/downloads/kapidesk/channels/stable/manifest.json.
+// Never query upstream https://api.rustdesk.com/version/latest (neither from
+// the GUI nor from the macOS root LaunchDaemon auto-updater).
+pub fn do_check_software_update() -> hbb_common::ResultType<()> {
+    clear_software_update_url();
+    Ok(())
+}
+
+#[allow(dead_code)]
 #[tokio::main(flavor = "current_thread")]
-pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
+async fn _unused_upstream_do_check_software_update() -> hbb_common::ResultType<()> {
     let (request, url) =
         hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
     let proxy_conf = Config::get_socks();
@@ -2178,7 +2185,10 @@ pub fn handle_url_scheme(url: String) {
     #[cfg(not(target_os = "ios"))]
     if let Err(err) = crate::ipc::send_url_scheme(url.clone()) {
         log::debug!("Send the url to the existing flutter process failed, {}. Let's open a new program to handle this.", err);
-        let _ = crate::run_me(vec![url]);
+        if let Ok(_child) = crate::run_me(vec![url]) {
+            #[cfg(target_os = "macos")]
+            crate::platform::macos::activate_process_by_pid(_child.id() as i32);
+        }
     }
 }
 
@@ -3897,5 +3907,18 @@ mod tests {
             "timed out",
         ));
         assert!(!is_ipv6_route_unavailable_err(&timed_out));
+    }
+
+    #[test]
+    fn check_software_update_clears_upstream_url_for_kapidesk() {
+        *SOFTWARE_UPDATE_URL.lock().unwrap() =
+            "https://github.com/rustdesk/rustdesk/releases/tag/1.5.5".to_owned();
+        check_software_update();
+        assert!(SOFTWARE_UPDATE_URL.lock().unwrap().is_empty());
+
+        *SOFTWARE_UPDATE_URL.lock().unwrap() =
+            "https://github.com/rustdesk/rustdesk/releases/tag/1.5.5".to_owned();
+        assert!(do_check_software_update().is_ok());
+        assert!(SOFTWARE_UPDATE_URL.lock().unwrap().is_empty());
     }
 }

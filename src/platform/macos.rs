@@ -119,6 +119,7 @@ extern "C" {
     fn MacSetMode(display: u32, width: u32, height: u32, tryHiDPI: bool) -> BOOL;
     fn CGWarpMouseCursorPosition(newCursorPosition: CGPoint) -> CGError;
     fn CGAssociateMouseAndMouseCursorPosition(connected: BooleanT) -> CGError;
+    fn MacActivateProcessByPid(pid: i32);
 }
 
 pub fn major_version() -> u32 {
@@ -2219,11 +2220,110 @@ fn get_server_start_time(sys: &mut System, path: &Path) -> Option<(i64, Pid)> {
     None
 }
 
+fn is_macos_background_helper_arg(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--server"
+            | "--cm"
+            | "--tray"
+            | "--service"
+            | "--whiteboard"
+            | "--install"
+            | "--uninstall"
+            | "--silent-install"
+            | "--install-service"
+            | "--uninstall-service"
+            | "--update"
+            | "--remove"
+            | "--import-config"
+            | "--version"
+            | "--build-date"
+            | "--check-hwcodec-config"
+            | "--password"
+            | "--set-unlock-pin"
+            | "--get-id"
+            | "--set-id"
+            | "--config"
+            | "--option"
+            | "--assign"
+            | "--deploy"
+    )
+}
+
+pub fn activate_process_by_pid(pid: i32) {
+    if pid > 0 {
+        unsafe {
+            MacActivateProcessByPid(pid);
+        }
+    }
+}
+
+pub fn find_running_gui_pid() -> Option<i32> {
+    let cur_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(p).ok())?;
+    let cur_pid = std::process::id();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessRefreshKind::new());
+    let my_uid = sys
+        .process((cur_pid as usize).into())
+        .and_then(|p| p.user_id())?;
+    let mut best: Option<(u64, i32)> = None;
+    for (pid, proc_) in sys.processes() {
+        let raw_pid = pid.as_u32();
+        if raw_pid == cur_pid || raw_pid > i32::MAX as u32 {
+            continue;
+        }
+        // Only match same-UID processes with readable cmd/start_time so foreign-UID
+        // or root processes (which sysinfo exposes with empty cmd and start_time == 0)
+        // can never shadow the current user's GUI window.
+        if proc_.user_id() != Some(my_uid) {
+            continue;
+        }
+        if proc_.cmd().is_empty() || proc_.start_time() == 0 {
+            continue;
+        }
+        let Ok(exe) = std::fs::canonicalize(proc_.exe()) else {
+            continue;
+        };
+        if exe != cur_exe {
+            continue;
+        }
+        if proc_
+            .cmd()
+            .iter()
+            .skip(1)
+            .any(|arg| is_macos_background_helper_arg(arg))
+        {
+            continue;
+        }
+        let candidate = (proc_.start_time(), raw_pid as i32);
+        if best.map_or(true, |prev| candidate < prev) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, pid)| pid)
+}
+
+pub fn activate_running_gui_process() -> bool {
+    if let Some(pid) = find_running_gui_pid() {
+        activate_process_by_pid(pid);
+        true
+    } else {
+        false
+    }
+}
+
 pub fn handle_application_should_open_untitled_file() {
     hbb_common::log::debug!("icon clicked on finder");
     let x = std::env::args().nth(1).unwrap_or_default();
     if x == "--server" || x == "--cm" || x == "--tray" {
+        // Yield activation on the helper's main thread while LaunchServices focus
+        // belongs to us, then ask the GUI process via ipc_url (or spawn it).
+        activate_running_gui_process();
         std::thread::spawn(move || crate::handle_url_scheme("".to_lowercase()));
+    } else if !is_macos_background_helper_arg(&x) {
+        activate_process_by_pid(std::process::id() as i32);
     }
 }
 
@@ -2751,5 +2851,46 @@ mod update_tests {
         assert!(rendered.contains("/Library/LaunchAgents/com.carriez.RustDesk_server.plist"));
         assert!(rendered.contains("launchctl print system/com.carriez.RustDesk_service"));
         assert!(rendered.contains("launchctl bootstrap system /Library/LaunchDaemons/com.carriez.RustDesk_service.plist"));
+    }
+
+    #[test]
+    fn macos_background_helper_arg_classification() {
+        for flag in [
+            "--server",
+            "--cm",
+            "--tray",
+            "--service",
+            "--whiteboard",
+            "--install",
+            "--uninstall",
+            "--silent-install",
+            "--install-service",
+            "--uninstall-service",
+            "--update",
+            "--remove",
+            "--import-config",
+            "--version",
+            "--build-date",
+            "--check-hwcodec-config",
+            "--password",
+            "--set-unlock-pin",
+            "--get-id",
+            "--set-id",
+            "--config",
+            "--option",
+            "--assign",
+            "--deploy",
+        ] {
+            assert!(
+                is_macos_background_helper_arg(flag),
+                "expected {flag} to be classified as background helper"
+            );
+        }
+        for gui_arg in ["", "kapidesk://123456", "rustdesk://123456", "--connect"] {
+            assert!(
+                !is_macos_background_helper_arg(gui_arg),
+                "expected {gui_arg:?} to be classified as GUI process"
+            );
+        }
     }
 }

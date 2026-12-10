@@ -14,15 +14,14 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_peers_panel.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_sso_login.dart';
-import 'package:flutter_hbb/desktop/widgets/update_progress.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
+import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 
 /// Matches upstream `ConnectionPage` peer autocomplete filtering: strips spaces
@@ -395,7 +394,6 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
 
   bool _showPassword = false;
   bool _permanentPasswordSet = false;
-  bool _updateCardDismissed = false;
   Timer? _statusTimer;
   bool _registeredIdController = false;
   bool _registeredTextController = false;
@@ -724,79 +722,42 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     }
   }
 
-  KapiHomeUpdateNotice? _buildUpdateNotice(String updateUrl) {
+  KapiHomeUpdateNotice? _buildUpdateNotice() {
     final hideHelpCards =
         bind.mainGetBuildinOption(key: kOptionHideHelpCards) == 'Y';
-    if (isMacOS) {
-      final updater = KapiAppUpdateController.instance;
-      if (hideHelpCards || !updater.shouldShowSoftBanner) {
-        return null;
-      }
-      final remote = updater.remote;
-      if (remote == null) return null;
-      final isZh = _isZhUi;
-      return KapiHomeUpdateNotice(
-        label: formatKapiSoftUpdateLabel(
-          currentVersion: updater.currentVersion,
-          latestVersion: remote.version,
-          isZh: isZh,
-        ),
-        actionLabel: isZh ? '立即更新' : kapiTranslate('Update'),
-        onAction: () {
-          unawaited(
-            _updateGateKey.currentState?.openUpdateDialog(autoStart: true) ??
-                showKapiUpdateDialog(
-                  context,
-                  controller: updater,
-                  autoStart: true,
-                ),
-          );
-        },
-        changelogLabel: isZh ? '下载页' : 'Download Page',
-        onOpenChangelog: () {
-          unawaited(updater.openFallbackDownloadPage());
-        },
-        onDismiss: () {
-          updater.dismissOptionalUpdate();
-          widget.onIncomingOnlySizeChanged?.call();
-        },
-      );
-    }
-
-    if (hideHelpCards ||
-        _updateCardDismissed ||
-        bind.isCustomClient() ||
-        updateUrl.isEmpty ||
-        !bind.mainUriPrefixSync().contains('rustdesk')) {
+    if (!isMacOS) {
       return null;
     }
-    final isToUpdate = (isWindows || isMacOS) && bind.mainIsInstalled();
-    final newVersion = bind.mainGetNewVersion();
-    final rawAppName = bind.mainGetAppNameSync();
-    final brandName = resolveKapiMacBrandName(rawAppName);
+    final updater = KapiAppUpdateController.instance;
+    if (hideHelpCards || !updater.shouldShowSoftBanner) {
+      return null;
+    }
+    final remote = updater.remote;
+    if (remote == null) return null;
+    final isZh = _isZhUi;
     return KapiHomeUpdateNotice(
-      label: kapiBrandizeText(
-        '${kapiTranslate("new-version-of-{$rawAppName}-tip")} ($newVersion).',
-        brandName: brandName,
+      label: formatKapiSoftUpdateLabel(
+        currentVersion: updater.currentVersion,
+        latestVersion: remote.version,
+        isZh: isZh,
       ),
-      actionLabel: kapiTranslate(isToUpdate ? 'Update' : 'Download'),
-      onAction: () async {
-        if (isToUpdate) {
-          handleUpdate(updateUrl);
-        } else {
-          await launchUrl(Uri.parse('https://rustdesk.com/download'));
-        }
+      actionLabel: isZh ? '立即更新' : kapiTranslate('Update'),
+      onAction: () {
+        unawaited(
+          _updateGateKey.currentState?.openUpdateDialog(autoStart: true) ??
+              showKapiUpdateDialog(
+                context,
+                controller: updater,
+                autoStart: true,
+              ),
+        );
       },
-      changelogLabel: isToUpdate ? kapiTranslate('Changelog') : null,
-      onOpenChangelog: isToUpdate
-          ? () async {
-              await launchUrl(Uri.parse(
-                  'https://github.com/rustdesk/rustdesk/releases/tag/$newVersion'));
-            }
-          : null,
+      changelogLabel: isZh ? '下载页' : 'Download Page',
+      onOpenChangelog: () {
+        unawaited(updater.openFallbackDownloadPage());
+      },
       onDismiss: () {
-        if (!mounted) return;
-        setState(() => _updateCardDismissed = true);
+        updater.dismissOptionalUpdate();
         widget.onIncomingOnlySizeChanged?.call();
       },
     );
@@ -858,7 +819,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
           return Obx(() {
             final svcStopped = widget.svcStopped.value;
             final svcStatus = stateGlobal.svcStatus.value;
-            final updateNotice = _buildUpdateNotice(stateGlobal.updateUrl.value);
+            final updateNotice = _buildUpdateNotice();
             final systemPermissions = _collectPermissions(isOutgoingOnly);
             final isLoggedIn = gFFI.userModel.isLogin;
             final userDisplayName = gFFI.userModel.displayNameOrUserName;
@@ -884,6 +845,8 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
                       unawaited(windowManager
                           .show()
                           .then((_) => windowManager.focus())
+                          .then((_) =>
+                              RdPlatformChannel.instance.activateMainWindow())
                           .catchError((_) {}));
                     }
                   : null,

@@ -216,6 +216,9 @@ class MainFlutterWindow: NSWindow {
                 case "terminate":
                     NSApplication.shared.terminate(self)
                     result(nil)
+                case "activateMainWindow":
+                    AppDelegate.bringMainWindowToFront(registrar.view?.window)
+                    result(true)
                 case "canRecordAudio":
                     switch AVCaptureDevice.authorizationStatus(for: .audio) {
                     case .authorized:

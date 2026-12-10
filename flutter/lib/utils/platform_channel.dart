@@ -42,4 +42,15 @@ class RdPlatformChannel {
     assert(isMacOS);
     return _hostMethodChannel.invokeMethod("terminate");
   }
+
+  /// Bring the macOS main window to the foreground (including out of minimized
+  /// or Stage Manager background state).
+  Future<void> activateMainWindow() async {
+    if (!isMacOS) return;
+    try {
+      await _hostMethodChannel.invokeMethod("activateMainWindow");
+    } catch (_) {
+      // Ignore in unit tests or headless environments without native plugins.
+    }
+  }
 }

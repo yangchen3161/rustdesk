@@ -845,6 +845,17 @@ void main() {
         contains('/Library/LaunchAgents/com.carriez.RustDesk_server.plist'),
       );
       expect(swapArgs![1], contains(r'${HOME:-}'));
+      // Never use `open -n` (which forces a racing duplicate GUI instance and
+      // SIGABRTs against LaunchAgent --server); wait for server IPC then open -a.
+      expect(swapArgs![1], isNot(contains('open -n')));
+      expect(swapArgs![1], contains('/usr/bin/open -a'));
+      expect(swapArgs![1], contains('/tmp/RustDesk-\${UID_NUM}/ipc'));
+      expect(swapArgs![1], contains('/tmp/RustDesk-\${UID_NUM}/ipc.pid'));
+      expect(swapArgs![1], contains(r'"$AGENT_PID"'));
+      if (Platform.isMacOS) {
+        final syntaxCheck = await Process.run('/bin/sh', ['-n', '-c', swapArgs![1]]);
+        expect(syntaxCheck.exitCode, 0, reason: syntaxCheck.stderr.toString());
+      }
       expect(swapArgs![1], isNot(contains(installedApp.path)));
       expect(swapArgs![2], '_');
       expect(swapArgs![3], '4242');
@@ -1645,6 +1656,94 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(find.byKey(const Key('kapi_home_update_strip')), findsOneWidget);
       expect(find.byKey(const Key('kapi_home_update_action_btn')), findsOneWidget);
+    });
+
+    test('privileged relaunch script never uses open -n and passes /bin/sh -n',
+        () async {
+      final sandbox = Directory.systemTemp.createTempSync('kapi-relaunch-sh-');
+      addTearDown(() {
+        if (sandbox.existsSync()) sandbox.deleteSync(recursive: true);
+      });
+      final fakeHome = Directory(p.join(sandbox.path, 'home'))..createSync();
+      final userApps = Directory(p.join(fakeHome.path, 'Applications'))
+        ..createSync();
+      final installedApp = Directory(p.join(userApps.path, 'KapiDesk.app'))
+        ..createSync();
+      _writeInfoPlist(installedApp.path, '1.5.3-kapi.7');
+      final daemonPlist = File(p.join(sandbox.path, 'daemon.plist'))
+        ..writeAsStringSync('<plist/>');
+
+      final entry = parseKapiUpdateManifest(
+        _sampleManifest(version: '1.5.3-kapi.8', sha256: _kValidSha),
+        platform: KapiUpdatePlatform.macos,
+      )!;
+      List<String>? relaunchArgs;
+      final updater = KapiMacSelfUpdater(
+        tempParent: () => sandbox,
+        homeDir: () => fakeHome.path,
+        currentPid: () => 5151,
+        launchDaemonPlistPath: daemonPlist.path,
+        resolvedExecutable: () =>
+            p.join(installedApp.path, 'Contents', 'MacOS', 'RustDesk'),
+        exitApp: (_) {},
+        customDownloader: ({
+          required uri,
+          required destination,
+          required expectedBytes,
+          required onProgress,
+          required onCancelHook,
+        }) async {
+          await destination.writeAsBytes(const [1, 2, 3, 4]);
+        },
+        runProcess: (exe, args) async {
+          if (exe == '/usr/bin/shasum') {
+            return ProcessResult(0, 0, '$_kValidSha  file.dmg\n', '');
+          }
+          if (exe == '/usr/bin/id') return ProcessResult(0, 0, '501\n', '');
+          if (exe == '/usr/bin/stat') return ProcessResult(0, 0, '0\n', '');
+          if (exe == '/usr/bin/hdiutil' && args.first == 'attach') {
+            final mountIdx = args.indexOf('-mountpoint') + 1;
+            _writeInfoPlist(
+              p.join(args[mountIdx], 'KapiDesk.app'),
+              '1.5.3-kapi.8',
+            );
+            return ProcessResult(0, 0, '', '');
+          }
+          if (exe == '/usr/bin/codesign' && args.contains('-dv')) {
+            return ProcessResult(
+              0,
+              0,
+              '',
+              'Identifier=work.kapi.kapidesk\nTeamIdentifier=Q269N74457\n',
+            );
+          }
+          return ProcessResult(0, 0, '', '');
+        },
+        startDetached: (exe, args) async {
+          expect(exe, '/bin/sh');
+          relaunchArgs = List<String>.from(args);
+          return Process.start('/usr/bin/true', const []);
+        },
+      );
+
+      final outcome = await updater.downloadVerifyAndInstall(
+        entry: entry,
+        currentVersion: '1.5.3-kapi.7',
+        onProgress: (_) {},
+        onCancelHook: (_) {},
+      );
+      expect(outcome, KapiMacInstallOutcome.restartingIntoUpdatedApp);
+      expect(relaunchArgs, isNotNull);
+      final script = relaunchArgs![1];
+      expect(script, isNot(contains('open -n')));
+      expect(script, contains('/usr/bin/open -a'));
+      expect(script, contains('/tmp/RustDesk-\${UID_NUM}/ipc'));
+      expect(script, contains('/tmp/RustDesk-\${UID_NUM}/ipc.pid'));
+      expect(script, contains(r'"$AGENT_PID"'));
+      if (Platform.isMacOS) {
+        final syntaxCheck = await Process.run('/bin/sh', ['-n', '-c', script]);
+        expect(syntaxCheck.exitCode, 0, reason: syntaxCheck.stderr.toString());
+      }
     });
   });
 }

@@ -747,6 +747,9 @@ Future<void> windowOnTop(int? id) async {
     }
     await windowManager.show();
     await windowManager.focus();
+    if (isMacOS) {
+      await RdPlatformChannel.instance.activateMainWindow();
+    }
     await rustDeskWinManager.registerActiveWindow(kWindowMainId);
   } else {
     WindowController.fromWindowId(id)
@@ -4215,6 +4218,14 @@ void earlyAssert() {
 }
 
 void checkUpdate() {
+  // KapiDesk manages updates exclusively via KapiAppUpdateController against
+  // https://123.kapi.work/downloads/kapidesk/channels/stable/manifest.json.
+  // Never register or trigger upstream RustDesk's api.rustdesk.com update check
+  // on managed KapiDesk platforms (macOS, Android, iOS).
+  if (isMacOS || isAndroid || isIOS) {
+    stateGlobal.updateUrl.value = '';
+    return;
+  }
   if (!isWeb) {
     if (!bind.isCustomClient()) {
       platformFFI.registerEventHandler(

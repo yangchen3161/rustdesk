@@ -795,12 +795,34 @@ restore_agent() {
   fi
 }
 
+launch_app() {
+  if /bin/launchctl print "gui/${UID_NUM}/com.carriez.RustDesk_server" >/dev/null 2>&1; then
+    k=0
+    while [ "$k" -lt 80 ]; do
+      INFO="$(/bin/launchctl print "gui/${UID_NUM}/com.carriez.RustDesk_server" 2>/dev/null || true)"
+      AGENT_PID="$(printf '%s\n' "$INFO" | /usr/bin/awk '/^[[:space:]]*pid = / { print $3; exit }')"
+      if printf '%s\n' "$INFO" | /usr/bin/grep -Eq '^[[:space:]]*state = running' \
+         && [ -n "$AGENT_PID" ] \
+         && [ -S "/tmp/RustDesk-${UID_NUM}/ipc" ] \
+         && [ -f "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
+         && [ ! -L "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
+         && [ "$(/bin/cat "/tmp/RustDesk-${UID_NUM}/ipc.pid" 2>/dev/null)" = "$AGENT_PID" ]; then
+        break
+      fi
+      /bin/sleep 0.1
+      k=$((k + 1))
+    done
+    /bin/sleep 0.5
+  fi
+  /usr/bin/open -a "$TARGET" >/dev/null 2>&1 || /usr/bin/open "$TARGET" >/dev/null 2>&1 || true
+}
+
 /bin/rm -rf "$BACKUP"
 if [ -e "$TARGET" ]; then
   if ! /bin/mv "$TARGET" "$BACKUP"; then
     /bin/rm -rf "$STAGING" || true
     if [ "$WAS_LOADED" -eq 1 ]; then restore_agent; fi
-    /usr/bin/open -n "$TARGET" >/dev/null 2>&1 || /usr/bin/open "$TARGET" >/dev/null 2>&1 || true
+    launch_app
     exit 1
   fi
 fi
@@ -811,7 +833,7 @@ if ! /bin/mv "$STAGING" "$TARGET"; then
   fi
   /bin/rm -rf "$STAGING" || true
   if [ "$WAS_LOADED" -eq 1 ]; then restore_agent; fi
-  /usr/bin/open -n "$TARGET" >/dev/null 2>&1 || /usr/bin/open "$TARGET" >/dev/null 2>&1 || true
+  launch_app
   exit 1
 fi
 
@@ -820,7 +842,7 @@ if [ -n "$PLIST" ]; then
   restore_agent
 fi
 
-/usr/bin/open -n "$TARGET" >/dev/null 2>&1 || /usr/bin/open "$TARGET" >/dev/null 2>&1 || true
+launch_app
 ''';
 
   /// Relaunch helper spawned after a privileged `osascript` swap commits.
@@ -828,6 +850,7 @@ fi
 set -u
 PID="$1"
 TARGET="$2"
+UID_NUM="$(/usr/bin/id -u)"
 i=0
 while [ "$i" -lt 150 ]; do
   if ! /bin/kill -0 "$PID" 2>/dev/null; then
@@ -836,7 +859,25 @@ while [ "$i" -lt 150 ]; do
   /bin/sleep 0.1
   i=$((i + 1))
 done
-/usr/bin/open -n "$TARGET" >/dev/null 2>&1 || /usr/bin/open "$TARGET" >/dev/null 2>&1 || true
+if /bin/launchctl print "gui/${UID_NUM}/com.carriez.RustDesk_server" >/dev/null 2>&1; then
+  k=0
+  while [ "$k" -lt 80 ]; do
+    INFO="$(/bin/launchctl print "gui/${UID_NUM}/com.carriez.RustDesk_server" 2>/dev/null || true)"
+    AGENT_PID="$(printf '%s\n' "$INFO" | /usr/bin/awk '/^[[:space:]]*pid = / { print $3; exit }')"
+    if printf '%s\n' "$INFO" | /usr/bin/grep -Eq '^[[:space:]]*state = running' \
+       && [ -n "$AGENT_PID" ] \
+       && [ -S "/tmp/RustDesk-${UID_NUM}/ipc" ] \
+       && [ -f "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
+       && [ ! -L "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
+       && [ "$(/bin/cat "/tmp/RustDesk-${UID_NUM}/ipc.pid" 2>/dev/null)" = "$AGENT_PID" ]; then
+      break
+    fi
+    /bin/sleep 0.1
+    k=$((k + 1))
+  done
+  /bin/sleep 0.5
+fi
+/usr/bin/open -a "$TARGET" >/dev/null 2>&1 || /usr/bin/open "$TARGET" >/dev/null 2>&1 || true
 ''';
 
   /// Privileged AppleScript invoking a root-owned re-verified swap when the

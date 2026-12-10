@@ -3056,3 +3056,53 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
         return 0;
     }
 }
+
+// Cooperatively hands macOS foreground activation from the --server / tray helper
+// to a sibling GUI process (including a freshly spawned child still registering with
+// WindowServer). Bounded to 25 attempts (~2.0s total) with zero retained state.
+static void AttemptActivateProcessOnMain(pid_t pid, int remainingAttempts) {
+    @autoreleasepool {
+        NSRunningApplication *target =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (target == nil) {
+            if (remainingAttempts > 0) {
+                dispatch_after(
+                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)),
+                    dispatch_get_main_queue(),
+                    ^{
+                        AttemptActivateProcessOnMain(pid, remainingAttempts - 1);
+                    });
+            }
+            return;
+        }
+        if (target.terminated) {
+            return;
+        }
+        if (@available(macOS 14.0, *)) {
+            if (NSApp != nil && target.processIdentifier != getpid()) {
+                [NSApp yieldActivationToApplication:target];
+            }
+            [target activateWithOptions:NSApplicationActivateAllWindows];
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [target activateWithOptions:(NSApplicationActivateAllWindows |
+                                         NSApplicationActivateIgnoringOtherApps)];
+#pragma clang diagnostic pop
+        }
+    }
+}
+
+extern "C" void MacActivateProcessByPid(int32_t pid) {
+    if (pid <= 0) {
+        return;
+    }
+    pid_t targetPid = (pid_t)pid;
+    if ([NSThread isMainThread]) {
+        AttemptActivateProcessOnMain(targetPid, 25);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AttemptActivateProcessOnMain(targetPid, 25);
+        });
+    }
+}

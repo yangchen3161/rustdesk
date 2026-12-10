@@ -196,6 +196,9 @@ extern "C" fn handle_open_urls(_self: &Object, _cmd: Sel, _: id, urls: id) -> ()
                 .to_string_lossy()
                 .into_owned();
             log::debug!("URL received: {}", theurl);
+            if theurl != crate::ipc::IPC_ACTION_CLOSE {
+                crate::platform::macos::activate_running_gui_process();
+            }
             std::thread::spawn(move || crate::handle_url_scheme(theurl));
         }
     }
@@ -210,6 +213,9 @@ fn service_should_handle_reopen(
     _has_visible_windows: BOOL,
 ) -> BOOL {
     log::debug!("Invoking the main rustdesk process");
+    // Yield macOS foreground activation immediately on the main thread before
+    // IPC dispatch so an already-running GUI window exits Stage Manager/background.
+    crate::platform::macos::activate_running_gui_process();
     std::thread::spawn(move || crate::handle_url_scheme("".to_string()));
     // Prevent default logic.
     NO
