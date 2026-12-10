@@ -2913,8 +2913,8 @@ class _KapiPrivacyGuardCardState extends State<KapiPrivacyGuardCard> {
                 ? null
                 : Text(
                     isZh
-                        ? '关闭后，断开远控将直接撤除防窥画面并恢复桌面'
-                        : 'When off, disconnecting lifts the shield without locking',
+                        ? '默认关闭：断开远控将直接撤除防窥画面并恢复桌面，不自动锁屏'
+                        : 'Off by default: disconnecting lifts the shield without locking',
                     style: const TextStyle(fontSize: 11.5),
                   ),
             value: lockOnExitEnabled,

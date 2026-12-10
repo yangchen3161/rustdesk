@@ -76,13 +76,13 @@ bool isKapiPrivacyGuardEnabled({KapiPrivacyGuardBindings? bindings}) {
   return raw.toUpperCase() != 'N';
 }
 
-/// Auto-lock screen when exiting Privacy Guard / remote session defaults to ON
-/// (`true`) unless explicitly disabled (`"N"`).
+/// Auto-lock screen when exiting Privacy Guard / remote session defaults to OFF
+/// (`false`) unless explicitly enabled (`"Y"`).
 bool isKapiPrivacyLockOnExitEnabled({KapiPrivacyGuardBindings? bindings}) {
   final raw = _resolveBindings(bindings)
       .getOptionSync(kOptionKapiPrivacyLockOnExit)
       .trim();
-  return raw.toUpperCase() != 'N';
+  return raw.toUpperCase() == 'Y';
 }
 
 /// Privacy display mode defaults to `wallpaper` unless explicitly set to `black`.

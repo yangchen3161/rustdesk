@@ -370,7 +370,7 @@ pub fn is_privacy_guard_enabled() -> bool {
 }
 
 pub fn parse_privacy_lock_on_exit_enabled(raw: &str) -> bool {
-    !raw.trim().eq_ignore_ascii_case("N")
+    raw.trim().eq_ignore_ascii_case("Y")
 }
 
 pub fn is_privacy_lock_on_exit_enabled() -> bool {
@@ -1332,9 +1332,11 @@ mod tests {
 
     #[test]
     fn parse_and_validate_privacy_lock_on_exit_option() {
-        assert!(parse_privacy_lock_on_exit_enabled(""));
+        // Default OFF when unset ("") so disconnecting lifts privacy shield without locking.
+        assert!(!parse_privacy_lock_on_exit_enabled(""));
         assert!(parse_privacy_lock_on_exit_enabled("Y"));
         assert!(parse_privacy_lock_on_exit_enabled("y"));
+        assert!(parse_privacy_lock_on_exit_enabled(" y "));
         assert!(!parse_privacy_lock_on_exit_enabled("N"));
         assert!(!parse_privacy_lock_on_exit_enabled(" n "));
         assert!(is_privacy_guard_config_option(OPTION_KAPI_PRIVACY_LOCK_ON_EXIT));
