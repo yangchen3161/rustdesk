@@ -348,8 +348,27 @@ static bool g_privacyPrefUseWallpaper = true;
 static KapiWallpaperPreset g_privacyWallpaperPreset = kKapiPresetDefault;
 static std::string g_privacyWallpaperPath;
 static std::string g_privacyHotkeyLabel = "⌃⌥⌘P";
+struct KapiWallpaperFileStamp {
+    bool valid = false;
+    dev_t dev = 0;
+    ino_t ino = 0;
+    off_t size = 0;
+    time_t mtime_sec = 0;
+    long mtime_nsec = 0;
+
+    bool operator==(const KapiWallpaperFileStamp &other) const {
+        return valid && other.valid &&
+               dev == other.dev &&
+               ino == other.ino &&
+               size == other.size &&
+               mtime_sec == other.mtime_sec &&
+               mtime_nsec == other.mtime_nsec;
+    }
+};
+
 static NSImage *g_cachedWallpaperImage = nil;
 static std::string g_cachedWallpaperImagePath;
+static KapiWallpaperFileStamp g_cachedWallpaperImageStamp;
 static std::vector<NSWindow *> g_wallpaperWindows;
 static std::vector<CGDirectDisplayID> g_wallpaperCoveredDisplays;
 static dispatch_source_t g_clockRefreshTimer = NULL;
@@ -398,7 +417,39 @@ static void UpdateWallpaperActiveOrPendingLocked() {
     g_wallpaperActiveOrPending.store(active, std::memory_order_release);
 }
 
-static NSImage *LoadValidatedWallpaperImageOffMainThread(const std::string &path) {
+static KapiWallpaperFileStamp StatWallpaperFileOffMainThread(const std::string &path) {
+    KapiWallpaperFileStamp stamp;
+    if (path.empty()) {
+        return stamp;
+    }
+    struct stat st;
+    if (lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        stamp.valid = true;
+        stamp.dev = st.st_dev;
+        stamp.ino = st.st_ino;
+        stamp.size = st.st_size;
+        stamp.mtime_sec = st.st_mtimespec.tv_sec;
+        stamp.mtime_nsec = st.st_mtimespec.tv_nsec;
+    }
+    return stamp;
+}
+
+static bool IsAllowedWallpaperImageUTI(CFStringRef uti) {
+    if (uti == NULL) {
+        return false;
+    }
+    return CFEqual(uti, CFSTR("public.png")) ||
+           CFEqual(uti, CFSTR("public.jpeg")) ||
+           CFEqual(uti, CFSTR("org.webmproject.webp")) ||
+           CFEqual(uti, CFSTR("public.heic")) ||
+           CFEqual(uti, CFSTR("public.heif"));
+}
+
+static NSImage *LoadValidatedWallpaperImageOffMainThread(const std::string &path,
+                                                         KapiWallpaperFileStamp *outStamp) {
+    if (outStamp != NULL) {
+        *outStamp = KapiWallpaperFileStamp{};
+    }
     if (path.empty()) {
         return nil;
     }
@@ -413,6 +464,14 @@ static NSImage *LoadValidatedWallpaperImageOffMainThread(const std::string &path
         close(fd);
         return nil;
     }
+    KapiWallpaperFileStamp fileStamp;
+    fileStamp.valid = true;
+    fileStamp.dev = st.st_dev;
+    fileStamp.ino = st.st_ino;
+    fileStamp.size = st.st_size;
+    fileStamp.mtime_sec = st.st_mtimespec.tv_sec;
+    fileStamp.mtime_nsec = st.st_mtimespec.tv_nsec;
+
     std::vector<uint8_t> bytes;
     bytes.reserve((size_t)st.st_size);
     uint8_t chunk[65536];
@@ -439,50 +498,49 @@ static NSImage *LoadValidatedWallpaperImageOffMainThread(const std::string &path
         return nil;
     }
     NSImage *result = nil;
+    static const size_t kMaxWallpaperPixels = 5120;
     @autoreleasepool {
         NSData *data = [[NSData alloc] initWithBytes:bytes.data() length:bytes.size()];
         if (data != nil) {
-            // Decode via ImageIO with kCGImageSourceCreateThumbnailWithTransform so iPhone
-            // portrait EXIF orientation is applied accurately, true pixel dimensions are used
-            // (immune to bogus DPI metadata), and huge decompression bombs are capped at 5120px.
+            // Decode strictly via ImageIO thumbnail API with an explicit raster UTI allowlist:
+            // - rejects non-raster PDF/EPS payloads renamed to .png
+            // - applies EXIF orientation accurately (e.g. iPhone portrait photos)
+            // - uses true pixel dimensions (immune to bogus DPI metadata)
+            // - caps huge decompression bombs at 5120px without unguarded fallback decoders
             CGImageSourceRef src = CGImageSourceCreateWithData((CFDataRef)data, NULL);
             if (src != NULL) {
-                NSDictionary *opts = @{
-                    (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
-                    (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
-                    (id)kCGImageSourceThumbnailMaxPixelSize: @(5120),
-                    (id)kCGImageSourceShouldCacheImmediately: @YES,
-                };
-                CGImageRef cgImg =
-                    CGImageSourceCreateThumbnailAtIndex(src, 0, (CFDictionaryRef)opts);
-                if (cgImg == NULL) {
-                    cgImg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
-                }
-                if (cgImg != NULL) {
-                    size_t pxW = CGImageGetWidth(cgImg);
-                    size_t pxH = CGImageGetHeight(cgImg);
-                    if (pxW > 0 && pxH > 0) {
-                        NSImage *img = [[NSImage alloc]
-                            initWithCGImage:cgImg
-                                       size:NSMakeSize((CGFloat)pxW, (CGFloat)pxH)];
-                        if (img != nil) {
-                            result = img; // +1 retained
+                CFStringRef uti = CGImageSourceGetType(src);
+                if (IsAllowedWallpaperImageUTI(uti)) {
+                    NSDictionary *opts = @{
+                        (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                        (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                        (id)kCGImageSourceThumbnailMaxPixelSize: @(kMaxWallpaperPixels),
+                        (id)kCGImageSourceShouldCacheImmediately: @YES,
+                    };
+                    CGImageRef cgImg =
+                        CGImageSourceCreateThumbnailAtIndex(src, 0, (CFDictionaryRef)opts);
+                    if (cgImg != NULL) {
+                        size_t pxW = CGImageGetWidth(cgImg);
+                        size_t pxH = CGImageGetHeight(cgImg);
+                        if (pxW > 0 && pxH > 0 &&
+                            pxW <= kMaxWallpaperPixels && pxH <= kMaxWallpaperPixels) {
+                            NSImage *img = [[NSImage alloc]
+                                initWithCGImage:cgImg
+                                           size:NSMakeSize((CGFloat)pxW, (CGFloat)pxH)];
+                            if (img != nil) {
+                                result = img; // +1 retained
+                            }
                         }
+                        CGImageRelease(cgImg);
                     }
-                    CGImageRelease(cgImg);
                 }
                 CFRelease(src);
             }
-            if (result == nil) {
-                NSImage *fallback = [[NSImage alloc] initWithData:data];
-                if (fallback != nil && fallback.size.width > 0 && fallback.size.height > 0) {
-                    result = fallback; // +1 retained
-                } else {
-                    [fallback release];
-                }
-            }
             [data release];
         }
+    }
+    if (result != nil && outStamp != NULL) {
+        *outStamp = fileStamp;
     }
     return result;
 }
@@ -494,12 +552,39 @@ static CGFloat KapiClampFloat(CGFloat v, CGFloat lo, CGFloat hi) {
 }
 
 static NSFont *KapiMonospaceFont(CGFloat size, NSFontWeight weight) {
+#if defined(__MAC_10_15) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_10_15
     if (@available(macOS 10.15, *)) {
-        return [NSFont monospacedSystemFontOfSize:size weight:weight];
+        NSFont *sysMono = [NSFont monospacedSystemFontOfSize:size weight:weight];
+        if (sysMono != nil) {
+            return sysMono;
+        }
     }
+#endif
     NSFont *menlo = [NSFont fontWithName:(weight >= NSFontWeightSemibold ? @"Menlo-Bold" : @"Menlo")
                                     size:size];
-    return menlo != nil ? menlo : [NSFont userFixedPitchFontOfSize:size];
+    if (menlo != nil) {
+        return menlo;
+    }
+    NSFont *fixed = [NSFont userFixedPitchFontOfSize:size];
+    if (fixed != nil) {
+        return fixed;
+    }
+    return [NSFont systemFontOfSize:size weight:weight];
+}
+
+static int64_t CurrentClockMinuteKey() {
+    @autoreleasepool {
+        NSCalendar *cal = [NSCalendar autoupdatingCurrentCalendar];
+        NSDateComponents *comp = [cal components:(NSCalendarUnitYear | NSCalendarUnitMonth |
+                                                  NSCalendarUnitDay | NSCalendarUnitHour |
+                                                  NSCalendarUnitMinute)
+                                        fromDate:[NSDate date]];
+        return (int64_t)comp.year * 100000000LL +
+               (int64_t)comp.month * 1000000LL +
+               (int64_t)comp.day * 10000LL +
+               (int64_t)comp.hour * 100LL +
+               (int64_t)comp.minute;
+    }
 }
 
 static void DrawKapiPixelCapybara(NSRect box) {
@@ -516,7 +601,7 @@ static void DrawKapiPixelCapybara(NSRect box) {
         if (radius > 0.0) {
             [[NSBezierPath bezierPathWithRoundedRect:r xRadius:radius * px yRadius:radius * py] fill];
         } else {
-            NSRectFill(r);
+            NSRectFillUsingOperation(r, NSCompositingOperationSourceOver);
         }
     };
 
@@ -537,15 +622,16 @@ static void DrawKapiPixelCapybara(NSRect box) {
     fillRect(14.7, 9.5, 2.3, 1.0, dark, 0.3);
     fillRect(10.4, 11.8, 1.1, 1.0, dark, 0.2);
     fillRect(12.5, 11.8, 1.1, 1.0, dark, 0.2);
-    // Tangerine + green leaf on head
-    fillRect(10.0, 2.2, 4.0, 3.0, [NSColor colorWithCalibratedRed:0.98 green:0.57 blue:0.24 alpha:1.0], 1.1);
-    fillRect(11.0, 1.1, 2.0, 1.1, [NSColor colorWithCalibratedRed:0.29 green:0.87 blue:0.50 alpha:1.0], 0.3);
+    // Tangerine + green leaf resting naturally on top of the head (head top yTop=7.0)
+    fillRect(10.0, 4.2, 4.0, 3.0, [NSColor colorWithCalibratedRed:0.98 green:0.57 blue:0.24 alpha:1.0], 1.1);
+    fillRect(11.0, 3.1, 2.0, 1.1, [NSColor colorWithCalibratedRed:0.29 green:0.87 blue:0.50 alpha:1.0], 0.3);
 }
 
 @interface KapiPrivacyWallpaperView : NSView {
     KapiWallpaperPreset _preset;
     NSImage *_image;
     NSString *_hotkeyHint;
+    int64_t _lastClockMinuteKey;
 }
 - (instancetype)initWithFrame:(NSRect)frameRect
                        preset:(KapiWallpaperPreset)preset
@@ -554,6 +640,7 @@ static void DrawKapiPixelCapybara(NSRect box) {
 - (void)updatePreset:(KapiWallpaperPreset)preset
                image:(NSImage *)image
           hotkeyHint:(NSString *)hotkeyHint;
+- (BOOL)needsClockRedrawForMinuteKey:(int64_t)minuteKey;
 @end
 
 @implementation KapiPrivacyWallpaperView
@@ -567,6 +654,7 @@ static void DrawKapiPixelCapybara(NSRect box) {
         _preset = preset;
         _image = [image retain];
         _hotkeyHint = [hotkeyHint copy];
+        _lastClockMinuteKey = -1;
     }
     return self;
 }
@@ -582,7 +670,12 @@ static void DrawKapiPixelCapybara(NSRect box) {
     NSString *nextHint = [hotkeyHint copy];
     [_hotkeyHint release];
     _hotkeyHint = nextHint;
+    _lastClockMinuteKey = -1;
     [self setNeedsDisplay:YES];
+}
+
+- (BOOL)needsClockRedrawForMinuteKey:(int64_t)minuteKey {
+    return _preset == kKapiPresetClock && _lastClockMinuteKey != minuteKey;
 }
 
 - (void)dealloc {
@@ -765,11 +858,16 @@ static void DrawKapiPixelCapybara(NSRect box) {
         [bgGrad release];
 
         NSDate *now = [NSDate date];
-        NSCalendar *cal = [NSCalendar currentCalendar];
-        NSDateComponents *comp = [cal components:(NSCalendarUnitMonth | NSCalendarUnitDay |
-                                                  NSCalendarUnitWeekday | NSCalendarUnitHour |
-                                                  NSCalendarUnitMinute)
+        NSCalendar *cal = [NSCalendar autoupdatingCurrentCalendar];
+        NSDateComponents *comp = [cal components:(NSCalendarUnitYear | NSCalendarUnitMonth |
+                                                  NSCalendarUnitDay | NSCalendarUnitWeekday |
+                                                  NSCalendarUnitHour | NSCalendarUnitMinute)
                                         fromDate:now];
+        _lastClockMinuteKey = (int64_t)comp.year * 100000000LL +
+                              (int64_t)comp.month * 1000000LL +
+                              (int64_t)comp.day * 10000LL +
+                              (int64_t)comp.hour * 100LL +
+                              (int64_t)comp.minute;
         NSString *hhStr = [NSString stringWithFormat:@"%02ld", (long)comp.hour];
         NSString *mmStr = [NSString stringWithFormat:@"%02ld", (long)comp.minute];
         static NSString *const kWeekdays[7] = {
@@ -816,9 +914,11 @@ static void DrawKapiPixelCapybara(NSRect box) {
                                           cardRect.origin.y + (cardRect.size.height - sz.height) * 0.5)
                withAttributes:digitAttrs];
 
-            // Center split seam
+            // Center split seam (SourceOver preserves opaque backing store alpha)
             [[NSColor colorWithCalibratedWhite:0.0 alpha:0.42] setFill];
-            NSRectFill(NSMakeRect(cardRect.origin.x, NSMidY(cardRect) - 1.0, cardRect.size.width, 2.0));
+            NSRectFillUsingOperation(
+                NSMakeRect(cardRect.origin.x, NSMidY(cardRect) - 1.0, cardRect.size.width, 2.0),
+                NSCompositingOperationSourceOver);
         };
 
         drawFlipCard(NSMakeRect(startX, cardY, cardW, cardH), hhStr);
@@ -986,25 +1086,56 @@ static void SyncClockRefreshTimerLocked() {
     }
     g_clockRefreshTimer = dispatch_source_create(
         DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (g_clockRefreshTimer == NULL) {
+        return;
+    }
     dispatch_source_set_timer(
         g_clockRefreshTimer,
         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
         (uint64_t)(15 * NSEC_PER_SEC),
         (uint64_t)(2 * NSEC_PER_SEC));
     dispatch_source_set_event_handler(g_clockRefreshTimer, ^{
-        std::lock_guard<std::mutex> lock(g_privacyModeMutex);
-        if (!g_privacyModeActive || !g_privacyModeUsingWallpaper ||
-            g_privacyWallpaperPreset != kKapiPresetClock || g_wallpaperWindows.empty()) {
-            StopClockRefreshTimerLocked();
-            return;
-        }
-        for (NSWindow *win : g_wallpaperWindows) {
-            if (win != nil) {
-                [[win contentView] setNeedsDisplay:YES];
+        @autoreleasepool {
+            std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+            if (!g_privacyModeActive || !g_privacyModeUsingWallpaper ||
+                g_privacyWallpaperPreset != kKapiPresetClock || g_wallpaperWindows.empty()) {
+                StopClockRefreshTimerLocked();
+                return;
+            }
+            int64_t minuteKey = CurrentClockMinuteKey();
+            for (NSWindow *win : g_wallpaperWindows) {
+                NSView *cv = (win != nil) ? [win contentView] : nil;
+                if ([cv isKindOfClass:[KapiPrivacyWallpaperView class]] &&
+                    [(KapiPrivacyWallpaperView *)cv needsClockRedrawForMinuteKey:minuteKey]) {
+                    [cv setNeedsDisplay:YES];
+                }
             }
         }
     });
     dispatch_resume(g_clockRefreshTimer);
+}
+
+// Applies the latest cached preset, custom image, and exit hotkey label to all
+// live (or in-flight) wallpaper overlay windows. Must be called on the main thread
+// while holding g_privacyModeMutex.
+static void ApplyPresentationToWallpaperWindowsLocked() {
+    if (g_wallpaperWindows.empty()) {
+        return;
+    }
+    NSImage *img = (g_cachedWallpaperImage != nil) ? [g_cachedWallpaperImage retain] : nil;
+    NSString *hint = !g_privacyHotkeyLabel.empty()
+        ? [[NSString alloc] initWithUTF8String:g_privacyHotkeyLabel.c_str()]
+        : nil;
+    for (NSWindow *win : g_wallpaperWindows) {
+        NSView *cv = (win != nil) ? [win contentView] : nil;
+        if ([cv isKindOfClass:[KapiPrivacyWallpaperView class]]) {
+            [(KapiPrivacyWallpaperView *)cv updatePreset:g_privacyWallpaperPreset
+                                                   image:img
+                                              hotkeyHint:hint];
+        }
+    }
+    [img release];
+    [hint release];
 }
 
 // Must be called on the main thread while holding g_privacyModeMutex.
@@ -1199,22 +1330,27 @@ extern "C" void MacConfigurePrivacyPresentation(bool useWallpaper,
                                                 const char *hotkeyLabelUtf8) {
     uint64_t mySeq = g_privacyPresentationSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
     KapiWallpaperPreset nextPreset = ParseKapiWallpaperPreset(presetUtf8);
-    std::string nextPath = (nextPreset == kKapiPresetCustom && wallpaperPathUtf8 != NULL)
+    std::string nextPath = (useWallpaper && nextPreset == kKapiPresetCustom && wallpaperPathUtf8 != NULL)
         ? std::string(wallpaperPathUtf8)
         : std::string();
     std::string nextLabel = (hotkeyLabelUtf8 != NULL) ? std::string(hotkeyLabelUtf8) : std::string();
 
-    // Load & validate any custom wallpaper bytes off the main thread and outside g_privacyModeMutex
-    // (using O_NOFOLLOW + fstat regular-file <=20MiB check + ImageIO EXIF/5120px normalization).
+    // Stat & decode any custom wallpaper bytes off the main thread and outside g_privacyModeMutex
+    // (using lstat metadata stamp + O_NOFOLLOW + fstat <=20MiB + strict ImageIO raster/EXIF/5120px).
+    KapiWallpaperFileStamp currentStamp =
+        !nextPath.empty() ? StatWallpaperFileOffMainThread(nextPath) : KapiWallpaperFileStamp{};
     bool shouldReloadImage = false;
     {
         std::lock_guard<std::mutex> lock(g_privacyModeMutex);
         shouldReloadImage = (nextPath != g_cachedWallpaperImagePath) ||
-                            (!nextPath.empty() && g_cachedWallpaperImage == nil);
+                            (!nextPath.empty() &&
+                             (g_cachedWallpaperImage == nil ||
+                              !(currentStamp == g_cachedWallpaperImageStamp)));
     }
     NSImage *loadedImage = nil;
+    KapiWallpaperFileStamp loadedStamp;
     if (shouldReloadImage && !nextPath.empty()) {
-        loadedImage = LoadValidatedWallpaperImageOffMainThread(nextPath);
+        loadedImage = LoadValidatedWallpaperImageOffMainThread(nextPath, &loadedStamp);
     }
 
     NSImage *oldImageToRelease = nil;
@@ -1236,6 +1372,7 @@ extern "C" void MacConfigurePrivacyPresentation(bool useWallpaper,
                 g_cachedWallpaperImage = loadedImage;
                 loadedImage = nil;
                 g_cachedWallpaperImagePath = nextPath;
+                g_cachedWallpaperImageStamp = loadedStamp;
             }
             if (g_privacyModeActive) {
                 g_privacyModeWantsWallpaper = useWallpaper;
@@ -1283,22 +1420,10 @@ extern "C" void MacConfigurePrivacyPresentation(bool useWallpaper,
                 return;
             }
 
-            // Live switch: wallpaper mode enabled.
-            if (g_privacyModeUsingWallpaper && !g_wallpaperWindows.empty()) {
-                NSImage *img = (g_cachedWallpaperImage != nil) ? [g_cachedWallpaperImage retain] : nil;
-                NSString *hint = !g_privacyHotkeyLabel.empty()
-                    ? [[NSString alloc] initWithUTF8String:g_privacyHotkeyLabel.c_str()]
-                    : nil;
-                for (NSWindow *win : g_wallpaperWindows) {
-                    NSView *cv = [win contentView];
-                    if ([cv isKindOfClass:[KapiPrivacyWallpaperView class]]) {
-                        [(KapiPrivacyWallpaperView *)cv updatePreset:g_privacyWallpaperPreset
-                                                               image:img
-                                                          hotkeyHint:hint];
-                    }
-                }
-                [img release];
-                [hint release];
+            // Live switch: wallpaper mode enabled (update both visible and in-flight upgrade windows).
+            if ((g_privacyModeUsingWallpaper || g_wallpaperUpgradeInFlight) &&
+                !g_wallpaperWindows.empty()) {
+                ApplyPresentationToWallpaperWindowsLocked();
                 SyncClockRefreshTimerLocked();
             } else if (!g_wallpaperUpgradeInFlight && KapiScrapIsSckOsSupported()) {
                 // Live switch: pure Gamma blackout -> wallpaper overlay.
@@ -1960,6 +2085,9 @@ static void ScheduleWallpaperUpgradeFromBlackout(uint64_t epoch, uint32_t retryA
                 }
                 return;
             }
+            // Re-apply latest presentation before revealing overlays so any preset/image/hotkey
+            // update that landed during async SCK exclusion is guaranteed to be reflected.
+            ApplyPresentationToWallpaperWindowsLocked();
             for (NSWindow *win : g_wallpaperWindows) {
                 if (win != nil) {
                     [win setAlphaValue:1.0];

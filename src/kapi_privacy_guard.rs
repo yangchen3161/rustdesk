@@ -74,6 +74,9 @@ static AUTO_UNLOCKED_CONN_IDS: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
 static LAST_LOCAL_EXIT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "macos")]
+static PRIVACY_PREFS_SYNC_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "macos")]
 static INSTALL_SCRAP_HOOK_ONCE: Once = Once::new();
 
 #[cfg(target_os = "macos")]
@@ -456,13 +459,19 @@ pub fn clear_session_auto_unlocked(conn_id: i32) {
 pub fn sync_macos_privacy_preferences() {
     #[cfg(target_os = "macos")]
     {
+        // Serialize Config reads + native presentation updates across concurrent
+        // spawn_blocking IPC writes and turn_on_privacy calls so an older snapshot
+        // can never overtake a newer write and claim a higher mySeq.
+        let _sync_guard = PRIVACY_PREFS_SYNC_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let use_wallpaper = is_privacy_wallpaper_mode_enabled();
         let raw_preset = current_privacy_wallpaper_preset();
         let wants_custom = raw_preset.trim().is_empty()
             || raw_preset
                 .trim()
                 .eq_ignore_ascii_case(PRIVACY_WALLPAPER_PRESET_CUSTOM);
-        let safe_path = if wants_custom {
+        let safe_path = if use_wallpaper && wants_custom {
             let raw_path = current_privacy_wallpaper_path();
             if validate_wallpaper_path_value(&raw_path, true).is_ok() {
                 raw_path

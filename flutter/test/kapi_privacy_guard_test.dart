@@ -294,9 +294,139 @@ void main() {
         await tester.tap(find.byKey(key));
       }
       await tester.pumpAndSettle();
+      final hotkeyDropdown = tester.widget<DropdownButton<String>>(
+        find.byKey(const Key('desktop_safety_exit_hotkey_dropdown')),
+      );
+      expect(hotkeyDropdown.onChanged, isNull);
       expect(setCalls, 0);
       expect(pickCalls, 0);
       expect(find.byKey(const Key('kapi_auto_unlock_password_dialog')),
+          findsNothing);
+    });
+
+    test('getKapiPrivacyWallpaperPreset legacy fallback and English labels', () {
+      KapiPrivacyGuardBindings fakeBindings(Map<String, String> map) =>
+          KapiPrivacyGuardBindings(
+            getOptionSync: (k) => map[k] ?? '',
+            setOption: (_, __) async {},
+          );
+
+      expect(getKapiPrivacyWallpaperPreset(bindings: fakeBindings({})),
+          kKapiPrivacyWallpaperPresetDefault);
+      expect(
+          getKapiPrivacyWallpaperPreset(
+            bindings: fakeBindings({
+              kOptionKapiPrivacyWallpaperPath: '/tmp/legacy.png',
+            }),
+          ),
+          kKapiPrivacyWallpaperPresetCustom);
+      expect(
+          getKapiPrivacyWallpaperPreset(
+            bindings: fakeBindings({
+              kOptionKapiPrivacyWallpaperPreset:
+                  kKapiPrivacyWallpaperPresetCustom,
+            }),
+          ),
+          kKapiPrivacyWallpaperPresetDefault);
+      expect(
+          getKapiPrivacyWallpaperPreset(
+            bindings: fakeBindings({
+              kOptionKapiPrivacyWallpaperPreset: 'unknown-preset',
+            }),
+          ),
+          kKapiPrivacyWallpaperPresetDefault);
+
+      expect(
+          formatKapiWallpaperPresetLabel(kKapiPrivacyWallpaperPresetDefault,
+              isZh: false),
+          'Default');
+      expect(
+          formatKapiWallpaperPresetLabel(kKapiPrivacyWallpaperPresetUpdate,
+              isZh: false),
+          'Updating');
+      expect(
+          formatKapiWallpaperPresetLabel(kKapiPrivacyWallpaperPresetTerminal,
+              isZh: false),
+          'Build Log');
+      expect(
+          formatKapiWallpaperPresetLabel(kKapiPrivacyWallpaperPresetCapy,
+              isZh: false),
+          'Capy Duty');
+      expect(
+          formatKapiWallpaperPresetLabel(kKapiPrivacyWallpaperPresetClock,
+              isZh: false),
+          'Flip Clock');
+      expect(
+          formatKapiWallpaperPresetLabel(kKapiPrivacyWallpaperPresetAurora,
+              isZh: false),
+          'Aurora');
+      expect(
+          formatKapiWallpaperPresetLabel(kKapiPrivacyWallpaperPresetCustom,
+              isZh: false),
+          'Local Image');
+    });
+
+    testWidgets(
+        'clearing saved custom image preserves active built-in preset and rolls back partial write errors',
+        (tester) async {
+      final options = <String, String>{
+        kOptionKapiPrivacyWallpaperPath: '/Users/me/Pictures/old.png',
+        kOptionKapiPrivacyWallpaperPreset: kKapiPrivacyWallpaperPresetCapy,
+      };
+      var failPresetWrite = true;
+      String? lastError;
+
+      final bindings = KapiPrivacyGuardBindings(
+        getOptionSync: (key) => options[key] ?? '',
+        setOption: (key, value) async {
+          if (key == kOptionKapiPrivacyWallpaperPreset && failPresetWrite) {
+            throw Exception('host is unavailable');
+          }
+          options[key] = value;
+        },
+        pickWallpaperPath: () async => '/Users/me/Pictures/new.png',
+      );
+
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) => SingleChildScrollView(
+              child: KapiPrivacyGuardCard(
+                isZh: true,
+                locked: false,
+                showAutoUnlockControls: true,
+                bindings: bindings,
+                onChanged: () => setState(() {}),
+                onError: (msg) => lastError = msg,
+              ),
+            ),
+          ),
+        ),
+      ));
+
+      // Picking a new image when preset write fails rolls back path to old.png and reports error.
+      await tester.ensureVisible(
+          find.byKey(const Key('desktop_safety_wallpaper_pick_btn')));
+      await tester
+          .tap(find.byKey(const Key('desktop_safety_wallpaper_pick_btn')));
+      await tester.pumpAndSettle();
+      expect(options[kOptionKapiPrivacyWallpaperPath],
+          '/Users/me/Pictures/old.png');
+      expect(options[kOptionKapiPrivacyWallpaperPreset],
+          kKapiPrivacyWallpaperPresetCapy);
+      expect(lastError, '服务暂不可用，设置未生效');
+
+      // Clearing saved custom image while built-in preset 'capy' is selected keeps 'capy'.
+      failPresetWrite = false;
+      await tester.ensureVisible(
+          find.byKey(const Key('desktop_safety_wallpaper_reset_btn')));
+      await tester
+          .tap(find.byKey(const Key('desktop_safety_wallpaper_reset_btn')));
+      await tester.pumpAndSettle();
+      expect(options[kOptionKapiPrivacyWallpaperPath], '');
+      expect(options[kOptionKapiPrivacyWallpaperPreset],
+          kKapiPrivacyWallpaperPresetCapy);
+      expect(find.byKey(const Key('desktop_safety_preset_custom')),
           findsNothing);
     });
 
