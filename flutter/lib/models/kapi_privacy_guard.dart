@@ -10,6 +10,9 @@ const String kOptionKapiAutoUnlockEnabled = 'kapi-auto-unlock-enabled';
 const String kOptionKapiAutoUnlockPassword = 'kapi-auto-unlock-password';
 const String kOptionKapiAutoUnlockPasswordSet = 'kapi-auto-unlock-password-set';
 
+const String kKapiAutoUnlockFailedToastCode = 'kapi_auto_unlock_failed';
+const String kKapiAutoUnlockCooldownToastCode = 'kapi_auto_unlock_cooldown';
+
 const String kKapiPrivacyDisplayModeWallpaper = 'wallpaper';
 const String kKapiPrivacyDisplayModeBlack = 'black';
 
@@ -303,4 +306,19 @@ String formatKapiAutoUnlockError(
     return isZh ? '设置更新失败，请重试' : 'Failed to update setting';
   }
   return isZh ? '密码校验失败，请重试' : 'Password verification failed';
+}
+
+String formatKapiRemoteToastMessage(String code, {required bool isZh}) {
+  switch (code.trim()) {
+    case kKapiAutoUnlockFailedToastCode:
+      return isZh
+          ? '自动解锁未生效，请手动输入本机密码并在设置中更新自动解锁密码'
+          : 'Auto-unlock failed. Enter your Mac password manually and update it in Settings.';
+    case kKapiAutoUnlockCooldownToastCode:
+      return isZh
+          ? '上次自动解锁失败正在防锁定冷却，请先手动输入本机密码'
+          : 'Auto-unlock is cooling down after a failed attempt. Please enter your Mac password manually.';
+    default:
+      return '';
+  }
 }

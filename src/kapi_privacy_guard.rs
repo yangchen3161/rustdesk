@@ -5,7 +5,7 @@ use hbb_common::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,12 @@ pub const OPTION_KAPI_AUTO_UNLOCK_PASSWORD_SET: &str = "kapi-auto-unlock-passwor
 /// PrivacyModeState silently without popping an intrusive 3s blocking modal.
 pub const KAPI_PRIVACY_SILENT_DETAILS: &str = "kapi_silent";
 
+/// Sentinel details tag on BackNotification(PrvStateUnknown) emitted when macOS Keychain
+/// auto-unlock failed or is in failure cooldown. Ignored by legacy clients; shown as a
+/// lightweight non-blocking toast on updated KapiDesk clients.
+pub const KAPI_AUTO_UNLOCK_FAILED_DETAILS: &str = "kapi_auto_unlock_failed";
+pub const KAPI_AUTO_UNLOCK_COOLDOWN_DETAILS: &str = "kapi_auto_unlock_cooldown";
+
 pub const PRIVACY_DISPLAY_MODE_WALLPAPER: &str = "wallpaper";
 pub const PRIVACY_DISPLAY_MODE_BLACK: &str = "black";
 
@@ -65,11 +71,27 @@ pub const PRIVACY_EXIT_HOTKEY_NONE: &str = "none";
 pub const MAX_WALLPAPER_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_WALLPAPER_PATH_BYTES: usize = 2048;
 
-/// Minimum interval between Keychain auto-unlock injection attempts so an outdated
-/// stored password can never trigger macOS login lockout.
+/// Minimum interval after a FAILED Keychain auto-unlock attempt so an outdated
+/// stored password can never trigger macOS login lockout. Successful unlocks clear
+/// the failure cooldown immediately so rapid disconnect/reconnect keeps working.
 pub const AUTO_UNLOCK_COOLDOWN: Duration = Duration::from_secs(15);
 
-static LAST_AUTO_UNLOCK_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
+/// Window after `lock_screen_native()` during which `SACLockScreenImmediate` may
+/// still be animating the Lock Screen fade-in / password field focus.
+pub const LOCK_ON_CLOSE_SETTLE_WINDOW: Duration = Duration::from_millis(1200);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoUnlockOutcome {
+    Unlocked,
+    FailedWrongOrBlocked,
+    CooldownActive,
+    SkippedNotLocked,
+    Aborted,
+}
+
+static LAST_AUTO_UNLOCK_FAILURE: Mutex<Option<Instant>> = Mutex::new(None);
+static AUTO_UNLOCK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAST_LOCK_ON_CLOSE_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static AUTO_UNLOCKED_CONN_IDS: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
 static LAST_LOCAL_EXIT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -96,7 +118,11 @@ extern "C" {
     fn MacVerifyAndStoreAutoUnlockPassword(password_utf8: *const std::os::raw::c_char) -> i32;
     fn MacClearAutoUnlockPassword() -> bool;
     fn MacHasAutoUnlockPassword() -> bool;
-    fn MacPerformAutoUnlockFromKeychain(expected_epoch: u64) -> bool;
+    fn MacPerformAutoUnlockFromKeychain(
+        expected_epoch: u64,
+        pre_key_delay_ms: u32,
+        unlock_wait_budget_ms: u32,
+    ) -> i32;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,17 +437,69 @@ pub fn should_attempt_auto_unlock(
 }
 
 pub fn try_claim_auto_unlock_slot(
-    last_attempt: &mut Option<Instant>,
+    last_failure: &mut Option<Instant>,
     now: Instant,
     cooldown: Duration,
 ) -> bool {
-    if let Some(prev) = *last_attempt {
+    if let Some(prev) = *last_failure {
         if now.saturating_duration_since(prev) < cooldown {
             return false;
         }
     }
-    *last_attempt = Some(now);
     true
+}
+
+pub fn record_auto_unlock_failure_state(
+    last_failure: &mut Option<Instant>,
+    now: Instant,
+    outcome: AutoUnlockOutcome,
+) {
+    match outcome {
+        AutoUnlockOutcome::Unlocked | AutoUnlockOutcome::SkippedNotLocked => {
+            *last_failure = None;
+        }
+        AutoUnlockOutcome::FailedWrongOrBlocked => {
+            *last_failure = Some(now);
+        }
+        AutoUnlockOutcome::CooldownActive | AutoUnlockOutcome::Aborted => {}
+    }
+}
+
+/// Computes pre-keystroke delay (ms) for macOS Lock Screen password injection:
+/// normally 220ms after display wake; padded up to 600ms when `SACLockScreenImmediate`
+/// ran within the last 1.2s so the Lock Screen fade-in & text field focus finish first.
+pub fn compute_auto_unlock_pre_key_delay_ms(recent_lock_elapsed: Option<Duration>) -> u32 {
+    const BASE_DELAY_MS: u32 = 220;
+    const TARGET_POST_LOCK_MS: u32 = 700;
+    const MAX_DELAY_MS: u32 = 600;
+    match recent_lock_elapsed {
+        Some(elapsed) if elapsed < LOCK_ON_CLOSE_SETTLE_WINDOW => {
+            let elapsed_ms = elapsed.as_millis().min(u32::MAX as u128) as u32;
+            let needed = TARGET_POST_LOCK_MS.saturating_sub(elapsed_ms);
+            needed.clamp(BASE_DELAY_MS, MAX_DELAY_MS)
+        }
+        _ => BASE_DELAY_MS,
+    }
+}
+
+pub fn recent_lock_on_close_elapsed() -> Option<Duration> {
+    let guard = LAST_LOCK_ON_CLOSE_AT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let ts = (*guard)?;
+    let elapsed = ts.elapsed();
+    if elapsed < Duration::from_secs(3) {
+        Some(elapsed)
+    } else {
+        None
+    }
+}
+
+pub fn reset_auto_unlock_failure_cooldown() {
+    let mut guard = LAST_AUTO_UNLOCK_FAILURE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    *guard = None;
 }
 
 pub fn mark_session_auto_unlocked(conn_id: i32) {
@@ -703,7 +781,14 @@ pub fn wake_display() -> bool {
 pub fn lock_screen_native() -> bool {
     #[cfg(target_os = "macos")]
     {
-        unsafe { MacLockScreenImmediate() }
+        let ok = unsafe { MacLockScreenImmediate() };
+        if ok {
+            let mut guard = LAST_LOCK_ON_CLOSE_AT
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *guard = Some(Instant::now());
+        }
+        ok
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -764,7 +849,10 @@ pub fn verify_and_store_auto_unlock_password(password: &str) -> ResultType<()> {
         }
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         match rc {
-            0 => Ok(()),
+            0 => {
+                reset_auto_unlock_failure_cooldown();
+                Ok(())
+            }
             2 => Err(anyhow!("Invalid macOS login password")),
             3 => Err(anyhow!("Failed to store password in macOS Keychain")),
             _ => Err(anyhow!("Failed to verify macOS login password")),
@@ -794,31 +882,78 @@ pub fn clear_auto_unlock_password() -> ResultType<()> {
     }
 }
 
-pub fn perform_auto_unlock_from_keychain(expected_epoch: u64) -> bool {
+struct AutoUnlockInFlightGuard;
+
+impl Drop for AutoUnlockInFlightGuard {
+    fn drop(&mut self) {
+        AUTO_UNLOCK_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+pub fn perform_auto_unlock_from_keychain(
+    expected_epoch: u64,
+    pre_key_delay_ms: u32,
+) -> AutoUnlockOutcome {
     #[cfg(target_os = "macos")]
     {
         if expected_epoch == 0 {
-            return false;
+            return AutoUnlockOutcome::Aborted;
         }
+        if !is_screen_locked_fast() {
+            reset_auto_unlock_failure_cooldown();
+            return AutoUnlockOutcome::SkippedNotLocked;
+        }
+        if AUTO_UNLOCK_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
-            let mut guard = LAST_AUTO_UNLOCK_ATTEMPT.lock().unwrap();
+            log::info!("Skipping concurrent auto-unlock: already in flight");
+            return AutoUnlockOutcome::Aborted;
+        }
+        let _in_flight_guard = AutoUnlockInFlightGuard;
+        {
+            let mut guard = LAST_AUTO_UNLOCK_FAILURE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             if !try_claim_auto_unlock_slot(&mut guard, Instant::now(), AUTO_UNLOCK_COOLDOWN) {
-                log::warn!("Skipping auto-unlock: cooldown active");
-                return false;
+                log::warn!("Skipping auto-unlock: failure cooldown active");
+                return AutoUnlockOutcome::CooldownActive;
             }
         }
-        let ok = unsafe { MacPerformAutoUnlockFromKeychain(expected_epoch) };
-        if ok {
-            log::info!("Triggered macOS Keychain auto-unlock under Privacy Guard");
-        } else {
-            log::warn!("macOS Keychain auto-unlock did not complete");
+        let rc = unsafe {
+            MacPerformAutoUnlockFromKeychain(expected_epoch, pre_key_delay_ms, 2200)
+        };
+        let outcome = match rc {
+            1 => AutoUnlockOutcome::Unlocked,
+            0 => AutoUnlockOutcome::FailedWrongOrBlocked,
+            _ => AutoUnlockOutcome::Aborted,
+        };
+        {
+            let mut guard = LAST_AUTO_UNLOCK_FAILURE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            record_auto_unlock_failure_state(&mut guard, Instant::now(), outcome);
         }
-        ok
+        match outcome {
+            AutoUnlockOutcome::Unlocked => {
+                log::info!("macOS Keychain auto-unlock verified unlocked under Privacy Guard");
+            }
+            AutoUnlockOutcome::FailedWrongOrBlocked => {
+                log::warn!(
+                    "macOS Keychain auto-unlock did not unlock screen within grace period; entering {}s failure cooldown",
+                    AUTO_UNLOCK_COOLDOWN.as_secs()
+                );
+            }
+            _ => {
+                log::info!("macOS Keychain auto-unlock aborted before completion");
+            }
+        }
+        outcome
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (expected_epoch, &LAST_AUTO_UNLOCK_ATTEMPT);
-        false
+        let _ = (expected_epoch, pre_key_delay_ms, &LAST_AUTO_UNLOCK_FAILURE);
+        AutoUnlockOutcome::Aborted
     }
 }
 
@@ -1007,29 +1142,73 @@ mod tests {
     }
 
     #[test]
-    fn auto_unlock_cooldown_prevents_lockout_loop() {
-        let mut last = None;
+    fn auto_unlock_cooldown_only_triggers_on_failure_and_clears_on_success() {
+        let mut last_failure = None;
         let t0 = Instant::now();
+        // Fresh attempt allowed.
         assert!(try_claim_auto_unlock_slot(
-            &mut last,
+            &mut last_failure,
             t0,
             AUTO_UNLOCK_COOLDOWN
         ));
-        assert!(!try_claim_auto_unlock_slot(
-            &mut last,
-            t0 + Duration::from_secs(5),
-            AUTO_UNLOCK_COOLDOWN
-        ));
-        assert!(!try_claim_auto_unlock_slot(
-            &mut last,
-            t0 + Duration::from_secs(14),
-            AUTO_UNLOCK_COOLDOWN
-        ));
+        // Successful unlock clears cooldown so rapid disconnect -> reconnect works immediately.
+        record_auto_unlock_failure_state(&mut last_failure, t0, AutoUnlockOutcome::Unlocked);
         assert!(try_claim_auto_unlock_slot(
-            &mut last,
-            t0 + Duration::from_secs(15),
+            &mut last_failure,
+            t0 + Duration::from_secs(2),
             AUTO_UNLOCK_COOLDOWN
         ));
+        // Failed unlock activates the 15s anti-lockout cooldown.
+        record_auto_unlock_failure_state(
+            &mut last_failure,
+            t0 + Duration::from_secs(2),
+            AutoUnlockOutcome::FailedWrongOrBlocked,
+        );
+        assert!(!try_claim_auto_unlock_slot(
+            &mut last_failure,
+            t0 + Duration::from_secs(7),
+            AUTO_UNLOCK_COOLDOWN
+        ));
+        assert!(!try_claim_auto_unlock_slot(
+            &mut last_failure,
+            t0 + Duration::from_secs(16),
+            AUTO_UNLOCK_COOLDOWN
+        ));
+        // Allowed again once 15s failure cooldown elapses.
+        assert!(try_claim_auto_unlock_slot(
+            &mut last_failure,
+            t0 + Duration::from_secs(17),
+            AUTO_UNLOCK_COOLDOWN
+        ));
+        // Aborted attempt does not activate or extend failure cooldown.
+        let mut aborted_state = None;
+        record_auto_unlock_failure_state(&mut aborted_state, t0, AutoUnlockOutcome::Aborted);
+        assert!(try_claim_auto_unlock_slot(
+            &mut aborted_state,
+            t0 + Duration::from_secs(1),
+            AUTO_UNLOCK_COOLDOWN
+        ));
+    }
+
+    #[test]
+    fn auto_unlock_pre_key_delay_pads_recent_lock_screen_animation() {
+        assert_eq!(compute_auto_unlock_pre_key_delay_ms(None), 220);
+        assert_eq!(
+            compute_auto_unlock_pre_key_delay_ms(Some(Duration::from_secs(2))),
+            220
+        );
+        assert_eq!(
+            compute_auto_unlock_pre_key_delay_ms(Some(Duration::from_millis(50))),
+            600
+        );
+        assert_eq!(
+            compute_auto_unlock_pre_key_delay_ms(Some(Duration::from_millis(300))),
+            400
+        );
+        assert_eq!(
+            compute_auto_unlock_pre_key_delay_ms(Some(Duration::from_millis(600))),
+            220
+        );
     }
 
     #[test]

@@ -22,6 +22,7 @@ import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/group_model.dart';
+import 'package:flutter_hbb/models/kapi_privacy_guard.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
@@ -992,6 +993,18 @@ class FfiModel with ChangeNotifier {
         type == 'restarting' ||
         (type is String && type.contains('error'))) {
       parent.target?.inputModel.setRelativeMouseMode(false);
+    }
+
+    if (type == 'kapi-toast') {
+      final isZh = translate('Login') == '登录';
+      final msg = formatKapiRemoteToastMessage(
+        text?.toString() ?? '',
+        isZh: isZh,
+      );
+      if (msg.isNotEmpty) {
+        showToast(msg, timeout: const Duration(seconds: 4));
+      }
+      return;
     }
 
     if (type == 're-input-password') {

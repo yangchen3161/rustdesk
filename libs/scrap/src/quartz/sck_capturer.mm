@@ -82,6 +82,7 @@ struct SckCapturerBox {
     uint32_t display_id = 0;
     uint32_t expected_width = 0;
     uint32_t expected_height = 0;
+    bool show_cursor = false;
     ScrapSckFrameCallback frame_cb = nullptr;
     ScrapSckStopCallback stop_cb = nullptr;
     void *user_data = nullptr;
@@ -240,6 +241,35 @@ static id BuildContentFilter(id scDisplay, NSArray *excludedWindows) {
     return nil;
 }
 
+// Re-applies stream configuration after a content-filter change so ScreenCaptureKit
+// immediately emits a fresh post-exclusion frame even on a completely static desktop.
+// Caller must hold box.stream_op_mutex.
+static void NudgeSckStreamFrameLocked(id streamObj, const SckCapturerBox &box) {
+    const auto &sck = GetSckSymbols();
+    if (!sck.supported || !streamObj || sck.clsStreamConfiguration == Nil) {
+        return;
+    }
+    if (@available(macOS 12.3, *)) {
+        SCStream *stream = (SCStream *)streamObj;
+        SCStreamConfiguration *cfg =
+            (SCStreamConfiguration *)[[sck.clsStreamConfiguration alloc] init];
+        cfg.width = box.expected_width;
+        cfg.height = box.expected_height;
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+        cfg.showsCursor = box.show_cursor ? YES : NO;
+        cfg.scalesToFit = YES;
+        cfg.queueDepth = 3;
+        cfg.minimumFrameInterval = CMTimeMake(1, 60);
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [stream updateConfiguration:cfg
+                  completionHandler:^(NSError *_Nullable error) {
+                      (void)error;
+                      dispatch_semaphore_signal(sem);
+                  }];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC));
+    }
+}
+
 } // namespace
 
 @implementation ScrapSckStreamDelegate
@@ -391,6 +421,7 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
             box->display_id = display_id;
             box->expected_width = width;
             box->expected_height = height;
+            box->show_cursor = show_cursor;
             box->frame_cb = frame_cb;
             box->stop_cb = stop_cb;
             box->user_data = user_data;
@@ -486,6 +517,8 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                                     // Drop opLock before AbortAndStopSckBox re-acquires it.
                                     box->stopped.store(true, std::memory_order_release);
                                 }
+                            } else {
+                                NudgeSckStreamFrameLocked(stream, *box);
                             }
                         }
                         if (box->stopped.load(std::memory_order_acquire) &&
@@ -619,6 +652,8 @@ extern "C" bool ScrapSckSetExcludedWindowIDs(const uint32_t *window_ids, uint32_
                             !box->stopped.load(std::memory_order_acquire)) {
                             allOk = false;
                         }
+                    } else {
+                        NudgeSckStreamFrameLocked(stream, *box);
                     }
                 }
                 return allOk;
@@ -685,6 +720,8 @@ extern "C" bool ScrapSckSetExcludedWindowIDs(const uint32_t *window_ids, uint32_
                         !box->stopped.load(std::memory_order_acquire)) {
                         allOk = false;
                     }
+                } else {
+                    NudgeSckStreamFrameLocked(stream, *box);
                 }
             }
             return allOk;

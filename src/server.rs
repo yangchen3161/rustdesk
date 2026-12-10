@@ -239,15 +239,20 @@ pub async fn create_tcp_connection(
 
     #[cfg(target_os = "macos")]
     {
-        use std::process::Command;
-        if let Ok(task) = Command::new("/usr/bin/caffeinate")
-            .arg("-u")
-            .arg("-t 5")
-            .spawn()
-        {
-            super::CHILD_PROCESS.lock().unwrap().push(task);
+        // When Auto Privacy Guard is enabled, defer waking the physical display until
+        // `apply_kapi_privacy_guard_on_connect()` has armed Gamma blackout so an asleep
+        // unlocked Mac never briefly flashes the desktop before the shield activates.
+        if !crate::kapi_privacy_guard::is_privacy_guard_enabled() {
+            use std::process::Command;
+            if let Ok(task) = Command::new("/usr/bin/caffeinate")
+                .arg("-u")
+                .arg("-t 5")
+                .spawn()
+            {
+                super::CHILD_PROCESS.lock().unwrap().push(task);
+            }
+            log::info!("wake up macos");
         }
-        log::info!("wake up macos");
     }
     Connection::start(
         addr,

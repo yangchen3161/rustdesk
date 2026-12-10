@@ -3695,6 +3695,13 @@ impl<T: InvokeUiSession> Remote<T> {
                 // log::error!("Privacy mode is turned off with unknown reason");
                 self.update_privacy_mode(impl_key, false);
             }
+            back_notification::PrivacyModeState::PrvStateUnknown => {
+                if details == crate::kapi_privacy_guard::KAPI_AUTO_UNLOCK_FAILED_DETAILS
+                    || details == crate::kapi_privacy_guard::KAPI_AUTO_UNLOCK_COOLDOWN_DETAILS
+                {
+                    self.handler.msgbox("kapi-toast", "", &details, "");
+                }
+            }
             _ => {}
         }
         true

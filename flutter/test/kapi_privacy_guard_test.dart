@@ -364,6 +364,24 @@ void main() {
           formatKapiWallpaperPresetLabel(kKapiPrivacyWallpaperPresetCustom,
               isZh: false),
           'Local Image');
+
+      expect(
+          formatKapiRemoteToastMessage(kKapiAutoUnlockFailedToastCode,
+              isZh: true),
+          contains('自动解锁未生效'));
+      expect(
+          formatKapiRemoteToastMessage(kKapiAutoUnlockFailedToastCode,
+              isZh: false),
+          contains('Auto-unlock failed'));
+      expect(
+          formatKapiRemoteToastMessage(kKapiAutoUnlockCooldownToastCode,
+              isZh: true),
+          contains('冷却'));
+      expect(
+          formatKapiRemoteToastMessage(kKapiAutoUnlockCooldownToastCode,
+              isZh: false),
+          contains('cooling down'));
+      expect(formatKapiRemoteToastMessage('unknown', isZh: true), isEmpty);
     });
 
     testWidgets(

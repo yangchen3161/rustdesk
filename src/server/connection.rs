@@ -2246,7 +2246,17 @@ impl Connection {
 
             try_activate_screen();
 
-            match super::display_service::update_get_sync_displays_on_login().await {
+            #[allow(unused_mut)]
+            let mut displays_res = super::display_service::update_get_sync_displays_on_login().await;
+            #[cfg(target_os = "macos")]
+            if displays_res.is_err() && crate::kapi_privacy_guard::is_privacy_guard_enabled() {
+                // Deep clamshell/external display sleep fallback: arm Privacy Guard before
+                // waking displays if possible, then wake and re-probe online displays once.
+                crate::kapi_privacy_guard::wake_display();
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                displays_res = super::display_service::update_get_sync_displays_on_login().await;
+            }
+            match displays_res {
                 Err(err) => {
                     res.set_error(format!("{}", err));
                 }
@@ -2418,6 +2428,23 @@ impl Connection {
                 && crate::kapi_privacy_guard::is_auto_unlock_enabled()
                 && self.kapi_ticket_scope.as_deref() == Some("owner")
             {
+                // If we just called `SACLockScreenImmediate` on a previous disconnect (<1.2s ago)
+                // and macOS hasn't finished flipping `CGSSessionScreenIsLocked` to true yet, wait
+                // briefly so a rapid reconnect doesn't skip auto-unlock and get locked mid-session.
+                if !crate::kapi_privacy_guard::is_screen_locked_fast() {
+                    if let Some(elapsed) = crate::kapi_privacy_guard::recent_lock_on_close_elapsed()
+                    {
+                        if elapsed < crate::kapi_privacy_guard::LOCK_ON_CLOSE_SETTLE_WINDOW {
+                            for _ in 0..12 {
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                if crate::kapi_privacy_guard::is_screen_locked_fast() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let epoch = crate::kapi_privacy_guard::current_privacy_mode_epoch();
                 let should_unlock = epoch != 0
                     && crate::kapi_privacy_guard::should_attempt_auto_unlock(
@@ -2432,11 +2459,29 @@ impl Connection {
                 if should_unlock {
                     let conn_id = self.inner.id();
                     let session_key = self.session_key();
-                    tokio::task::spawn_blocking(move || {
-                        // Mark before posting keystrokes/Return so even a local hotkey or
-                        // reconnect racing with the Return keystroke enforces fail-closed locking.
-                        crate::kapi_privacy_guard::mark_session_auto_unlocked(conn_id);
-                        if crate::kapi_privacy_guard::perform_auto_unlock_from_keychain(epoch) {
+                    let pre_key_delay_ms =
+                        crate::kapi_privacy_guard::compute_auto_unlock_pre_key_delay_ms(
+                            crate::kapi_privacy_guard::recent_lock_on_close_elapsed(),
+                        );
+                    // Mark before posting keystrokes/Return so even a local hotkey, client drop,
+                    // or reconnect racing with Return enforces fail-closed re-locking on close.
+                    crate::kapi_privacy_guard::mark_session_auto_unlocked(conn_id);
+                    // Await bounded auto-unlock completion BEFORE starting monitor capture so:
+                    // 1) remote viewers never see Lock Screen password dots (••••••) being typed,
+                    // 2) ScreenCaptureKit starts directly on the unlocked Aqua desktop (avoiding
+                    //    Lock-Screen -> Desktop SCStream transition stalls), and
+                    // 3) if unlock fails, we immediately fall through to Lock Screen with a hint.
+                    let unlock_outcome = tokio::task::spawn_blocking(move || {
+                        crate::kapi_privacy_guard::perform_auto_unlock_from_keychain(
+                            epoch,
+                            pre_key_delay_ms,
+                        )
+                    })
+                    .await
+                    .unwrap_or(crate::kapi_privacy_guard::AutoUnlockOutcome::Aborted);
+
+                    match unlock_outcome {
+                        crate::kapi_privacy_guard::AutoUnlockOutcome::Unlocked => {
                             if let Some(newer_id) =
                                 raii::AuthedConnID::latest_session_remote_conn_id(
                                     conn_id,
@@ -2458,10 +2503,40 @@ impl Connection {
                                     owner_id,
                                 );
                             }
-                        } else if crate::kapi_privacy_guard::is_screen_locked_fast() {
+                        }
+                        crate::kapi_privacy_guard::AutoUnlockOutcome::FailedWrongOrBlocked => {
+                            if crate::kapi_privacy_guard::is_screen_locked_fast() {
+                                crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
+                            }
+                            self.send(crate::common::make_privacy_mode_msg_with_details(
+                                back_notification::PrivacyModeState::PrvStateUnknown,
+                                crate::kapi_privacy_guard::KAPI_AUTO_UNLOCK_FAILED_DETAILS
+                                    .to_owned(),
+                                String::new(),
+                            ))
+                            .await;
+                        }
+                        crate::kapi_privacy_guard::AutoUnlockOutcome::CooldownActive => {
+                            if crate::kapi_privacy_guard::is_screen_locked_fast() {
+                                crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
+                            }
+                            self.send(crate::common::make_privacy_mode_msg_with_details(
+                                back_notification::PrivacyModeState::PrvStateUnknown,
+                                crate::kapi_privacy_guard::KAPI_AUTO_UNLOCK_COOLDOWN_DETAILS
+                                    .to_owned(),
+                                String::new(),
+                            ))
+                            .await;
+                        }
+                        crate::kapi_privacy_guard::AutoUnlockOutcome::SkippedNotLocked => {
                             crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
                         }
-                    });
+                        crate::kapi_privacy_guard::AutoUnlockOutcome::Aborted => {
+                            if crate::kapi_privacy_guard::is_screen_locked_fast() {
+                                crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
+                            }
+                        }
+                    }
                 }
             }
         }

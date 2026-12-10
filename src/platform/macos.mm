@@ -2577,14 +2577,26 @@ static void PostKapiTaggedUnicodeUnits(CGEventSourceRef src, const UniChar *unit
     }
 }
 
-extern "C" bool MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch) {
+// Returns:
+//   1 = unlocked (MacIsScreenLocked() == false verified)
+//   0 = password injected but screen remained locked after grace wait (likely changed/wrong password)
+//  -1 = aborted or precondition changed (privacy guard ended, epoch changed, or missing Keychain item)
+extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
+                                                    uint32_t preKeyDelayMs,
+                                                    uint32_t unlockWaitBudgetMs) {
     @autoreleasepool {
+        if (expectedEpoch == 0) {
+            return -1;
+        }
+        if (!MacIsScreenLocked()) {
+            return 1;
+        }
         if (!IsAutoUnlockStillSafe(expectedEpoch)) {
-            return false;
+            return -1;
         }
         NSString *username = NSUserName();
         if (username == nil || username.length == 0) {
-            return false;
+            return -1;
         }
         NSDictionary *query = @{
             (id)kSecClass: (id)kSecClassGenericPassword,
@@ -2600,13 +2612,13 @@ extern "C" bool MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch) {
             if (rawResult != NULL) {
                 CFRelease(rawResult);
             }
-            return false;
+            return -1;
         }
         CFDataRef secretRef = (CFDataRef)rawResult;
         CFIndex byteLen = CFDataGetLength(secretRef);
         if (byteLen <= 0) {
             CFRelease(secretRef);
-            return false;
+            return -1;
         }
         std::vector<uint8_t> utf8Buf((size_t)byteLen);
         CFDataGetBytes(secretRef, CFRangeMake(0, byteLen), utf8Buf.data());
@@ -2620,7 +2632,7 @@ extern "C" bool MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch) {
             false);
         ZeroizeBuffer(utf8Buf.data(), utf8Buf.size());
         if (cfPwd == NULL) {
-            return false;
+            return -1;
         }
         CFIndex charCount = CFStringGetLength(cfPwd);
         std::vector<UniChar> chars((size_t)(charCount > 0 ? charCount : 0));
@@ -2629,22 +2641,41 @@ extern "C" bool MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch) {
         }
         CFRelease(cfPwd);
         if (chars.empty()) {
-            return false;
+            return -1;
         }
 
-        // Wake the display and wait briefly for Lock Screen input field readiness.
+        auto isEpochStillActive = [&]() -> bool {
+            std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+            return g_privacyModeActive && g_privacyModeEpoch == expectedEpoch;
+        };
+
+        // Wake the display and wait in cancellable 50ms slices for Lock Screen input readiness.
         MacWakeDisplay();
-        usleep(350000);
+        uint32_t clampedDelay = (preKeyDelayMs < 150) ? 150 : ((preKeyDelayMs > 1000) ? 1000 : preKeyDelayMs);
+        uint32_t waitedDelay = 0;
+        while (waitedDelay < clampedDelay) {
+            uint32_t step = (clampedDelay - waitedDelay < 50) ? (clampedDelay - waitedDelay) : 50;
+            usleep((useconds_t)step * 1000);
+            waitedDelay += step;
+            if (!MacIsScreenLocked()) {
+                ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
+                return 1;
+            }
+            if (!isEpochStillActive()) {
+                ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
+                return -1;
+            }
+        }
 
         if (!IsAutoUnlockStillSafe(expectedEpoch)) {
             ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
-            return false;
+            return !MacIsScreenLocked() ? 1 : -1;
         }
 
         CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
         if (src == NULL) {
             ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
-            return false;
+            return -1;
         }
 
         // Clear any stray partial characters in the Lock Screen password field (Cmd+A, Backspace),
@@ -2652,26 +2683,26 @@ extern "C" bool MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch) {
         if (!IsAutoUnlockStillSafe(expectedEpoch)) {
             CFRelease(src);
             ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
-            return false;
+            return !MacIsScreenLocked() ? 1 : -1;
         }
         PostKapiTaggedKey(src, 0x00 /* kVK_ANSI_A */, kCGEventFlagMaskCommand, true);
         PostKapiTaggedKey(src, 0x00 /* kVK_ANSI_A */, kCGEventFlagMaskCommand, false);
-        usleep(15000);
+        usleep(10000);
 
         if (!IsAutoUnlockStillSafe(expectedEpoch)) {
             CFRelease(src);
             ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
-            return false;
+            return !MacIsScreenLocked() ? 1 : -1;
         }
         PostKapiTaggedKey(src, 0x33 /* kVK_Delete */, 0, true);
         PostKapiTaggedKey(src, 0x33 /* kVK_Delete */, 0, false);
-        usleep(20000);
+        usleep(15000);
 
         for (size_t i = 0; i < chars.size(); i++) {
             if (!IsAutoUnlockStillSafe(expectedEpoch)) {
                 CFRelease(src);
                 ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
-                return false;
+                return !MacIsScreenLocked() ? 1 : -1;
             }
             UniChar ch = chars[i];
             if (ch >= 0xD800 && ch <= 0xDBFF && (i + 1) < chars.size()) {
@@ -2680,35 +2711,67 @@ extern "C" bool MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch) {
                     UniChar pair[2] = { ch, next };
                     PostKapiTaggedUnicodeUnits(src, pair, 2);
                     i++;
-                    usleep(12000);
+                    usleep(3000);
                     continue;
                 }
             }
             PostKapiTaggedUnicodeUnits(src, &ch, 1);
-            usleep(12000);
+            usleep(3000);
         }
         ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
 
-        usleep(20000);
+        usleep(15000);
         if (!IsAutoUnlockStillSafe(expectedEpoch)) {
             CFRelease(src);
-            return false;
+            return !MacIsScreenLocked() ? 1 : -1;
         }
         PostKapiTaggedKey(src, 0x24 /* kVK_Return */, 0, true);
         PostKapiTaggedKey(src, 0x24 /* kVK_Return */, 0, false);
         CFRelease(src);
 
+        // Wait up to unlockWaitBudgetMs in 50ms slices for macOS to transition off Lock Screen
+        // so video streaming starts directly on the unlocked Aqua desktop (zero password-box frames,
+        // zero Lock-Screen -> Aqua SCStream transition stall) and wallpaper upgrades immediately.
+        uint32_t waitBudget = (unlockWaitBudgetMs < 500) ? 500 : ((unlockWaitBudgetMs > 4000) ? 4000 : unlockWaitBudgetMs);
+        uint32_t waitedUnlock = 0;
+        bool unlocked = false;
+        while (waitedUnlock < waitBudget) {
+            usleep(50000);
+            waitedUnlock += 50;
+            if (!MacIsScreenLocked()) {
+                unlocked = true;
+                break;
+            }
+            if (!isEpochStillActive()) {
+                return -1;
+            }
+        }
+
         // Re-enforce Gamma blackout across the Lock Screen -> Aqua Desktop ColorSync transition,
-        // and transition smoothly to custom wallpaper once unlocked when enabled.
+        // and trigger immediate wallpaper upgrade right after unlock (skipping the 250ms poll wait).
         dispatch_async(dispatch_get_main_queue(), ^{
             std::lock_guard<std::mutex> lock(g_privacyModeMutex);
             if (g_privacyModeActive && g_privacyModeEpoch == expectedEpoch && !g_privacyModeUsingWallpaper) {
                 ScheduleDelayedBlackoutReapplication("after auto-unlock transition");
                 if (g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported()) {
-                    StartWallpaperUpgradeAfterUnlockLocked(expectedEpoch, 80);
+                    if (unlocked && !MacIsScreenLocked() && !g_wallpaperUpgradeInFlight &&
+                        (g_eventTap != NULL || SetupEventTapOnMainThread()) &&
+                        KapiScrapIsSckSupported()) {
+                        g_unlockUpgradePollingActive = false;
+                        ScheduleWallpaperUpgradeFromBlackout(expectedEpoch, 10);
+                    } else {
+                        StartWallpaperUpgradeAfterUnlockLocked(expectedEpoch, 80);
+                    }
                 }
             }
         });
-        return true;
+
+        if (unlocked) {
+            // Brief settle for WindowServer Aqua compositor + immediate wallpaper exclusion
+            // before Rust starts ScreenCaptureKit capture.
+            usleep(100000);
+            return 1;
+        }
+        return 0;
     }
 }
