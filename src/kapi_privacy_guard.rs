@@ -121,6 +121,7 @@ extern "C" {
     );
     fn MacSetPrivacyExitHotkey(key_code: i32, modifier_mask: u64, enabled: bool);
     fn MacFallbackPrivacyWallpaperToBlackout();
+    fn MacEnsureBlackoutForLockScreen(expected_epoch: u64) -> bool;
     fn MacVerifyAndStoreAutoUnlockPassword(password_utf8: *const std::os::raw::c_char) -> i32;
     fn MacClearAutoUnlockPassword() -> bool;
     fn MacHasAutoUnlockPassword() -> bool;
@@ -827,6 +828,21 @@ pub fn current_privacy_mode_epoch() -> u64 {
     #[cfg(not(target_os = "macos"))]
     {
         0
+    }
+}
+
+pub fn ensure_blackout_for_lock_screen(expected_epoch: u64) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if expected_epoch == 0 {
+            return false;
+        }
+        unsafe { MacEnsureBlackoutForLockScreen(expected_epoch) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = expected_epoch;
+        false
     }
 }
 

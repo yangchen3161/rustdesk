@@ -2546,7 +2546,63 @@ static bool IsAutoUnlockStillSafe(uint64_t expectedEpoch) {
         return false;
     }
     std::lock_guard<std::mutex> lock(g_privacyModeMutex);
-    return g_privacyModeActive && g_privacyModeEpoch == expectedEpoch;
+    return g_privacyModeActive && g_privacyModeEpoch == expectedEpoch &&
+           !g_privacyModeUsingWallpaper;
+}
+
+// Ensures physical Gamma blackout is active (tearing down user-session wallpaper overlays,
+// which cannot cover macOS loginwindow's Lock Screen) while preserving `g_privacyModeWantsWallpaper`
+// so wallpaper mode seamlessly resumes after unlock. Fast-paths without touching the main queue
+// when Gamma blackout is already enforced.
+extern "C" bool MacEnsureBlackoutForLockScreen(uint64_t expectedEpoch) {
+    if (expectedEpoch == 0) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+        if (!g_privacyModeActive || g_privacyModeEpoch != expectedEpoch) {
+            return false;
+        }
+        if (!g_privacyModeUsingWallpaper && g_wallpaperWindows.empty() &&
+            !g_wallpaperUpgradeInFlight && !g_originalGammas.empty()) {
+            return true;
+        }
+    }
+    __block bool ok = false;
+    void (^blackoutBlock)(void) = ^{
+        std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+        if (!g_privacyModeActive || g_privacyModeEpoch != expectedEpoch) {
+            ok = false;
+            return;
+        }
+        if (!g_privacyModeUsingWallpaper && g_wallpaperWindows.empty() &&
+            !g_wallpaperUpgradeInFlight && !g_originalGammas.empty()) {
+            ok = true;
+            return;
+        }
+        uint64_t gen = BumpWallpaperGenerationLocked();
+        g_wallpaperUpgradeInFlight = false;
+        if (!ApplyStrictGammaBlackoutLocked()) {
+            UpdateWallpaperActiveOrPendingLocked();
+            ok = false;
+            return;
+        }
+        DestroyWallpaperWindowsOnMainThreadLocked();
+        g_privacyModeUsingWallpaper = false;
+        UpdateWallpaperActiveOrPendingLocked();
+        ClearExcludedWindowsAsync(gen);
+        ScheduleDelayedBlackoutReapplication("re-enforce blackout for lock screen");
+        if (g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported()) {
+            StartWallpaperUpgradeAfterUnlockLocked(expectedEpoch, 240);
+        }
+        ok = true;
+    };
+    if ([NSThread isMainThread]) {
+        blackoutBlock();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), blackoutBlock);
+    }
+    return ok;
 }
 
 static void PostKapiTaggedKey(CGEventSourceRef src, CGKeyCode keyCode, CGEventFlags flags, bool keyDown) {
@@ -2603,6 +2659,12 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
         }
         if (!MacIsScreenLocked()) {
             return 2;
+        }
+        // Fail closed: if Wallpaper Mode was carried over onto Lock Screen (e.g. rapid
+        // same-session reconnect during on_close's lock wait), re-enforce Gamma blackout
+        // BEFORE waking the display or posting any keystrokes so bystanders never see Lock Screen.
+        if (!MacEnsureBlackoutForLockScreen(expectedEpoch)) {
+            return -1;
         }
         NSString *username = NSUserName();
         if (username == nil || username.length == 0) {

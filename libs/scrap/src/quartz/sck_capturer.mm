@@ -478,9 +478,9 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                 bool filterReconciled = false;
                 bool needsPostEnableNudge = false;
                 if (latestExcluded != excludedCopy) {
-                    filterReconciled = true;
-                    // Discard any frame captured under the old filter before updating.
-                    {
+                    if (!latestExcluded.empty()) {
+                        filterReconciled = true;
+                        // Discard any frame captured under the old filter before updating.
                         std::lock_guard<std::mutex> cbLock(box->cb_mutex);
                         if (box->pending_initial_surface != nullptr) {
                             CFRelease(box->pending_initial_surface);
@@ -523,6 +523,7 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                                     box->stopped.store(true, std::memory_order_release);
                                 }
                             } else {
+                                filterReconciled = true;
                                 needsPostEnableNudge = true;
                             }
                         }
@@ -532,10 +533,10 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                             return nullptr;
                         }
                     }
-                    // Drain any pre-filter sample buffers already queued on sample_queue and
-                    // discard any buffered surface so zero pre-exclusion frames can leak.
-                    dispatch_sync(box->sample_queue, ^{});
-                    {
+                    if (filterReconciled) {
+                        // Drain any pre-filter sample buffers already queued on sample_queue and
+                        // discard any buffered surface so zero pre-exclusion frames can leak.
+                        dispatch_sync(box->sample_queue, ^{});
                         std::lock_guard<std::mutex> cbLock(box->cb_mutex);
                         if (box->pending_initial_surface != nullptr) {
                             CFRelease(box->pending_initial_surface);
