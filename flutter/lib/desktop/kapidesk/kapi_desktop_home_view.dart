@@ -5,8 +5,10 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' hide Dialog;
+import 'package:flutter_hbb/common/kapi_app_updater.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/autocomplete.dart';
+import 'package:flutter_hbb/common/widgets/kapi_update_widgets.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
@@ -388,6 +390,8 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   final AllPeersLoader _allPeersLoader = AllPeersLoader();
   final ValueNotifier<List<KapiSystemPermissionItem>> _permissionsNotifier =
       ValueNotifier<List<KapiSystemPermissionItem>>(const []);
+  final GlobalKey<KapiForceUpdateGateState> _updateGateKey =
+      GlobalKey<KapiForceUpdateGateState>();
 
   bool _showPassword = false;
   bool _permanentPasswordSet = false;
@@ -396,6 +400,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   bool _registeredIdController = false;
   bool _registeredTextController = false;
   String _lastIncomingOnlySignature = '';
+  String _lastUpdateBannerSignature = '';
   bool _canScreenRecording = true;
   bool _isProcessTrusted = true;
   bool _canInputMonitoring = true;
@@ -418,6 +423,10 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
       _registeredIdController = true;
     }
     windowManager.addListener(this);
+    if (isMacOS) {
+      KapiAppUpdateController.instance.addListener(_onKapiUpdateChanged);
+      KapiAppUpdateController.instance.ensureStarted();
+    }
     _refreshPermissions(forceAll: true, notify: false);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await _applyMacWindowTitle();
@@ -490,6 +499,9 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   void dispose() {
     _statusTimer?.cancel();
     windowManager.removeListener(this);
+    if (isMacOS) {
+      KapiAppUpdateController.instance.removeListener(_onKapiUpdateChanged);
+    }
     _allPeersLoader.clear();
     _idFocusNode.removeListener(_onIdFocusChanged);
     _idFocusNode.dispose();
@@ -525,6 +537,20 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     unawaited(_refreshPermanentPasswordState());
     _refreshPermissions(forceAll: true, notify: true);
     _maybeRefreshAccountTrustOnFocus();
+    if (isMacOS) {
+      KapiAppUpdateController.instance.checkOnResume();
+    }
+  }
+
+  void _onKapiUpdateChanged() {
+    if (!mounted) return;
+    final updater = KapiAppUpdateController.instance;
+    final sig =
+        '${updater.shouldShowSoftBanner}|${updater.currentVersion}|${updater.remote?.version ?? ''}';
+    if (sig == _lastUpdateBannerSignature) return;
+    _lastUpdateBannerSignature = sig;
+    setState(() {});
+    widget.onIncomingOnlySizeChanged?.call();
   }
 
   void _maybeRefreshAccountTrustOnFocus() {
@@ -701,6 +727,42 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   KapiHomeUpdateNotice? _buildUpdateNotice(String updateUrl) {
     final hideHelpCards =
         bind.mainGetBuildinOption(key: kOptionHideHelpCards) == 'Y';
+    if (isMacOS) {
+      final updater = KapiAppUpdateController.instance;
+      if (hideHelpCards || !updater.shouldShowSoftBanner) {
+        return null;
+      }
+      final remote = updater.remote;
+      if (remote == null) return null;
+      final isZh = _isZhUi;
+      return KapiHomeUpdateNotice(
+        label: formatKapiSoftUpdateLabel(
+          currentVersion: updater.currentVersion,
+          latestVersion: remote.version,
+          isZh: isZh,
+        ),
+        actionLabel: isZh ? '立即更新' : kapiTranslate('Update'),
+        onAction: () {
+          unawaited(
+            _updateGateKey.currentState?.openUpdateDialog(autoStart: true) ??
+                showKapiUpdateDialog(
+                  context,
+                  controller: updater,
+                  autoStart: true,
+                ),
+          );
+        },
+        changelogLabel: isZh ? '下载页' : 'Download Page',
+        onOpenChangelog: () {
+          unawaited(updater.openFallbackDownloadPage());
+        },
+        onDismiss: () {
+          updater.dismissOptionalUpdate();
+          widget.onIncomingOnlySizeChanged?.call();
+        },
+      );
+    }
+
     if (hideHelpCards ||
         _updateCardDismissed ||
         bind.isCustomClient() ||
@@ -814,7 +876,18 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
               }
             }
 
-            return KapiDesktopHomeContent(
+            return KapiForceUpdateGate(
+              key: _updateGateKey,
+              controller: KapiAppUpdateController.instance,
+              onForceModalPresenting: isMacOS
+                  ? () {
+                      unawaited(windowManager
+                          .show()
+                          .then((_) => windowManager.focus())
+                          .catchError((_) {}));
+                    }
+                  : null,
+              child: KapiDesktopHomeContent(
               contentKey: widget.childKey,
               brandName: brandName,
               serverId: serverModel.serverId.text,
@@ -887,6 +960,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
               onStartService: () => start_service(true),
               onQuitIncomingOnly: () => SystemNavigator.pop(),
               onConnect: (id, request) => _connectTo(id, request),
+            ),
             );
           });
         },
@@ -1641,6 +1715,51 @@ class KapiDesktopHomeContent extends StatelessWidget {
   }
 
   Widget _buildUpdateStrip(KapiDesktopPalette p, KapiHomeUpdateNotice notice) {
+    final actionBtn = SizedBox(
+      height: 25,
+      child: ElevatedButton(
+        key: const Key('kapi_home_update_action_btn'),
+        onPressed: notice.onAction,
+        style: ElevatedButton.styleFrom(
+          backgroundColor: p.accent,
+          foregroundColor: Colors.white,
+          elevation: 0,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          minimumSize: const Size(0, 25),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(6),
+          ),
+        ),
+        child: Text(notice.actionLabel, style: const TextStyle(fontSize: 11.5)),
+      ),
+    );
+    final changelogBtn =
+        notice.changelogLabel != null && notice.onOpenChangelog != null
+            ? TextButton(
+                key: const Key('kapi_home_update_changelog_btn'),
+                onPressed: notice.onOpenChangelog,
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: const Size(0, 25),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: Text(
+                  notice.changelogLabel!,
+                  style: TextStyle(fontSize: 11.5, color: p.accentText),
+                ),
+              )
+            : null;
+    final dismissBtn = InkWell(
+      key: const Key('kapi_home_update_dismiss_btn'),
+      borderRadius: BorderRadius.circular(6),
+      onTap: notice.onDismiss,
+      child: Padding(
+        padding: const EdgeInsets.all(4),
+        child: Icon(Icons.close_rounded, size: 14, color: p.accentText),
+      ),
+    );
+
     return Container(
       key: const Key('kapi_home_update_strip'),
       margin: const EdgeInsets.only(bottom: 10),
@@ -1650,69 +1769,77 @@ class KapiDesktopHomeContent extends StatelessWidget {
         borderRadius: BorderRadius.circular(9),
         border: Border.all(color: p.accent.withOpacity(0.32)),
       ),
-      child: Row(
-        children: [
-          Icon(Icons.system_update_alt_rounded, size: 15, color: p.accentText),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              notice.label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
-                color: p.accentText,
-              ),
-            ),
-          ),
-          if (notice.changelogLabel != null &&
-              notice.onOpenChangelog != null) ...[
-            const SizedBox(width: 6),
-            TextButton(
-              key: const Key('kapi_home_update_changelog_btn'),
-              onPressed: notice.onOpenChangelog,
-              style: TextButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                minimumSize: const Size(0, 25),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-              child: Text(
-                notice.changelogLabel!,
-                style: TextStyle(fontSize: 11.5, color: p.accentText),
-              ),
-            ),
-          ],
-          const SizedBox(width: 6),
-          SizedBox(
-            height: 25,
-            child: ElevatedButton(
-              key: const Key('kapi_home_update_action_btn'),
-              onPressed: notice.onAction,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: p.accent,
-                foregroundColor: Colors.white,
-                elevation: 0,
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(6),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth < 360) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.system_update_alt_rounded,
+                        size: 15, color: p.accentText),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        notice.label,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: p.accentText,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    dismissBtn,
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  alignment: WrapAlignment.end,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    if (changelogBtn != null) changelogBtn,
+                    actionBtn,
+                  ],
+                ),
+              ],
+            );
+          }
+
+          return Row(
+            children: [
+              Icon(Icons.system_update_alt_rounded,
+                  size: 15, color: p.accentText),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  notice.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                    color: p.accentText,
+                  ),
                 ),
               ),
-              child:
-                  Text(notice.actionLabel, style: const TextStyle(fontSize: 11.5)),
-            ),
-          ),
-          const SizedBox(width: 4),
-          InkWell(
-            key: const Key('kapi_home_update_dismiss_btn'),
-            borderRadius: BorderRadius.circular(6),
-            onTap: notice.onDismiss,
-            child: Padding(
-              padding: const EdgeInsets.all(4),
-              child: Icon(Icons.close_rounded, size: 14, color: p.accentText),
-            ),
-          ),
-        ],
+              if (changelogBtn != null) ...[
+                const SizedBox(width: 6),
+                changelogBtn,
+              ],
+              const SizedBox(width: 6),
+              actionBtn,
+              const SizedBox(width: 4),
+              dismissBtn,
+            ],
+          );
+        },
       ),
     );
   }

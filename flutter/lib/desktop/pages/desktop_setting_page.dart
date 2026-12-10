@@ -6,9 +6,12 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/kapi_app_updater.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
+import 'package:flutter_hbb/common/widgets/kapi_update_widgets.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/page_body.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
@@ -2652,32 +2655,93 @@ class _About extends StatefulWidget {
 }
 
 class _AboutState extends State<_About> {
+  bool _checkingUpdate = false;
+  late final Future<Map<String, String>> _aboutFuture;
+  final ScrollController _scrollController = ScrollController();
+
+  @override
+  void initState() {
+    super.initState();
+    _aboutFuture = _loadAboutData();
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  Future<Map<String, String>> _loadAboutData() async {
+    final useKapiMac = shouldUseKapiMacDesktopUi();
+    final license = await bind.mainGetLicense();
+    final rawVersion = await bind.mainGetVersion();
+    final kapiVer = useKapiMac ? (await resolveCurrentKapiVersion()).trim() : '';
+    final version = kapiVer.isNotEmpty ? kapiVer : rawVersion;
+    final buildDate = await bind.mainGetBuildDate();
+    final fingerprint = await bind.mainGetFingerprint();
+    final myId = await bind.mainGetMyId();
+    return {
+      'license': license,
+      'version': version,
+      'buildDate': buildDate,
+      'fingerprint': fingerprint,
+      'myId': myId,
+    };
+  }
+
+  Future<void> _onCheckForUpdates(bool isZh) async {
+    if (_checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    try {
+      final updater = KapiAppUpdateController.instance;
+      final eval = await updater.checkNow(userInitiated: true);
+      if (!mounted) return;
+      if (eval.hasUpdate) {
+        unawaited(showKapiUpdateDialog(
+          context,
+          controller: updater,
+          autoStart: false,
+          forceZh: isZh,
+        ));
+      } else if (updater.lastCheckFailed) {
+        showToast(isZh
+            ? '检查更新失败，请检查网络后重试'
+            : 'Failed to check for updates. Please retry.');
+      } else {
+        final cur = eval.currentVersion.isNotEmpty
+            ? ' (v${eval.currentVersion})'
+            : '';
+        showToast(isZh ? '当前已是最新版本$cur' : 'Already up to date$cur');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _checkingUpdate = false);
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    return futureBuilder(future: () async {
-      final license = await bind.mainGetLicense();
-      final version = await bind.mainGetVersion();
-      final buildDate = await bind.mainGetBuildDate();
-      final fingerprint = await bind.mainGetFingerprint();
-      final myId = await bind.mainGetMyId();
-      return {
-        'license': license,
-        'version': version,
-        'buildDate': buildDate,
-        'fingerprint': fingerprint,
-        'myId': myId
-      };
-    }(), hasData: (data) {
+    final useKapiMac = shouldUseKapiMacDesktopUi();
+    final isZh =
+        kapiTranslate('Configure') == '配置' || kapiTranslate('Login') == '登录';
+    return futureBuilder(
+        future: _aboutFuture,
+        hasData: (data) {
       final license = data['license'].toString();
       final version = data['version'].toString();
       final buildDate = data['buildDate'].toString();
       final fingerprint = data['fingerprint'].toString();
       final myId = data['myId'].toString();
       const linkStyle = TextStyle(decoration: TextDecoration.underline);
-      final scrollController = ScrollController();
       return SingleChildScrollView(
-        controller: scrollController,
-        child: _Card(title: translate('About RustDesk'), children: [
+        controller: _scrollController,
+        child: _Card(
+            title: useKapiMac
+                ? (isZh ? '关于 KapiDesk' : 'About KapiDesk')
+                : translate('About RustDesk'),
+            translateTitle: !useKapiMac,
+            children: [
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -2697,49 +2761,78 @@ class _AboutState extends State<_About> {
               SelectionArea(
                   child: Text('${translate('ID')}: $myId')
                       .marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () {
-                    launchUrlString('https://rustdesk.com/privacy.html');
-                  },
-                  child: Text(
-                    translate('Privacy Statement'),
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () {
-                    launchUrlString('https://rustdesk.com');
-                  },
-                  child: Text(
-                    translate('Website'),
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
-              Container(
-                decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
-                padding:
-                    const EdgeInsets.symmetric(vertical: 24, horizontal: 8),
-                child: SelectionArea(
-                    child: Row(
+              if (useKapiMac) ...[
+                const SizedBox(height: 8.0),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Copyright © ${DateTime.now().toString().substring(0, 4)} Purslane Tech Pte. Ltd.\n$license',
-                            style: const TextStyle(color: Colors.white),
-                          ),
-                          Text(
-                            translate('Slogan_tip'),
-                            style: TextStyle(
-                                fontWeight: FontWeight.w800,
-                                color: Colors.white),
-                          )
-                        ],
-                      ),
+                    ElevatedButton.icon(
+                      key: const Key('kapi_about_check_update_btn'),
+                      onPressed: _checkingUpdate
+                          ? null
+                          : () => unawaited(_onCheckForUpdates(isZh)),
+                      icon: const Icon(Icons.system_update_alt_rounded,
+                          size: 16),
+                      label: Text(_checkingUpdate
+                          ? (isZh ? '正在检查更新…' : 'Checking…')
+                          : (isZh ? '检查更新' : 'Check for Updates')),
+                    ),
+                    TextButton(
+                      onPressed: () {
+                        unawaited(KapiAppUpdateController.instance
+                            .openFallbackDownloadPage());
+                      },
+                      child: Text(isZh ? '打开下载页' : 'Download Page'),
                     ),
                   ],
-                )),
-              ).marginSymmetric(vertical: 4.0)
+                ).marginSymmetric(vertical: 4.0),
+              ] else ...[
+                InkWell(
+                    onTap: () {
+                      launchUrlString('https://rustdesk.com/privacy.html');
+                    },
+                    child: Text(
+                      translate('Privacy Statement'),
+                      style: linkStyle,
+                    ).marginSymmetric(vertical: 4.0)),
+                InkWell(
+                    onTap: () {
+                      launchUrlString('https://rustdesk.com');
+                    },
+                    child: Text(
+                      translate('Website'),
+                      style: linkStyle,
+                    ).marginSymmetric(vertical: 4.0)),
+                Container(
+                  decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
+                  padding:
+                      const EdgeInsets.symmetric(vertical: 24, horizontal: 8),
+                  child: SelectionArea(
+                      child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Copyright © ${DateTime.now().toString().substring(0, 4)} Purslane Tech Pte. Ltd.\n$license',
+                              style: const TextStyle(color: Colors.white),
+                            ),
+                            Text(
+                              translate('Slogan_tip'),
+                              style: TextStyle(
+                                  fontWeight: FontWeight.w800,
+                                  color: Colors.white),
+                            )
+                          ],
+                        ),
+                      ),
+                    ],
+                  )),
+                ).marginSymmetric(vertical: 4.0)
+              ],
             ],
           ).marginOnly(left: _kContentHMargin)
         ]),

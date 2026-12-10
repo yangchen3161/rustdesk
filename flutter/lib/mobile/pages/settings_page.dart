@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/kapi_app_updater.dart';
+import 'package:flutter_hbb/common/widgets/kapi_update_widgets.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_bottom_dock.dart';
@@ -82,6 +84,7 @@ List<AbstractSettingsSection> buildMobileEssentialSettingsSections({
   required VoidCallback onTapTheme,
   required VoidCallback onTapAdvanced,
   required String appVersion,
+  VoidCallback? onTapVersion,
 }) {
   final isLight = Theme.of(context).brightness == Brightness.light;
   final trimmedVersion = appVersion.trim();
@@ -141,6 +144,7 @@ List<AbstractSettingsSection> buildMobileEssentialSettingsSections({
           title: Text(isZh ? 'KapiDesk 版本' : 'KapiDesk Version'),
           value: Text(trimmedVersion.isEmpty ? '—' : 'v$trimmedVersion'),
           leading: const Icon(Icons.info_outline),
+          onPressed: onTapVersion == null ? null : (_) => onTapVersion(),
         ),
       ],
     ),
@@ -149,6 +153,7 @@ List<AbstractSettingsSection> buildMobileEssentialSettingsSections({
 
 class _SettingsState extends State<SettingsPage> {
   var _preventSleepWhileConnected = true;
+  var _checkingUpdate = false;
 
   _SettingsState() {
     _preventSleepWhileConnected =
@@ -243,6 +248,34 @@ class _SettingsState extends State<SettingsPage> {
             );
           },
           appVersion: version,
+          onTapVersion: () async {
+            if (_checkingUpdate) return;
+            _checkingUpdate = true;
+            try {
+              final updater = KapiAppUpdateController.instance;
+              final eval = await updater.checkNow(userInitiated: true);
+              if (!mounted) return;
+              if (eval.hasUpdate) {
+                unawaited(showKapiUpdateDialog(
+                  context,
+                  controller: updater,
+                  autoStart: false,
+                  forceZh: isZh,
+                ));
+              } else if (updater.lastCheckFailed) {
+                showToast(isZh
+                    ? '检查更新失败，请检查网络后重试'
+                    : 'Failed to check for updates. Please retry.');
+              } else {
+                final cur = eval.currentVersion.isNotEmpty
+                    ? ' (v${eval.currentVersion})'
+                    : '';
+                showToast(isZh ? '当前已是最新版本$cur' : 'Already up to date$cur');
+              }
+            } finally {
+              _checkingUpdate = false;
+            }
+          },
         ),
       ],
     );

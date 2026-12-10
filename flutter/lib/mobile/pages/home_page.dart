@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/kapi_app_updater.dart';
+import 'package:flutter_hbb/common/widgets/kapi_update_widgets.dart';
 import 'package:flutter_hbb/mobile/mobile_connect_warmup.dart';
 import 'package:flutter_hbb/mobile/pages/server_page.dart';
 import 'package:flutter_hbb/mobile/pages/settings_page.dart';
@@ -26,7 +28,7 @@ class HomePage extends StatefulWidget {
   HomePageState createState() => HomePageState();
 }
 
-class HomePageState extends State<HomePage> {
+class HomePageState extends State<HomePage> with WidgetsBindingObserver {
   var _selectedIndex = 0;
   int get selectedIndex => _selectedIndex;
   final List<PageShape> _pages = [];
@@ -48,16 +50,27 @@ class HomePageState extends State<HomePage> {
     super.initState();
     initPages();
     if (isMobile) {
+      WidgetsBinding.instance.addObserver(this);
       MobileConnectWarmup.instance.ensureStarted(owner: this);
+      KapiAppUpdateController.instance.ensureStarted();
     }
   }
 
   @override
   void dispose() {
     if (isMobile) {
+      WidgetsBinding.instance.removeObserver(this);
       MobileConnectWarmup.instance.detachOwner(this);
     }
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (isMobile && state == AppLifecycleState.resumed) {
+      KapiAppUpdateController.instance.checkOnResume();
+    }
   }
 
   void initPages() {
@@ -104,37 +117,48 @@ class HomePageState extends State<HomePage> {
           }
           return false;
         },
-        child: Scaffold(
-          // backgroundColor: MyTheme.grayBg,
-          appBar: AppBar(
-            centerTitle: true,
-            title: appTitle(),
-            actions: _pages.elementAt(_selectedIndex).appBarActions,
-          ),
-          bottomNavigationBar: BottomNavigationBar(
-            key: navigationBarKey,
-            items: _pages
-                .map((page) =>
-                    BottomNavigationBarItem(icon: page.icon, label: page.title))
-                .toList(),
-            currentIndex: _selectedIndex,
-            type: BottomNavigationBarType.fixed,
-            selectedItemColor: MyTheme.accent, //
-            unselectedItemColor: MyTheme.darkGray,
-            onTap: (index) => setState(() {
-              // close chat overlay when go chat page
-              if (_selectedIndex != index) {
-                _selectedIndex = index;
-                if (isChatPageCurrentTab) {
-                  gFFI.chatModel.hideChatIconOverlay();
-                  gFFI.chatModel.hideChatWindowOverlay();
-                  gFFI.chatModel.mobileClearClientUnread(
-                      gFFI.chatModel.currentKey.connId);
+        child: KapiForceUpdateGate(
+          controller: KapiAppUpdateController.instance,
+          child: Scaffold(
+            // backgroundColor: MyTheme.grayBg,
+            appBar: AppBar(
+              centerTitle: true,
+              title: appTitle(),
+              actions: _pages.elementAt(_selectedIndex).appBarActions,
+            ),
+            bottomNavigationBar: BottomNavigationBar(
+              key: navigationBarKey,
+              items: _pages
+                  .map((page) =>
+                      BottomNavigationBarItem(icon: page.icon, label: page.title))
+                  .toList(),
+              currentIndex: _selectedIndex,
+              type: BottomNavigationBarType.fixed,
+              selectedItemColor: MyTheme.accent, //
+              unselectedItemColor: MyTheme.darkGray,
+              onTap: (index) => setState(() {
+                // close chat overlay when go chat page
+                if (_selectedIndex != index) {
+                  _selectedIndex = index;
+                  if (isChatPageCurrentTab) {
+                    gFFI.chatModel.hideChatIconOverlay();
+                    gFFI.chatModel.hideChatWindowOverlay();
+                    gFFI.chatModel.mobileClearClientUnread(
+                        gFFI.chatModel.currentKey.connId);
+                  }
                 }
-              }
-            }),
+              }),
+            ),
+            body: Column(
+              children: [
+                if (isMobile)
+                  KapiMobileUpdateBanner(
+                    controller: KapiAppUpdateController.instance,
+                  ),
+                Expanded(child: _pages.elementAt(_selectedIndex)),
+              ],
+            ),
           ),
-          body: _pages.elementAt(_selectedIndex),
         ));
   }
 
