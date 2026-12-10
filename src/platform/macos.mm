@@ -2062,8 +2062,12 @@ static void ScheduleWallpaperUpgradeRetry(uint64_t epoch,
 static void ScheduleWallpaperUpgradeFromBlackout(uint64_t epoch, uint32_t retryAttempts) {
     if (g_wallpaperUpgradeInFlight || g_deferWallpaperUpgradeForLockSettle ||
         !g_privacyModeActive || g_privacyModeEpoch != epoch ||
-        g_privacyModeUsingWallpaper || !g_privacyModeWantsWallpaper || !KapiScrapIsSckSupported() ||
-        MacIsScreenLocked()) {
+        g_privacyModeUsingWallpaper || !g_privacyModeWantsWallpaper ||
+        !KapiScrapIsSckOsSupported()) {
+        return;
+    }
+    if (MacIsScreenLocked() || !KapiScrapIsSckSupported()) {
+        StartWallpaperUpgradeAfterUnlockLocked(epoch, 240);
         return;
     }
     uint64_t curGen = g_wallpaperGeneration;
@@ -2109,6 +2113,11 @@ static void ScheduleWallpaperUpgradeFromBlackout(uint64_t epoch, uint32_t retryA
                 if (MacIsScreenLocked()) {
                     ApplyBlackoutToAllDisplays();
                     ScheduleDelayedBlackoutReapplication("screen locked during wallpaper exclusion");
+                    if (!g_deferWallpaperUpgradeForLockSettle && g_privacyModeWantsWallpaper &&
+                        KapiScrapIsSckOsSupported()) {
+                        StartWallpaperUpgradeAfterUnlockLocked(epoch, 240);
+                    }
+                } else if (!KapiScrapIsSckSupported()) {
                     if (!g_deferWallpaperUpgradeForLockSettle && g_privacyModeWantsWallpaper &&
                         KapiScrapIsSckOsSupported()) {
                         StartWallpaperUpgradeAfterUnlockLocked(epoch, 240);
