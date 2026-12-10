@@ -30,7 +30,6 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/login.dart';
@@ -78,15 +77,8 @@ class DesktopSettingPage extends StatefulWidget {
         !bind.isDisableSettings() &&
         bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) != 'Y')
       SettingsTabKey.safety,
-    if (!bind.isDisableSettings() &&
-        bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) != 'Y')
-      SettingsTabKey.network,
     if (!bind.isIncomingOnly()) SettingsTabKey.display,
     if (!bind.isDisableAccount()) SettingsTabKey.account,
-    if (isWindows &&
-        !bind.isDisableSettings() &&
-        bind.mainGetBuildinOption(key: kOptionHideRemotePrinterSetting) != 'Y')
-      SettingsTabKey.printer,
     SettingsTabKey.about,
   ];
 
@@ -427,7 +419,6 @@ class _GeneralState extends State<_General> {
         _Card(title: 'Language', children: [language()]),
         if (!isWeb) hwcodec(),
         if (!isWeb) audio(context),
-        if (!isWeb) record(context),
         if (!isWeb) WaylandCard(),
         other(),
         if (!bind.isIncomingOnly()) keyboardShortcuts(),
@@ -531,7 +522,6 @@ class _GeneralState extends State<_General> {
   Widget other() {
     final incomingOnly = bind.isIncomingOnly();
     final outgoingOnly = bind.isOutgoingOnly();
-    final showAutoUpdate = isWindows && bind.mainIsInstalled();
     final children = <Widget>[
       if (!isWeb && !incomingOnly)
         _OptionCheckBox(context, 'Confirm before closing multiple tabs',
@@ -547,24 +537,12 @@ class _GeneralState extends State<_General> {
             reloadAllWindows();
           },
         ),
-      if (!isWeb && !outgoingOnly)
-        _OptionCheckBox(context, 'Adaptive bitrate', kOptionEnableAbr),
-      if (!isWeb) wallpaper(),
       if (!isWeb && !incomingOnly) ...[
         _OptionCheckBox(
           context,
           'Open connection in new tab',
           kOptionOpenNewConnInTabs,
           isServer: false,
-        ),
-        Tooltip(
-          message: translate('port-forward-mux-tip'),
-          child: _OptionCheckBox(
-            context,
-            'Reuse one connection for port forwarding',
-            kOptionEnablePortForwardMux,
-            isServer: false,
-          ),
         ),
         // though this is related to GUI, but opengl problem affects all users, so put in config rather than local
         if (isLinux)
@@ -599,47 +577,12 @@ class _GeneralState extends State<_General> {
             ),
           ),
       ],
-      if (!isWeb && !isMacOS && !bind.isCustomClient())
-        _OptionCheckBox(
-          context,
-          'Check for software update on startup',
-          kOptionEnableCheckUpdate,
-          isServer: false,
-        ),
-      if (showAutoUpdate)
-        _OptionCheckBox(
-          context,
-          'Auto update',
-          kOptionAllowAutoUpdate,
-          isServer: true,
-        ),
       if (isWindows && !outgoingOnly)
         _OptionCheckBox(
           context,
           'Capture screen using DirectX',
           kOptionDirectxCapture,
         ),
-      if (!isWeb && !incomingOnly) ...[
-        _OptionCheckBox(
-          context,
-          'Enable TCP hole punching',
-          kOptionEnableTcpPunch,
-          isServer: false,
-        ),
-        _OptionCheckBox(
-          context,
-          'Enable UDP hole punching',
-          kOptionEnableUdpPunch,
-          isServer: false,
-        ),
-        _OptionCheckBox(
-          context,
-          'Enable IPv6 P2P connection',
-          kOptionEnableIpv6Punch,
-          isServer: false,
-        ),
-      ],
-      if (!incomingOnly) ...webrtcOptions(context),
       if (!isWeb && !incomingOnly)
         Tooltip(
           message: translate('sync-clipboard-between-sessions-tip'),
@@ -659,22 +602,6 @@ class _GeneralState extends State<_General> {
         'keep-awake-during-outgoing-sessions-label',
         kOptionKeepAwakeDuringOutgoingSessions,
         isServer: false,
-      ));
-    }
-
-    if (!bind.isDisableAccount()) {
-      children.add(_OptionCheckBox(
-        context,
-        'note-at-conn-end-tip',
-        kOptionAllowAskForNoteAtEndOfConnection,
-        isServer: false,
-        optSetter: (key, value) async {
-          if (value && !gFFI.userModel.isLogin) {
-            final res = await loginDialog();
-            if (res != true) return;
-          }
-          await mainSetLocalBoolOption(key, value);
-        },
       ));
     }
     children.add(_OptionCheckBox(
@@ -1057,9 +984,6 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
           },
           advancedChildrenBuilder: () => [
             permissions(context),
-            _Card(title: '2FA', children: [tfa()]),
-            if (!isChangeIdDisabled())
-              _Card(title: 'ID', children: [changeId()]),
             more(context),
           ],
         )).marginOnly(bottom: _kListViewBottomMargin);
@@ -1335,10 +1259,6 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             _OptionCheckBox(
                 context, 'Enable keyboard/mouse', kOptionEnableKeyboard,
                 enabled: enabled, fakeValue: fakeValue),
-            if (isWindows)
-              _OptionCheckBox(
-                  context, 'Enable remote printer', kOptionEnableRemotePrinter,
-                  enabled: enabled, fakeValue: fakeValue),
             _OptionCheckBox(context, 'Enable clipboard', kOptionEnableClipboard,
                 enabled: enabled, fakeValue: fakeValue),
             _OptionCheckBox(
@@ -1346,18 +1266,8 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                 enabled: enabled, fakeValue: fakeValue),
             _OptionCheckBox(context, 'Enable audio', kOptionEnableAudio,
                 enabled: enabled, fakeValue: fakeValue),
-            _OptionCheckBox(context, 'Enable camera', kOptionEnableCamera,
-                enabled: enabled, fakeValue: fakeValue),
-            _OptionCheckBox(context, 'Enable terminal', kOptionEnableTerminal,
-                enabled: enabled, fakeValue: fakeValue),
-            _OptionCheckBox(
-                context, 'Enable TCP tunneling', kOptionEnableTunnel,
-                enabled: enabled, fakeValue: fakeValue),
             _OptionCheckBox(
                 context, 'Enable remote restart', kOptionEnableRemoteRestart,
-                enabled: enabled, fakeValue: fakeValue),
-            _OptionCheckBox(
-                context, 'Enable recording session', kOptionEnableRecordSession,
                 enabled: enabled, fakeValue: fakeValue),
             if (isWindows)
               _OptionCheckBox(context, 'Enable blocking user input',
@@ -1367,9 +1277,6 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               _OptionCheckBox(
                   context, 'Enable privacy mode', kOptionEnablePrivacyMode,
                   enabled: enabled, fakeValue: fakeValue),
-            _OptionCheckBox(context, 'Enable remote configuration modification',
-                kOptionAllowRemoteConfigModification,
-                enabled: enabled, fakeValue: fakeValue),
           ],
         ),
       ]);
@@ -1541,9 +1448,6 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
       shareRdp(context, enabled),
       _OptionCheckBox(context, 'Deny LAN discovery', 'enable-lan-discovery',
           reverse: true, enabled: enabled),
-      ...directIp(context),
-      whitelist(),
-      idWhitelist(),
       ...autoDisconnect(context),
       _OptionCheckBox(context, 'keep-awake-during-incoming-sessions-label',
           kOptionKeepAwakeDuringIncomingSessions,
@@ -1552,7 +1456,6 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
         _OptionCheckBox(context, 'allow-only-conn-window-open-tip',
             'allow-only-conn-window-open',
             reverse: false, enabled: enabled),
-      if (bind.mainIsInstalled() && !isUnlockPinDisabled()) unlockPin()
     ]);
   }
 
@@ -2098,7 +2001,6 @@ class _DisplayState extends State<_Display> {
       imageQuality(context),
       codec(context),
       if (isDesktop) trackpadSpeed(context),
-      if (!isWeb) privacyModeImpl(context),
       other(context),
     ]).marginOnly(bottom: _kListViewBottomMargin);
   }
@@ -2671,19 +2573,14 @@ class _AboutState extends State<_About> {
   }
 
   Future<Map<String, String>> _loadAboutData() async {
-    final useKapiMac = shouldUseKapiMacDesktopUi();
-    final license = await bind.mainGetLicense();
     final rawVersion = await bind.mainGetVersion();
-    final kapiVer = useKapiMac ? (await resolveCurrentKapiVersion()).trim() : '';
+    final kapiVer = (await resolveCurrentKapiVersion()).trim();
     final version = kapiVer.isNotEmpty ? kapiVer : rawVersion;
     final buildDate = await bind.mainGetBuildDate();
-    final fingerprint = await bind.mainGetFingerprint();
     final myId = await bind.mainGetMyId();
     return {
-      'license': license,
       'version': version,
       'buildDate': buildDate,
-      'fingerprint': fingerprint,
       'myId': myId,
     };
   }
@@ -2721,25 +2618,19 @@ class _AboutState extends State<_About> {
 
   @override
   Widget build(BuildContext context) {
-    final useKapiMac = shouldUseKapiMacDesktopUi();
     final isZh =
         kapiTranslate('Configure') == '配置' || kapiTranslate('Login') == '登录';
     return futureBuilder(
         future: _aboutFuture,
         hasData: (data) {
-      final license = data['license'].toString();
       final version = data['version'].toString();
       final buildDate = data['buildDate'].toString();
-      final fingerprint = data['fingerprint'].toString();
       final myId = data['myId'].toString();
-      const linkStyle = TextStyle(decoration: TextDecoration.underline);
       return SingleChildScrollView(
         controller: _scrollController,
         child: _Card(
-            title: useKapiMac
-                ? (isZh ? '关于 KapiDesk' : 'About KapiDesk')
-                : translate('About RustDesk'),
-            translateTitle: !useKapiMac,
+            title: isZh ? '关于 KapiDesk' : 'About KapiDesk',
+            translateTitle: false,
             children: [
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -2753,20 +2644,16 @@ class _AboutState extends State<_About> {
               SelectionArea(
                   child: Text('${translate('Build Date')}: $buildDate')
                       .marginSymmetric(vertical: 4.0)),
-              if (!isWeb)
-                SelectionArea(
-                    child: Text('${translate('Fingerprint')}: $fingerprint')
-                        .marginSymmetric(vertical: 4.0)),
               SelectionArea(
                   child: Text('${translate('ID')}: $myId')
                       .marginSymmetric(vertical: 4.0)),
-              if (useKapiMac) ...[
-                const SizedBox(height: 8.0),
-                Wrap(
-                  spacing: 12,
-                  runSpacing: 8,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
+              const SizedBox(height: 8.0),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (isMacOS)
                     ElevatedButton.icon(
                       key: const Key('kapi_about_check_update_btn'),
                       onPressed: _checkingUpdate
@@ -2778,60 +2665,15 @@ class _AboutState extends State<_About> {
                           ? (isZh ? '正在检查更新…' : 'Checking…')
                           : (isZh ? '检查更新' : 'Check for Updates')),
                     ),
-                    TextButton(
-                      onPressed: () {
-                        unawaited(KapiAppUpdateController.instance
-                            .openFallbackDownloadPage());
-                      },
-                      child: Text(isZh ? '打开下载页' : 'Download Page'),
-                    ),
-                  ],
-                ).marginSymmetric(vertical: 4.0),
-              ] else ...[
-                InkWell(
-                    onTap: () {
-                      launchUrlString('https://rustdesk.com/privacy.html');
+                  TextButton(
+                    onPressed: () {
+                      unawaited(KapiAppUpdateController.instance
+                          .openFallbackDownloadPage());
                     },
-                    child: Text(
-                      translate('Privacy Statement'),
-                      style: linkStyle,
-                    ).marginSymmetric(vertical: 4.0)),
-                InkWell(
-                    onTap: () {
-                      launchUrlString('https://rustdesk.com');
-                    },
-                    child: Text(
-                      translate('Website'),
-                      style: linkStyle,
-                    ).marginSymmetric(vertical: 4.0)),
-                Container(
-                  decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
-                  padding:
-                      const EdgeInsets.symmetric(vertical: 24, horizontal: 8),
-                  child: SelectionArea(
-                      child: Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Copyright © ${DateTime.now().toString().substring(0, 4)} Purslane Tech Pte. Ltd.\n$license',
-                              style: const TextStyle(color: Colors.white),
-                            ),
-                            Text(
-                              translate('Slogan_tip'),
-                              style: TextStyle(
-                                  fontWeight: FontWeight.w800,
-                                  color: Colors.white),
-                            )
-                          ],
-                        ),
-                      ),
-                    ],
-                  )),
-                ).marginSymmetric(vertical: 4.0)
-              ],
+                    child: Text(isZh ? '打开下载页' : 'Download Page'),
+                  ),
+                ],
+              ).marginSymmetric(vertical: 4.0),
             ],
           ).marginOnly(left: _kContentHMargin)
         ]),

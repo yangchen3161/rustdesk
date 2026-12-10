@@ -867,16 +867,12 @@ class MacActionDrawerSessionState {
   final String viewStyle;
   final bool showQualityMonitor;
   final bool followRemoteCursor;
-  final bool autoUnlockOnConnect;
-  final bool autoLockOnDisconnect;
-  final String osPassword;
   final bool supportsPrivacyMode;
   final bool isPrivacyModeOn;
   final bool isViewOnly;
   final bool isClipboardDisabled;
-  final bool isRecording;
   final bool canRestartRemote;
-  final bool canToggleRecording;
+  final bool canSendCtrlAltDel;
   final MacActionDrawerMonitorSnapshot monitors;
 
   const MacActionDrawerSessionState({
@@ -888,27 +884,13 @@ class MacActionDrawerSessionState {
     this.viewStyle = kRemoteViewStyleAdaptive,
     this.showQualityMonitor = false,
     this.followRemoteCursor = false,
-    this.autoUnlockOnConnect = false,
-    this.autoLockOnDisconnect = false,
-    this.osPassword = '',
     this.supportsPrivacyMode = false,
     this.isPrivacyModeOn = false,
     this.isViewOnly = false,
     this.isClipboardDisabled = false,
-    this.isRecording = false,
     this.canRestartRemote = true,
-    this.canToggleRecording = true,
+    this.canSendCtrlAltDel = false,
     this.monitors = const MacActionDrawerMonitorSnapshot(),
-  });
-}
-
-class _OsPasswordModalResult {
-  final bool cleared;
-  final String password;
-
-  const _OsPasswordModalResult({
-    required this.cleared,
-    required this.password,
   });
 }
 
@@ -920,8 +902,8 @@ Future<void> showMacActionDrawer({
   required MacGestureActionSink sink,
   required VoidCallback onToggleMute,
   required VoidCallback onToggleLandscapeHandleSide,
-  required VoidCallback onOpenDisplayOptions,
-  required VoidCallback onOpenMoreActions,
+  VoidCallback? onOpenDisplayOptions,
+  VoidCallback? onOpenMoreActions,
   MacActionDrawerSessionState sessionState =
       const MacActionDrawerSessionState(),
   MacActionDrawerPage initialPage = MacActionDrawerPage.root,
@@ -938,20 +920,14 @@ Future<void> showMacActionDrawer({
   ValueChanged<String>? onSetViewStyle,
   VoidCallback? onToggleQualityMonitor,
   VoidCallback? onToggleFollowRemoteCursor,
-  ValueChanged<bool>? onSetAutoUnlock,
-  ValueChanged<String>? onSaveOsPassword,
-  ValueChanged<bool>? onSetAutoLock,
-  ValueChanged<String>? onUnlockNow,
   VoidCallback? onLockNow,
   VoidCallback? onTogglePrivacyMode,
   ValueChanged<bool>? onSetViewOnly,
   VoidCallback? onSendClipboardKeystrokes,
   VoidCallback? onRefreshVideo,
+  VoidCallback? onSendCtrlAltDel,
   VoidCallback? onRestartRemote,
-  VoidCallback? onOpenChat,
-  VoidCallback? onToggleRecording,
   VoidCallback? onToggleDisableClipboard,
-  ValueChanged<bool>? onLocalTextInputActiveChanged,
   VoidCallback? onDisconnect,
   MacGestureConfigStore? configStore,
 }) {
@@ -966,8 +942,6 @@ Future<void> showMacActionDrawer({
   final copyLabel = isMac ? '复制 ⌘C' : '复制 Ctrl+C';
   final pasteLabel = isMac ? '粘贴 ⌘V' : '粘贴 Ctrl+V';
   final undoLabel = isMac ? '撤销 ⌘Z' : '撤销 Ctrl+Z';
-  final safeOsLogin =
-      isSafeOsLoginPeer(peerPlatform, sessionState.peerVersion);
 
   // Keep the current page and local edits when rotation rebuilds the route.
   var activePage = initialPage;
@@ -981,13 +955,9 @@ Future<void> showMacActionDrawer({
       : sessionState.viewStyle;
   var localQualityMonitor = sessionState.showQualityMonitor;
   var localFollowCursor = sessionState.followRemoteCursor;
-  var localAutoUnlock = sessionState.autoUnlockOnConnect;
-  var localAutoLock = sessionState.autoLockOnDisconnect;
-  var localOsPassword = sessionState.osPassword;
   var localPrivacyMode = sessionState.isPrivacyModeOn;
   var localViewOnly = sessionState.isViewOnly;
   var localDisableClipboard = sessionState.isClipboardDisabled;
-  var localRecording = sessionState.isRecording;
   var localCurrentDisplay = sessionState.monitors.currentDisplay;
   String? pendingResolutionKey;
 
@@ -1044,41 +1014,6 @@ Future<void> showMacActionDrawer({
         final mediaSize = MediaQuery.sizeOf(ctx);
         final maxHeight = mediaSize.height * 0.50;
 
-        Future<void> editOsPassword({
-          bool enableAutoUnlockAfterSave = false,
-          bool unlockImmediatelyAfterSave = false,
-        }) async {
-          final res = await _showOsPasswordModal(
-            ctx,
-            initialPassword: localOsPassword,
-            onLocalTextInputActiveChanged: onLocalTextInputActiveChanged,
-          );
-          if (res == null || !ctx.mounted) return;
-          if (res.cleared) {
-            localOsPassword = '';
-            localAutoUnlock = false;
-            onSaveOsPassword?.call('');
-            onSetAutoUnlock?.call(false);
-            setSheetState(() {});
-            return;
-          }
-          if (res.password.isEmpty) return;
-          localOsPassword = res.password;
-          onSaveOsPassword?.call(res.password);
-          if (enableAutoUnlockAfterSave) {
-            localAutoUnlock = true;
-            onSetAutoUnlock?.call(true);
-          }
-          if (unlockImmediatelyAfterSave) {
-            if (sheetCtx.mounted) {
-              Navigator.of(sheetCtx).pop();
-            }
-            onUnlockNow?.call(res.password);
-            return;
-          }
-          setSheetState(() {});
-        }
-
         bool currentPrivacyModeOn() =>
             readPrivacyModeOn?.call() ?? localPrivacyMode;
         bool currentSupportsPrivacyMode() =>
@@ -1093,10 +1028,10 @@ Future<void> showMacActionDrawer({
           final isViewOnly = currentViewOnly();
           final canTogglePrivacy = currentCanTogglePrivacyMode();
           final securitySummary = formatSecurityDrawerSummary(
-            autoUnlock: localAutoUnlock,
-            autoLock: localAutoLock,
+            isPrivacyOn: isPrivacyOn,
+            isViewOnly: isViewOnly,
           );
-          final securityActive = localAutoUnlock || localAutoLock;
+          final securityActive = isPrivacyOn || isViewOnly;
           final displaySummary =
               '${qualityLabel(localQuality)} · ${cursorLabel(cfg.cursorVisibility)}';
           final hasMultiDisplays =
@@ -1617,7 +1552,7 @@ Future<void> showMacActionDrawer({
                       key: const ValueKey('drawer-entry-more'),
                       icon: Icons.tune_rounded,
                       title: '更多',
-                      subtitle: '触控手势 · 聊天 · 录像',
+                      subtitle: '触控手势 · 剪贴板',
                       onTap: () => setSheetState(
                           () => activePage = MacActionDrawerPage.more),
                     ),
@@ -1835,16 +1770,6 @@ Future<void> showMacActionDrawer({
                         onTap: () => setSheetState(
                             () => activePage = MacActionDrawerPage.monitors),
                       ),
-                      _divider(),
-                      _submenuRow(
-                        icon: Icons.settings_display_rounded,
-                        title: '编码与高级显示设置',
-                        trailingText: '高级选项',
-                        onTap: () {
-                          Navigator.of(sheetCtx).pop();
-                          onOpenDisplayOptions();
-                        },
-                      ),
                     ],
                   ),
                 ),
@@ -1857,148 +1782,19 @@ Future<void> showMacActionDrawer({
               key: const ValueKey('drawer-page-security'),
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                SizedBox(
-                  width: double.infinity,
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 4,
-                    alignment: WrapAlignment.spaceBetween,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      _sectionTitle('锁屏与解锁（两项独立生效）'),
-                      if (sessionState.peerVersion.isNotEmpty)
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 7, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: safeOsLogin
-                                ? const Color(0xFF10B981).withOpacity(0.16)
-                                : const Color(0xFFF59E0B).withOpacity(0.16),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Text(
-                            safeOsLogin
-                                ? '✓ ${sessionState.peerVersion} 锁屏安全检测'
-                                : '⚠ ${sessionState.peerVersion} 旧版',
-                            style: TextStyle(
-                              color: safeOsLogin
-                                  ? const Color(0xFF34D399)
-                                  : const Color(0xFFFBBF24),
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
+                _sectionTitle('快捷锁屏'),
                 const SizedBox(height: 8),
-                Container(
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF23262F),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Column(
-                    children: [
-                      _switchTile(
-                        switchKey: const ValueKey('switch-auto-unlock'),
-                        title: '远程开始，自动解锁',
-                        subtitle: '连上电脑且处于锁屏时自动输入密码',
-                        value: localAutoUnlock,
-                        onChanged: (v) {
-                          if (v && localOsPassword.isEmpty) {
-                            unawaited(editOsPassword(
-                                enableAutoUnlockAfterSave: true));
-                            return;
-                          }
-                          setSheetState(() => localAutoUnlock = v);
-                          onSetAutoUnlock?.call(v);
-                        },
-                      ),
-                      _divider(),
-                      _submenuRow(
-                        key: const ValueKey('row-os-password'),
-                        icon: Icons.key_rounded,
-                        title: '操作系统密码',
-                        trailingText:
-                            localOsPassword.isNotEmpty ? '已保存 ••••••' : '未设置',
-                        highlightTrailing: localOsPassword.isNotEmpty,
-                        onTap: () => unawaited(editOsPassword()),
-                      ),
-                      _divider(),
-                      _switchTile(
-                        switchKey: const ValueKey('switch-auto-lock'),
-                        title: '远程结束，自动锁屏',
-                        subtitle: '退出远控连接时自动锁定电脑',
-                        value: localAutoLock,
-                        onChanged: (v) {
-                          setSheetState(() => localAutoLock = v);
-                          onSetAutoLock?.call(v);
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-                if (localAutoUnlock && !safeOsLogin) ...[
-                  const SizedBox(height: 8),
-                  Container(
-                    key: const ValueKey('security-legacy-peer-warning'),
-                    width: double.infinity,
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFF59E0B).withOpacity(0.12),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: const Color(0xFFF59E0B).withOpacity(0.32),
-                        width: 0.8,
-                      ),
-                    ),
-                    child: const Text(
-                      '提示：当前被控端不支持锁屏界面检测（需 macOS/Windows ≥ 1.5.1），未锁屏时连上可能将密码输入到当前焦点窗口，建议升级电脑端或同时开启「远程结束，自动锁屏」。',
-                      style: TextStyle(
-                        color: Color(0xFFFDE68A),
-                        fontSize: 11,
-                        height: 1.35,
-                      ),
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: _pillButton(
-                        key: const ValueKey('btn-unlock-now'),
-                        icon: Icons.lock_open_rounded,
-                        label: '立即解锁',
-                        onTap: () {
-                          if (localOsPassword.isEmpty) {
-                            unawaited(editOsPassword(
-                                unlockImmediatelyAfterSave: true));
-                            return;
-                          }
-                          Navigator.of(sheetCtx).pop();
-                          onUnlockNow?.call(localOsPassword);
-                        },
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: _pillButton(
-                        key: const ValueKey('btn-lock-now'),
-                        icon: Icons.lock_outline_rounded,
-                        label: '立即锁屏',
-                        onTap: () {
-                          Navigator.of(sheetCtx).pop();
-                          onLockNow?.call();
-                        },
-                      ),
-                    ),
-                  ],
+                _pillButton(
+                  key: const ValueKey('btn-lock-now'),
+                  icon: Icons.lock_outline_rounded,
+                  label: '立即锁屏',
+                  onTap: () {
+                    Navigator.of(sheetCtx).pop();
+                    onLockNow?.call();
+                  },
                 ),
                 const SizedBox(height: 14),
-                _sectionTitle('防窥与只读保护'),
+                _sectionTitle('会话保护'),
                 const SizedBox(height: 8),
                 Container(
                   decoration: BoxDecoration(
@@ -2007,31 +1803,8 @@ Future<void> showMacActionDrawer({
                   ),
                   child: Column(
                     children: [
-                      if (currentSupportsPrivacyMode() ||
-                          currentPrivacyModeOn()) ...[
-                        _switchTile(
-                          switchKey: const ValueKey('drawer-security-privacy'),
-                          title: currentPrivacyModeOn()
-                              ? '防窥模式（点击解除）'
-                              : '防窥模式',
-                          subtitle: !currentCanTogglePrivacyMode()
-                              ? (currentViewOnly()
-                                  ? '仅观看模式下不可切换'
-                                  : '当前权限下不可切换')
-                              : '被控端显示防窥壁纸或黑屏',
-                          value: currentPrivacyModeOn(),
-                          onChanged: !currentCanTogglePrivacyMode()
-                              ? null
-                              : (v) {
-                                  if (readPrivacyModeOn == null) {
-                                    setSheetState(() => localPrivacyMode = v);
-                                  }
-                                  onTogglePrivacyMode?.call();
-                                },
-                        ),
-                        _divider(),
-                      ],
                       _switchTile(
+                        switchKey: const ValueKey('switch-view-only'),
                         title: '仅观看模式',
                         subtitle: '禁用远程键鼠输入防误触',
                         value: currentViewOnly(),
@@ -2159,6 +1932,15 @@ Future<void> showMacActionDrawer({
                       onRefreshVideo?.call();
                     },
                   ),
+                  if (sessionState.canSendCtrlAltDel)
+                    _GridBtnSpec(
+                      icon: Icons.keyboard_command_key_rounded,
+                      label: 'Ctrl+Alt+Del',
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        onSendCtrlAltDel?.call();
+                      },
+                    ),
                   if (sessionState.canRestartRemote)
                     _GridBtnSpec(
                       icon: Icons.restart_alt_rounded,
@@ -2169,14 +1951,6 @@ Future<void> showMacActionDrawer({
                         onRestartRemote?.call();
                       },
                     ),
-                  _GridBtnSpec(
-                    icon: Icons.more_horiz_rounded,
-                    label: '更多系统命令',
-                    onTap: () {
-                      Navigator.of(sheetCtx).pop();
-                      onOpenMoreActions();
-                    },
-                  ),
                 ]),
               ],
             );
@@ -2187,39 +1961,6 @@ Future<void> showMacActionDrawer({
               key: const ValueKey('drawer-page-more'),
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _sectionTitle('远控工具'),
-                const SizedBox(height: 8),
-                _gridButtons([
-                  _GridBtnSpec(
-                    icon: Icons.chat_bubble_outline_rounded,
-                    label: '文字聊天',
-                    onTap: () {
-                      Navigator.of(sheetCtx).pop();
-                      onOpenChat?.call();
-                    },
-                  ),
-                  if (sessionState.canToggleRecording)
-                    _GridBtnSpec(
-                      icon: localRecording
-                          ? Icons.stop_circle_outlined
-                          : Icons.fiber_manual_record_outlined,
-                      label: localRecording ? '停止录像' : '开始录像',
-                      active: localRecording,
-                      onTap: () {
-                        setSheetState(() => localRecording = !localRecording);
-                        onToggleRecording?.call();
-                      },
-                    ),
-                  _GridBtnSpec(
-                    icon: Icons.more_horiz_rounded,
-                    label: '原生菜单',
-                    onTap: () {
-                      Navigator.of(sheetCtx).pop();
-                      onOpenMoreActions();
-                    },
-                  ),
-                ]),
-                const SizedBox(height: 14),
                 _sectionTitle('触控与手势设置'),
                 const SizedBox(height: 8),
                 Container(
@@ -2274,20 +2015,6 @@ Future<void> showMacActionDrawer({
                         onChanged: (v) {
                           setSheetState(() => localDisableClipboard = v);
                           onToggleDisableClipboard?.call();
-                        },
-                      ),
-                      _divider(),
-                      _switchTile(
-                        title: '统一触屏增强模式（关闭切回原版）',
-                        value: cfg.enabledOverride ?? true,
-                        onChanged: (v) {
-                          unawaited(
-                              store.update(cfg.copyWith(enabledOverride: v)));
-                          if (!v) {
-                            Navigator.of(sheetCtx).pop();
-                          } else {
-                            setSheetState(() {});
-                          }
                         },
                       ),
                     ],
@@ -2711,22 +2438,6 @@ Future<void> showMacActionDrawer({
                   buildResolutionRows(physical1xOptions),
                 ] else
                   buildResolutionRows(options),
-                const SizedBox(height: 14),
-                Container(
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF23262F),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: _submenuRow(
-                    icon: Icons.settings_display_rounded,
-                    title: '编码与虚拟显示器设置',
-                    trailingText: '高级选项',
-                    onTap: () {
-                      Navigator.of(sheetCtx).pop();
-                      onOpenDisplayOptions();
-                    },
-                  ),
-                ),
               ],
             );
           }
@@ -3253,191 +2964,6 @@ class _MacDrawerScrollViewportState extends State<_MacDrawerScrollViewport> {
             ),
           ),
       ],
-    );
-  }
-}
-
-Future<_OsPasswordModalResult?> _showOsPasswordModal(
-  BuildContext context, {
-  required String initialPassword,
-  ValueChanged<bool>? onLocalTextInputActiveChanged,
-}) async {
-  onLocalTextInputActiveChanged?.call(true);
-  try {
-    return await showDialog<_OsPasswordModalResult>(
-      context: context,
-      builder: (_) => _OsPasswordDialog(initialPassword: initialPassword),
-    );
-  } finally {
-    onLocalTextInputActiveChanged?.call(false);
-  }
-}
-
-class _OsPasswordDialog extends StatefulWidget {
-  final String initialPassword;
-
-  const _OsPasswordDialog({required this.initialPassword});
-
-  @override
-  State<_OsPasswordDialog> createState() => _OsPasswordDialogState();
-}
-
-class _OsPasswordDialogState extends State<_OsPasswordDialog> {
-  late final TextEditingController _controller;
-  late final FocusNode _focusNode;
-  Timer? _focusTimer;
-  bool _obscure = true;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = TextEditingController(text: widget.initialPassword);
-    _focusNode = FocusNode();
-    // Request focus shortly after the route opens so Android's
-    // `enable_soft_keyboard(true)` platform call has already cleared
-    // `FLAG_ALT_FOCUSABLE_IM` before the IME attaches to this TextField.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _focusTimer = Timer(const Duration(milliseconds: 80), () {
-        if (!mounted) return;
-        _focusNode.requestFocus();
-        unawaited(SystemChannels.textInput.invokeMethod('TextInput.show'));
-      });
-    });
-  }
-
-  @override
-  void dispose() {
-    _focusTimer?.cancel();
-    _focusNode.dispose();
-    _controller.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    final pwd = _controller.text.trim();
-    if (pwd.isEmpty) return;
-    Navigator.of(context).pop(
-      _OsPasswordModalResult(cleared: false, password: pwd),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return FocusScope(
-      autofocus: true,
-      child: AlertDialog(
-        backgroundColor: const Color(0xFF1E212B),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-        ),
-        titlePadding: const EdgeInsets.fromLTRB(18, 16, 12, 8),
-        contentPadding: const EdgeInsets.fromLTRB(18, 4, 18, 12),
-        actionsPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-        title: const Text(
-          '设置操作系统密码',
-          style: TextStyle(
-            color: Colors.white,
-            fontSize: 15,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '密码仅保存于本机，用于「远程开始，自动解锁」和「立即解锁」。',
-              style: TextStyle(
-                color: Colors.white.withOpacity(0.62),
-                fontSize: 11.5,
-                height: 1.35,
-              ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              key: const ValueKey('os-password-field'),
-              controller: _controller,
-              focusNode: _focusNode,
-              obscureText: _obscure,
-              autocorrect: false,
-              textInputAction: TextInputAction.done,
-              onSubmitted: (_) => _submit(),
-              style: const TextStyle(color: Colors.white, fontSize: 13.5),
-              decoration: InputDecoration(
-                hintText: '输入电脑锁屏密码',
-                hintStyle: TextStyle(
-                  color: Colors.white.withOpacity(0.35),
-                  fontSize: 13,
-                ),
-                filled: true,
-                fillColor: const Color(0xFF12141A),
-                contentPadding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  borderSide: BorderSide(color: Colors.white.withOpacity(0.16)),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  borderSide: BorderSide(color: Colors.white.withOpacity(0.16)),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  borderSide: const BorderSide(color: Color(0xFF3378FF)),
-                ),
-                suffixIcon: IconButton(
-                  icon: Icon(
-                    _obscure
-                        ? Icons.visibility_off_outlined
-                        : Icons.visibility_outlined,
-                    color: Colors.white.withOpacity(0.6),
-                    size: 18,
-                  ),
-                  onPressed: () => setState(() => _obscure = !_obscure),
-                ),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          if (widget.initialPassword.isNotEmpty)
-            TextButton(
-              key: const ValueKey('os-password-clear-btn'),
-              onPressed: () => Navigator.of(context).pop(
-                const _OsPasswordModalResult(cleared: true, password: ''),
-              ),
-              child: const Text(
-                '清除密码',
-                style: TextStyle(color: Color(0xFFFF7A85), fontSize: 12.5),
-              ),
-            ),
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: Text(
-              '取消',
-              style: TextStyle(
-                color: Colors.white.withOpacity(0.72),
-                fontSize: 12.5,
-              ),
-            ),
-          ),
-          ElevatedButton(
-            key: const ValueKey('os-password-save-btn'),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF3378FF),
-              foregroundColor: Colors.white,
-              elevation: 0,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(9),
-              ),
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            ),
-            onPressed: _submit,
-            child: const Text('保存', style: TextStyle(fontSize: 12.5)),
-          ),
-        ],
-      ),
     );
   }
 }

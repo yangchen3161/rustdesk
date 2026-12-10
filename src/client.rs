@@ -4780,18 +4780,12 @@ impl LoginConfigHandler {
         }
     }
 
-    /// Check if the client should auto login.
-    /// Return password if the client should auto login, otherwise return empty string.
-    /// Decoupled from `lock_after_session_end` so auto-unlock on connect and
-    /// auto-lock on disconnect can be configured independently.
+    /// Legacy controller-side `auto-login` + `os-password` blind keystroke
+    /// injection is disabled in KapiDesk. macOS hosts handle lock-screen unlock
+    /// safely via host-side Login Keychain + Privacy Guard instead of storing
+    /// OS passwords on remote controllers.
     pub fn should_auto_login(&self) -> String {
-        let a = !self.get_option("auto-login").is_empty();
-        let p = self.get_option("os-password");
-        if !p.is_empty() && a {
-            p
-        } else {
-            "".to_owned()
-        }
+        String::new()
     }
 
     /// Updates relay policy flags for `Session::reconnect(force_relay)`.
@@ -5047,13 +5041,10 @@ impl LoginConfigHandler {
             })
             .into();
         } else if name == "lock-after-session-end" {
-            config.lock_after_session_end.v = !config.lock_after_session_end.v;
-            option.lock_after_session_end = (if config.lock_after_session_end.v {
-                BoolOption::Yes
-            } else {
-                BoolOption::No
-            })
-            .into();
+            // Disabled in KapiDesk: disconnect locking is governed solely by
+            // host-side `kapi-privacy-lock-on-exit` (default OFF).
+            config.lock_after_session_end.v = false;
+            option.lock_after_session_end = BoolOption::No.into();
         } else if name == keys::OPTION_TERMINAL_PERSISTENT {
             config.terminal_persistent.v = !config.terminal_persistent.v;
             option.terminal_persistent = (if config.terminal_persistent.v {
@@ -5106,7 +5097,7 @@ impl LoginConfigHandler {
                 option.disable_clipboard = f(self.get_toggle_option("disable-clipboard"));
                 option.show_remote_cursor = f(self.get_toggle_option("show-remote-cursor"));
                 option.enable_file_transfer = f(self.config.enable_file_copy_paste.v);
-                option.lock_after_session_end = f(self.config.lock_after_session_end.v);
+                option.lock_after_session_end = f(false);
                 if config.show_my_cursor.v {
                     config.show_my_cursor.v = false;
                     option.show_my_cursor = BoolOption::No.into();
@@ -5221,9 +5212,9 @@ impl LoginConfigHandler {
         if self.get_toggle_option("follow-remote-window") {
             msg.follow_remote_window = BoolOption::Yes.into();
         }
-        if !view_only && self.get_toggle_option("lock-after-session-end") {
-            msg.lock_after_session_end = BoolOption::Yes.into();
-        }
+        // Legacy controller-side `lock-after-session-end` is intentionally
+        // never enabled on connect; host `kapi-privacy-lock-on-exit` is the
+        // single source of truth for disconnect locking.
         if self.get_toggle_option("disable-audio") {
             msg.disable_audio = BoolOption::Yes.into();
         }
@@ -5282,7 +5273,7 @@ impl LoginConfigHandler {
         if name == "show-remote-cursor" {
             self.config.show_remote_cursor.v
         } else if name == "lock-after-session-end" {
-            self.config.lock_after_session_end.v
+            false
         } else if name == keys::OPTION_TERMINAL_PERSISTENT {
             self.config.terminal_persistent.v
         } else if name == "privacy-mode" {
@@ -8925,5 +8916,33 @@ mod personal_ab_password_authority_tests {
         assert!(lc.can_silent_adaptive_reconnect());
         lc.force_relay = true;
         assert!(!lc.can_silent_adaptive_reconnect());
+    }
+
+    #[test]
+    fn legacy_client_auto_login_and_lock_after_session_end_are_disabled() {
+        let mut lc = LoginConfigHandler::default();
+        lc.config
+            .options
+            .insert("auto-login".to_owned(), "Y".to_owned());
+        lc.config
+            .options
+            .insert("os-password".to_owned(), "stale-secret".to_owned());
+        lc.config.lock_after_session_end.v = true;
+
+        assert!(
+            lc.should_auto_login().is_empty(),
+            "legacy controller-side auto-login must stay disabled"
+        );
+        assert!(
+            !lc.get_toggle_option("lock-after-session-end"),
+            "legacy controller-side lock-after-session-end must stay disabled"
+        );
+        if let Some(opt_msg) = lc.get_option_message(false) {
+            assert_ne!(
+                opt_msg.lock_after_session_end.enum_value_or_default(),
+                super::BoolOption::Yes,
+                "initial option message must never enable lock_after_session_end"
+            );
+        }
     }
 }

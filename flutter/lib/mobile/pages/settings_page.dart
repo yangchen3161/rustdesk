@@ -33,7 +33,7 @@ class SettingsPage extends StatefulWidget implements PageShape {
   final icon = Icon(Icons.settings);
 
   @override
-  final appBarActions = bind.isDisableSettings() ? [] : [ScanButton()];
+  final appBarActions = const <Widget>[];
 
   @override
   State<SettingsPage> createState() => _SettingsState();
@@ -168,11 +168,6 @@ class _SettingsState extends State<SettingsPage> {
     final customClientSection = CustomSettingsSection(
         child: Column(
       children: [
-        if (bind.isCustomClient())
-          Align(
-            alignment: Alignment.center,
-            child: loadPowered(context),
-          ),
         Align(
           alignment: Alignment.center,
           child: loadLogo(),
@@ -336,15 +331,15 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
   const MobileAdvancedSettingsContent({
     super.key,
     this.forceZh,
-    this.showServer = true,
-    this.showProxy = true,
-    this.showWebSocket = true,
+    this.showServer = false,
+    this.showProxy = false,
+    this.showWebSocket = false,
     this.allowWebSocket = false,
     this.showInsecureTls = false,
     this.allowInsecureTlsFallback = false,
     this.showDisableUdp = false,
     this.disableUdp = false,
-    this.showP2p = true,
+    this.showP2p = false,
     this.enableTcpPunch = false,
     this.enableUdpPunch = false,
     this.enableIpv6Punch = false,
@@ -601,10 +596,6 @@ class _MobileAdvancedSettingsPageState
   var _allowWebSocket = false;
   var _localIP = '';
   var _directAccessPort = '';
-  var _hideServer = false;
-  var _hideProxy = false;
-  var _hideNetwork = false;
-  var _hideWebSocket = false;
   var _enableTcpPunch = false;
   var _enableUdpPunch = false;
   var _allowInsecureTlsFallback = false;
@@ -632,14 +623,6 @@ class _MobileAdvancedSettingsPageState
     _disableUdp = bind.mainGetOptionSync(key: kOptionDisableUdp) == 'Y';
     _localIP = bind.mainGetOptionSync(key: 'local-ip-addr');
     _directAccessPort = bind.mainGetOptionSync(key: kOptionDirectAccessPort);
-    _hideServer =
-        bind.mainGetBuildinOption(key: kOptionHideServerSetting) == 'Y';
-    _hideProxy = bind.mainGetBuildinOption(key: kOptionHideProxySetting) == 'Y';
-    _hideNetwork =
-        bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) == 'Y';
-    _hideWebSocket =
-        bind.mainGetBuildinOption(key: kOptionHideWebSocketSetting) == 'Y' ||
-            isWeb;
     _enableTcpPunch = mainGetLocalBoolOptionSync(kOptionEnableTcpPunch);
     _enableUdpPunch = mainGetLocalBoolOptionSync(kOptionEnableUdpPunch);
     _enableIpv6Punch = mainGetLocalBoolOptionSync(kOptionEnableIpv6Punch);
@@ -659,22 +642,22 @@ class _MobileAdvancedSettingsPageState
 
   @override
   Widget build(BuildContext context) {
-    final outgoingOnly = bind.isOutgoingOnly();
     final incomingOnly = bind.isIncomingOnly();
     final disabledSettings = bind.isDisableSettings();
-    final hideSecuritySettings =
-        bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) == 'Y';
 
+    // KapiDesk manages rendezvous/relay, TLS, UDP, and P2P hole-punching
+    // automatically via SSO bootstrap; only controller-relevant display,
+    // keyboard shortcut, and hardware decoder options are exposed on mobile.
     return MobileAdvancedSettingsContent(
-      showServer: !disabledSettings && !_hideNetwork && !_hideServer,
-      showProxy: !_hideNetwork && !_hideProxy,
-      showWebSocket: !disabledSettings && !_hideNetwork && !_hideWebSocket,
+      showServer: false,
+      showProxy: false,
+      showWebSocket: false,
       allowWebSocket: _allowWebSocket,
-      showInsecureTls: !_isUsingPublicServer,
+      showInsecureTls: false,
       allowInsecureTlsFallback: _allowInsecureTlsFallback,
-      showDisableUdp: isAndroid && !outgoingOnly && !_isUsingPublicServer,
+      showDisableUdp: false,
       disableUdp: _disableUdp,
-      showP2p: !incomingOnly,
+      showP2p: false,
       enableTcpPunch: _enableTcpPunch,
       enableUdpPunch: _enableUdpPunch,
       enableIpv6Punch: _enableIpv6Punch,
@@ -684,8 +667,7 @@ class _MobileAdvancedSettingsPageState
       keyboardShortcutsEnabled: ShortcutModel.isEnabled(),
       showHardwareCodec: isAndroid,
       enableHardwareCodec: _enableHardwareCodec,
-      showAndroidHostNetworkOptions:
-          isAndroid && !disabledSettings && !outgoingOnly && !hideSecuritySettings,
+      showAndroidHostNetworkOptions: false,
       enableAbr: _enableAbr,
       denyLanDiscovery: _denyLANDiscovery,
       enableDirectIpAccess: _enableDirectIPAccess,

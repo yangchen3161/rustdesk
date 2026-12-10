@@ -1,11 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:dash_chat_2/dash_chat_2.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/common.dart' show SessionID;
-import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/shortcut_constants.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
@@ -189,7 +187,7 @@ void main() {
     }
   }
 
-  test('fresh Chat shortcut sends through its outgoing session', () async {
+  test('Chat and Recording shortcuts remain disabled in KapiDesk', () async {
     final binding = _ChatBinding();
     platformFFI.setBindingForTesting(binding);
     final chat = session.chatModel;
@@ -198,21 +196,13 @@ void main() {
       chat.inputNode.dispose();
       session.ffiModel.dispose();
     });
-    expect(chat.currentKey.isOut, isFalse);
-    expect(chat.messages, isEmpty);
     registerSessionShortcutActions(session);
 
     model.onTriggered(kShortcutActionToggleChat);
     await pumpEventQueue();
-    chat.send(ChatMessage(
-        text: 'first message', user: chat.me, createdAt: DateTime.now()));
-    await pumpEventQueue();
 
-    expect(binding.sent, [(session.sessionId, 'first message')]);
-    expect(binding.cmSent, isEmpty);
-    expect(chat.opened, [MessageKey(session.id, ChatModel.clientModeID)]);
-    expect(
-        chat.messages.keys, [MessageKey(session.id, ChatModel.clientModeID)]);
+    expect(chat.opened, isEmpty);
+    expect(binding.sent, isEmpty);
   });
 
   test('a removed menu action cannot run its cached callback', () async {

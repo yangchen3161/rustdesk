@@ -318,26 +318,10 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       MenuEntryDivider<String>(),
       MenuEntryButton<String>(
         childBuilder: (TextStyle? style) => Text(
-          translate('Copy Fingerprint'),
-          style: style,
-        ),
-        proc: () => onCopyFingerprint(FingerprintState.find(key).value),
-        padding: padding,
-        dismissOnClicked: true,
-        dismissCallback: cancelFunc,
-      ),
-      MenuEntryButton<String>(
-        childBuilder: (TextStyle? style) => Text(
           translate('Close'),
           style: style,
         ),
-        proc: () async {
-          if (await desktopTryShowTabAuditDialogCloseCancelled(
-            id: key,
-            tabController: tabController,
-          )) {
-            return;
-          }
+        proc: () {
           tabController.closeBy(key);
           cancelFunc();
         },
