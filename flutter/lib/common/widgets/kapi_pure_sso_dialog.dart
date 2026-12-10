@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
+import 'package:flutter_hbb/models/kapi_client_bootstrap.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
 import 'package:flutter_hbb/utils/http_service.dart'
@@ -115,15 +116,20 @@ String normalizeKapiEndpointHost(String raw) {
   return host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
 }
 
-/// Returns `https://kapidesk-api.kapi.work` when `custom-rendezvous-server`
-/// points to `uu.kapi.work` and `api-server` is blank, otherwise `null`.
+/// Returns `https://kapidesk-api.kapi.work` when `api-server` is blank and
+/// `custom-rendezvous-server` points to `uu.kapi.work` (or is blank when
+/// [allowEmptyIdServer] is true for an explicit SSO login), otherwise `null`.
 String? computeKapiSsoApiServerDefault({
   required String currentIdServer,
   required String currentApiServer,
+  bool allowEmptyIdServer = false,
 }) {
   if (currentApiServer.trim().isNotEmpty) return null;
-  if (normalizeKapiEndpointHost(currentIdServer) !=
-      kKapiSsoDefaultIdServerHost) {
+  final trimmedId = currentIdServer.trim();
+  if (trimmedId.isEmpty) {
+    return allowEmptyIdServer ? kKapiSsoDefaultApiServer : null;
+  }
+  if (normalizeKapiEndpointHost(trimmedId) != kKapiSsoDefaultIdServerHost) {
     return null;
   }
   return kKapiSsoDefaultApiServer;
@@ -136,6 +142,7 @@ Future<void> ensureKapiApiServerForSso() async {
     final targetApi = computeKapiSsoApiServerDefault(
       currentIdServer: currentId,
       currentApiServer: currentApi,
+      allowEmptyIdServer: true,
     );
     if (targetApi != null) {
       await bind.mainSetOption(key: 'api-server', value: targetApi);
@@ -676,6 +683,7 @@ Future<bool> completeKapiPureSsoAuthBody(
       value: token,
     );
     await applyKapiAccountTrustPayload(authBody);
+    await applyKapiClientConfigPayload(authBody);
     return true;
   }
   return false;

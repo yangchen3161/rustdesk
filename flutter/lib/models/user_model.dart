@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
+import 'package:flutter_hbb/models/kapi_client_bootstrap.dart';
 import 'package:get/get.dart';
 
 import '../common.dart';
@@ -123,9 +124,9 @@ class UserModel {
 
       final user = UserPayload.fromJson(data);
       _parseAndUpdateUser(user);
-      await applyKapiAccountTrustPayload(
-        data is Map<String, dynamic> ? data : null,
-      );
+      final mapData = data is Map<String, dynamic> ? data : null;
+      await applyKapiAccountTrustPayload(mapData);
+      await applyKapiClientConfigPayload(mapData);
     } catch (e) {
       if (!isCurrentUserToken(token)) return;
       debugPrint('Failed to refreshCurrentUser: $e');

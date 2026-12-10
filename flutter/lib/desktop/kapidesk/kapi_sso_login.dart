@@ -7,6 +7,7 @@ import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
+import 'package:flutter_hbb/models/kapi_client_bootstrap.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -41,13 +42,16 @@ bool isKapiDefaultApiServer(String raw) =>
 ///
 /// Rules:
 /// - Never overrides an existing non-empty `api-server`.
-/// - Only applies when `custom-rendezvous-server` points to `uu.kapi.work`, so
-///   third-party / self-hosted servers and public RustDesk configs stay untouched.
-/// - On passive startup ([forceForExplicitLogin] == false), runs at most once
-///   so an explicit user clear in Settings is respected.
-/// - When the user explicitly initiates Company SSO login on `uu.kapi.work`
-///   with an empty `api-server`, restores `https://kapidesk-api.kapi.work` so
-///   SSO works out of the box.
+/// - Never touches a third-party `custom-rendezvous-server` (non-empty host
+///   other than `uu.kapi.work`).
+/// - On passive startup ([forceForExplicitLogin] == false), only applies when
+///   `custom-rendezvous-server` already points to `uu.kapi.work` and at most
+///   once so public/anonymous users and explicit clears in Settings stay intact.
+/// - When the user explicitly initiates Company SSO login
+///   ([forceForExplicitLogin] == true), also bootstraps a fresh install where
+///   both `custom-rendezvous-server` and `api-server` are blank so users can
+///   drag `KapiDesk.app` from DMG and sign in directly without any `.command`
+///   setup script.
 String? computeKapiMacApiServerDefault({
   required String currentIdServer,
   required String currentApiServer,
@@ -57,7 +61,11 @@ String? computeKapiMacApiServerDefault({
   if (currentApiServer.trim().isNotEmpty) {
     return null;
   }
-  if (!isKapiDefaultIdServer(currentIdServer)) {
+  final trimmedId = currentIdServer.trim();
+  if (trimmedId.isEmpty) {
+    return forceForExplicitLogin ? kKapiMacDefaultApiServer : null;
+  }
+  if (!isKapiDefaultIdServer(trimmedId)) {
     return null;
   }
   if (!forceForExplicitLogin && initFlag.trim().isNotEmpty) {
@@ -600,6 +608,7 @@ Future<bool> completeKapiDesktopSsoAuthBody(
   LoginResponse Function(Map<String, dynamic> body)? parseAuthBody,
   Future<void> Function(String token)? persistAccessToken,
   Future<void> Function(Map<String, dynamic> body)? applyTrustPayload,
+  Future<bool> Function(Map<String, dynamic> body)? applyClientConfig,
 }) async {
   final resp =
       (parseAuthBody ?? gFFI.userModel.getLoginResponseFromAuthBody)(authBody);
@@ -619,6 +628,11 @@ Future<bool> completeKapiDesktopSsoAuthBody(
       await applyTrustPayload(authBody);
     } else {
       await applyKapiAccountTrustPayload(authBody);
+    }
+    if (applyClientConfig != null) {
+      await applyClientConfig(authBody);
+    } else {
+      await applyKapiClientConfigPayload(authBody);
     }
     return true;
   }
