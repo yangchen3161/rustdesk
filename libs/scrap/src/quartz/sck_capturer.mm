@@ -245,6 +245,10 @@ static id BuildContentFilter(id scDisplay, NSArray *excludedWindows) {
 // immediately emits a fresh post-exclusion frame even on a completely static desktop.
 // Caller must hold box.stream_op_mutex.
 static void NudgeSckStreamFrameLocked(id streamObj, const SckCapturerBox &box) {
+    if (!box.alive.load(std::memory_order_acquire) ||
+        box.stopped.load(std::memory_order_acquire)) {
+        return;
+    }
     const auto &sck = GetSckSymbols();
     if (!sck.supported || !streamObj || sck.clsStreamConfiguration == Nil) {
         return;
@@ -472,6 +476,7 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                     latestExcluded = g_excludedWindowIDs;
                 }
                 bool filterReconciled = false;
+                bool needsPostEnableNudge = false;
                 if (latestExcluded != excludedCopy) {
                     filterReconciled = true;
                     // Discard any frame captured under the old filter before updating.
@@ -518,7 +523,7 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                                     box->stopped.store(true, std::memory_order_release);
                                 }
                             } else {
-                                NudgeSckStreamFrameLocked(stream, *box);
+                                needsPostEnableNudge = true;
                             }
                         }
                         if (box->stopped.load(std::memory_order_acquire) &&
@@ -557,6 +562,13 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                     }
                     if (initSurf != nullptr) {
                         CFRelease(initSurf);
+                    }
+                }
+                if (needsPostEnableNudge) {
+                    std::lock_guard<std::mutex> opLock(box->stream_op_mutex);
+                    if (box->alive.load(std::memory_order_acquire) &&
+                        !box->stopped.load(std::memory_order_acquire)) {
+                        NudgeSckStreamFrameLocked(stream, *box);
                     }
                 }
             }

@@ -5,8 +5,10 @@ use hbb_common::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+#[cfg(target_os = "macos")]
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 /// Host-side Auto Privacy Guard toggle ("Y" / "" = ON by default, "N" = OFF).
@@ -86,13 +88,17 @@ pub enum AutoUnlockOutcome {
     FailedWrongOrBlocked,
     CooldownActive,
     SkippedNotLocked,
-    Aborted,
+    AbortedBeforeSubmit,
+    AbortedAfterSubmit,
 }
 
 static LAST_AUTO_UNLOCK_FAILURE: Mutex<Option<Instant>> = Mutex::new(None);
-static AUTO_UNLOCK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static AUTO_UNLOCK_EXEC_LOCK: Mutex<()> = Mutex::new(());
+static LAST_AUTO_UNLOCK_SUBMITTED_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_LOCK_ON_CLOSE_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static AUTO_UNLOCKED_CONN_IDS: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
+#[cfg(target_os = "macos")]
 static LAST_LOCAL_EXIT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "macos")]
@@ -461,8 +467,14 @@ pub fn record_auto_unlock_failure_state(
         AutoUnlockOutcome::FailedWrongOrBlocked => {
             *last_failure = Some(now);
         }
-        AutoUnlockOutcome::CooldownActive | AutoUnlockOutcome::Aborted => {}
+        AutoUnlockOutcome::CooldownActive
+        | AutoUnlockOutcome::AbortedBeforeSubmit
+        | AutoUnlockOutcome::AbortedAfterSubmit => {}
     }
+}
+
+pub fn epoch_has_submitted_auto_unlock(epoch: u64) -> bool {
+    epoch != 0 && LAST_AUTO_UNLOCK_SUBMITTED_EPOCH.load(Ordering::Acquire) == epoch
 }
 
 /// Computes pre-keystroke delay (ms) for macOS Lock Screen password injection:
@@ -882,14 +894,6 @@ pub fn clear_auto_unlock_password() -> ResultType<()> {
     }
 }
 
-struct AutoUnlockInFlightGuard;
-
-impl Drop for AutoUnlockInFlightGuard {
-    fn drop(&mut self) {
-        AUTO_UNLOCK_IN_FLIGHT.store(false, Ordering::Release);
-    }
-}
-
 pub fn perform_auto_unlock_from_keychain(
     expected_epoch: u64,
     pre_key_delay_ms: u32,
@@ -897,20 +901,21 @@ pub fn perform_auto_unlock_from_keychain(
     #[cfg(target_os = "macos")]
     {
         if expected_epoch == 0 {
-            return AutoUnlockOutcome::Aborted;
+            return AutoUnlockOutcome::AbortedBeforeSubmit;
         }
+        // Serialize concurrent callers (e.g., same-session mobile reconnect arriving mid-unlock)
+        // so the newer connection waits for typing + unlock settlement instead of starting video
+        // capture on Lock Screen password dots or prematurely clearing `AUTO_UNLOCKED_CONN_IDS`.
+        let _exec_guard = AUTO_UNLOCK_EXEC_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if !is_screen_locked_fast() {
             reset_auto_unlock_failure_cooldown();
+            if epoch_has_submitted_auto_unlock(expected_epoch) {
+                return AutoUnlockOutcome::Unlocked;
+            }
             return AutoUnlockOutcome::SkippedNotLocked;
         }
-        if AUTO_UNLOCK_IN_FLIGHT
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            log::info!("Skipping concurrent auto-unlock: already in flight");
-            return AutoUnlockOutcome::Aborted;
-        }
-        let _in_flight_guard = AutoUnlockInFlightGuard;
         {
             let mut guard = LAST_AUTO_UNLOCK_FAILURE
                 .lock()
@@ -924,9 +929,26 @@ pub fn perform_auto_unlock_from_keychain(
             MacPerformAutoUnlockFromKeychain(expected_epoch, pre_key_delay_ms, 2200)
         };
         let outcome = match rc {
-            1 => AutoUnlockOutcome::Unlocked,
-            0 => AutoUnlockOutcome::FailedWrongOrBlocked,
-            _ => AutoUnlockOutcome::Aborted,
+            1 => {
+                LAST_AUTO_UNLOCK_SUBMITTED_EPOCH.store(expected_epoch, Ordering::Release);
+                AutoUnlockOutcome::Unlocked
+            }
+            0 => {
+                LAST_AUTO_UNLOCK_SUBMITTED_EPOCH.store(expected_epoch, Ordering::Release);
+                AutoUnlockOutcome::FailedWrongOrBlocked
+            }
+            -2 => {
+                LAST_AUTO_UNLOCK_SUBMITTED_EPOCH.store(expected_epoch, Ordering::Release);
+                AutoUnlockOutcome::AbortedAfterSubmit
+            }
+            2 => {
+                if epoch_has_submitted_auto_unlock(expected_epoch) {
+                    AutoUnlockOutcome::Unlocked
+                } else {
+                    AutoUnlockOutcome::SkippedNotLocked
+                }
+            }
+            _ => AutoUnlockOutcome::AbortedBeforeSubmit,
         };
         {
             let mut guard = LAST_AUTO_UNLOCK_FAILURE
@@ -938,14 +960,20 @@ pub fn perform_auto_unlock_from_keychain(
             AutoUnlockOutcome::Unlocked => {
                 log::info!("macOS Keychain auto-unlock verified unlocked under Privacy Guard");
             }
+            AutoUnlockOutcome::SkippedNotLocked => {
+                log::info!("macOS screen was already unlocked before auto-unlock submit");
+            }
             AutoUnlockOutcome::FailedWrongOrBlocked => {
                 log::warn!(
                     "macOS Keychain auto-unlock did not unlock screen within grace period; entering {}s failure cooldown",
                     AUTO_UNLOCK_COOLDOWN.as_secs()
                 );
             }
+            AutoUnlockOutcome::AbortedAfterSubmit => {
+                log::info!("macOS Keychain auto-unlock aborted after Return submit (keeping fail-closed lock state)");
+            }
             _ => {
-                log::info!("macOS Keychain auto-unlock aborted before completion");
+                log::info!("macOS Keychain auto-unlock aborted before Return submit");
             }
         }
         outcome
@@ -953,7 +981,7 @@ pub fn perform_auto_unlock_from_keychain(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (expected_epoch, pre_key_delay_ms, &LAST_AUTO_UNLOCK_FAILURE);
-        AutoUnlockOutcome::Aborted
+        AutoUnlockOutcome::AbortedBeforeSubmit
     }
 }
 
@@ -1180,14 +1208,29 @@ mod tests {
             t0 + Duration::from_secs(17),
             AUTO_UNLOCK_COOLDOWN
         ));
-        // Aborted attempt does not activate or extend failure cooldown.
+        // Aborted attempts (before or after submit) do not activate or extend failure cooldown.
         let mut aborted_state = None;
-        record_auto_unlock_failure_state(&mut aborted_state, t0, AutoUnlockOutcome::Aborted);
+        record_auto_unlock_failure_state(
+            &mut aborted_state,
+            t0,
+            AutoUnlockOutcome::AbortedBeforeSubmit,
+        );
+        record_auto_unlock_failure_state(
+            &mut aborted_state,
+            t0,
+            AutoUnlockOutcome::AbortedAfterSubmit,
+        );
         assert!(try_claim_auto_unlock_slot(
             &mut aborted_state,
             t0 + Duration::from_secs(1),
             AUTO_UNLOCK_COOLDOWN
         ));
+        // Submitted epoch tracking never matches epoch 0 and tracks exact epochs.
+        assert!(!epoch_has_submitted_auto_unlock(0));
+        LAST_AUTO_UNLOCK_SUBMITTED_EPOCH.store(42, Ordering::Release);
+        assert!(epoch_has_submitted_auto_unlock(42));
+        assert!(!epoch_has_submitted_auto_unlock(43));
+        LAST_AUTO_UNLOCK_SUBMITTED_EPOCH.store(0, Ordering::Release);
     }
 
     #[test]

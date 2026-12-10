@@ -2249,11 +2249,35 @@ impl Connection {
             #[allow(unused_mut)]
             let mut displays_res = super::display_service::update_get_sync_displays_on_login().await;
             #[cfg(target_os = "macos")]
-            if displays_res.is_err() && crate::kapi_privacy_guard::is_privacy_guard_enabled() {
+            if displays_res
+                .as_ref()
+                .map_or(true, |(displays, _)| displays.is_empty())
+                && self.is_authed_remote_conn()
+                && privacy_mode::is_privacy_mode_supported()
+                && crate::kapi_privacy_guard::is_privacy_guard_enabled()
+            {
                 // Deep clamshell/external display sleep fallback: arm Privacy Guard before
-                // waking displays if possible, then wake and re-probe online displays once.
+                // waking whenever possible and immediately re-arm after wake so an asleep
+                // unlocked desktop is never exposed during enroll_trusted_device / LoginResponse.
+                let impl_key = privacy_mode::DEFAULT_PRIVACY_MODE_IMPL.clone();
+                if privacy_mode::get_privacy_mode_conn_id() != Some(self.inner.id()) {
+                    let _ = privacy_mode::turn_on_privacy(&impl_key, self.inner.id()).await;
+                }
                 crate::kapi_privacy_guard::wake_display();
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                if privacy_mode::get_privacy_mode_conn_id() != Some(self.inner.id()) {
+                    if let Some(Err(e)) =
+                        privacy_mode::turn_on_privacy(&impl_key, self.inner.id()).await
+                    {
+                        log::error!(
+                            "#{} Privacy Guard failed to arm after display wake: {}",
+                            self.inner.id(),
+                            e
+                        );
+                    }
+                }
+                self.kapi_privacy_guard_active = privacy_mode::is_in_privacy_mode()
+                    && privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id());
                 displays_res = super::display_service::update_get_sync_displays_on_login().await;
             }
             match displays_res {
@@ -2459,6 +2483,8 @@ impl Connection {
                 if should_unlock {
                     let conn_id = self.inner.id();
                     let session_key = self.session_key();
+                    let already_auto_unlocked =
+                        crate::kapi_privacy_guard::is_session_auto_unlocked(conn_id);
                     let pre_key_delay_ms =
                         crate::kapi_privacy_guard::compute_auto_unlock_pre_key_delay_ms(
                             crate::kapi_privacy_guard::recent_lock_on_close_elapsed(),
@@ -2478,36 +2504,35 @@ impl Connection {
                         )
                     })
                     .await
-                    .unwrap_or(crate::kapi_privacy_guard::AutoUnlockOutcome::Aborted);
+                    .unwrap_or(crate::kapi_privacy_guard::AutoUnlockOutcome::AbortedAfterSubmit);
+
+                    let propagate_auto_unlocked = |orig_conn_id: i32, sk: &SessionKey| {
+                        let target_id =
+                            raii::AuthedConnID::latest_session_remote_conn_id(orig_conn_id, sk)
+                                .or_else(|| {
+                                    privacy_mode::get_privacy_mode_conn_id().filter(|&id| {
+                                        id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID
+                                            && id != orig_conn_id
+                                    })
+                                });
+                        if let Some(target_id) = target_id {
+                            crate::kapi_privacy_guard::mark_session_auto_unlocked(target_id);
+                            crate::kapi_privacy_guard::clear_session_auto_unlocked(orig_conn_id);
+                        } else {
+                            crate::kapi_privacy_guard::mark_session_auto_unlocked(orig_conn_id);
+                        }
+                    };
 
                     match unlock_outcome {
                         crate::kapi_privacy_guard::AutoUnlockOutcome::Unlocked => {
-                            if let Some(newer_id) =
-                                raii::AuthedConnID::latest_session_remote_conn_id(
-                                    conn_id,
-                                    &session_key,
-                                )
-                            {
-                                crate::kapi_privacy_guard::transfer_session_auto_unlocked(
-                                    conn_id,
-                                    newer_id,
-                                );
-                            } else if let Some(owner_id) = privacy_mode::get_privacy_mode_conn_id()
-                                .filter(|&id| {
-                                    id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID
-                                        && id != conn_id
-                                })
-                            {
-                                crate::kapi_privacy_guard::transfer_session_auto_unlocked(
-                                    conn_id,
-                                    owner_id,
-                                );
-                            }
+                            propagate_auto_unlocked(conn_id, &session_key);
                         }
                         crate::kapi_privacy_guard::AutoUnlockOutcome::FailedWrongOrBlocked => {
-                            if crate::kapi_privacy_guard::is_screen_locked_fast() {
-                                crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
-                            }
+                            // Fail-closed: Return was already posted and LoginWindow may still
+                            // finish authenticating after the 2.2s grace wait (e.g. FileVault/MDM).
+                            // Keep `session_auto_unlocked` latched; locking an already-locked screen
+                            // on close/hotkey is a harmless no-op.
+                            propagate_auto_unlocked(conn_id, &session_key);
                             self.send(crate::common::make_privacy_mode_msg_with_details(
                                 back_notification::PrivacyModeState::PrvStateUnknown,
                                 crate::kapi_privacy_guard::KAPI_AUTO_UNLOCK_FAILED_DETAILS
@@ -2516,8 +2541,15 @@ impl Connection {
                             ))
                             .await;
                         }
+                        crate::kapi_privacy_guard::AutoUnlockOutcome::AbortedAfterSubmit => {
+                            propagate_auto_unlocked(conn_id, &session_key);
+                        }
                         crate::kapi_privacy_guard::AutoUnlockOutcome::CooldownActive => {
-                            if crate::kapi_privacy_guard::is_screen_locked_fast() {
+                            if !already_auto_unlocked
+                                && !crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
+                                    epoch,
+                                )
+                            {
                                 crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
                             }
                             self.send(crate::common::make_privacy_mode_msg_with_details(
@@ -2528,11 +2560,13 @@ impl Connection {
                             ))
                             .await;
                         }
-                        crate::kapi_privacy_guard::AutoUnlockOutcome::SkippedNotLocked => {
-                            crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
-                        }
-                        crate::kapi_privacy_guard::AutoUnlockOutcome::Aborted => {
-                            if crate::kapi_privacy_guard::is_screen_locked_fast() {
+                        crate::kapi_privacy_guard::AutoUnlockOutcome::SkippedNotLocked
+                        | crate::kapi_privacy_guard::AutoUnlockOutcome::AbortedBeforeSubmit => {
+                            if !already_auto_unlocked
+                                && !crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
+                                    epoch,
+                                )
+                            {
                                 crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
                             }
                         }

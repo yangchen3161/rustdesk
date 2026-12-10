@@ -983,18 +983,6 @@ class FfiModel with ChangeNotifier {
       return;
     }
 
-    if (_handleSilentResumeReconnect(evt, sessionId, peerId)) return;
-
-    // Disable relative mouse mode on any error-type message to ensure cursor is released.
-    // This includes connection errors, session-ending messages, elevation errors, etc.
-    // Safety: releasing pointer lock on errors prevents the user from being stuck.
-    if (title == 'Connection Error' ||
-        type == 'error' ||
-        type == 'restarting' ||
-        (type is String && type.contains('error'))) {
-      parent.target?.inputModel.setRelativeMouseMode(false);
-    }
-
     if (type == 'kapi-toast') {
       final isZh = translate('Login') == '登录';
       final msg = formatKapiRemoteToastMessage(
@@ -1005,6 +993,18 @@ class FfiModel with ChangeNotifier {
         showToast(msg, timeout: const Duration(seconds: 4));
       }
       return;
+    }
+
+    if (_handleSilentResumeReconnect(evt, sessionId, peerId)) return;
+
+    // Disable relative mouse mode on any error-type message to ensure cursor is released.
+    // This includes connection errors, session-ending messages, elevation errors, etc.
+    // Safety: releasing pointer lock on errors prevents the user from being stuck.
+    if (title == 'Connection Error' ||
+        type == 'error' ||
+        type == 'restarting' ||
+        (type is String && type.contains('error'))) {
+      parent.target?.inputModel.setRelativeMouseMode(false);
     }
 
     if (type == 're-input-password') {

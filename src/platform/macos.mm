@@ -2578,21 +2578,31 @@ static void PostKapiTaggedUnicodeUnits(CGEventSourceRef src, const UniChar *unit
 }
 
 // Returns:
-//   1 = unlocked (MacIsScreenLocked() == false verified)
-//   0 = password injected but screen remained locked after grace wait (likely changed/wrong password)
-//  -1 = aborted or precondition changed (privacy guard ended, epoch changed, or missing Keychain item)
+//   2 = already unlocked before Return was submitted
+//   1 = unlocked after Return was submitted (MacIsScreenLocked() == false verified)
+//   0 = password & Return submitted, screen remained locked after grace wait (likely changed/wrong password)
+//  -1 = aborted BEFORE Return was submitted (privacy guard ended, epoch changed, or missing Keychain item)
+//  -2 = aborted AFTER Return was submitted (privacy guard ended / epoch changed while waiting for unlock)
 extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
                                                     uint32_t preKeyDelayMs,
                                                     uint32_t unlockWaitBudgetMs) {
     @autoreleasepool {
-        if (expectedEpoch == 0) {
+        auto isEpochStillActive = [&]() -> bool {
+            std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+            return g_privacyModeActive && g_privacyModeEpoch == expectedEpoch;
+        };
+        auto preReturnAbortCode = [&]() -> int32_t {
+            if (!isEpochStillActive()) {
+                return -1;
+            }
+            return !MacIsScreenLocked() ? 2 : -1;
+        };
+
+        if (expectedEpoch == 0 || !isEpochStillActive()) {
             return -1;
         }
         if (!MacIsScreenLocked()) {
-            return 1;
-        }
-        if (!IsAutoUnlockStillSafe(expectedEpoch)) {
-            return -1;
+            return 2;
         }
         NSString *username = NSUserName();
         if (username == nil || username.length == 0) {
@@ -2644,11 +2654,6 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
             return -1;
         }
 
-        auto isEpochStillActive = [&]() -> bool {
-            std::lock_guard<std::mutex> lock(g_privacyModeMutex);
-            return g_privacyModeActive && g_privacyModeEpoch == expectedEpoch;
-        };
-
         // Wake the display and wait in cancellable 50ms slices for Lock Screen input readiness.
         MacWakeDisplay();
         uint32_t clampedDelay = (preKeyDelayMs < 150) ? 150 : ((preKeyDelayMs > 1000) ? 1000 : preKeyDelayMs);
@@ -2657,19 +2662,19 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
             uint32_t step = (clampedDelay - waitedDelay < 50) ? (clampedDelay - waitedDelay) : 50;
             usleep((useconds_t)step * 1000);
             waitedDelay += step;
-            if (!MacIsScreenLocked()) {
-                ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
-                return 1;
-            }
             if (!isEpochStillActive()) {
                 ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
                 return -1;
+            }
+            if (!MacIsScreenLocked()) {
+                ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
+                return 2;
             }
         }
 
         if (!IsAutoUnlockStillSafe(expectedEpoch)) {
             ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
-            return !MacIsScreenLocked() ? 1 : -1;
+            return preReturnAbortCode();
         }
 
         CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
@@ -2683,7 +2688,7 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
         if (!IsAutoUnlockStillSafe(expectedEpoch)) {
             CFRelease(src);
             ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
-            return !MacIsScreenLocked() ? 1 : -1;
+            return preReturnAbortCode();
         }
         PostKapiTaggedKey(src, 0x00 /* kVK_ANSI_A */, kCGEventFlagMaskCommand, true);
         PostKapiTaggedKey(src, 0x00 /* kVK_ANSI_A */, kCGEventFlagMaskCommand, false);
@@ -2692,7 +2697,7 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
         if (!IsAutoUnlockStillSafe(expectedEpoch)) {
             CFRelease(src);
             ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
-            return !MacIsScreenLocked() ? 1 : -1;
+            return preReturnAbortCode();
         }
         PostKapiTaggedKey(src, 0x33 /* kVK_Delete */, 0, true);
         PostKapiTaggedKey(src, 0x33 /* kVK_Delete */, 0, false);
@@ -2702,7 +2707,7 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
             if (!IsAutoUnlockStillSafe(expectedEpoch)) {
                 CFRelease(src);
                 ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
-                return !MacIsScreenLocked() ? 1 : -1;
+                return preReturnAbortCode();
             }
             UniChar ch = chars[i];
             if (ch >= 0xD800 && ch <= 0xDBFF && (i + 1) < chars.size()) {
@@ -2723,7 +2728,7 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
         usleep(15000);
         if (!IsAutoUnlockStillSafe(expectedEpoch)) {
             CFRelease(src);
-            return !MacIsScreenLocked() ? 1 : -1;
+            return preReturnAbortCode();
         }
         PostKapiTaggedKey(src, 0x24 /* kVK_Return */, 0, true);
         PostKapiTaggedKey(src, 0x24 /* kVK_Return */, 0, false);
@@ -2743,7 +2748,7 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
                 break;
             }
             if (!isEpochStillActive()) {
-                return -1;
+                return -2;
             }
         }
 

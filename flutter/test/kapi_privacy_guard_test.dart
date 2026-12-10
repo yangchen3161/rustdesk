@@ -1,13 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common.dart' as common;
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_bottom_dock.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/models/kapi_privacy_guard.dart';
+import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:uuid/uuid.dart';
 
 class _NoopMacSink extends Fake implements MacGestureActionSink {
   @override
@@ -30,12 +33,37 @@ class _TranslateFakeBinding extends Fake implements RustdeskImpl {
       'Empty Password': '密码不能为空',
       'Cancel': '取消',
       'OK': '确认',
+      'Login': '登录',
     };
     return zh[name] ?? name;
   }
 
   @override
   String mainGetLocalOption({required String key, hint}) => '';
+
+  @override
+  String getLocalFlutterOption({required String k, dynamic hint}) => '';
+
+  @override
+  Future<String> mainGetOption({required String key, dynamic hint}) async => '';
+
+  @override
+  Future<bool> optionSynced({dynamic hint}) async => true;
+
+  @override
+  bool mainIsOptionFixed({required String key, dynamic hint}) => false;
+
+  @override
+  bool isDisableAb({dynamic hint}) => true;
+
+  @override
+  bool isDisableGroupPanel({dynamic hint}) => true;
+
+  @override
+  bool isDisableAccount({dynamic hint}) => true;
+
+  @override
+  Future<void> mainLoadRecentPeers({dynamic hint}) async {}
 }
 
 void main() {
@@ -705,6 +733,42 @@ void main() {
       await tester.pumpWidget(const MaterialApp(home: Scaffold()));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'handleMsgBox kapi-toast displays non-blocking toast without interrupting silentResumeReconnecting',
+        (tester) async {
+      final prevIsTest = common.isTest;
+      common.isTest = true;
+      addTearDown(() => common.isTest = prevIsTest);
+
+      final sessionId = const Uuid().v4obj();
+      final ffi = FFI(sessionId);
+      ffi.ffiModel.silentResumeReconnecting.value = true;
+      await tester.pumpWidget(MaterialApp(
+        navigatorKey: common.globalKey,
+        theme: common.MyTheme.lightTheme,
+        home: const Scaffold(body: SizedBox.shrink()),
+      ));
+
+      ffi.ffiModel.handleMsgBox(
+        {
+          'type': 'kapi-toast',
+          'title': '',
+          'text': kKapiAutoUnlockFailedToastCode,
+          'link': '',
+        },
+        sessionId,
+        'mac-123',
+      );
+      await tester.pump();
+
+      expect(ffi.ffiModel.silentResumeReconnecting.value, isTrue);
+      expect(find.text('自动解锁未生效，请手动输入密码'), findsOneWidget);
+
+      await tester.pump(const Duration(seconds: 4));
+      expect(find.text('自动解锁未生效，请手动输入密码'), findsNothing);
+      expect(ffi.ffiModel.silentResumeReconnecting.value, isTrue);
     });
   });
 }

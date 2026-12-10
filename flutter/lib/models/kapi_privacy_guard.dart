@@ -312,12 +312,12 @@ String formatKapiRemoteToastMessage(String code, {required bool isZh}) {
   switch (code.trim()) {
     case kKapiAutoUnlockFailedToastCode:
       return isZh
-          ? '自动解锁未生效，请手动输入本机密码并在设置中更新自动解锁密码'
-          : 'Auto-unlock failed. Enter your Mac password manually and update it in Settings.';
+          ? '自动解锁未生效，请手动输入密码'
+          : 'Auto-unlock failed; enter password';
     case kKapiAutoUnlockCooldownToastCode:
       return isZh
-          ? '上次自动解锁失败正在防锁定冷却，请先手动输入本机密码'
-          : 'Auto-unlock is cooling down after a failed attempt. Please enter your Mac password manually.';
+          ? '自动解锁冷却中，请先手动输入密码'
+          : 'Auto-unlock cooling down; enter password';
     default:
       return '';
   }
