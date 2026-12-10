@@ -2445,6 +2445,8 @@ impl Connection {
             }
         } else {
             #[cfg(target_os = "macos")]
+            let mut need_post_wake_settle = false;
+            #[cfg(target_os = "macos")]
             {
                 let locked_now = crate::kapi_privacy_guard::is_screen_locked_fast();
                 let within_lock_settle = crate::kapi_privacy_guard::recent_lock_on_close_elapsed()
@@ -2468,11 +2470,17 @@ impl Connection {
                         .unwrap_or(false);
                         if ok && !locked_now {
                             preemptively_blacked_out = true;
+                        } else if !ok {
+                            need_post_wake_settle = true;
                         }
                     }
                 }
             }
             crate::kapi_privacy_guard::wake_display();
+            #[cfg(target_os = "macos")]
+            if need_post_wake_settle {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
         }
         let privacy_active_for_me = privacy_mode::is_in_privacy_mode()
             && privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id());
@@ -2563,8 +2571,6 @@ impl Connection {
                             );
                         }
                     } else if preemptively_blacked_out {
-                        // Lock Screen never appeared within the settle loop; resume wallpaper
-                        // upgrade after the remaining LOCK_ON_CLOSE_SETTLE_WINDOW elapses.
                         let remaining_ms = crate::kapi_privacy_guard::recent_lock_on_close_elapsed()
                             .map(|e| {
                                 crate::kapi_privacy_guard::LOCK_ON_CLOSE_SETTLE_WINDOW
@@ -2579,6 +2585,23 @@ impl Connection {
                             remaining_ms,
                         );
                     }
+                } else if preemptively_blacked_out
+                    && !crate::kapi_privacy_guard::is_screen_locked_fast()
+                    && crate::kapi_privacy_guard::current_privacy_mode_epoch() == initial_epoch
+                {
+                    let remaining_ms = crate::kapi_privacy_guard::recent_lock_on_close_elapsed()
+                        .map(|e| {
+                            crate::kapi_privacy_guard::LOCK_ON_CLOSE_SETTLE_WINDOW
+                                .saturating_sub(e)
+                                .as_millis()
+                                .min(1200) as u32
+                        })
+                        .unwrap_or(0)
+                        .max(300);
+                    crate::kapi_privacy_guard::resume_wallpaper_upgrade_if_unlocked(
+                        initial_epoch,
+                        remaining_ms,
+                    );
                 }
 
                 let should_unlock = lock_screen_blackout_ok
@@ -2596,31 +2619,24 @@ impl Connection {
                     let session_key = self.session_key();
                     let already_auto_unlocked =
                         crate::kapi_privacy_guard::is_session_auto_unlocked(conn_id);
-                    let already_epoch_auto_unlocked =
-                        crate::kapi_privacy_guard::is_epoch_auto_unlocked(initial_epoch);
                     let pre_key_delay_ms =
                         crate::kapi_privacy_guard::compute_auto_unlock_pre_key_delay_ms(
                             crate::kapi_privacy_guard::recent_lock_on_close_elapsed(),
                         );
-                    // Mark BOTH conn_id AND epoch BEFORE post-mark ownership verification so
-                    // neither a concurrent same-session conn_id handover nor a local exit hotkey
-                    // can ever observe an unmarked auto-unlocked session.
+                    // Mark BOTH conn_id AND refcounted epoch attempt BEFORE post-mark ownership
+                    // verification so neither a concurrent same-session conn_id handover nor a
+                    // local exit hotkey can ever observe an unmarked auto-unlocked session, and
+                    // an aborting attempt can never erase a sibling connection's live epoch latch.
                     crate::kapi_privacy_guard::mark_session_auto_unlocked(conn_id);
-                    crate::kapi_privacy_guard::mark_epoch_auto_unlocked(initial_epoch);
+                    crate::kapi_privacy_guard::begin_epoch_auto_unlock(initial_epoch);
                     if !still_owns_initial_epoch(conn_id, initial_epoch) {
+                        crate::kapi_privacy_guard::abort_epoch_auto_unlock(initial_epoch);
                         if !already_auto_unlocked
                             && !crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
                                 initial_epoch,
                             )
                         {
                             crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
-                        }
-                        if !already_epoch_auto_unlocked
-                            && !crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
-                                initial_epoch,
-                            )
-                        {
-                            crate::kapi_privacy_guard::clear_epoch_auto_unlocked(initial_epoch);
                         }
                     } else {
                         let ep = initial_epoch;
@@ -2639,7 +2655,7 @@ impl Connection {
                         .unwrap_or(crate::kapi_privacy_guard::AutoUnlockOutcome::AbortedAfterSubmit);
 
                         let propagate_auto_unlocked = |orig_conn_id: i32, sk: &SessionKey| {
-                            crate::kapi_privacy_guard::mark_epoch_auto_unlocked(initial_epoch);
+                            crate::kapi_privacy_guard::commit_epoch_auto_unlock(initial_epoch);
                             let target_id =
                                 raii::AuthedConnID::latest_session_remote_conn_id(orig_conn_id, sk)
                                     .or_else(|| {
@@ -2683,21 +2699,13 @@ impl Connection {
                                 propagate_auto_unlocked(conn_id, &session_key);
                             }
                             crate::kapi_privacy_guard::AutoUnlockOutcome::CooldownActive => {
+                                crate::kapi_privacy_guard::abort_epoch_auto_unlock(initial_epoch);
                                 if !already_auto_unlocked
                                     && !crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
                                         initial_epoch,
                                     )
                                 {
                                     crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
-                                }
-                                if !already_epoch_auto_unlocked
-                                    && !crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
-                                        initial_epoch,
-                                    )
-                                {
-                                    crate::kapi_privacy_guard::clear_epoch_auto_unlocked(
-                                        initial_epoch,
-                                    );
                                 }
                                 self.send(crate::common::make_privacy_mode_msg_with_details(
                                     back_notification::PrivacyModeState::PrvStateUnknown,
@@ -2709,21 +2717,13 @@ impl Connection {
                             }
                             crate::kapi_privacy_guard::AutoUnlockOutcome::SkippedNotLocked
                             | crate::kapi_privacy_guard::AutoUnlockOutcome::AbortedBeforeSubmit => {
+                                crate::kapi_privacy_guard::abort_epoch_auto_unlock(initial_epoch);
                                 if !already_auto_unlocked
                                     && !crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
                                         initial_epoch,
                                     )
                                 {
                                     crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
-                                }
-                                if !already_epoch_auto_unlocked
-                                    && !crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
-                                        initial_epoch,
-                                    )
-                                {
-                                    crate::kapi_privacy_guard::clear_epoch_auto_unlocked(
-                                        initial_epoch,
-                                    );
                                 }
                             }
                         }
@@ -5931,9 +5931,18 @@ impl Connection {
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
         let reconnected =
             raii::AuthedConnID::session_reconnected(self.inner.id(), &self.session_key());
-        let auto_unlocked = crate::kapi_privacy_guard::is_session_auto_unlocked(self.inner.id());
         let other_owns_privacy = privacy_mode::is_in_privacy_mode()
             && privacy_mode::get_privacy_mode_conn_id() != Some(self.inner.id());
+        let owns_or_had_privacy = self.kapi_privacy_guard_active
+            || privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id());
+        let cur_privacy_epoch = crate::kapi_privacy_guard::current_privacy_mode_epoch();
+        let auto_unlocked = crate::kapi_privacy_guard::is_session_auto_unlocked(self.inner.id())
+            || (owns_or_had_privacy
+                && !other_owns_privacy
+                && (crate::kapi_privacy_guard::is_epoch_auto_unlocked(cur_privacy_epoch)
+                    || crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
+                        cur_privacy_epoch,
+                    )));
         let should_lock_on_close = !other_owns_privacy
             && crate::kapi_privacy_guard::should_lock_on_close(
                 self.authorized,
@@ -5950,10 +5959,8 @@ impl Connection {
                     self.inner.id(),
                     &self.session_key(),
                 ) {
-                    crate::kapi_privacy_guard::transfer_session_auto_unlocked(
-                        self.inner.id(),
-                        newer_id,
-                    );
+                    crate::kapi_privacy_guard::mark_session_auto_unlocked(newer_id);
+                    crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
                 } else {
                     crate::kapi_privacy_guard::clear_session_auto_unlocked(self.inner.id());
                 }
@@ -5964,19 +5971,48 @@ impl Connection {
         if should_lock_on_close {
             #[cfg(target_os = "macos")]
             {
-                // Lock BEFORE lifting Gamma blackout when native SACLockScreenImmediate is
-                // available so bystanders never see a flash of the unlocked desktop.
-                if crate::kapi_privacy_guard::lock_screen_native() {
-                    for _ in 0..12 {
-                        if crate::kapi_privacy_guard::is_screen_locked_fast() {
-                            break;
+                // Serialize with any in-flight Keychain auto-unlock (e.g. a sibling connection
+                // that already posted `kVK_Return` to loginwindow) BEFORE locking and tearing
+                // down blackout so loginwindow cannot finish unlocking AFTER the shield lifts.
+                let _ = tokio::task::spawn_blocking(
+                    crate::kapi_privacy_guard::wait_for_in_flight_auto_unlock,
+                )
+                .await;
+                let still_reconnected = raii::AuthedConnID::session_reconnected(
+                    self.inner.id(),
+                    &self.session_key(),
+                );
+                let now_other_owns_privacy = privacy_mode::get_privacy_mode_conn_id().map_or(
+                    false,
+                    |id| {
+                        id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID
+                            && id != self.inner.id()
+                    },
+                );
+                if still_reconnected {
+                    if auto_unlocked {
+                        if let Some(newer_id) = raii::AuthedConnID::latest_session_remote_conn_id(
+                            self.inner.id(),
+                            &self.session_key(),
+                        ) {
+                            crate::kapi_privacy_guard::mark_session_auto_unlocked(newer_id);
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
-                    privacy_mode::macos::turn_off_before_lock(self.inner.id());
-                } else {
-                    privacy_mode::macos::turn_off_before_lock(self.inner.id());
-                    lock_screen().await;
+                } else if !now_other_owns_privacy {
+                    // Lock BEFORE lifting Gamma blackout when native SACLockScreenImmediate is
+                    // available so bystanders never see a flash of the unlocked desktop.
+                    if crate::kapi_privacy_guard::lock_screen_native() {
+                        for _ in 0..12 {
+                            if crate::kapi_privacy_guard::is_screen_locked_fast() {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                        privacy_mode::macos::turn_off_before_lock(self.inner.id());
+                    } else {
+                        privacy_mode::macos::turn_off_before_lock(self.inner.id());
+                        lock_screen().await;
+                    }
                 }
             }
             #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]

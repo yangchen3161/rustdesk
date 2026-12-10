@@ -92,13 +92,19 @@ pub enum AutoUnlockOutcome {
     AbortedAfterSubmit,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct EpochAutoUnlockState {
+    active_attempts: usize,
+    latched: bool,
+}
+
 static LAST_AUTO_UNLOCK_FAILURE: Mutex<Option<Instant>> = Mutex::new(None);
 #[cfg(target_os = "macos")]
 static AUTO_UNLOCK_EXEC_LOCK: Mutex<()> = Mutex::new(());
 static LAST_AUTO_UNLOCK_SUBMITTED_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_LOCK_ON_CLOSE_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static AUTO_UNLOCKED_CONN_IDS: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
-static AUTO_UNLOCKED_EPOCHS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+static AUTO_UNLOCKED_EPOCHS: Mutex<Option<HashMap<u64, EpochAutoUnlockState>>> = Mutex::new(None);
 #[cfg(target_os = "macos")]
 static LAST_LOCAL_EXIT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -510,11 +516,28 @@ pub fn recent_lock_on_close_elapsed() -> Option<Duration> {
     }
 }
 
-pub fn clear_recent_lock_on_close() {
+pub fn clear_recent_lock_on_close_before(before: Instant) {
     let mut guard = LAST_LOCK_ON_CLOSE_AT
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    *guard = None;
+    if guard.map_or(false, |ts| ts <= before) {
+        *guard = None;
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn KapiIsWithinLockOnCloseSettleWindow() -> bool {
+    recent_lock_on_close_elapsed().map_or(false, |e| e < LOCK_ON_CLOSE_SETTLE_WINDOW)
+}
+
+pub fn wait_for_in_flight_auto_unlock() {
+    #[cfg(target_os = "macos")]
+    {
+        let _guard = AUTO_UNLOCK_EXEC_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+    }
 }
 
 pub fn reset_auto_unlock_failure_cooldown() {
@@ -538,16 +561,6 @@ pub fn is_session_auto_unlocked(conn_id: i32) -> bool {
         .unwrap_or(false)
 }
 
-pub fn transfer_session_auto_unlocked(old_conn_id: i32, new_conn_id: i32) {
-    if let Ok(mut guard) = AUTO_UNLOCKED_CONN_IDS.lock() {
-        if let Some(set) = guard.as_mut() {
-            if set.remove(&old_conn_id) {
-                set.insert(new_conn_id);
-            }
-        }
-    }
-}
-
 pub fn clear_session_auto_unlocked(conn_id: i32) {
     if let Ok(mut guard) = AUTO_UNLOCKED_CONN_IDS.lock() {
         if let Some(set) = guard.as_mut() {
@@ -556,18 +569,50 @@ pub fn clear_session_auto_unlocked(conn_id: i32) {
     }
 }
 
-pub fn mark_epoch_auto_unlocked(epoch: u64) {
+pub fn begin_epoch_auto_unlock(epoch: u64) {
     if epoch == 0 {
         return;
     }
     let mut guard = AUTO_UNLOCKED_EPOCHS
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let set = guard.get_or_insert_with(HashSet::new);
-    set.insert(epoch);
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.entry(epoch).or_default().active_attempts += 1;
     // Keep strictly bounded while preserving active and recent monotonic privacy epochs.
     let min_keep = epoch.saturating_sub(4);
-    set.retain(|&e| e >= min_keep);
+    map.retain(|&e, st| e >= min_keep || st.active_attempts > 0);
+}
+
+pub fn commit_epoch_auto_unlock(epoch: u64) {
+    if epoch == 0 {
+        return;
+    }
+    let mut guard = AUTO_UNLOCKED_EPOCHS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let st = map.entry(epoch).or_default();
+    st.latched = true;
+    st.active_attempts = st.active_attempts.saturating_sub(1);
+    let min_keep = epoch.saturating_sub(4);
+    map.retain(|&e, s| e >= min_keep || s.active_attempts > 0);
+}
+
+pub fn abort_epoch_auto_unlock(epoch: u64) {
+    if epoch == 0 {
+        return;
+    }
+    let mut guard = AUTO_UNLOCKED_EPOCHS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(map) = guard.as_mut() {
+        if let Some(st) = map.get_mut(&epoch) {
+            st.active_attempts = st.active_attempts.saturating_sub(1);
+            if !st.latched && st.active_attempts == 0 {
+                map.remove(&epoch);
+            }
+        }
+    }
 }
 
 pub fn is_epoch_auto_unlocked(epoch: u64) -> bool {
@@ -577,19 +622,10 @@ pub fn is_epoch_auto_unlocked(epoch: u64) -> bool {
     let guard = AUTO_UNLOCKED_EPOCHS
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    guard.as_ref().map_or(false, |s| s.contains(&epoch))
-}
-
-pub fn clear_epoch_auto_unlocked(epoch: u64) {
-    if epoch == 0 {
-        return;
-    }
-    let mut guard = AUTO_UNLOCKED_EPOCHS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if let Some(set) = guard.as_mut() {
-        set.remove(&epoch);
-    }
+    guard
+        .as_ref()
+        .and_then(|m| m.get(&epoch))
+        .map_or(false, |st| st.latched || st.active_attempts > 0)
 }
 
 pub fn sync_macos_privacy_preferences() {
@@ -690,6 +726,15 @@ fn exit_macos_privacy_mode_safely(
     }
     let prev = LAST_LOCAL_EXIT_EPOCH.swap(epoch, Ordering::AcqRel);
     if prev == epoch {
+        return;
+    }
+    // Serialize with any in-flight Keychain auto-unlock (lock order: AUTO_UNLOCK_EXEC_LOCK ->
+    // PRIVACY_MODE -> main queue -> g_privacyModeMutex, always invoked from GCD global queue)
+    // so a submitted `kVK_Return` cannot finish authenticating AFTER the shield is torn down.
+    let _auto_unlock_guard = AUTO_UNLOCK_EXEC_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if current_privacy_mode_epoch() != epoch {
         return;
     }
     log::info!(
@@ -810,6 +855,7 @@ fn exit_macos_privacy_mode_safely(
         );
         return;
     }
+    drop(_auto_unlock_guard);
     crate::server::notify_privacy_mode_exited_locally(current_conn_id, impl_key, notify_state);
 }
 
@@ -1010,6 +1056,7 @@ pub fn perform_auto_unlock_from_keychain(
                 return AutoUnlockOutcome::CooldownActive;
             }
         }
+        let attempt_started = Instant::now();
         let rc = unsafe {
             MacPerformAutoUnlockFromKeychain(expected_epoch, pre_key_delay_ms, 2200)
         };
@@ -1043,7 +1090,7 @@ pub fn perform_auto_unlock_from_keychain(
         }
         match outcome {
             AutoUnlockOutcome::Unlocked => {
-                clear_recent_lock_on_close();
+                clear_recent_lock_on_close_before(attempt_started);
                 log::info!("macOS Keychain auto-unlock verified unlocked under Privacy Guard");
             }
             AutoUnlockOutcome::SkippedNotLocked => {
@@ -1318,13 +1365,25 @@ mod tests {
         assert!(!epoch_has_submitted_auto_unlock(43));
         LAST_AUTO_UNLOCK_SUBMITTED_EPOCH.store(0, Ordering::Release);
 
-        // Epoch auto-unlock latch tracks active epochs and ignores 0.
-        mark_epoch_auto_unlocked(0);
+        // Refcounted epoch auto-unlock latch preserves concurrent/latched attempts across aborts.
+        begin_epoch_auto_unlock(0);
         assert!(!is_epoch_auto_unlocked(0));
-        mark_epoch_auto_unlocked(100);
+        begin_epoch_auto_unlock(100);
+        begin_epoch_auto_unlock(100);
         assert!(is_epoch_auto_unlocked(100));
-        clear_epoch_auto_unlocked(100);
-        assert!(!is_epoch_auto_unlocked(100));
+        // Aborting one concurrent attempt MUST NOT erase a sibling attempt on the same epoch.
+        abort_epoch_auto_unlock(100);
+        assert!(is_epoch_auto_unlocked(100));
+        // Committing latches the epoch permanently even if another abort arrives later.
+        commit_epoch_auto_unlock(100);
+        assert!(is_epoch_auto_unlocked(100));
+        abort_epoch_auto_unlock(100);
+        assert!(is_epoch_auto_unlocked(100));
+        // Pure pre-submit abort with zero sibling attempts clears cleanly.
+        begin_epoch_auto_unlock(101);
+        assert!(is_epoch_auto_unlocked(101));
+        abort_epoch_auto_unlock(101);
+        assert!(!is_epoch_auto_unlocked(101));
     }
 
     #[test]
