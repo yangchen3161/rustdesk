@@ -116,6 +116,7 @@ extern "C" {
     ) -> BOOL;
     fn majorVersion() -> u32;
     fn MacGetMode(display: u32, width: *mut u32, height: *mut u32) -> BOOL;
+    fn MacIsCurrentModeHiDPI(display: u32) -> BOOL;
     fn MacSetMode(display: u32, width: u32, height: u32, tryHiDPI: bool) -> BOOL;
     fn CGWarpMouseCursorPosition(newCursorPosition: CGPoint) -> CGError;
     fn CGAssociateMouseAndMouseCursorPosition(connected: BooleanT) -> CGError;
@@ -2407,11 +2408,33 @@ pub fn current_resolution(name: &str) -> ResultType<Resolution> {
     }
 }
 
+pub fn is_current_mode_hidpi(name: &str) -> bool {
+    let Ok(display) = name.parse::<u32>() else {
+        return false;
+    };
+    unsafe { MacIsCurrentModeHiDPI(display) == YES }
+}
+
 pub fn change_resolution_directly(name: &str, width: usize, height: usize) -> ResultType<()> {
     let display = name.parse::<u32>().map_err(|e| anyhow!(e))?;
     unsafe {
         if NO == MacSetMode(display, width as _, height as _, true) {
             bail!("MacSetMode failed");
+        }
+    }
+    Ok(())
+}
+
+pub fn restore_resolution_directly(
+    name: &str,
+    width: usize,
+    height: usize,
+    prefer_hidpi: bool,
+) -> ResultType<()> {
+    let display = name.parse::<u32>().map_err(|e| anyhow!(e))?;
+    unsafe {
+        if NO == MacSetMode(display, width as _, height as _, prefer_hidpi) {
+            bail!("MacSetMode restore failed");
         }
     }
     Ok(())
