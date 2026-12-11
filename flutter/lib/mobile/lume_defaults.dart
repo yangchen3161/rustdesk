@@ -329,7 +329,10 @@ LumeNetworkBootstrapPlan computeLumeNetworkBootstrapPlan({
     kOptionEnableUdpPunch: 'Y',
     kOptionEnableIpv6Punch: 'Y',
     kOptionEnableWebrtc: 'Y',
+    kOptionRelayFallbackDelay: '2.5',
     kOptionKeepAwakeDuringOutgoingSessions: 'Y',
+    // Block LAN discovery UI on mobile for parity across iOS/Android & macOS.
+    'disable-discovery-panel': 'Y',
     // Disable official rustdesk.com update banner on LumeDesk builds.
     kOptionEnableCheckUpdate: 'N',
   };
@@ -343,6 +346,9 @@ LumeNetworkBootstrapPlan computeLumeNetworkBootstrapPlan({
   final globalUpdates = <String, String>{};
   final desiredGlobal = <String, String>{
     kOptionDisableUdp: 'N',
+    kOptionEnableHwcodec: 'Y',
+    kOptionEnableAbr: 'Y',
+    kOptionEnableLanDiscovery: 'N',
   };
   for (final entry in desiredGlobal.entries) {
     final cur = (currentGlobalOptions[entry.key] ?? '').trim();
@@ -484,13 +490,21 @@ Future<void> ensureLumeDeskMobileDefaults({
           kOptionEnableUdpPunch,
           kOptionEnableIpv6Punch,
           kOptionEnableWebrtc,
+          kOptionRelayFallbackDelay,
           kOptionKeepAwakeDuringOutgoingSessions,
+          'disable-discovery-panel',
           kOptionEnableCheckUpdate,
         ])
           k: bind.mainGetLocalOption(key: k),
       };
       final currentGlobal = <String, String>{
-        kOptionDisableUdp: bind.mainGetOptionSync(key: kOptionDisableUdp),
+        for (final k in [
+          kOptionDisableUdp,
+          kOptionEnableHwcodec,
+          kOptionEnableAbr,
+          kOptionEnableLanDiscovery,
+        ])
+          k: bind.mainGetOptionSync(key: k),
       };
       final currentUserDefaults = <String, String>{
         for (final k in [
@@ -522,6 +536,11 @@ Future<void> ensureLumeDeskMobileDefaults({
         key: kOptionLumeNetworkDefaultsInit,
         value: 'Y',
       );
+    }
+    // Always keep LAN discovery panel disabled on mobile (including upgrades
+    // from older installs that already set kOptionLumeNetworkDefaultsInit).
+    if (bind.mainGetLocalOption(key: 'disable-discovery-panel') != 'Y') {
+      await bind.mainSetLocalOption(key: 'disable-discovery-panel', value: 'Y');
     }
     if (builtInServer.hasServer && serverInitFlag != targetServerId) {
       await bind.mainSetLocalOption(

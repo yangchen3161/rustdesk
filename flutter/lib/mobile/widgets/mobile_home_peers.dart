@@ -16,6 +16,130 @@ import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart' show Obx, Worker, ever;
 
+enum MobilePeerTabKind { myDevices, shared, recent }
+
+/// Computes the visible segmented tabs for mobile Home, aligned with macOS
+/// KapiDesk while keeping LAN discovery permanently disabled on mobile.
+List<MobilePeerTabKind> computeMobilePeerTabs({
+  required bool isLoggedIn,
+  bool abEnabled = true,
+  bool groupEnabled = true,
+}) {
+  if (isLoggedIn) {
+    return [
+      if (abEnabled) MobilePeerTabKind.myDevices,
+      if (abEnabled || groupEnabled) MobilePeerTabKind.shared,
+      MobilePeerTabKind.recent,
+    ];
+  }
+  return const [MobilePeerTabKind.recent];
+}
+
+String mobilePeerTabLabel(MobilePeerTabKind kind, {required bool isZh}) {
+  switch (kind) {
+    case MobilePeerTabKind.myDevices:
+      return isZh ? '我的设备' : 'My Devices';
+    case MobilePeerTabKind.shared:
+      return isZh ? '共享设备' : 'Shared';
+    case MobilePeerTabKind.recent:
+      return isZh ? '最近' : 'Recent';
+  }
+}
+
+String mobilePeerEmptyLabel(
+  MobilePeerTabKind kind, {
+  required bool isZh,
+  required bool hasSearchQuery,
+}) {
+  if (hasSearchQuery) {
+    return isZh ? '无匹配设备' : 'No matching devices';
+  }
+  switch (kind) {
+    case MobilePeerTabKind.myDevices:
+      return isZh ? '暂无云端设备' : 'No cloud devices';
+    case MobilePeerTabKind.shared:
+      return isZh ? '暂无共享设备' : 'No shared devices';
+    case MobilePeerTabKind.recent:
+      return isZh ? '暂无设备' : 'No devices yet';
+  }
+}
+
+/// Filters [entries] case-insensitively by device ID (ignoring spaces),
+/// alias, hostname, username, and owner label (aligned with macOS).
+List<MobileHomePeerEntry> filterMobilePeerEntries(
+  List<MobileHomePeerEntry> entries,
+  String rawQuery,
+) {
+  final q = rawQuery.trim().toLowerCase();
+  if (q.isEmpty) return entries;
+  final qNoSpaces = q.replaceAll(' ', '');
+  return entries.where((entry) {
+    final p = entry.peer;
+    return p.id.toLowerCase().contains(qNoSpaces) ||
+        p.alias.toLowerCase().contains(q) ||
+        p.hostname.toLowerCase().contains(q) ||
+        p.username.toLowerCase().contains(q) ||
+        entry.ownerLabel.toLowerCase().contains(q);
+  }).toList(growable: false);
+}
+
+/// Parses a `callback_query_onlines` FFI payload into [onlineOverrides] keyed
+/// by trimmed peer ID (aligned with macOS `applyKapiOnlineEvent`).
+bool applyMobileOnlineEvent(
+  Map<String, dynamic> evt,
+  Map<String, bool> onlineOverrides,
+) {
+  var changed = false;
+  final rawOnlines = (evt['onlines'] ?? '').toString();
+  if (rawOnlines.isNotEmpty) {
+    for (final rawId in rawOnlines.split(',')) {
+      final id = trimID(rawId.trim());
+      if (id.isNotEmpty && onlineOverrides[id] != true) {
+        onlineOverrides[id] = true;
+        changed = true;
+      }
+    }
+  }
+  final rawOfflines = (evt['offlines'] ?? '').toString();
+  if (rawOfflines.isNotEmpty) {
+    for (final rawId in rawOfflines.split(',')) {
+      final id = trimID(rawId.trim());
+      if (id.isNotEmpty && onlineOverrides[id] != false) {
+        onlineOverrides[id] = false;
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+/// Matches macOS `filterKapiAutocompletePeers` for the mobile connect input:
+/// strips spaces for numeric queries and matches id, username, hostname, alias.
+List<Peer> filterMobileAutocompletePeers(
+  Iterable<Peer> peers,
+  String rawQuery,
+) {
+  final trimmed = rawQuery.trim();
+  if (trimmed.isEmpty) return const <Peer>[];
+  final withoutSpaces = trimmed.replaceAll(' ', '');
+  final normalized =
+      (int.tryParse(withoutSpaces) != null ? withoutSpaces : trimmed)
+          .toLowerCase();
+  final seen = <String>{};
+  final result = <Peer>[];
+  for (final peer in peers) {
+    final cleanId = trimID(peer.id);
+    if (cleanId.isEmpty || !seen.add(cleanId)) continue;
+    if (peer.id.toLowerCase().contains(normalized) ||
+        peer.username.toLowerCase().contains(normalized) ||
+        peer.hostname.toLowerCase().contains(normalized) ||
+        peer.alias.toLowerCase().contains(normalized)) {
+      result.add(peer);
+    }
+  }
+  return result;
+}
+
 class MobileSharedPeerInput {
   final Peer peer;
   final String ownerLabel;
@@ -283,17 +407,20 @@ class MobileHomeSections {
 /// Pure sectioning & deduplication logic for the mobile Home screen.
 ///
 /// Rules:
-/// - Logged-out mode shows `favorites`, `lanDiscovered`, and `recent`.
-/// - Signed-in mode converges into 3 clean sections: `syncedPersonal` (我的设备),
-///   `shared` (共享设备), and `recent` (最近连接), pinning favorites stably in-place
-///   and carrying `isLan: true` badges without duplicating peers across sections.
+/// - LAN discovery is blocked by default on mobile (`allowLanDiscovery: false`)
+///   for consistent experience across Android, iOS, and macOS.
+/// - Logged-out mode keeps `favorites` and `recent` (with favorites pinned first
+///   in the `最近` tab).
+/// - Signed-in mode converges into 3 clean groups matching macOS segmented tabs:
+///   `syncedPersonal` (我的设备), `shared` (共享设备), and `recent` (最近),
+///   pinning favorites stably in-place without duplicating peers across groups.
 /// - Imported peers (before first connection) seamlessly fill Favorites or
 ///   Recent and deduplicate automatically once Rust creates a live PeerConfig.
-/// - Online status is merged across all sources and [onlineOverrides] so
-///   pinning/unpinning never causes a peer's online dot to flicker offline.
+/// - Online status is merged across all sources and [onlineOverrides] (using
+///   normalized trimmed IDs) so pinning/unpinning never flickers offline.
 MobileHomeSections buildMobileHomeSections({
   required List<Peer> favPeers,
-  required List<Peer> lanPeers,
+  List<Peer> lanPeers = const [],
   required List<Peer> recentPeers,
   List<TransferPeer> importedPeers = const [],
   Map<String, bool> onlineOverrides = const {},
@@ -302,16 +429,22 @@ MobileHomeSections buildMobileHomeSections({
   List<Peer> groupPeers = const [],
   String currentUserName = '',
   List<String> accountFavoriteIds = const [],
+  bool allowLanDiscovery = false,
 }) {
+  final effectiveLanPeers = allowLanDiscovery ? lanPeers : const <Peer>[];
   final onlineById = <String, bool>{};
   for (final entry in onlineOverrides.entries) {
+    final cleanKey = trimID(entry.key.trim());
+    if (cleanKey.isNotEmpty) {
+      onlineById[cleanKey] = entry.value;
+    }
     if (entry.key.isNotEmpty) {
       onlineById[entry.key] = entry.value;
     }
   }
   for (final list in <Iterable<Peer>>[
     favPeers,
-    lanPeers,
+    effectiveLanPeers,
     recentPeers,
     personalAbPeers,
     sharedPeers.map((input) => input.peer),
@@ -319,12 +452,26 @@ MobileHomeSections buildMobileHomeSections({
   ]) {
     for (final p in list) {
       if (p.id.isEmpty) continue;
+      final cleanId = trimID(p.id);
       if (p.online) {
         onlineById[p.id] = true;
+        if (cleanId.isNotEmpty) onlineById[cleanId] = true;
       } else {
         onlineById.putIfAbsent(p.id, () => false);
+        if (cleanId.isNotEmpty) onlineById.putIfAbsent(cleanId, () => false);
       }
     }
+  }
+
+  bool resolvedOnline(Peer p, {bool fallback = false}) {
+    final cleanId = trimID(p.id);
+    if (cleanId.isNotEmpty && onlineById.containsKey(cleanId)) {
+      return onlineById[cleanId]!;
+    }
+    if (onlineById.containsKey(p.id)) {
+      return onlineById[p.id]!;
+    }
+    return fallback;
   }
 
   final importedById = <String, TransferPeer>{
@@ -343,7 +490,7 @@ MobileHomeSections buildMobileHomeSections({
   }
 
   final lanIds = <String>{
-    for (final p in lanPeers)
+    for (final p in effectiveLanPeers)
       if (p.id.isNotEmpty) p.id,
   };
 
@@ -355,7 +502,7 @@ MobileHomeSections buildMobileHomeSections({
       peer: enrichWithImportedFallback(p),
       isFavorite: true,
       isLan: lanIds.contains(p.id),
-      online: onlineById[p.id] ?? p.online,
+      online: resolvedOnline(p, fallback: p.online),
       sourceTab: PeerTabIndex.fav,
     ));
   }
@@ -363,7 +510,8 @@ MobileHomeSections buildMobileHomeSections({
   // Imported favorited peers that do not yet have a Rust PeerConfig file.
   for (final p in importedPeers) {
     if (!p.fav || p.id.isEmpty || !favIds.add(p.id)) continue;
-    final online = onlineById[p.id] ?? false;
+    final cleanId = trimID(p.id);
+    final online = onlineById[cleanId] ?? onlineById[p.id] ?? false;
     favorites.add(MobileHomePeerEntry(
       peer: p.toPeer(online: online),
       isFavorite: true,
@@ -376,7 +524,7 @@ MobileHomeSections buildMobileHomeSections({
 
   final lanOnlyIds = <String>{};
   final lanDiscovered = <MobileHomePeerEntry>[];
-  for (final p in lanPeers) {
+  for (final p in effectiveLanPeers) {
     if (p.id.isEmpty || favIds.contains(p.id) || !lanOnlyIds.add(p.id)) {
       continue;
     }
@@ -384,7 +532,7 @@ MobileHomeSections buildMobileHomeSections({
       peer: enrichWithImportedFallback(p),
       isFavorite: false,
       isLan: true,
-      online: onlineById[p.id] ?? p.online,
+      online: resolvedOnline(p, fallback: p.online),
       sourceTab: PeerTabIndex.lan,
     ));
   }
@@ -402,7 +550,7 @@ MobileHomeSections buildMobileHomeSections({
       peer: enrichWithImportedFallback(p),
       isFavorite: false,
       isLan: false,
-      online: onlineById[p.id] ?? p.online,
+      online: resolvedOnline(p, fallback: p.online),
       sourceTab: PeerTabIndex.recent,
     ));
   }
@@ -415,7 +563,8 @@ MobileHomeSections buildMobileHomeSections({
         !recentSeenIds.add(p.id)) {
       continue;
     }
-    final online = onlineById[p.id] ?? false;
+    final cleanId = trimID(p.id);
+    final online = onlineById[cleanId] ?? onlineById[p.id] ?? false;
     recent.add(MobileHomePeerEntry(
       peer: p.toPeer(online: online),
       isFavorite: false,
@@ -471,7 +620,7 @@ MobileHomeSections buildMobileHomeSections({
 
   final liveTabs = {
     for (final peer in recentPeers) peer.id: PeerTabIndex.recent,
-    for (final peer in lanPeers) peer.id: PeerTabIndex.lan,
+    for (final peer in effectiveLanPeers) peer.id: PeerTabIndex.lan,
     for (final peer in favPeers) peer.id: PeerTabIndex.fav,
   };
   final allFavoriteIds = <String>{
@@ -508,7 +657,7 @@ MobileHomeSections buildMobileHomeSections({
       peer: display,
       isFavorite: isFav,
       isLan: lanIds.contains(id),
-      online: onlineById[id] ?? peer.online,
+      online: resolvedOnline(display, fallback: peer.online),
       sourceTab: liveTabs[id] ?? local?.sourceTab ?? tab,
       isImportedOnly: local?.isImportedOnly == true && !liveTabs.containsKey(id),
       isAccountOnly: local == null,
@@ -520,10 +669,10 @@ MobileHomeSections buildMobileHomeSections({
     );
   }
 
-  // Signed-in mode converges from 5 stacked sections into 3 focused groups:
+  // Signed-in mode converges into 3 focused groups matching macOS:
   // 1) 我的设备 (starred -> passwordless owned -> remaining personal)
   // 2) 共享设备 (starred -> remaining shared/team)
-  // 3) 最近连接 (remaining local starred -> recent -> LAN-only, with LAN badge)
+  // 3) 最近 (remaining local starred -> recent)
   final seen = <String>{};
   final syncedPersonalRaw = <MobileHomePeerEntry>[];
   for (final peer in personalById.values) {
@@ -597,8 +746,10 @@ bool _useChineseLabels(BuildContext context) {
   }
 }
 
-/// Pure presentation widget for the unified mobile Home peer list.
-class MobileHomeSectionsList extends StatelessWidget {
+/// Pure presentation widget for the mobile Home peer list, aligned with macOS
+/// KapiDesk segmented tabs (`我的设备` | `共享设备` | `最近`), live search, and
+/// refresh toolbar (with LAN discovery completely omitted on mobile).
+class MobileHomeSectionsList extends StatefulWidget {
   final MobileHomeSections sections;
   final void Function(MobileHomePeerEntry entry) onTapPeer;
   final void Function(MobileHomePeerEntry entry) onToggleFavorite;
@@ -612,6 +763,19 @@ class MobileHomeSectionsList extends StatelessWidget {
   final bool isSyncingPreLogin;
   final VoidCallback? onSyncPreLoginPeers;
   final VoidCallback? onDismissPreLoginPeers;
+  final bool? isSignedIn;
+  final List<MobilePeerTabKind>? tabs;
+  final MobilePeerTabKind? activeTab;
+  final ValueChanged<MobilePeerTabKind>? onSelectTab;
+  final bool? searchExpanded;
+  final String? searchQuery;
+  final TextEditingController? searchController;
+  final FocusNode? searchFocusNode;
+  final VoidCallback? onToggleSearch;
+  final ValueChanged<String>? onSearchChanged;
+  final VoidCallback? onRefreshTap;
+  final bool isLoading;
+  final String? errorMessage;
 
   const MobileHomeSectionsList({
     super.key,
@@ -627,7 +791,139 @@ class MobileHomeSectionsList extends StatelessWidget {
     this.isSyncingPreLogin = false,
     this.onSyncPreLoginPeers,
     this.onDismissPreLoginPeers,
+    this.isSignedIn,
+    this.tabs,
+    this.activeTab,
+    this.onSelectTab,
+    this.searchExpanded,
+    this.searchQuery,
+    this.searchController,
+    this.searchFocusNode,
+    this.onToggleSearch,
+    this.onSearchChanged,
+    this.onRefreshTap,
+    this.isLoading = false,
+    this.errorMessage,
   });
+
+  @override
+  State<MobileHomeSectionsList> createState() => _MobileHomeSectionsListState();
+}
+
+class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
+  MobilePeerTabKind? _internalActiveTab;
+  bool _internalSearchExpanded = false;
+  String _internalSearchQuery = '';
+  late final TextEditingController _ownedSearchController;
+  late final FocusNode _ownedSearchFocusNode;
+
+  @override
+  void initState() {
+    super.initState();
+    _ownedSearchController = TextEditingController();
+    _ownedSearchFocusNode = FocusNode();
+  }
+
+  @override
+  void didUpdateWidget(covariant MobileHomeSectionsList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isSignedIn != oldWidget.isSignedIn) {
+      _internalActiveTab = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _ownedSearchController.dispose();
+    _ownedSearchFocusNode.dispose();
+    super.dispose();
+  }
+
+  TextEditingController get _searchController =>
+      widget.searchController ?? _ownedSearchController;
+
+  FocusNode get _searchFocusNode =>
+      widget.searchFocusNode ?? _ownedSearchFocusNode;
+
+  bool get _searchExpanded => widget.searchExpanded ?? _internalSearchExpanded;
+
+  String get _searchQuery => widget.searchQuery ?? _internalSearchQuery;
+
+  List<MobileHomePeerEntry> _entriesForTab(MobilePeerTabKind tab) {
+    final s = widget.sections;
+    switch (tab) {
+      case MobilePeerTabKind.myDevices:
+        return s.syncedPersonal;
+      case MobilePeerTabKind.shared:
+        return s.shared;
+      case MobilePeerTabKind.recent:
+        if (s.favorites.isEmpty) return s.recent;
+        if (s.recent.isEmpty) return s.favorites;
+        final seen = <String>{};
+        return [
+          for (final e in s.favorites)
+            if (seen.add(e.peer.id)) e,
+          for (final e in s.recent)
+            if (seen.add(e.peer.id)) e,
+        ];
+    }
+  }
+
+  MobilePeerTabKind _resolveActiveTab(
+    List<MobilePeerTabKind> tabs,
+    bool explicitSignedIn,
+  ) {
+    if (widget.activeTab != null && tabs.contains(widget.activeTab)) {
+      return widget.activeTab!;
+    }
+    if (_internalActiveTab != null && tabs.contains(_internalActiveTab)) {
+      return _internalActiveTab!;
+    }
+    if (explicitSignedIn) {
+      return tabs.first;
+    }
+    for (final tab in tabs) {
+      if (_entriesForTab(tab).isNotEmpty) {
+        return tab;
+      }
+    }
+    return tabs.first;
+  }
+
+  void _selectTab(MobilePeerTabKind tab) {
+    if (widget.onSelectTab != null) {
+      widget.onSelectTab!(tab);
+    } else {
+      setState(() => _internalActiveTab = tab);
+    }
+  }
+
+  void _toggleSearch() {
+    if (widget.onToggleSearch != null) {
+      widget.onToggleSearch!();
+      return;
+    }
+    setState(() {
+      _internalSearchExpanded = !_internalSearchExpanded;
+      if (!_internalSearchExpanded) {
+        _internalSearchQuery = '';
+        _searchController.clear();
+      }
+    });
+    if (_internalSearchExpanded) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _searchFocusNode.requestFocus();
+      });
+    }
+  }
+
+  void _handleSearchChanged(String value) {
+    if (widget.onSearchChanged != null) {
+      widget.onSearchChanged!(value);
+    } else {
+      setState(() => _internalSearchQuery = value);
+    }
+  }
 
   Widget _buildPreLoginSyncBanner(BuildContext context, bool isZh) {
     final theme = Theme.of(context);
@@ -653,8 +949,8 @@ class MobileHomeSectionsList extends StatelessWidget {
           Expanded(
             child: Text(
               isZh
-                  ? '本机有 $pendingPreLoginCount 台登录前连接过的设备'
-                  : '$pendingPreLoginCount pre-login local device(s)',
+                  ? '本机有 ${widget.pendingPreLoginCount} 台登录前连接过的设备'
+                  : '${widget.pendingPreLoginCount} pre-login local device(s)',
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: theme.textTheme.bodySmall?.copyWith(
@@ -671,7 +967,8 @@ class MobileHomeSectionsList extends StatelessWidget {
               minimumSize: Size.zero,
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
-            onPressed: isSyncingPreLogin ? null : onDismissPreLoginPeers,
+            onPressed:
+                widget.isSyncingPreLogin ? null : widget.onDismissPreLoginPeers,
             child: Text(
               isZh ? '仅留本机' : 'Keep Local',
               style: const TextStyle(fontSize: 12),
@@ -685,9 +982,10 @@ class MobileHomeSectionsList extends StatelessWidget {
               minimumSize: Size.zero,
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
-            onPressed: isSyncingPreLogin ? null : onSyncPreLoginPeers,
+            onPressed:
+                widget.isSyncingPreLogin ? null : widget.onSyncPreLoginPeers,
             child: Text(
-              isSyncingPreLogin
+              widget.isSyncingPreLogin
                   ? (isZh ? '同步中…' : 'Syncing…')
                   : (isZh ? '同步到账号' : 'Sync'),
               style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
@@ -698,114 +996,361 @@ class MobileHomeSectionsList extends StatelessWidget {
     );
   }
 
+  Widget _buildToolbar(
+    BuildContext context, {
+    required List<MobilePeerTabKind> tabs,
+    required MobilePeerTabKind activeTab,
+    required bool isZh,
+  }) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final subtleBg = isDark
+        ? theme.colorScheme.onSurface.withOpacity(0.08)
+        : theme.colorScheme.onSurface.withOpacity(0.055);
+    final borderColor = theme.dividerColor.withOpacity(isDark ? 0.25 : 0.18);
+    final selectedBg = isDark ? theme.cardColor : theme.colorScheme.surface;
+    final hasRefresh = widget.onRefreshTap != null || widget.onRefresh != null;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 4),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Container(
+                      key: const Key('mobile_peers_segmented_bar'),
+                      padding: const EdgeInsets.all(2.5),
+                      decoration: BoxDecoration(
+                        color: subtleBg,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: borderColor),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (final tab in tabs)
+                            _buildTabPill(
+                              context,
+                              tab: tab,
+                              selected: tab == activeTab,
+                              isZh: isZh,
+                              selectedBg: selectedBg,
+                              isDark: isDark,
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              _MobilePeersToolIconBtn(
+                key: const Key('mobile_peers_search_btn'),
+                icon:
+                    _searchExpanded ? Icons.close_rounded : Icons.search_rounded,
+                tooltip: isZh ? '搜索设备' : 'Search',
+                active: _searchExpanded,
+                onPressed: _toggleSearch,
+              ),
+              if (hasRefresh) ...[
+                const SizedBox(width: 4),
+                _MobilePeersToolIconBtn(
+                  key: const Key('mobile_peers_refresh_btn'),
+                  icon: Icons.refresh_rounded,
+                  tooltip: isZh ? '刷新' : 'Refresh',
+                  onPressed: () {
+                    if (widget.onRefreshTap != null) {
+                      widget.onRefreshTap!();
+                    } else if (widget.onRefresh != null) {
+                      unawaited(widget.onRefresh!());
+                    }
+                  },
+                ),
+              ],
+            ],
+          ),
+          if (_searchExpanded) ...[
+            const SizedBox(height: 8),
+            SizedBox(
+              height: 36,
+              child: TextField(
+                key: const Key('mobile_peers_search_input'),
+                controller: _searchController,
+                focusNode: _searchFocusNode,
+                onChanged: _handleSearchChanged,
+                style: theme.textTheme.bodyMedium?.copyWith(fontSize: 13.5),
+                decoration: InputDecoration(
+                  hintText: isZh ? '搜索设备名称、ID 或主机名' : 'Search devices',
+                  hintStyle: theme.textTheme.bodySmall?.copyWith(
+                    fontSize: 13,
+                    color: theme.colorScheme.onSurface.withOpacity(0.45),
+                  ),
+                  prefixIcon: Icon(
+                    Icons.search_rounded,
+                    size: 18,
+                    color: theme.colorScheme.onSurface.withOpacity(0.48),
+                  ),
+                  suffixIcon: _searchQuery.isNotEmpty
+                      ? IconButton(
+                          key: const Key('mobile_peers_search_clear_btn'),
+                          padding: EdgeInsets.zero,
+                          constraints:
+                              const BoxConstraints(minWidth: 32, minHeight: 32),
+                          icon: Icon(
+                            Icons.cancel_rounded,
+                            size: 16,
+                            color: theme.colorScheme.onSurface.withOpacity(0.45),
+                          ),
+                          onPressed: () {
+                            _searchController.clear();
+                            _handleSearchChanged('');
+                          },
+                        )
+                      : null,
+                  filled: true,
+                  fillColor: subtleBg,
+                  isDense: true,
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                    borderSide: BorderSide(color: borderColor),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                    borderSide: BorderSide(
+                      color: theme.colorScheme.primary,
+                      width: 1.3,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTabPill(
+    BuildContext context, {
+    required MobilePeerTabKind tab,
+    required bool selected,
+    required bool isZh,
+    required Color selectedBg,
+    required bool isDark,
+  }) {
+    final theme = Theme.of(context);
+    return GestureDetector(
+      key: Key('mobile_peers_tab_${tab.name}'),
+      onTap: () => _selectTab(tab),
+      behavior: HitTestBehavior.opaque,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5.5),
+        decoration: BoxDecoration(
+          color: selected ? selectedBg : Colors.transparent,
+          borderRadius: BorderRadius.circular(7.5),
+          boxShadow: selected && !isDark
+              ? [
+                  BoxShadow(
+                    color: Colors.black.withOpacity(0.06),
+                    blurRadius: 3,
+                    offset: const Offset(0, 1),
+                  ),
+                ]
+              : null,
+        ),
+        child: Text(
+          mobilePeerTabLabel(tab, isZh: isZh),
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            color: selected
+                ? theme.colorScheme.onSurface
+                : theme.colorScheme.onSurface.withOpacity(0.58),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final isZh = forceZh ?? _useChineseLabels(context);
+    final isZh = widget.forceZh ?? _useChineseLabels(context);
+    final inferredSignedIn = widget.sections.syncedPersonal.isNotEmpty ||
+        widget.sections.shared.isNotEmpty;
+    final effectiveSignedIn = widget.isSignedIn ?? inferredSignedIn;
+    final tabs = widget.tabs ??
+        computeMobilePeerTabs(isLoggedIn: effectiveSignedIn);
+    final activeTab =
+        _resolveActiveTab(tabs, widget.isSignedIn == true);
+    final entries = _entriesForTab(activeTab);
+    final hasQuery = _searchQuery.trim().isNotEmpty;
+    final filtered = filterMobilePeerEntries(entries, _searchQuery);
+    final showPreLoginBanner = widget.pendingPreLoginCount > 0 &&
+        (activeTab == MobilePeerTabKind.myDevices || tabs.length == 1);
+    final showToolbar = tabs.length > 1 ||
+        !widget.sections.isEmpty ||
+        _searchExpanded ||
+        widget.isLoading ||
+        (widget.errorMessage != null && widget.errorMessage!.isNotEmpty);
 
-    Widget content;
-    if (sections.isEmpty && pendingPreLoginCount <= 0) {
-      content = _buildEmptyState(context, isZh);
+    Widget body;
+    if (widget.isLoading && entries.isEmpty) {
+      body = ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 72),
+        children: [
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(
+                width: 28,
+                height: 28,
+                child: CircularProgressIndicator(strokeWidth: 2.5),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                isZh ? '正在同步设备列表…' : 'Syncing devices…',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context)
+                          .colorScheme
+                          .onSurface
+                          .withOpacity(0.55),
+                    ),
+              ),
+            ],
+          ),
+        ],
+      );
+    } else if (widget.errorMessage != null &&
+        widget.errorMessage!.isNotEmpty &&
+        entries.isEmpty) {
+      body = _buildErrorState(context, widget.errorMessage!, isZh);
+    } else if (filtered.isEmpty && !showPreLoginBanner) {
+      body = _buildEmptyState(
+        context,
+        activeTab: activeTab,
+        isZh: isZh,
+        hasSearchQuery: hasQuery,
+      );
     } else {
       final children = <Widget>[];
-      if (pendingPreLoginCount > 0) {
+      if (showPreLoginBanner) {
         children.add(_buildPreLoginSyncBanner(context, isZh));
       }
-
-      if (sections.favorites.isNotEmpty) {
-        children.add(_SectionHeader(
-          key: const Key('mobile_home_section_favorites'),
-          icon: Icons.star_rounded,
-          iconColor: const Color(0xFFF59E0B),
-          title: isZh ? '已收藏' : 'Favorites',
-          count: sections.favorites.length,
-        ));
-        for (final entry in sections.favorites) {
-          children.add(_buildCard(context, entry, isZh));
-        }
+      for (final entry in filtered) {
+        children.add(_buildCard(context, entry, isZh));
       }
-
-      if (sections.lanDiscovered.isNotEmpty) {
-        if (children.isNotEmpty) {
-          children.add(const SizedBox(height: 12));
-        }
-        children.add(_SectionHeader(
-          key: const Key('mobile_home_section_lan'),
-          icon: Icons.wifi_tethering_rounded,
-          iconColor: const Color(0xFF10B981),
-          title: isZh ? '局域网发现' : 'LAN Discovery',
-          count: sections.lanDiscovered.length,
-        ));
-        for (final entry in sections.lanDiscovered) {
-          children.add(_buildCard(context, entry, isZh, showLanBadge: false));
-        }
-      }
-
-      if (sections.syncedPersonal.isNotEmpty) {
-        if (children.isNotEmpty) children.add(const SizedBox(height: 12));
-        children.add(_SectionHeader(
-          key: const Key('mobile_home_section_synced_personal'),
-          title: isZh ? '我的设备' : 'My Devices',
-          icon: Icons.cloud_done_rounded,
-          iconColor: Theme.of(context).colorScheme.primary,
-          count: sections.syncedPersonal.length,
-        ));
-        for (final entry in sections.syncedPersonal) {
-          children.add(_buildCard(context, entry, isZh));
-        }
-      }
-
-      if (sections.shared.isNotEmpty) {
-        if (children.isNotEmpty) children.add(const SizedBox(height: 12));
-        children.add(_SectionHeader(
-          key: const Key('mobile_home_section_shared'),
-          title: isZh ? '共享设备' : 'Shared with Me',
-          icon: Icons.people_alt_rounded,
-          iconColor: const Color(0xFF6366F1),
-          count: sections.shared.length,
-        ));
-        for (final entry in sections.shared) {
-          children.add(_buildCard(context, entry, isZh));
-        }
-      }
-
-      if (sections.recent.isNotEmpty) {
-        if (children.isNotEmpty) {
-          children.add(const SizedBox(height: 12));
-        }
-        children.add(_SectionHeader(
-          key: const Key('mobile_home_section_recent'),
-          icon: Icons.history_rounded,
-          iconColor: Theme.of(context).colorScheme.onSurface.withOpacity(0.55),
-          title: isZh ? '最近连接' : 'Recent',
-          count: sections.recent.length,
-        ));
-        for (final entry in sections.recent) {
-          children.add(_buildCard(context, entry, isZh));
-        }
-      }
-
-      content = ListView(
+      body = ListView(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(14, 12, 14, 24),
+        padding: const EdgeInsets.fromLTRB(14, 8, 14, 24),
         children: children,
       );
     }
 
-    if (onRefresh != null) {
-      return RefreshIndicator(
-        onRefresh: onRefresh!,
-        child: content,
+    if (widget.onRefresh != null) {
+      body = RefreshIndicator(
+        onRefresh: widget.onRefresh!,
+        child: body,
       );
     }
-    return content;
+
+    if (!showToolbar) {
+      return body;
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildToolbar(
+          context,
+          tabs: tabs,
+          activeTab: activeTab,
+          isZh: isZh,
+        ),
+        Expanded(child: body),
+      ],
+    );
   }
 
-  Widget _buildEmptyState(BuildContext context, bool isZh) {
+  Widget _buildErrorState(BuildContext context, String message, bool isZh) {
     final theme = Theme.of(context);
-    final muted = theme.colorScheme.onSurface.withOpacity(0.55);
+    final muted = theme.colorScheme.onSurface.withOpacity(0.6);
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 72),
+      children: [
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.cloud_off_rounded,
+              size: 36,
+              color: theme.colorScheme.error.withOpacity(0.8),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              message,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodySmall?.copyWith(color: muted),
+            ),
+            if (widget.onRefreshTap != null || widget.onRefresh != null) ...[
+              const SizedBox(height: 16),
+              OutlinedButton.icon(
+                onPressed: () {
+                  if (widget.onRefreshTap != null) {
+                    widget.onRefreshTap!();
+                  } else if (widget.onRefresh != null) {
+                    unawaited(widget.onRefresh!());
+                  }
+                },
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: Text(isZh ? '重试' : 'Retry'),
+              ),
+            ],
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildEmptyState(
+    BuildContext context, {
+    required MobilePeerTabKind activeTab,
+    required bool isZh,
+    required bool hasSearchQuery,
+  }) {
+    final theme = Theme.of(context);
+    final muted = theme.colorScheme.onSurface.withOpacity(0.55);
+    final title = mobilePeerEmptyLabel(
+      activeTab,
+      isZh: isZh,
+      hasSearchQuery: hasSearchQuery,
+    );
+    final subtitle = hasSearchQuery
+        ? (isZh ? '请尝试更换设备名称或 ID 关键词' : 'Try a different device name or ID')
+        : (activeTab == MobilePeerTabKind.shared
+            ? (isZh
+                ? '同事共享给你的设备会显示在这里'
+                : 'Devices shared with you will appear here')
+            : (isZh
+                ? '点击右上角 + 输入远程 ID 或导入设备列表'
+                : 'Tap + in the top right to connect or import devices'));
+    final showNewConnBtn = !hasSearchQuery &&
+        widget.onTapNewConnection != null &&
+        activeTab != MobilePeerTabKind.shared;
+
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 64),
       children: [
         Column(
           mainAxisSize: MainAxisSize.min,
@@ -818,31 +1363,33 @@ class MobileHomeSectionsList extends StatelessWidget {
                 borderRadius: BorderRadius.circular(20),
               ),
               child: Icon(
-                Icons.devices_rounded,
+                hasSearchQuery
+                    ? Icons.search_off_rounded
+                    : (activeTab == MobilePeerTabKind.shared
+                        ? Icons.people_outline_rounded
+                        : Icons.devices_rounded),
                 size: 32,
                 color: theme.colorScheme.primary,
               ),
             ),
             const SizedBox(height: 16),
             Text(
-              isZh ? '暂无设备' : 'No devices yet',
+              title,
               style: theme.textTheme.titleMedium?.copyWith(
                 fontWeight: FontWeight.w600,
               ),
             ),
             const SizedBox(height: 6),
             Text(
-              isZh
-                  ? '点击右上角 + 输入远程 ID 或导入设备列表'
-                  : 'Tap + in the top right to connect or import devices',
+              subtitle,
               textAlign: TextAlign.center,
               style: theme.textTheme.bodySmall?.copyWith(color: muted),
             ),
-            if (onTapNewConnection != null) ...[
+            if (showNewConnBtn) ...[
               const SizedBox(height: 20),
               ElevatedButton.icon(
                 key: const Key('mobile_home_empty_new_connection_btn'),
-                onPressed: onTapNewConnection,
+                onPressed: widget.onTapNewConnection,
                 icon: const Icon(Icons.add_rounded, size: 20),
                 label: Text(isZh ? '新建连接' : 'New Connection'),
                 style: ElevatedButton.styleFrom(
@@ -863,9 +1410,8 @@ class MobileHomeSectionsList extends StatelessWidget {
   Widget _buildCard(
     BuildContext context,
     MobileHomePeerEntry entry,
-    bool isZh, {
-    bool showLanBadge = true,
-  }) {
+    bool isZh,
+  ) {
     final peer = entry.peer;
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
@@ -874,9 +1420,7 @@ class MobileHomeSectionsList extends StatelessWidget {
         '${peer.username}${peer.username.isNotEmpty && peer.hostname.isNotEmpty ? '@' : ''}${peer.hostname}';
     final subtitle = userHost.isNotEmpty ? userHost : formatID(peer.id);
 
-    final borderColor = entry.isLan && !entry.isFavorite
-        ? const Color(0xFF10B981).withOpacity(isDark ? 0.35 : 0.28)
-        : theme.dividerColor.withOpacity(isDark ? 0.22 : 0.14);
+    final borderColor = theme.dividerColor.withOpacity(isDark ? 0.22 : 0.14);
 
     final cardColor = isDark ? theme.cardColor : theme.colorScheme.surface;
 
@@ -893,7 +1437,7 @@ class MobileHomeSectionsList extends StatelessWidget {
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           key: Key('mobile_peer_card_${peer.id}'),
-          onTap: () => onTapPeer(entry),
+          onTap: () => widget.onTapPeer(entry),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(12, 11, 6, 11),
             child: Row(
@@ -907,8 +1451,8 @@ class MobileHomeSectionsList extends StatelessWidget {
                   ),
                   alignment: Alignment.center,
                   padding: const EdgeInsets.all(6),
-                  child: platformIconBuilder != null
-                      ? platformIconBuilder!(peer.platform)
+                  child: widget.platformIconBuilder != null
+                      ? widget.platformIconBuilder!(peer.platform)
                       : (peer.platform.isEmpty
                           ? const Icon(Icons.devices_rounded,
                               size: 26, color: Colors.white)
@@ -945,27 +1489,6 @@ class MobileHomeSectionsList extends StatelessWidget {
                               ),
                             ),
                           ),
-                          if (showLanBadge && entry.isLan) ...[
-                            const SizedBox(width: 6),
-                            Container(
-                              key: Key('mobile_peer_lan_badge_${peer.id}'),
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 6, vertical: 1.5),
-                              decoration: BoxDecoration(
-                                color:
-                                    const Color(0xFF10B981).withOpacity(0.14),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Text(
-                                isZh ? '局域网' : 'LAN',
-                                style: const TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: Color(0xFF10B981),
-                                ),
-                              ),
-                            ),
-                          ],
                           if (peer.ownedByMe ||
                               peer.passwordlessScope == 'shared') ...[
                             const SizedBox(width: 6),
@@ -1046,14 +1569,14 @@ class MobileHomeSectionsList extends StatelessWidget {
                         ? const Color(0xFFF59E0B)
                         : theme.colorScheme.onSurface.withOpacity(0.36),
                   ),
-                  onPressed: () => onToggleFavorite(entry),
+                  onPressed: () => widget.onToggleFavorite(entry),
                 ),
-                if (onOpenMenu != null)
+                if (widget.onOpenMenu != null)
                   GestureDetector(
                     key: Key('mobile_peer_menu_btn_${peer.id}'),
                     behavior: HitTestBehavior.opaque,
                     onTapDown: (details) =>
-                        onOpenMenu!(entry, details.globalPosition),
+                        widget.onOpenMenu!(entry, details.globalPosition),
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
                           horizontal: 6, vertical: 8),
@@ -1073,47 +1596,55 @@ class MobileHomeSectionsList extends StatelessWidget {
   }
 }
 
-class _SectionHeader extends StatelessWidget {
+class _MobilePeersToolIconBtn extends StatelessWidget {
   final IconData icon;
-  final Color iconColor;
-  final String title;
-  final int count;
+  final String tooltip;
+  final bool active;
+  final VoidCallback onPressed;
 
-  const _SectionHeader({
+  const _MobilePeersToolIconBtn({
     super.key,
     required this.icon,
-    required this.iconColor,
-    required this.title,
-    required this.count,
+    required this.tooltip,
+    this.active = false,
+    required this.onPressed,
   });
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final labelColor = theme.colorScheme.onSurface.withOpacity(0.62);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
-      child: Row(
-        children: [
-          Icon(icon, size: 15, color: iconColor),
-          const SizedBox(width: 5),
-          Text(
-            title,
-            style: theme.textTheme.labelMedium?.copyWith(
-              fontWeight: FontWeight.w600,
-              fontSize: 12.5,
-              color: labelColor,
+    final isDark = theme.brightness == Brightness.dark;
+    final bg = active
+        ? theme.colorScheme.primary.withOpacity(0.14)
+        : (isDark
+            ? theme.colorScheme.onSurface.withOpacity(0.08)
+            : theme.colorScheme.onSurface.withOpacity(0.055));
+    final border = active
+        ? theme.colorScheme.primary.withOpacity(0.38)
+        : theme.dividerColor.withOpacity(isDark ? 0.25 : 0.18);
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: bg,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(9),
+          side: BorderSide(color: border),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onPressed,
+          child: SizedBox(
+            width: 34,
+            height: 34,
+            child: Icon(
+              icon,
+              size: 18,
+              color: active
+                  ? theme.colorScheme.primary
+                  : theme.colorScheme.onSurface.withOpacity(0.68),
             ),
           ),
-          const SizedBox(width: 5),
-          Text(
-            '($count)',
-            style: theme.textTheme.labelSmall?.copyWith(
-              fontSize: 12,
-              color: labelColor.withOpacity(0.75),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -1148,6 +1679,7 @@ class MobileNewConnectionSheet extends StatefulWidget {
   final Future<PeerExportSummary?> Function()? onExportPeers;
   final Future<PeerImportPlan?> Function()? onLoadImportFromClipboard;
   final Future<void> Function(PeerImportPlan plan)? onConfirmImport;
+  final List<Peer> knownPeers;
   final bool? forceZh;
 
   const MobileNewConnectionSheet({
@@ -1158,6 +1690,7 @@ class MobileNewConnectionSheet extends StatefulWidget {
     this.onExportPeers,
     this.onLoadImportFromClipboard,
     this.onConfirmImport,
+    this.knownPeers = const [],
     this.forceZh,
   });
 
@@ -1314,6 +1847,11 @@ class _MobileNewConnectionSheetState extends State<MobileNewConnectionSheet> {
     final accent = theme.colorScheme.primary;
     final showTransferActions = widget.onExportPeers != null ||
         widget.onLoadImportFromClipboard != null;
+    final suggestions = hasText && widget.knownPeers.isNotEmpty
+        ? filterMobileAutocompletePeers(widget.knownPeers, _controller.text)
+            .take(4)
+            .toList(growable: false)
+        : const <Peer>[];
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -1424,6 +1962,82 @@ class _MobileNewConnectionSheetState extends State<MobileNewConnectionSheet> {
             ],
           ),
         ),
+        if (suggestions.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Material(
+            key: const Key('mobile_new_conn_autocomplete_list'),
+            color: isDark ? theme.cardColor : theme.colorScheme.surface,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(
+                color: theme.dividerColor.withOpacity(isDark ? 0.28 : 0.2),
+              ),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (var i = 0; i < suggestions.length; i++) ...[
+                  if (i > 0)
+                    Divider(
+                      height: 1,
+                      color: theme.dividerColor.withOpacity(0.18),
+                    ),
+                  InkWell(
+                    key: Key('mobile_new_conn_suggestion_${suggestions[i].id}'),
+                    onTap: () {
+                      final peerId = trimID(suggestions[i].id);
+                      if (peerId.isEmpty) return;
+                      _controller.id = peerId;
+                      widget.onDraftChanged(peerId);
+                      _focusNode.unfocus();
+                      Navigator.of(context).pop();
+                      widget.onConnect(peerId);
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 9),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.devices_rounded,
+                            size: 16,
+                            color: theme.colorScheme.primary,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              suggestions[i].alias.trim().isNotEmpty
+                                  ? suggestions[i].alias.trim()
+                                  : (suggestions[i].hostname.trim().isNotEmpty
+                                      ? suggestions[i].hostname.trim()
+                                      : formatID(suggestions[i].id)),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            formatID(suggestions[i].id),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              fontSize: 12,
+                              color:
+                                  theme.colorScheme.onSurface.withOpacity(0.55),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 8),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -2162,23 +2776,52 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
   List<TransferPeer> _importedPeers = const [];
   final Map<String, bool> _onlineOverrides = {};
   final Set<String> _syncedAliases = {};
+  MobilePeerTabKind _activeTab = MobilePeerTabKind.recent;
+  bool _searchExpanded = false;
+  String _searchQuery = '';
+  final TextEditingController _searchController = TextEditingController();
+  final FocusNode _searchFocusNode = FocusNode();
 
   String _currentSessionKey() => gFFI.userModel.sessionKey;
+
+  List<MobilePeerTabKind> _visibleTabs(bool isLoggedIn) {
+    final abEnabled = !(bind.isDisableAb() || bind.isDisableAccount());
+    final groupEnabled =
+        !(bind.isDisableGroupPanel() || bind.isDisableAccount());
+    return computeMobilePeerTabs(
+      isLoggedIn: isLoggedIn,
+      abEnabled: abEnabled,
+      groupEnabled: groupEnabled,
+    );
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _importedPeers = MobileImportedPeersStore.load();
+    final initialLoggedIn = gFFI.userModel.isLogin;
+    final initialTabs = _visibleTabs(initialLoggedIn);
+    _activeTab =
+        initialLoggedIn && initialTabs.contains(MobilePeerTabKind.myDevices)
+            ? MobilePeerTabKind.myDevices
+            : initialTabs.first;
     gFFI.favoritePeersModel.addListener(_onFavoritesChanged);
-    gFFI.lanPeersModel.addListener(_onPeersChanged);
     gFFI.recentPeersModel.addListener(_onPeersChanged);
     _userNameWorker = ever(gFFI.userModel.userName, (String name) {
       if (!mounted) return;
+      final nowLoggedIn = name.isNotEmpty;
       _syncedSessionKey = '';
       _accountFavoriteIds = const [];
       _lastQueriedIds = _currentSections().allPeerIds.toSet();
-      setState(() {});
+      final tabs = _visibleTabs(nowLoggedIn);
+      setState(() {
+        if (nowLoggedIn && tabs.contains(MobilePeerTabKind.myDevices)) {
+          _activeTab = MobilePeerTabKind.myDevices;
+        } else if (!tabs.contains(_activeTab)) {
+          _activeTab = tabs.first;
+        }
+      });
       if (name.isEmpty) return;
       _loadSyncedAccountPeers(force: true);
     });
@@ -2203,7 +2846,6 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     gFFI.favoritePeersModel.removeListener(_onFavoritesChanged);
-    gFFI.lanPeersModel.removeListener(_onPeersChanged);
     gFFI.recentPeersModel.removeListener(_onPeersChanged);
     _userNameWorker?.dispose();
     gFFI.abModel.removePeerUpdateListener(_abListenerKey);
@@ -2216,6 +2858,8 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
       _onlineHandlerName,
     );
     _onlineTimer?.cancel();
+    _searchController.dispose();
+    _searchFocusNode.dispose();
     super.dispose();
   }
 
@@ -2240,30 +2884,13 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
   }
 
   void _handleOnlineEvent(Map<String, dynamic> evt) {
-    var changed = false;
-    final onlines = (evt['onlines'] ?? '').toString().split(',');
-    for (final id in onlines) {
-      if (id.isNotEmpty && _onlineOverrides[id] != true) {
-        _onlineOverrides[id] = true;
-        changed = true;
-      }
-    }
-    final offlines = (evt['offlines'] ?? '').toString().split(',');
-    for (final id in offlines) {
-      if (id.isNotEmpty && _onlineOverrides[id] != false) {
-        _onlineOverrides[id] = false;
-        changed = true;
-      }
-    }
-    if (changed && mounted) {
+    if (applyMobileOnlineEvent(evt, _onlineOverrides) && mounted) {
       setState(() {});
     }
   }
 
   Future<void> _loadAllPeers({bool force = false}) async {
     bind.mainLoadFavPeers();
-    bind.mainLoadLanPeers();
-    bind.mainDiscover();
     bind.mainLoadRecentPeers();
     if (!isIOS) {
       final myId = normalizePeerId(await bind.mainGetMyId());
@@ -2396,7 +3023,7 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     }
     return buildMobileHomeSections(
       favPeers: gFFI.favoritePeersModel.peers,
-      lanPeers: gFFI.lanPeersModel.peers,
+      lanPeers: const [],
       recentPeers: gFFI.recentPeersModel.peers,
       importedPeers: _importedPeers,
       onlineOverrides: _onlineOverrides,
@@ -2405,6 +3032,7 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
       groupPeers: groups,
       currentUserName: user.userName.value,
       accountFavoriteIds: synced ? _accountFavoriteIds : const [],
+      allowLanDiscovery: false,
     );
   }
 
@@ -2699,7 +3327,6 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
             }
             bind.mainLoadRecentPeers();
             bind.mainLoadFavPeers();
-            bind.mainLoadLanPeers();
             showToast(translate('Successful'));
           },
         );
@@ -2726,7 +3353,7 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
             removeLocalPeer: (id) => bind.mainRemovePeer(id: id),
             loadRecentPeers: () => bind.mainLoadRecentPeers(),
             removeDiscoveredPeer: (id) => bind.mainRemoveDiscovered(id: id),
-            loadLanPeers: () => bind.mainLoadLanPeers(),
+            loadLanPeers: () {},
             onFavoritesUpdated: (favs) {
               if (mounted &&
                   sessionKey.isNotEmpty &&
@@ -2756,19 +3383,72 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
 
   @override
   Widget build(BuildContext context) {
-    final sessionKey = _syncedSessionKey;
-    final sections = _currentSections();
     return Obx(() {
+      final sessionKey = _syncedSessionKey;
+      final sections = _currentSections();
+      final isLoggedIn = gFFI.userModel.isLogin;
+      final tabs = _visibleTabs(isLoggedIn);
+      final activeTab = tabs.contains(_activeTab) ? _activeTab : tabs.first;
       final hasSyncedSession =
           sessionKey.isNotEmpty && sessionKey == _currentSessionKey();
-      final pendingCount = hasSyncedSession
-          ? gFFI.abModel.pendingPreLoginSyncPeers.length
-          : 0;
+      final pendingCount =
+          hasSyncedSession && activeTab == MobilePeerTabKind.myDevices
+              ? gFFI.abModel.pendingPreLoginSyncPeers.length
+              : 0;
       final isSyncing = gFFI.abModel.syncingPreLoginPeers.value;
+      final isCloudTab = activeTab == MobilePeerTabKind.myDevices ||
+          activeTab == MobilePeerTabKind.shared;
+      final tabEmpty = activeTab == MobilePeerTabKind.myDevices
+          ? sections.syncedPersonal.isEmpty
+          : (activeTab == MobilePeerTabKind.shared
+              ? sections.shared.isEmpty
+              : (sections.favorites.isEmpty && sections.recent.isEmpty));
+      final isLoading = isCloudTab &&
+          tabEmpty &&
+          (gFFI.abModel.currentAbLoading.value ||
+              gFFI.groupModel.groupLoading.value);
+      final errorMessage = isCloudTab && tabEmpty
+          ? (gFFI.userModel.networkError.value.isNotEmpty
+              ? gFFI.userModel.networkError.value
+              : (gFFI.abModel.abPullError.value.isNotEmpty
+                  ? gFFI.abModel.abPullError.value
+                  : null))
+          : null;
       return MobileHomeSectionsList(
         sections: sections,
+        isSignedIn: isLoggedIn,
+        tabs: tabs,
+        activeTab: activeTab,
+        searchExpanded: _searchExpanded,
+        searchQuery: _searchQuery,
+        searchController: _searchController,
+        searchFocusNode: _searchFocusNode,
+        isLoading: isLoading,
+        errorMessage: errorMessage,
         pendingPreLoginCount: pendingCount,
         isSyncingPreLogin: isSyncing,
+        onSelectTab: (tab) {
+          setState(() => _activeTab = tab);
+          _queryAllOnlines(force: true);
+        },
+        onToggleSearch: () {
+          setState(() {
+            _searchExpanded = !_searchExpanded;
+            if (!_searchExpanded) {
+              _searchQuery = '';
+              _searchController.clear();
+            }
+          });
+          if (_searchExpanded) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) _searchFocusNode.requestFocus();
+            });
+          }
+        },
+        onSearchChanged: (value) {
+          setState(() => _searchQuery = value);
+        },
+        onRefreshTap: () => unawaited(_handleRefresh()),
         onSyncPreLoginPeers: () =>
             unawaited(gFFI.abModel.syncPendingPreLoginPeersToAccount()),
         onDismissPreLoginPeers: () =>

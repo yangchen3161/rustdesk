@@ -18,7 +18,7 @@ enum MacKeyboardTab {
 }
 
 /// Pure, unit-testable modifier & combo state machine for the Mac virtual keyboard.
-class MacVirtualKeyboardController {
+class MacVirtualKeyboardController extends ChangeNotifier {
   bool comboMode = false;
   bool ctrl = false;
   bool shift = false;
@@ -27,23 +27,59 @@ class MacVirtualKeyboardController {
 
   bool get hasAnyModifier => ctrl || shift || option || command;
 
+  ({bool alt, bool ctrl, bool shift, bool command}) get activeModifiers =>
+      (alt: option, ctrl: ctrl, shift: shift, command: command);
+
+  /// Returns active modifiers and clears one-shot modifiers when [comboMode]
+  /// is false (used when a modifier is consumed by a remote mouse click/scroll).
+  ({bool alt, bool ctrl, bool shift, bool command}) consumeModifiersForAction() {
+    final mods = activeModifiers;
+    if (!comboMode && hasAnyModifier) {
+      clearModifiers();
+    }
+    return mods;
+  }
+
   void toggleComboMode() {
     comboMode = !comboMode;
     if (!comboMode) {
-      clearModifiers();
+      ctrl = false;
+      shift = false;
+      option = false;
+      command = false;
     }
+    notifyListeners();
   }
 
-  void toggleCtrl() => ctrl = !ctrl;
-  void toggleShift() => shift = !shift;
-  void toggleOption() => option = !option;
-  void toggleCommand() => command = !command;
+  void toggleCtrl() {
+    ctrl = !ctrl;
+    notifyListeners();
+  }
 
-  void clearModifiers() {
+  void toggleShift() {
+    shift = !shift;
+    notifyListeners();
+  }
+
+  void toggleOption() {
+    option = !option;
+    notifyListeners();
+  }
+
+  void toggleCommand() {
+    command = !command;
+    notifyListeners();
+  }
+
+  void clearModifiers({bool notify = true}) {
+    if (!hasAnyModifier) return;
     ctrl = false;
     shift = false;
     option = false;
     command = false;
+    if (notify) {
+      notifyListeners();
+    }
   }
 
   /// Dispatches [vkName] to [sink] with the currently active modifiers.
@@ -155,7 +191,8 @@ class MacKeyboardPanel extends StatefulWidget {
 }
 
 class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
-  late final MacVirtualKeyboardController _ctrl;
+  late MacVirtualKeyboardController _ctrl;
+  late bool _ownsController;
   late final PageController _pageController;
   int _currentPage = 0;
   int _inFlightDispatches = 0;
@@ -174,16 +211,16 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
   ];
 
   static const List<_KeySpec> _numberRow = [
-    _KeySpec('1', 'VK_1'),
-    _KeySpec('2', 'VK_2'),
-    _KeySpec('3', 'VK_3'),
-    _KeySpec('4', 'VK_4'),
-    _KeySpec('5', 'VK_5'),
-    _KeySpec('6', 'VK_6'),
-    _KeySpec('7', 'VK_7'),
-    _KeySpec('8', 'VK_8'),
-    _KeySpec('9', 'VK_9'),
-    _KeySpec('0', 'VK_0'),
+    _KeySpec('1', 'VK_1', shiftedLabel: '!'),
+    _KeySpec('2', 'VK_2', shiftedLabel: '@'),
+    _KeySpec('3', 'VK_3', shiftedLabel: '#'),
+    _KeySpec('4', 'VK_4', shiftedLabel: r'$'),
+    _KeySpec('5', 'VK_5', shiftedLabel: '%'),
+    _KeySpec('6', 'VK_6', shiftedLabel: '^'),
+    _KeySpec('7', 'VK_7', shiftedLabel: '&'),
+    _KeySpec('8', 'VK_8', shiftedLabel: '*'),
+    _KeySpec('9', 'VK_9', shiftedLabel: '('),
+    _KeySpec('0', 'VK_0', shiftedLabel: ')'),
   ];
 
   static const List<_KeySpec> _qwertyRow1 = [
@@ -224,15 +261,39 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
     _KeySpec('Enter', 'VK_RETURN', flex: 16, accent: true),
   ];
 
+  void _onControllerChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void initState() {
     super.initState();
+    _ownsController = widget.controller == null;
     _ctrl = widget.controller ?? MacVirtualKeyboardController();
+    _ctrl.addListener(_onControllerChanged);
     _pageController = PageController();
   }
 
   @override
+  void didUpdateWidget(covariant MacKeyboardPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      _ctrl.removeListener(_onControllerChanged);
+      if (_ownsController) {
+        _ctrl.dispose();
+      }
+      _ownsController = widget.controller == null;
+      _ctrl = widget.controller ?? MacVirtualKeyboardController();
+      _ctrl.addListener(_onControllerChanged);
+    }
+  }
+
+  @override
   void dispose() {
+    _ctrl.removeListener(_onControllerChanged);
+    if (_ownsController) {
+      _ctrl.dispose();
+    }
     _pageController.dispose();
     super.dispose();
   }
@@ -549,7 +610,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
     const row1 = [
       _KeySpec('Esc', 'VK_ESCAPE', accent: true),
       _KeySpec('Tab', 'VK_TAB', accent: true),
-      _KeySpec('~ `', '`'),
+      _KeySpec('`', '`', shiftedLabel: '~'),
       _KeySpec('PrtScr', 'VK_SNAPSHOT'),
       _KeySpec('ScrLK', 'VK_SCROLL'),
       _KeySpec('Pause', 'VK_PAUSE'),

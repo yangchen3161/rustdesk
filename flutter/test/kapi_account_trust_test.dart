@@ -322,6 +322,7 @@ void main() {
         .tap(find.byKey(const Key('mobile_adv_same_account_connect_tile')));
     await tester
         .tap(find.byKey(const Key('mobile_adv_shared_account_connect_tile')));
+    await tester.pumpAndSettle();
     expect(sameAccountToggled, isFalse);
     expect(sharedAccountToggled, isTrue);
 

@@ -47,7 +47,7 @@ void main() {
       expect(sections.allPeerIds, isEmpty);
     });
 
-    test('deduplicates favorites, LAN, and recent while preserving order and LAN badge', () {
+    test('blocks LAN discovery by default while deduplicating favorites and recent', () {
       final favWin = _makePeer('153913802', alias: 'Win', online: false);
       final favMac = _makePeer('124562959', alias: 'M5-Mac', online: true);
       final lanMac = _makePeer('124562959', alias: 'M5-Mac', online: true);
@@ -64,42 +64,105 @@ void main() {
 
       expect(sections.isEmpty, isFalse);
 
-      // Favorites keep Win & M5-Mac; Win inherits online=true from recentPeers,
-      // M5-Mac carries isLan=true without duplicating into lanDiscovered.
+      // Favorites keep Win & M5-Mac; Win inherits online=true from recentPeers;
+      // LAN discovery is completely blocked so isLan is always false.
       expect(sections.favorites.map((e) => e.peer.id).toList(),
           ['153913802', '124562959']);
       expect(sections.favorites[0].online, isTrue);
       expect(sections.favorites[0].isLan, isFalse);
       expect(sections.favorites[0].sourceTab, PeerTabIndex.fav);
-      expect(sections.favorites[1].isLan, isTrue);
+      expect(sections.favorites[1].isLan, isFalse);
 
-      // LAN section excludes M5-Mac (already in favorites), keeps Studio-iMac.
-      expect(sections.lanDiscovered.map((e) => e.peer.id).toList(),
-          ['884210931']);
-      expect(sections.lanDiscovered[0].isFavorite, isFalse);
-      expect(sections.lanDiscovered[0].isLan, isTrue);
-      expect(sections.lanDiscovered[0].sourceTab, PeerTabIndex.lan);
+      // LAN discovery section is always empty on mobile.
+      expect(sections.lanDiscovered, isEmpty);
 
-      // Recent excludes both favorites (Win) and LAN (Studio-iMac), keeps Ubuntu.
-      expect(sections.recent.map((e) => e.peer.id).toList(), ['289873391']);
-      expect(sections.recent[0].isFavorite, isFalse);
-      expect(sections.recent[0].isLan, isFalse);
-      expect(sections.recent[0].sourceTab, PeerTabIndex.recent);
+      // Recent excludes favorites (Win), keeps Studio-iMac and Ubuntu without LAN badge.
+      expect(sections.recent.map((e) => e.peer.id).toList(),
+          ['884210931', '289873391']);
+      expect(sections.recent.every((e) => !e.isLan), isTrue);
+      expect(sections.recent[0].online, isFalse);
+      expect(sections.recent[1].online, isTrue);
 
       expect(sections.allPeerIds,
           ['153913802', '124562959', '884210931', '289873391']);
+    });
+
+    test('computes macOS-aligned tabs without LAN, trims online IDs, and filters search/autocomplete', () {
+      expect(
+        computeMobilePeerTabs(isLoggedIn: true),
+        const [
+          MobilePeerTabKind.myDevices,
+          MobilePeerTabKind.shared,
+          MobilePeerTabKind.recent,
+        ],
+      );
+      expect(
+        computeMobilePeerTabs(isLoggedIn: false),
+        const [MobilePeerTabKind.recent],
+      );
+
+      final overrides = <String, bool>{};
+      expect(
+        applyMobileOnlineEvent(
+          {'onlines': ' 124 562 959 , 888 ', 'offlines': ' 153 913 802 '},
+          overrides,
+        ),
+        isTrue,
+      );
+      expect(overrides['124562959'], isTrue);
+      expect(overrides['888'], isTrue);
+      expect(overrides['153913802'], isFalse);
+
+      final sections = buildMobileHomeSections(
+        favPeers: const [],
+        recentPeers: [
+          _makePeer('124562959', alias: 'Studio Mac', hostname: 'studio-mbp'),
+          _makePeer('153913802', alias: 'Office PC', hostname: 'win-box'),
+        ],
+        onlineOverrides: overrides,
+      );
+      expect(sections.recent[0].online, isTrue);
+      expect(sections.recent[1].online, isFalse);
+
+      expect(
+        filterMobilePeerEntries(sections.recent, '124 562')
+            .map((e) => e.peer.id)
+            .toList(),
+        ['124562959'],
+      );
+      expect(
+        filterMobilePeerEntries(sections.recent, 'studio')
+            .map((e) => e.peer.id)
+            .toList(),
+        ['124562959'],
+      );
+      expect(
+        filterMobileAutocompletePeers(
+          [
+            _makePeer('124562959', alias: 'Studio Mac'),
+            _makePeer('124562959', alias: 'Duplicate'),
+            _makePeer('153913802', alias: 'Office PC'),
+          ],
+          '124 562',
+        ).map((p) => p.id).toList(),
+        ['124562959'],
+      );
     });
   });
 
   group('synced mobile Home peers', () {
     test(
-        'converges signed-in devices into 3 sections while pinning favorites and preserving account/LAN metadata',
+        'converges signed-in devices into 3 tabs while pinning favorites, preserving account metadata, and blocking LAN',
         () {
       final favorite =
           _makePeer('fav', username: '', hostname: '', platform: '');
       final sections = buildMobileHomeSections(
         favPeers: [favorite],
-        lanPeers: [_makePeer('fav'), _makePeer('lan', alias: 'Local label')],
+        lanPeers: [
+          _makePeer('fav'),
+          _makePeer('lan', alias: 'Local label'),
+          _makePeer('lan-only', alias: 'Ghost LAN'),
+        ],
         recentPeers: [
           for (final id in ['fav', 'lan', 'mine', 'team', 'recent'])
             _makePeer(id),
@@ -142,6 +205,7 @@ void main() {
       );
       expect(sections.favorites, isEmpty);
       expect(sections.lanDiscovered, isEmpty);
+      // Ghost LAN-only peer is never leaked into any section.
       expect(sections.allPeerIds, [
         'mine',
         'lan',
@@ -156,13 +220,13 @@ void main() {
       final lan = sections.syncedPersonal[1];
       expect(lan.peer.id, 'lan');
       expect(lan.isSyncedPersonal, isTrue);
-      expect(lan.isLan, isTrue);
+      expect(lan.isLan, isFalse);
       expect(lan.isAccountOnly, isFalse);
-      expect(lan.sourceTab, PeerTabIndex.lan);
+      expect(lan.sourceTab, PeerTabIndex.recent);
       expect(lan.isShared, isTrue);
       expect(lan.ownerLabel, 'Morgan');
       expect(lan.sharedPassword, 'test-lan');
-      expect(lan.peer.alias, 'Local label');
+      expect(lan.peer.alias, 'Account label');
       expect(lan.online, isTrue);
       expect(sections.syncedPersonal.map((e) => e.peer.id),
           ['mine', 'lan', 'own-group']);
@@ -172,7 +236,7 @@ void main() {
       final pinnedShared = sections.shared.first;
       expect(pinnedShared.peer.id, 'fav');
       expect(pinnedShared.isFavorite, isTrue);
-      expect(pinnedShared.isLan, isTrue);
+      expect(pinnedShared.isLan, isFalse);
       expect(pinnedShared.isShared, isTrue);
       expect(pinnedShared.isAccountOnly, isFalse);
       expect(pinnedShared.ownerLabel, 'Taylor');
@@ -235,11 +299,11 @@ void main() {
       );
     }
 
-    testWidgets('hides Favorites and LAN headers completely when empty',
+    testWidgets('shows Recent tab when logged out and never renders LAN discovery',
         (tester) async {
       final sections = buildMobileHomeSections(
         favPeers: const [],
-        lanPeers: const [],
+        lanPeers: [_makePeer('884210931', alias: 'Ghost-LAN', online: true)],
         recentPeers: [
           _makePeer('153913802', alias: 'Win', online: true),
           _makePeer('289873391', alias: 'Home-Ubuntu', online: false),
@@ -255,26 +319,25 @@ void main() {
         onToggleFavorite: (_) {},
       )));
 
-      expect(find.byKey(const Key('mobile_home_section_favorites')),
-          findsNothing);
-      expect(find.text('已收藏'), findsNothing);
-      expect(find.byKey(const Key('mobile_home_section_lan')), findsNothing);
+      expect(find.byKey(const Key('mobile_peers_segmented_bar')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peers_tab_recent')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peers_tab_myDevices')), findsNothing);
+      expect(find.text('最近'), findsOneWidget);
+      expect(find.text('局域网'), findsNothing);
       expect(find.text('局域网发现'), findsNothing);
-      expect(find.byKey(const Key('mobile_home_section_recent')),
-          findsOneWidget);
-      expect(find.text('最近连接'), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peer_card_884210931')), findsNothing);
 
       await tester.tap(find.byKey(const Key('mobile_peer_card_153913802')));
       expect(tappedId, '153913802');
     });
 
     testWidgets(
-        'renders Favorites -> LAN -> Recent in strict vertical order with LAN badge and quick star toggle',
+        'pins favorites above recent inside Recent tab with quick star toggle and zero LAN badges',
         (tester) async {
       var favIds = <String>{'124562959'};
       final allRecent = [
-        _makePeer('124562959', alias: 'M5-Mac', online: true),
         _makePeer('289873391', alias: 'Home-Ubuntu', online: true),
+        _makePeer('124562959', alias: 'M5-Mac', online: true),
       ];
       final lan = [
         _makePeer('124562959', alias: 'M5-Mac', online: true),
@@ -308,36 +371,34 @@ void main() {
         },
       )));
 
-      final favY = tester
-          .getTopLeft(find.byKey(const Key('mobile_home_section_favorites')))
+      final macY = tester
+          .getTopLeft(find.byKey(const Key('mobile_peer_card_124562959')))
           .dy;
-      final lanY = tester
-          .getTopLeft(find.byKey(const Key('mobile_home_section_lan')))
-          .dy;
-      final recentY = tester
-          .getTopLeft(find.byKey(const Key('mobile_home_section_recent')))
+      final ubuntuY = tester
+          .getTopLeft(find.byKey(const Key('mobile_peer_card_289873391')))
           .dy;
 
-      expect(favY, lessThan(lanY));
-      expect(lanY, lessThan(recentY));
-      expect(
-          find.byKey(const Key('mobile_peer_lan_badge_124562959')),
-          findsOneWidget);
+      // Favorited M5-Mac is pinned above Home-Ubuntu; LAN-only Studio-iMac is blocked.
+      expect(macY, lessThan(ubuntuY));
+      expect(find.byKey(const Key('mobile_peer_lan_badge_124562959')),
+          findsNothing);
+      expect(find.byKey(const Key('mobile_peer_card_884210931')), findsNothing);
 
-      // Unstar the only favorite -> Favorites header disappears completely,
-      // and M5-Mac moves back into LAN discovery section.
+      // Unstar M5-Mac -> moves back into natural order below Home-Ubuntu.
       await tester.tap(find.byKey(const Key('mobile_peer_star_124562959')));
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const Key('mobile_home_section_favorites')),
-          findsNothing);
-      expect(find.text('已收藏'), findsNothing);
-      expect(find.byKey(const Key('mobile_home_section_lan')), findsOneWidget);
-      expect(find.byKey(const Key('mobile_peer_card_124562959')),
-          findsOneWidget);
+      final macAfterY = tester
+          .getTopLeft(find.byKey(const Key('mobile_peer_card_124562959')))
+          .dy;
+      final ubuntuAfterY = tester
+          .getTopLeft(find.byKey(const Key('mobile_peer_card_289873391')))
+          .dy;
+      expect(ubuntuAfterY, lessThan(macAfterY));
     });
 
-    testWidgets('orders account headers and hides them and badges on logout',
+    testWidgets(
+        'renders macOS-aligned segmented tabs, supports tab switching & search, and hides account tabs on logout',
         (tester) async {
       await tester.binding.setSurfaceSize(const Size(320, 900));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -346,8 +407,8 @@ void main() {
         final sections = buildMobileHomeSections(
           favPeers: [_makePeer('pin', alias: 'A very long local device name')],
           lanPeers: [_makePeer('pin'), _makePeer('lan')],
-          recentPeers: [_makePeer('recent')],
-          personalAbPeers: signedIn ? [_makePeer('mine')] : const [],
+          recentPeers: [_makePeer('recent', alias: 'Recent Box')],
+          personalAbPeers: signedIn ? [_makePeer('mine', alias: 'My Mac')] : const [],
           sharedPeers: signedIn
               ? [
                   MobileSharedPeerInput(peer: _makePeer('pin'), ownerLabel: owner),
@@ -357,6 +418,7 @@ void main() {
         );
         await tester.pumpWidget(wrap(MobileHomeSectionsList(
           sections: sections,
+          isSignedIn: signedIn,
           forceZh: zh,
           platformIconBuilder: (_) => const Icon(Icons.computer),
           onTapPeer: (_) {},
@@ -365,37 +427,63 @@ void main() {
         )));
       }
 
-      Finder header(String section) =>
-          find.byKey(Key('mobile_home_section_$section'));
-      final pinBadge = find.byKey(const Key('mobile_peer_shared_badge_pin'));
       await show(signedIn: true, zh: true);
+      expect(find.byKey(const Key('mobile_peers_tab_myDevices')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peers_tab_shared')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peers_tab_recent')), findsOneWidget);
       expect(find.text('我的设备'), findsOneWidget);
       expect(find.text('共享设备'), findsOneWidget);
+      expect(find.text('最近'), findsOneWidget);
+      expect(find.text('局域网'), findsNothing);
+      // Defaults to 我的设备 (like macOS).
+      expect(find.byKey(const Key('mobile_peer_card_mine')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peer_card_shared')), findsNothing);
+      expect(find.byKey(const Key('mobile_peer_card_lan')), findsNothing);
+
+      // Switch to 共享设备 tab.
+      await tester.tap(find.byKey(const Key('mobile_peers_tab_shared')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('mobile_peer_card_pin')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peer_card_shared')), findsOneWidget);
       expect(find.text('来自 $owner'), findsOneWidget);
       expect(find.text('来自 Studio'), findsOneWidget);
-      expect(pinBadge, findsOneWidget);
-      expect(find.byKey(const Key('mobile_peer_lan_badge_pin')), findsOneWidget);
-      expect(find.byKey(const Key('mobile_peer_lan_badge_lan')), findsOneWidget);
-      expect(header('favorites'), findsNothing);
-      expect(header('lan'), findsNothing);
-      final ys = ['synced_personal', 'shared', 'recent']
-          .map((s) => tester.getTopLeft(header(s)).dy)
-          .toList();
-      for (var i = 1; i < ys.length; i++) {
-        expect(ys[i - 1], lessThan(ys[i]));
-      }
+      expect(find.byKey(const Key('mobile_peer_shared_badge_pin')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peer_lan_badge_pin')), findsNothing);
+
+      // Search inside 共享设备 filters live and shows empty state on miss.
+      await tester.tap(find.byKey(const Key('mobile_peers_search_btn')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+          find.byKey(const Key('mobile_peers_search_input')), 'studio');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('mobile_peer_card_shared')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peer_card_pin')), findsNothing);
+      await tester.enterText(
+          find.byKey(const Key('mobile_peers_search_input')), 'no-such-device');
+      await tester.pumpAndSettle();
+      expect(find.text('无匹配设备'), findsOneWidget);
+      // Close search.
+      await tester.tap(find.byKey(const Key('mobile_peers_search_btn')));
+      await tester.pumpAndSettle();
+
+      // Switch to 最近 tab.
+      await tester.tap(find.byKey(const Key('mobile_peers_tab_recent')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('mobile_peer_card_recent')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peer_card_lan')), findsNothing);
       expect(tester.takeException(), isNull);
 
       await show(signedIn: true, zh: false);
       expect(find.text('My Devices'), findsOneWidget);
-      expect(find.text('Shared with Me'), findsOneWidget);
-      expect(find.text('From $owner'), findsOneWidget);
+      expect(find.text('Shared'), findsOneWidget);
+      expect(find.text('Recent'), findsOneWidget);
       await show(signedIn: false, zh: false);
-      expect(header('synced_personal'), findsNothing);
-      expect(header('shared'), findsNothing);
-      expect(pinBadge, findsNothing);
+      expect(find.byKey(const Key('mobile_peers_tab_myDevices')), findsNothing);
+      expect(find.byKey(const Key('mobile_peers_tab_shared')), findsNothing);
+      expect(find.byKey(const Key('mobile_peers_tab_recent')), findsOneWidget);
       expect(find.byKey(const Key('mobile_peer_card_shared')), findsNothing);
       expect(find.byKey(const Key('mobile_peer_card_mine')), findsNothing);
+      expect(find.byKey(const Key('mobile_peer_card_lan')), findsNothing);
       expect(find.byKey(const Key('mobile_peer_card_pin')), findsOneWidget);
     });
 
@@ -480,6 +568,96 @@ void main() {
       expect(connectedId, '289873391');
       expect(draft, '289873391');
       expect(fieldFinder, findsNothing);
+    });
+
+    testWidgets(
+        'shows autocomplete suggestions from known peers and connects on tap',
+        (tester) async {
+      String? connectedId;
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => ElevatedButton(
+              key: const Key('open_sheet_ac'),
+              onPressed: () {
+                showModalBottomSheet<void>(
+                  context: context,
+                  isScrollControlled: true,
+                  builder: (_) => MobileNewConnectionSheet(
+                    initialDraftId: '',
+                    knownPeers: [
+                      _makePeer('124562959', alias: 'Studio Mac'),
+                      _makePeer('289873391', alias: 'Office PC'),
+                    ],
+                    forceZh: true,
+                    onDraftChanged: (_) {},
+                    onConnect: (id) => connectedId = id,
+                  ),
+                );
+              },
+              child: const Text('Open'),
+            ),
+          ),
+        ),
+      ));
+
+      await tester.tap(find.byKey(const Key('open_sheet_ac')));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+          find.byKey(const Key('mobile_new_conn_id_field')), '1245');
+      await tester.pumpAndSettle();
+
+      expect(
+          find.byKey(const Key('mobile_new_conn_autocomplete_list')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_new_conn_suggestion_124562959')),
+          findsOneWidget);
+      expect(find.byKey(const Key('mobile_new_conn_suggestion_289873391')),
+          findsNothing);
+
+      await tester.tap(
+          find.byKey(const Key('mobile_new_conn_suggestion_124562959')));
+      await tester.pumpAndSettle();
+      expect(connectedId, '124562959');
+    });
+
+    testWidgets(
+        'uncontrolled MobileHomeSectionsList resets active tab to My Devices when transitioning from signed out to signed in',
+        (tester) async {
+      final sections = buildMobileHomeSections(
+        favPeers: const [],
+        lanPeers: const [],
+        recentPeers: [_makePeer('200001', alias: 'Recent Laptop')],
+        personalAbPeers: [_makePeer('100001', alias: 'My Work Mac')],
+      );
+
+      Future<void> pumpState({required bool signedIn}) async {
+        await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+            body: MobileHomeSectionsList(
+              sections: sections,
+              isSignedIn: signedIn,
+              forceZh: true,
+              platformIconBuilder: (_) => const Icon(Icons.laptop_mac),
+              onTapPeer: (_) {},
+              onToggleFavorite: (_) {},
+            ),
+          ),
+        ));
+        await tester.pumpAndSettle();
+      }
+
+      // Signed out: tap Recent explicitly (persists _internalActiveTab = recent).
+      await pumpState(signedIn: false);
+      await tester.tap(find.byKey(const Key('mobile_peers_tab_recent')));
+      await tester.pumpAndSettle();
+      expect(find.text('Recent Laptop'), findsOneWidget);
+
+      // Sign in: must reset active tab to My Devices rather than staying on Recent.
+      await pumpState(signedIn: true);
+      expect(find.byKey(const Key('mobile_peers_tab_myDevices')), findsOneWidget);
+      expect(find.text('My Work Mac'), findsOneWidget);
+      expect(find.text('Recent Laptop'), findsNothing);
     });
   });
 }

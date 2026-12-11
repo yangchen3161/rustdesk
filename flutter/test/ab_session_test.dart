@@ -503,6 +503,9 @@ void main() {
         home: Scaffold(body: MobileHomePeersBody(onTapNewConnection: () {})),
       ));
       await tester.pumpAndSettle();
+      // Logged-in Home defaults to 我的设备 (aligned with macOS); switch to 共享设备.
+      await tester.tap(find.byKey(const Key('mobile_peers_tab_shared')));
+      await tester.pumpAndSettle();
       final card = find.byKey(const Key('mobile_peer_card_shared'));
       await tester.tap(card);
       await tester.pump();
@@ -528,7 +531,10 @@ void main() {
       expect(paths.where((p) => p == '/api/ab/shared/profiles'), hasLength(1));
       expect(paths.where((p) => p == '/api/peers'), hasLength(1));
       expect(showedLoading, isFalse);
-      expect(find.byKey(const Key('mobile_home_section_shared')), findsNothing);
+      // Revoked share disappears from 共享设备 and falls back to 最近 without shared password.
+      expect(card, findsNothing);
+      await tester.tap(find.byKey(const Key('mobile_peers_tab_recent')));
+      await tester.pumpAndSettle();
       await tester.tap(card);
       await tester.pump();
       expect(connections, [('shared', 'old', true), ('shared', '', false)]);

@@ -1785,7 +1785,16 @@ fn has_hotkey_modifiers(key_event: &KeyEvent) -> bool {
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    false
+                    // Option + ASCII lowercase letter/digit cannot be an already-composed
+                    // international Option character (which produces symbols/accents), so treat
+                    // it as a hotkey so Legacy clients sending Option+<key> still work on macOS.
+                    (v == ControlKey::Alt.value() || v == ControlKey::RAlt.value())
+                        && matches!(
+                            key_event.union,
+                            Some(key_event::Union::Chr(chr))
+                                if char::from_u32(chr)
+                                    .map_or(false, |c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                        )
                 }
             }
     })
@@ -2822,6 +2831,37 @@ mod cursor_shape_tests {
             cursor_data_message(u64::MAX - 1).is_none(),
             "a reset forgets them"
         );
+    }
+}
+
+#[cfg(test)]
+mod hotkey_modifier_tests {
+    use super::*;
+
+    fn chr_event(c: char, mods: &[ControlKey]) -> KeyEvent {
+        let mut evt = KeyEvent::new();
+        evt.set_chr(c as u32);
+        for m in mods {
+            evt.modifiers.push((*m).into());
+        }
+        evt
+    }
+
+    #[test]
+    fn alt_with_ascii_alnum_is_hotkey_while_composed_symbols_stay_text_on_macos() {
+        assert!(has_hotkey_modifiers(&chr_event('a', &[ControlKey::Alt])));
+        assert!(has_hotkey_modifiers(&chr_event('5', &[ControlKey::RAlt])));
+        assert!(has_hotkey_modifiers(&chr_event('c', &[ControlKey::Meta])));
+        assert!(has_hotkey_modifiers(&chr_event('c', &[ControlKey::Control])));
+        assert!(!has_hotkey_modifiers(&chr_event('a', &[ControlKey::Shift])));
+
+        #[cfg(target_os = "macos")]
+        {
+            // European macOS physical keyboards compose Option+L -> '@' or Option+2 -> '™'
+            // before sending Legacy Key::Chr; keep those on text sequence path.
+            assert!(!has_hotkey_modifiers(&chr_event('@', &[ControlKey::Alt])));
+            assert!(!has_hotkey_modifiers(&chr_event('™', &[ControlKey::Alt])));
+        }
     }
 }
 

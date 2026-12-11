@@ -1,4 +1,6 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/mobile/pages/mobile_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/mobile/pages/settings_page.dart';
 import 'package:flutter_hbb/mobile/widgets/mobile_home_peers.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
@@ -522,6 +524,7 @@ void main() {
 
       await tester.tap(find.byKey(const Key('mobile_adv_proxy_tile')));
       expect(proxyTapped, isTrue);
+      await tester.pumpAndSettle();
 
       await tester.scrollUntilVisible(
         find.byKey(const Key('mobile_adv_hwcodec_tile')),
@@ -585,6 +588,174 @@ void main() {
       expect(find.text('v1.5.3'), findsOneWidget);
       expect(find.textContaining('rustdesk.com'), findsNothing);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'About section exposes Check for Updates, Download Page, and full build version aligned with macOS',
+        (tester) async {
+      var checkCount = 0;
+      var downloadCount = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => SettingsList(
+                sections: buildMobileEssentialSettingsSections(
+                  context: context,
+                  isZh: true,
+                  gestureSummary: '增强妙控板',
+                  showKeepAwake: true,
+                  preventSleepWhileConnected: true,
+                  onTapTouchGesture: () {},
+                  onToggleKeepAwake: (_) {},
+                  onTapLanguage: () {},
+                  onTapTheme: () {},
+                  onTapAdvanced: () {},
+                  appVersion: '1.5.3+230',
+                  onCheckUpdate: () => checkCount++,
+                  onOpenDownloadPage: () => downloadCount++,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('v1.5.3+230'), findsOneWidget);
+      await tester.ensureVisible(
+        find.byKey(const Key('mobile_settings_check_update_tile')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('检查更新'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('mobile_settings_check_update_tile')));
+
+      await tester.ensureVisible(
+        find.byKey(const Key('mobile_settings_download_page_tile')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('打开下载页'), findsOneWidget);
+      await tester
+          .tap(find.byKey(const Key('mobile_settings_download_page_tile')));
+      expect(checkCount, 1);
+      expect(downloadCount, 1);
+    });
+
+    testWidgets(
+        'renders identical grouped iOS-style Settings layout on both Android and iOS targets without hiding shortcut status',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      for (final targetPlatform in const [
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      ]) {
+        var keepAwake = true;
+        var toggleCount = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: targetPlatform),
+            home: StatefulBuilder(
+              builder: (context, setState) => Scaffold(
+                body: SettingsList(
+                  platform: kMobileSettingsPlatform,
+                  sections: buildMobileEssentialSettingsSections(
+                    context: context,
+                    isZh: true,
+                    gestureSummary: '直觉触屏（单指移屏 · 双指滚动）',
+                    showKeepAwake: true,
+                    preventSleepWhileConnected: keepAwake,
+                    onTapTouchGesture: () {},
+                    onToggleKeepAwake: (v) {
+                      toggleCount++;
+                      setState(() => keepAwake = v);
+                    },
+                    onTapLanguage: () {},
+                    onTapTheme: () {},
+                    onTapAdvanced: () {},
+                    appVersion: '1.5.3+230',
+                    onCheckUpdate: () {},
+                    onOpenDownloadPage: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(CupertinoSwitch), findsOneWidget,
+            reason: '$targetPlatform must render unified CupertinoSwitch');
+        expect(find.text('直觉触屏（单指移屏 · 双指滚动）'), findsOneWidget);
+        expect(find.text('浅色'), findsOneWidget);
+        expect(find.text('v1.5.3+230'), findsOneWidget);
+        // Tapping the switch directly toggles once, and tapping the row label also toggles once.
+        await tester.tap(find.byType(CupertinoSwitch));
+        await tester.pumpAndSettle();
+        expect(keepAwake, isFalse);
+        expect(toggleCount, 1);
+        await tester.tap(find.text('保持屏幕常亮'));
+        await tester.pumpAndSettle();
+        expect(keepAwake, isTrue);
+        expect(toggleCount, 2);
+        expect(tester.takeException(), isNull);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: targetPlatform),
+            home: const MobileAdvancedSettingsContent(
+              forceZh: true,
+              showDisplaySettings: true,
+              showKeyboardShortcuts: true,
+              keyboardShortcutsEnabled: true,
+              showHardwareCodec: true,
+              enableHardwareCodec: true,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(CupertinoSwitch), findsOneWidget,
+            reason: '$targetPlatform Advanced Settings must match iOS switches');
+        expect(find.text('已开启'), findsOneWidget,
+            reason:
+                '$targetPlatform must display keyboard shortcuts enabled value');
+        final advAppBar = tester.widget<AppBar>(find.byType(AppBar));
+        expect(advAppBar.centerTitle, isTrue);
+        expect(find.byIcon(Icons.arrow_back_ios), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+    });
+
+    testWidgets(
+        'MobileKeyboardShortcutsPage AppBar uses centered title and unified back icon on Android and iOS',
+        (tester) async {
+      for (final targetPlatform in const [
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      ]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: targetPlatform),
+            home: Scaffold(
+              appBar: buildMobileKeyboardShortcutsAppBar(
+                onBack: () {},
+                title: '键盘快捷键',
+                resetTooltip: '恢复默认',
+                onReset: () {},
+              ),
+              body: const SizedBox.shrink(),
+            ),
+          ),
+        );
+        final appBar = tester.widget<AppBar>(find.byType(AppBar));
+        expect(appBar.centerTitle, isTrue,
+            reason: '$targetPlatform must center Keyboard Shortcuts AppBar');
+        expect(find.byIcon(Icons.arrow_back_ios), findsOneWidget);
+        expect(find.byIcon(Icons.restore), findsOneWidget);
+      }
     });
   });
 }

@@ -382,6 +382,7 @@ class MyTheme {
     dialogBackgroundColor: Colors.white,
     appBarTheme: AppBarTheme(
       shadowColor: Colors.transparent,
+      centerTitle: isMobile ? true : null,
     ),
     dialogTheme: DialogTheme(
       elevation: 15,
@@ -480,6 +481,7 @@ class MyTheme {
     dialogBackgroundColor: Color(0xFF18191E),
     appBarTheme: AppBarTheme(
       shadowColor: Colors.transparent,
+      centerTitle: isMobile ? true : null,
     ),
     dialogTheme: DialogTheme(
       elevation: 15,

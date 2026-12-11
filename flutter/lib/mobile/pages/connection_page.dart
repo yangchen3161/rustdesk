@@ -203,11 +203,42 @@ class ConnectionPageState extends State<ConnectionPage> {
     await MobileImportedPeersStore.applyImportPlan(plan);
   }
 
+  List<Peer> _collectKnownMobilePeers() {
+    final seen = <String>{};
+    final result = <Peer>[];
+    void addAll(Iterable<Peer> peers) {
+      for (final p in peers) {
+        final cleanId = trimID(p.id);
+        if (cleanId.isEmpty || !seen.add(cleanId)) continue;
+        result.add(p);
+      }
+    }
+
+    final ab = gFFI.abModel;
+    if (gFFI.userModel.isLogin && !bind.isDisableAb() && ab.listInitialized) {
+      for (final book in ab.addressbooks.values) {
+        if (book.initialized) addAll(book.peers);
+      }
+    }
+    if (gFFI.userModel.isLogin &&
+        !bind.isDisableGroupPanel() &&
+        gFFI.groupModel.initialized) {
+      addAll(gFFI.groupModel.peers);
+    }
+    addAll(gFFI.favoritePeersModel.peers);
+    addAll(gFFI.recentPeersModel.peers);
+    for (final p in MobileImportedPeersStore.load()) {
+      addAll([p.toPeer()]);
+    }
+    return result;
+  }
+
   /// Opens the mobile "New Remote Connection" bottom sheet with the last
   /// manually-entered remote ID preserved until explicitly cleared.
   Future<void> showNewConnectionSheet(BuildContext sheetContext) async {
     final savedDraft =
         bind.getLocalFlutterOption(k: kOptionMobileManualRemoteIdDraft);
+    final knownPeers = _collectKnownMobilePeers();
     final result = await showModalBottomSheet<MobileConnectionSheetResult>(
       context: sheetContext,
       isScrollControlled: true,
@@ -216,6 +247,7 @@ class ConnectionPageState extends State<ConnectionPage> {
       builder: (_) {
         return MobileNewConnectionSheet(
           initialDraftId: savedDraft,
+          knownPeers: knownPeers,
           onDraftChanged: (rawId) {
             bind.setLocalFlutterOption(
               k: kOptionMobileManualRemoteIdDraft,
