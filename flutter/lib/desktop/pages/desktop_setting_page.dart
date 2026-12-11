@@ -2903,6 +2903,156 @@ class _KapiPrivacyGuardCardState extends State<KapiPrivacyGuardCard> {
                   }
                 },
         ),
+        if (showMacControls)
+          Container(
+            key: const Key('desktop_safety_auto_unlock_box'),
+            margin: const EdgeInsets.fromLTRB(
+                _kContentHMargin, 4, _kContentHMargin, 8),
+            decoration: BoxDecoration(
+              color: theme.colorScheme.primary.withOpacity(0.06),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: theme.colorScheme.primary.withOpacity(0.22),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                CheckboxListTile(
+                  key: const Key('desktop_safety_auto_unlock'),
+                  contentPadding: const EdgeInsets.only(left: 8, right: 12),
+                  controlAffinity: ListTileControlAffinity.leading,
+                  dense: true,
+                  title: Text(
+                    isZh
+                        ? '锁屏时允许同账号免密自动解锁'
+                        : 'Auto-unlock lock screen for same-account owner',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    isZh
+                        ? '密码仅存于本机钥匙串，远控接入锁屏时在防窥画面下自动解锁'
+                        : 'Stored locally in Keychain; unlocks automatically under Privacy Guard',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                  value: autoUnlockEnabled,
+                  onChanged: locked
+                      ? null
+                      : (v) async {
+                          if (v == null) return;
+                          if (v && !hasPassword) {
+                            final saved =
+                                await showKapiAutoUnlockPasswordDialog(
+                              context,
+                              isZh: isZh,
+                              bindings: bindings,
+                            );
+                            if (!saved) {
+                              onChanged?.call();
+                              return;
+                            }
+                          }
+                          try {
+                            await setKapiAutoUnlockEnabled(
+                              v,
+                              bindings: bindings,
+                            );
+                          } catch (e) {
+                            onError?.call(formatKapiAutoUnlockError(
+                              e,
+                              isZh: isZh,
+                              isPasswordVerification: false,
+                            ));
+                          } finally {
+                            onChanged?.call();
+                          }
+                        },
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(44, 0, 12, 8),
+                  child: Row(
+                    children: [
+                      Icon(
+                        hasPassword
+                            ? Icons.verified_user_outlined
+                            : Icons.key_off_outlined,
+                        size: 15,
+                        color: hasPassword
+                            ? theme.colorScheme.primary
+                            : theme.colorScheme.onSurface.withOpacity(0.55),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        hasPassword
+                            ? (isZh ? '已存入本机钥匙串' : 'Saved in Keychain')
+                            : (isZh ? '未配置本机密码' : 'Password not configured'),
+                        key: const Key('desktop_safety_auto_unlock_status'),
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: hasPassword
+                              ? theme.colorScheme.primary
+                              : theme.colorScheme.onSurface.withOpacity(0.6),
+                        ),
+                      ),
+                      const Spacer(),
+                      TextButton(
+                        key: const Key('desktop_safety_auto_unlock_config_btn'),
+                        onPressed: locked
+                            ? null
+                            : () async {
+                                final saved =
+                                    await showKapiAutoUnlockPasswordDialog(
+                                  context,
+                                  isZh: isZh,
+                                  bindings: bindings,
+                                );
+                                if (saved) {
+                                  onChanged?.call();
+                                }
+                              },
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        child: Text(
+                          hasPassword
+                              ? (isZh ? '修改密码' : 'Update')
+                              : (isZh ? '配置密码' : 'Configure'),
+                        ),
+                      ),
+                      if (hasPassword)
+                        TextButton(
+                          key: const Key('desktop_safety_auto_unlock_clear_btn'),
+                          onPressed: locked
+                              ? null
+                              : () async {
+                                  try {
+                                    await clearKapiAutoUnlockPassword(
+                                      bindings: bindings,
+                                    );
+                                  } catch (e) {
+                                    onError?.call(
+                                      formatKapiAutoUnlockError(
+                                        e,
+                                        isZh: isZh,
+                                        isPasswordVerification: false,
+                                      ),
+                                    );
+                                  } finally {
+                                    onChanged?.call();
+                                  }
+                                },
+                          style: TextButton.styleFrom(
+                            foregroundColor: theme.colorScheme.error,
+                            visualDensity: VisualDensity.compact,
+                          ),
+                          child: Text(isZh ? '清除' : 'Clear'),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
         if (guardEnabled)
           CheckboxListTile(
             key: const Key('desktop_safety_privacy_lock_on_exit'),
@@ -3169,128 +3319,6 @@ class _KapiPrivacyGuardCardState extends State<KapiPrivacyGuardCard> {
                           }
                         },
                 ),
-              ],
-            ),
-          ),
-          CheckboxListTile(
-            key: const Key('desktop_safety_auto_unlock'),
-            contentPadding: EdgeInsets.only(left: _kCheckBoxLeftMargin),
-            controlAffinity: ListTileControlAffinity.leading,
-            dense: true,
-            title: Text(isZh
-                ? '锁屏时允许同账号免密自动解锁'
-                : 'Auto-unlock lock screen for same-account owner'),
-            value: autoUnlockEnabled,
-            onChanged: locked
-                ? null
-                : (v) async {
-                    if (v == null) return;
-                    if (v && !hasPassword) {
-                      final saved = await showKapiAutoUnlockPasswordDialog(
-                        context,
-                        isZh: isZh,
-                        bindings: bindings,
-                      );
-                      if (!saved) {
-                        onChanged?.call();
-                        return;
-                      }
-                    }
-                    try {
-                      await setKapiAutoUnlockEnabled(v, bindings: bindings);
-                    } catch (e) {
-                      onError?.call(formatKapiAutoUnlockError(
-                        e,
-                        isZh: isZh,
-                        isPasswordVerification: false,
-                      ));
-                    } finally {
-                      onChanged?.call();
-                    }
-                  },
-          ),
-          Padding(
-            padding: EdgeInsets.only(
-              left: _kCheckBoxLeftMargin + 36,
-              right: _kContentHMargin,
-              bottom: 10,
-            ),
-            child: Row(
-              children: [
-                Icon(
-                  hasPassword
-                      ? Icons.verified_user_outlined
-                      : Icons.key_off_outlined,
-                  size: 15,
-                  color: hasPassword
-                      ? theme.colorScheme.primary
-                      : theme.colorScheme.onSurface.withOpacity(0.55),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  hasPassword
-                      ? (isZh ? '已存入本机钥匙串' : 'Saved in Keychain')
-                      : (isZh ? '未配置本机密码' : 'Password not configured'),
-                  key: const Key('desktop_safety_auto_unlock_status'),
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: hasPassword
-                        ? theme.colorScheme.primary
-                        : theme.colorScheme.onSurface.withOpacity(0.6),
-                  ),
-                ),
-                const Spacer(),
-                TextButton(
-                  key: const Key('desktop_safety_auto_unlock_config_btn'),
-                  onPressed: locked
-                      ? null
-                      : () async {
-                          final saved = await showKapiAutoUnlockPasswordDialog(
-                            context,
-                            isZh: isZh,
-                            bindings: bindings,
-                          );
-                          if (saved) {
-                            onChanged?.call();
-                          }
-                        },
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  child: Text(
-                    hasPassword
-                        ? (isZh ? '修改密码' : 'Update')
-                        : (isZh ? '配置密码' : 'Configure'),
-                  ),
-                ),
-                if (hasPassword)
-                  TextButton(
-                    key: const Key('desktop_safety_auto_unlock_clear_btn'),
-                    onPressed: locked
-                        ? null
-                        : () async {
-                            try {
-                              await clearKapiAutoUnlockPassword(
-                                bindings: bindings,
-                              );
-                            } catch (e) {
-                              onError?.call(
-                                formatKapiAutoUnlockError(
-                                  e,
-                                  isZh: isZh,
-                                  isPasswordVerification: false,
-                                ),
-                              );
-                            } finally {
-                              onChanged?.call();
-                            }
-                          },
-                    style: TextButton.styleFrom(
-                      foregroundColor: theme.colorScheme.error,
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    child: Text(isZh ? '清除' : 'Clear'),
-                  ),
               ],
             ),
           ),

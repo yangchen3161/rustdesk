@@ -147,7 +147,18 @@ void main() {
       expect(find.text('⌃⌥⌘P'), findsOneWidget);
       expect(
           find.byKey(const Key('desktop_safety_auto_unlock')), findsOneWidget);
+      expect(find.byKey(const Key('desktop_safety_auto_unlock_box')),
+          findsOneWidget);
       expect(find.text('未配置本机密码'), findsOneWidget);
+      // Lock-screen auto-unlock box is promoted above the wallpaper gallery so
+      // users see it immediately without scrolling.
+      final autoUnlockY = tester
+          .getTopLeft(find.byKey(const Key('desktop_safety_auto_unlock_box')))
+          .dy;
+      final wallpaperModeY = tester
+          .getTopLeft(find.byKey(const Key('desktop_safety_mode_wallpaper')))
+          .dy;
+      expect(autoUnlockY, lessThan(wallpaperModeY));
 
       // Select a built-in vector preset (e.g. capy).
       await tester.tap(find.byKey(const Key('desktop_safety_preset_capy')));
