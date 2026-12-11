@@ -1,0 +1,144 @@
+#!/bin/sh
+# KapiDesk macOS .pkg preinstall hook.
+# Automatically stops running KapiDesk UI, LaunchAgent, LaunchDaemon, and any
+# leftover background processes so macOS Installer can replace
+# /Applications/KapiDesk.app cleanly without manual service intervention.
+set -eu
+
+TARGET_VOL="${3:-/}"
+if [ "$TARGET_VOL" != "/" ]; then
+  exit 0
+fi
+
+APP_PATH="/Applications/KapiDesk.app"
+DAEMON_LABEL="com.carriez.RustDesk_service"
+AGENT_LABEL="com.carriez.RustDesk_server"
+DAEMON_PLIST="/Library/LaunchDaemons/${DAEMON_LABEL}.plist"
+SYSTEM_AGENT_PLIST="/Library/LaunchAgents/${AGENT_LABEL}.plist"
+STATE_DIR="/private/var/run/kapidesk-pkg-install"
+STATE_FILE="${STATE_DIR}/state"
+
+log() {
+  /usr/bin/logger -t kapidesk-pkg "preinstall: $*" 2>/dev/null || true
+}
+
+# Resolve active console user (empty for headless/loginwindow).
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+CONSOLE_UID=""
+CONSOLE_HOME=""
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ] && [ "$CONSOLE_USER" != "_mbsetupuser" ]; then
+  CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
+  CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/sed -n 's/^NFSHomeDirectory:[[:space:]]*//p' || true)"
+fi
+
+AGENT_PLIST_PATH=""
+if [ -f "$SYSTEM_AGENT_PLIST" ] && [ ! -L "$SYSTEM_AGENT_PLIST" ]; then
+  AGENT_PLIST_PATH="$SYSTEM_AGENT_PLIST"
+elif [ -n "$CONSOLE_HOME" ] && [ -f "${CONSOLE_HOME}/Library/LaunchAgents/${AGENT_LABEL}.plist" ] && [ ! -L "${CONSOLE_HOME}/Library/LaunchAgents/${AGENT_LABEL}.plist" ]; then
+  AGENT_PLIST_PATH="${CONSOLE_HOME}/Library/LaunchAgents/${AGENT_LABEL}.plist"
+fi
+
+# Detect whether the desktop GUI was running before upgrade.
+UI_WAS=0
+PREFIX="${APP_PATH}/Contents/MacOS/"
+UI_PIDS="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$PREFIX" '{
+  pid=$1
+  sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+  if (substr($0, 1, length(pfx)) != pfx) next
+  rest = substr($0, length(pfx) + 1)
+  if (rest == "service" || index(rest, "service ") == 1) next
+  if (rest ~ /(^|[[:space:]])--(server|tray|cm)([[:space:]]|$)/) next
+  print pid
+}' || true)"
+if [ -n "$UI_PIDS" ]; then
+  UI_WAS=1
+  if [ -n "$CONSOLE_UID" ]; then
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/osascript -e 'with timeout of 3 seconds' -e 'tell application id "work.kapi.kapidesk" to quit' -e 'end timeout' >/dev/null 2>&1 || true
+    /bin/sleep 1
+  fi
+fi
+
+# Stop LaunchAgent if loaded (never use `unload -w` which permanently disables).
+AGENT_WAS=0
+if [ -n "$CONSOLE_UID" ] && /bin/launchctl print "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1; then
+  AGENT_WAS=1
+  log "stopping gui/${CONSOLE_UID}/${AGENT_LABEL}"
+  /bin/launchctl bootout "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1 || true
+  j=0
+  while [ "$j" -lt 10 ]; do
+    if ! /bin/launchctl print "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1; then
+      break
+    fi
+    /bin/sleep 0.2
+    j=$((j + 1))
+  done
+fi
+
+# Stop LaunchDaemon if loaded (never use `unload -w`).
+DAEMON_WAS=0
+if [ -f "$DAEMON_PLIST" ] && /bin/launchctl print "system/${DAEMON_LABEL}" >/dev/null 2>&1; then
+  DAEMON_WAS=1
+  log "stopping system/${DAEMON_LABEL}"
+  /bin/launchctl bootout "system/${DAEMON_LABEL}" >/dev/null 2>&1 || /bin/launchctl unload "$DAEMON_PLIST" >/dev/null 2>&1 || true
+  j=0
+  while [ "$j" -lt 10 ]; do
+    if ! /bin/launchctl print "system/${DAEMON_LABEL}" >/dev/null 2>&1; then
+      break
+    fi
+    /bin/sleep 0.2
+    j=$((j + 1))
+  done
+fi
+
+# Terminate any remaining processes running out of /Applications/KapiDesk.app.
+PIDS="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$PREFIX" -v self="$$" '{
+  pid=$1
+  sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+  if (pid != self && substr($0, 1, length(pfx)) == pfx) print pid
+}' || true)"
+if [ -n "$PIDS" ]; then
+  log "terminating remaining KapiDesk processes: $PIDS"
+  /bin/kill -TERM $PIDS 2>/dev/null || true
+  w=0
+  REM="$PIDS"
+  while [ "$w" -lt 25 ]; do
+    REM="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$PREFIX" -v self="$$" '{
+      pid=$1
+      sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+      if (pid != self && substr($0, 1, length(pfx)) == pfx) print pid
+    }' || true)"
+    if [ -z "$REM" ]; then
+      break
+    fi
+    /bin/sleep 0.1
+    w=$((w + 1))
+  done
+  if [ -n "$REM" ]; then
+    /bin/kill -KILL $REM 2>/dev/null || true
+    /bin/sleep 0.2
+  fi
+fi
+
+# Persist pre-install state in a root-only 0700 directory for postinstall.
+if [ -L "$STATE_DIR" ]; then
+  /bin/rm -f "$STATE_DIR"
+fi
+/bin/rm -rf "$STATE_DIR"
+/bin/mkdir -p -m 0700 "$STATE_DIR"
+/usr/sbin/chown root:wheel "$STATE_DIR"
+/bin/cat > "$STATE_FILE" <<EOF
+DAEMON_WAS=${DAEMON_WAS}
+AGENT_WAS=${AGENT_WAS}
+UI_WAS=${UI_WAS}
+CONSOLE_UID=${CONSOLE_UID}
+AGENT_PLIST_PATH=${AGENT_PLIST_PATH}
+EOF
+/bin/chmod 0600 "$STATE_FILE"
+
+# Remove existing bundle so macOS Installer extracts a clean signed bundle
+# with no leftover stale frameworks or resources from older versions.
+if [ -d "$APP_PATH" ] && [ ! -L "$APP_PATH" ]; then
+  /bin/rm -rf "$APP_PATH"
+fi
+
+exit 0

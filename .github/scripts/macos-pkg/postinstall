@@ -1,0 +1,110 @@
+#!/bin/sh
+# KapiDesk macOS .pkg postinstall hook.
+# Clears quarantine, hardens bundle permissions, restores previously active
+# LaunchDaemon/LaunchAgent services, and launches KapiDesk on interactive installs.
+set -eu
+
+TARGET_VOL="${3:-/}"
+if [ "$TARGET_VOL" != "/" ]; then
+  exit 0
+fi
+
+APP_PATH="/Applications/KapiDesk.app"
+DAEMON_LABEL="com.carriez.RustDesk_service"
+AGENT_LABEL="com.carriez.RustDesk_server"
+DAEMON_PLIST="/Library/LaunchDaemons/${DAEMON_LABEL}.plist"
+STATE_DIR="/private/var/run/kapidesk-pkg-install"
+STATE_FILE="${STATE_DIR}/state"
+
+log() {
+  /usr/bin/logger -t kapidesk-pkg "postinstall: $*" 2>/dev/null || true
+}
+
+read_state() {
+  key="$1"
+  if [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
+    /usr/bin/awk -F'=' -v k="$key" '$1 == k { print substr($0, length(k) + 2); exit }' "$STATE_FILE" 2>/dev/null || true
+  fi
+}
+
+DAEMON_WAS="$(read_state DAEMON_WAS)"
+AGENT_WAS="$(read_state AGENT_WAS)"
+UI_WAS="$(read_state UI_WAS)"
+CONSOLE_UID="$(read_state CONSOLE_UID)"
+AGENT_PLIST_PATH="$(read_state AGENT_PLIST_PATH)"
+
+: "${DAEMON_WAS:=0}"
+: "${AGENT_WAS:=0}"
+: "${UI_WAS:=0}"
+
+# Fallback console UID detection if state file was absent.
+if [ -z "$CONSOLE_UID" ]; then
+  CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+  if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ] && [ "$CONSOLE_USER" != "_mbsetupuser" ]; then
+    CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
+  fi
+fi
+
+# Clean up state directory right away after reading it.
+if [ -e "$STATE_DIR" ] || [ -L "$STATE_DIR" ]; then
+  /bin/rm -rf "$STATE_DIR" >/dev/null 2>&1 || true
+fi
+
+if [ -d "$APP_PATH" ] && [ ! -L "$APP_PATH" ]; then
+  /usr/bin/xattr -dr com.apple.quarantine "$APP_PATH" >/dev/null 2>&1 || true
+  /usr/sbin/chown -R root:wheel "$APP_PATH" >/dev/null 2>&1 || true
+  /bin/chmod -R go-w "$APP_PATH" >/dev/null 2>&1 || true
+fi
+
+# Restore LaunchDaemon if it was active before installation.
+if [ "$DAEMON_WAS" = "1" ] && [ -f "$DAEMON_PLIST" ] && [ ! -L "$DAEMON_PLIST" ]; then
+  log "restoring system/${DAEMON_LABEL}"
+  /bin/launchctl enable "system/${DAEMON_LABEL}" >/dev/null 2>&1 || true
+  if ! /bin/launchctl print "system/${DAEMON_LABEL}" >/dev/null 2>&1; then
+    if ! /bin/launchctl bootstrap system "$DAEMON_PLIST" >/dev/null 2>&1; then
+      /bin/sleep 0.5
+      /bin/launchctl bootstrap system "$DAEMON_PLIST" >/dev/null 2>&1 || /bin/launchctl load "$DAEMON_PLIST" >/dev/null 2>&1 || true
+    fi
+  fi
+  /bin/launchctl kickstart -k "system/${DAEMON_LABEL}" >/dev/null 2>&1 || true
+fi
+
+# Restore LaunchAgent if it was active before installation.
+if [ "$AGENT_WAS" = "1" ] && [ -n "$CONSOLE_UID" ] && [ -n "$AGENT_PLIST_PATH" ] && [ -f "$AGENT_PLIST_PATH" ] && [ ! -L "$AGENT_PLIST_PATH" ]; then
+  log "restoring gui/${CONSOLE_UID}/${AGENT_LABEL}"
+  /bin/launchctl enable "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1 || true
+  if ! /bin/launchctl print "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1; then
+    if ! /bin/launchctl bootstrap "gui/${CONSOLE_UID}" "$AGENT_PLIST_PATH" >/dev/null 2>&1; then
+      /bin/sleep 0.5
+      /bin/launchctl bootstrap "gui/${CONSOLE_UID}" "$AGENT_PLIST_PATH" >/dev/null 2>&1 || /bin/launchctl asuser "$CONSOLE_UID" /bin/launchctl load "$AGENT_PLIST_PATH" >/dev/null 2>&1 || true
+    fi
+  fi
+  /bin/launchctl kickstart -k "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1 || true
+
+  # Wait briefly for LaunchAgent IPC readiness before opening GUI.
+  k=0
+  while [ "$k" -lt 80 ]; do
+    INFO="$(/bin/launchctl print "gui/${CONSOLE_UID}/${AGENT_LABEL}" 2>/dev/null || true)"
+    AGENT_PID="$(printf '%s\n' "$INFO" | /usr/bin/awk '/^[[:space:]]*pid = / { print $3; exit }')"
+    if printf '%s\n' "$INFO" | /usr/bin/grep -Eq '^[[:space:]]*state = running' \
+       && [ -n "$AGENT_PID" ] \
+       && [ -S "/tmp/RustDesk-${CONSOLE_UID}/ipc" ] \
+       && [ -f "/tmp/RustDesk-${CONSOLE_UID}/ipc.pid" ] \
+       && [ ! -L "/tmp/RustDesk-${CONSOLE_UID}/ipc.pid" ] \
+       && [ "$(/bin/cat "/tmp/RustDesk-${CONSOLE_UID}/ipc.pid" 2>/dev/null || true)" = "$AGENT_PID" ]; then
+      break
+    fi
+    /bin/sleep 0.1
+    k=$((k + 1))
+  done
+  /bin/sleep 0.5
+fi
+
+# On interactive GUI Installer runs (COMMAND_LINE_INSTALL unset), open KapiDesk
+# automatically so users land straight in the upgraded app.
+if [ "${COMMAND_LINE_INSTALL:-0}" != "1" ] && [ -n "$CONSOLE_UID" ] && [ -d "$APP_PATH" ]; then
+  log "launching $APP_PATH for uid $CONSOLE_UID (UI_WAS=$UI_WAS)"
+  /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open -a "$APP_PATH" >/dev/null 2>&1 || true
+fi
+
+exit 0
