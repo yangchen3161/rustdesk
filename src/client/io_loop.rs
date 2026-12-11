@@ -897,6 +897,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 self.adaptive_session.cancel_probe();
+                if let Some(d) = pending_ui_data.take() {
+                    self.drain_kapi_enroll_secret_on_disconnect(d);
+                }
+                while let Ok(d) = self.receiver.try_recv() {
+                    self.drain_kapi_enroll_secret_on_disconnect(d);
+                }
                 #[cfg(any(target_os = "android", target_os = "ios"))]
                 if peer_gone && !direct {
                     self.mark_mobile_relay_stall_for_turn();
@@ -921,6 +927,9 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             Err(err) => {
                 self.handler.on_establish_connection_error(err.to_string());
+                while let Ok(d) = self.receiver.try_recv() {
+                    self.drain_kapi_enroll_secret_on_disconnect(d);
+                }
             }
         }
         self.handle_disconnected(round);
@@ -939,7 +948,10 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    fn handle_disconnected(&self, round: u32) {
+    fn handle_disconnected(&mut self, round: u32) {
+        while let Ok(d) = self.receiver.try_recv() {
+            self.drain_kapi_enroll_secret_on_disconnect(d);
+        }
         #[cfg(all(feature = "flutter", target_os = "android"))]
         for &display in self.video_threads.keys() {
             let surface_handle = self
@@ -1641,7 +1653,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 if matches!(msg.union.as_ref(), Some(message::Union::Auth2fa(_))) {
                     self.adaptive_session.auth_proof.mark_interactive_auth();
                 }
-                let msg = self.trusted_device.outgoing(msg);
+                let mut msg = self.trusted_device.outgoing(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
                 // round's queue before the round has logged in; it is dropped here, on the round
                 // itself.
@@ -1655,7 +1667,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 {
                     return true;
                 }
-                match &msg.union {
+                let mut kapi_enroll_req_id: Option<String> = None;
+                match &mut msg.union {
                     Some(message::Union::Cliprdr(_)) if !self.is_connected => {
                         log::debug!("Discarding outgoing file clipboard message before login");
                         return true;
@@ -1670,7 +1683,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     {
                         self.initial_clipboard_pending = false;
                     }
-                    Some(message::Union::Misc(misc)) => match misc.union {
+                    Some(message::Union::Misc(misc)) => match &mut misc.union {
                         Some(misc::Union::Option(ref option)) => {
                             if option.custom_fps > 0 {
                                 self.last_auto_fps = None;
@@ -1686,15 +1699,56 @@ impl<T: InvokeUiSession> Remote<T> {
                         Some(misc::Union::RefreshVideoDisplay(display)) => {
                             #[cfg(any(target_os = "android", target_os = "ios"))]
                             self.resume_watchdog.on_resume_refresh(Instant::now(), self.last_recv_time);
-                            if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
+                            let d = *display as usize;
+                            if let Some(v) = self.video_threads.get_mut(&d) {
                                 *v.discard_queue.write().unwrap() = true;
                             }
+                        }
+                        Some(misc::Union::KapiAutoUnlockStateQuery(_))
+                            if !self.is_connected || !peer.is_secured() =>
+                        {
+                            return true;
+                        }
+                        Some(misc::Union::KapiAutoUnlockEnrollRequest(req)) => {
+                            if !self.is_connected {
+                                let req_id = req.request_id.clone();
+                                crate::kapi_privacy_guard::zeroize_string_bytes(&mut req.password);
+                                self.push_kapi_auto_unlock_enroll_error(
+                                    &req_id,
+                                    crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_SESSION_NOT_CONNECTED,
+                                );
+                                return true;
+                            }
+                            if !peer.is_secured() {
+                                let req_id = req.request_id.clone();
+                                crate::kapi_privacy_guard::zeroize_string_bytes(&mut req.password);
+                                self.push_kapi_auto_unlock_enroll_error(
+                                    &req_id,
+                                    crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_INSECURE_SESSION,
+                                );
+                                return true;
+                            }
+                            kapi_enroll_req_id = Some(req.request_id.clone());
                         }
                         _ => {}
                     },
                     _ => {}
                 }
-                allow_err!(peer.send(&msg).await);
+                let send_res = peer.send(&msg).await;
+                if let Some(message::Union::Misc(misc)) = &mut msg.union {
+                    if let Some(misc::Union::KapiAutoUnlockEnrollRequest(req)) = &mut misc.union {
+                        crate::kapi_privacy_guard::zeroize_string_bytes(&mut req.password);
+                    }
+                }
+                if let Err(err) = send_res {
+                    if let Some(req_id) = kapi_enroll_req_id {
+                        self.push_kapi_auto_unlock_enroll_error(
+                            &req_id,
+                            crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_SESSION_NOT_CONNECTED,
+                        );
+                    }
+                    allow_err!(Err::<(), _>(err));
+                }
             }
             Data::SendFiles((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
                 log::info!("send files, is remote {}", is_remote);
@@ -3388,6 +3442,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(misc::Union::FollowCurrentDisplay(d_idx)) => {
                         self.handler.set_current_display(d_idx);
                     }
+                    Some(misc::Union::KapiAutoUnlockState(state)) => {
+                        self.push_kapi_auto_unlock_state(&state);
+                    }
+                    Some(misc::Union::KapiAutoUnlockEnrollResponse(resp)) => {
+                        self.push_kapi_auto_unlock_enroll_response(&resp);
+                    }
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
@@ -3538,6 +3598,90 @@ impl<T: InvokeUiSession> Remote<T> {
                 .flatten()
                 .unwrap_or(false);
         }
+    }
+
+    fn push_kapi_auto_unlock_state(&self, state: &KapiRemoteAutoUnlockState) {
+        let supported = if state.supported { "true" } else { "false" };
+        let screen_locked = if state.screen_locked { "true" } else { "false" };
+        let auto_unlock_configured = if state.auto_unlock_configured {
+            "true"
+        } else {
+            "false"
+        };
+        let is_prelogin = if state.is_prelogin { "true" } else { "false" };
+        let prompt_recommended = if state.prompt_recommended {
+            "true"
+        } else {
+            "false"
+        };
+        self.handler.push_custom_event(
+            "kapi_auto_unlock_state",
+            &[
+                ("supported", supported),
+                ("screen_locked", screen_locked),
+                ("auto_unlock_configured", auto_unlock_configured),
+                ("is_prelogin", is_prelogin),
+                ("os_username", &state.os_username),
+                ("prompt_recommended", prompt_recommended),
+                ("prompt_reason", &state.prompt_reason),
+            ],
+        );
+    }
+
+    fn drain_kapi_enroll_secret_on_disconnect(&self, mut data: Data) {
+        if let Data::Message(ref mut msg) = data {
+            if let Some(message::Union::Misc(ref mut misc)) = msg.union {
+                if let Some(misc::Union::KapiAutoUnlockEnrollRequest(ref mut req)) = misc.union {
+                    let req_id = req.request_id.clone();
+                    crate::kapi_privacy_guard::zeroize_string_bytes(&mut req.password);
+                    self.push_kapi_auto_unlock_enroll_error(
+                        &req_id,
+                        crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_SESSION_NOT_CONNECTED,
+                    );
+                }
+            }
+        }
+    }
+
+    fn push_kapi_auto_unlock_enroll_response(&self, resp: &KapiRemoteAutoUnlockEnrollResponse) {
+        let ok = if resp.ok { "true" } else { "false" };
+        let saved_to_host = if resp.saved_to_host { "true" } else { "false" };
+        let unlocked = if resp.unlocked { "true" } else { "false" };
+        let screen_locked = if resp.screen_locked { "true" } else { "false" };
+        let auto_unlock_configured = if resp.auto_unlock_configured {
+            "true"
+        } else {
+            "false"
+        };
+        let has_live_state = if resp.has_live_state {
+            "true"
+        } else {
+            "false"
+        };
+        self.handler.push_custom_event(
+            "kapi_auto_unlock_enroll_response",
+            &[
+                ("request_id", &resp.request_id),
+                ("ok", ok),
+                ("error_code", &resp.error_code),
+                ("saved_to_host", saved_to_host),
+                ("unlocked", unlocked),
+                ("screen_locked", screen_locked),
+                ("auto_unlock_configured", auto_unlock_configured),
+                ("has_live_state", has_live_state),
+            ],
+        );
+    }
+
+    fn push_kapi_auto_unlock_enroll_error(&self, request_id: &str, error_code: &str) {
+        let resp = KapiRemoteAutoUnlockEnrollResponse {
+            request_id: request_id.to_owned(),
+            ok: false,
+            error_code: error_code.to_owned(),
+            has_live_state: false,
+            ..Default::default()
+        };
+        self.push_kapi_auto_unlock_enroll_response(&resp);
     }
 
     async fn handle_back_notification(&mut self, notification: BackNotification) -> bool {

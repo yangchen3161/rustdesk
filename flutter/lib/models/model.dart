@@ -338,9 +338,23 @@ class FfiModel with ChangeNotifier {
     }
   }
 
+  KapiRemoteAutoUnlockState? _kapiRemoteAutoUnlockState;
+  KapiRemoteAutoUnlockState? get kapiRemoteAutoUnlockState =>
+      _kapiRemoteAutoUnlockState;
+
+  void resetKapiRemoteAutoUnlockState({bool notify = true}) {
+    final hadState = _kapiRemoteAutoUnlockState != null;
+    _kapiRemoteAutoUnlockState = null;
+    if (notify && hadState) {
+      notifyListeners();
+    }
+  }
+
   clearPermissions() {
     _inputBlocked = false;
     _permissions.clear();
+    resetKapiRemoteAutoUnlockState(notify: true);
+    onSessionTransportReset?.call();
   }
 
   handleCachedPeerData(CachedPeerData data, String peerId) async {
@@ -544,6 +558,26 @@ class FfiModel with ChangeNotifier {
         onAdaptiveConnectTimingStages?.call(evt);
       } else if (name == kAdaptiveP2pUpgradeEventName) {
         onAdaptiveP2pUpgradeReady?.call(evt);
+      } else if (name == 'kapi_auto_unlock_state') {
+        final state = KapiRemoteAutoUnlockState.fromEvent(evt);
+        _kapiRemoteAutoUnlockState = state;
+        notifyListeners();
+        onKapiRemoteAutoUnlockState?.call(state);
+      } else if (name == 'kapi_auto_unlock_enroll_response') {
+        final result = KapiRemoteAutoUnlockEnrollResult.fromEvent(evt);
+        final prev = _kapiRemoteAutoUnlockState;
+        if (prev != null && result.hasLiveState) {
+          _kapiRemoteAutoUnlockState = prev.copyWith(
+            screenLocked: result.screenLocked,
+            autoUnlockConfigured: result.autoUnlockConfigured,
+            promptRecommended:
+                result.ok || !result.screenLocked ? false : prev.promptRecommended,
+            promptReason:
+                result.ok || !result.screenLocked ? '' : prev.promptReason,
+          );
+          notifyListeners();
+        }
+        onKapiRemoteAutoUnlockEnrollResponse?.call(result);
       } else {
         debugPrint('Event is not handled in the fixed branch: $name');
       }
@@ -2288,6 +2322,10 @@ class FfiModel with ChangeNotifier {
   bool Function(int display)? pauseFollowedDisplay;
   void Function(Map<String, dynamic> evt)? onAdaptiveConnectTimingStages;
   void Function(Map<String, dynamic> evt)? onAdaptiveP2pUpgradeReady;
+  void Function(KapiRemoteAutoUnlockState state)? onKapiRemoteAutoUnlockState;
+  void Function(KapiRemoteAutoUnlockEnrollResult result)?
+      onKapiRemoteAutoUnlockEnrollResponse;
+  VoidCallback? onSessionTransportReset;
   void Function(OverlayDialogManager dialogManager, SessionID sessionId)?
       onWaitingForImageShown;
   bool Function()? isFirstFrameDiagnosticActive;
@@ -5130,6 +5168,7 @@ class FFI {
   void mobileReset() {
     ffiModel._mobileInBackground = false;
     ffiModel.resetRestartReconnectState();
+    ffiModel.resetKapiRemoteAutoUnlockState(notify: false);
     _mobileStartEpoch++;
     ffiModel.waitForFirstImage.value = true;
     ffiModel.isRefreshing = false;

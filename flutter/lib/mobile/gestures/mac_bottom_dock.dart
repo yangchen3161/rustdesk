@@ -5,6 +5,7 @@ import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/kapi_privacy_guard.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_capsule.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
@@ -914,6 +915,8 @@ Future<void> showMacActionDrawer({
   bool Function()? readSupportsPrivacyMode,
   bool Function()? readCanTogglePrivacyMode,
   bool Function()? readViewOnly,
+  KapiRemoteAutoUnlockState? Function()? readRemoteAutoUnlockState,
+  VoidCallback? onOpenRemoteAutoUnlock,
   ValueChanged<int>? onSwitchDisplay,
   void Function(int display, int width, int height)? onChangeResolution,
   ValueChanged<String>? onSetImageQuality,
@@ -1778,10 +1781,128 @@ Future<void> showMacActionDrawer({
           }
 
           Widget buildSecuritySubpage() {
+            final remoteAutoUnlock = readRemoteAutoUnlockState?.call();
+            final showRemoteAutoUnlock =
+                remoteAutoUnlock != null &&
+                remoteAutoUnlock.supported &&
+                onOpenRemoteAutoUnlock != null;
+            final isPrelogin = remoteAutoUnlock?.isPrelogin == true;
+            final isRemoteLocked = remoteAutoUnlock?.screenLocked == true;
+            final isRemoteConfigured =
+                remoteAutoUnlock?.autoUnlockConfigured == true;
+            final String remoteStatusText;
+            final Color remoteBadgeColor;
+            if (isPrelogin) {
+              remoteStatusText = '开机加密界面';
+              remoteBadgeColor = const Color(0xFFF59E0B);
+            } else if (isRemoteLocked && !isRemoteConfigured) {
+              remoteStatusText = '当前锁屏 · 未开启';
+              remoteBadgeColor = const Color(0xFFF59E0B);
+            } else if (isRemoteLocked) {
+              remoteStatusText = '当前锁屏 · 点击解锁';
+              remoteBadgeColor = const Color(0xFF3B82F6);
+            } else if (isRemoteConfigured) {
+              remoteStatusText = '已开启';
+              remoteBadgeColor = const Color(0xFF22C55E);
+            } else {
+              remoteStatusText = '未开启';
+              remoteBadgeColor = Colors.white54;
+            }
+            final String remoteSubtitle;
+            if (isPrelogin) {
+              remoteSubtitle = '需先在电脑本机完成开机登录一次，之后支持远程免密解锁';
+            } else if (isRemoteLocked) {
+              remoteSubtitle = '输入系统账号密码立即解锁，并可同步保存免密到被控电脑';
+            } else if (isRemoteConfigured) {
+              remoteSubtitle = '已同步存入被控电脑本机钥匙串，点击可重新验证更新密码';
+            } else {
+              remoteSubtitle = '输入系统密码并同步写入被控电脑本机钥匙串，下次锁屏自动解锁';
+            }
             return Column(
               key: const ValueKey('drawer-page-security'),
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                if (showRemoteAutoUnlock) ...[
+                  _sectionTitle('锁屏免密解锁'),
+                  const SizedBox(height: 8),
+                  Material(
+                    color: const Color(0xFF23262F),
+                    borderRadius: BorderRadius.circular(12),
+                    child: InkWell(
+                      key: const ValueKey('btn-remote-auto-unlock'),
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: isPrelogin
+                          ? null
+                          : () {
+                              Navigator.of(sheetCtx).pop();
+                              onOpenRemoteAutoUnlock.call();
+                            },
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 11, 12, 11),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(
+                                  isRemoteLocked
+                                      ? Icons.lock_open_rounded
+                                      : Icons.verified_user_outlined,
+                                  size: 18,
+                                  color: remoteBadgeColor == Colors.white54
+                                      ? const Color(0xFF60A5FA)
+                                      : remoteBadgeColor,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    isRemoteLocked
+                                        ? '解锁屏幕 / 配置免密'
+                                        : (isRemoteConfigured
+                                            ? '更新锁屏免密密码'
+                                            : '开启远程锁屏免密'),
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 7, vertical: 2.5),
+                                  decoration: BoxDecoration(
+                                    color: remoteBadgeColor.withOpacity(0.16),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    remoteStatusText,
+                                    style: TextStyle(
+                                      color: remoteBadgeColor,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              remoteSubtitle,
+                              style: TextStyle(
+                                color: Colors.white.withOpacity(0.62),
+                                fontSize: 11.5,
+                                height: 1.35,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                ],
                 _sectionTitle('快捷锁屏'),
                 const SizedBox(height: 8),
                 _pillButton(
@@ -2678,9 +2799,71 @@ Future<void> showMacActionDrawer({
               ],
               body: _MacDrawerScrollViewport(
                 pageKey: activePage,
-                padding: const EdgeInsets.fromLTRB(14, 10, 14, 16),
+                padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
                 child: buildAnimatedBody(monitorSnap),
               ),
+              footer: onDisconnect == null
+                  ? null
+                  : Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+                      decoration: BoxDecoration(
+                        border: Border(
+                          top: BorderSide(
+                            color: Colors.white.withOpacity(0.08),
+                            width: 0.6,
+                          ),
+                        ),
+                      ),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Material(
+                          color: const Color(0xFFFF5D6C).withOpacity(0.14),
+                          borderRadius: BorderRadius.circular(10),
+                          child: InkWell(
+                            key: const ValueKey(
+                                'drawer-portrait-disconnect-btn'),
+                            borderRadius: BorderRadius.circular(10),
+                            onTap: () {
+                              sink.triggerHaptic(MacHapticType.selection);
+                              Navigator.of(sheetCtx).pop();
+                              onDisconnect();
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 14, vertical: 8),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: const Color(0xFFFF5D6C)
+                                      .withOpacity(0.32),
+                                  width: 0.8,
+                                ),
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.exit_to_app_rounded,
+                                    size: 16,
+                                    color: Color(0xFFFF7B88),
+                                  ),
+                                  SizedBox(width: 6),
+                                  Text(
+                                    '退出远控',
+                                    style: TextStyle(
+                                      color: Color(0xFFFF7B88),
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
             );
           }
 
@@ -2749,11 +2932,13 @@ class _PortraitDrawerSheet extends StatefulWidget {
     required this.maxHeight,
     required this.headerChildren,
     required this.body,
+    this.footer,
   });
 
   final double maxHeight;
   final List<Widget> headerChildren;
   final Widget body;
+  final Widget? footer;
 
   @override
   State<_PortraitDrawerSheet> createState() => _PortraitDrawerSheetState();
@@ -2829,6 +3014,7 @@ class _PortraitDrawerSheetState extends State<_PortraitDrawerSheet> {
                 ),
               ),
               Flexible(child: widget.body),
+              if (widget.footer != null) widget.footer!,
             ],
           ),
         ),

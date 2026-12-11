@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/common/widgets/kapi_remote_auto_unlock_dialog.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/kapi_privacy_guard.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_bottom_dock.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
@@ -206,6 +208,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   int _openOwnedPopupCount = 0;
   VoidCallback? _adaptiveImageListener;
   final RxBool _adaptiveP2pInputGuarded = false.obs;
+  final Map<String, Completer<KapiRemoteAutoUnlockEnrollResult>>
+      _kapiRemoteUnlockPending = {};
+  int _kapiRemoteUnlockReqSeq = 0;
+  bool _kapiRemoteUnlockPromptConsumed = false;
+  bool _kapiRemoteUnlockDialogOpen = false;
+  KapiRemoteAutoUnlockState? _pendingAutoUnlockPromptState;
+  Timer? _autoUnlockPromptFallbackTimer;
 
   void _completeKeepaliveHandoff(bool completedCleanly) {
     final completer = _keepaliveHandoffCompleter;
@@ -612,13 +621,26 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     };
     model.onSilentReconnectStarted = () {
       if (!isStillActive()) return;
+      _abortPendingKapiRemoteUnlockRequests();
       gFFI.imageModel.advanceDecodeEpoch();
       _adaptiveP2pUpgrade?.onReconnectStarted();
+    };
+    model.onSessionTransportReset = () {
+      if (!isStillActive()) return;
+      _abortPendingKapiRemoteUnlockRequests();
     };
     model.onDialogOrErrorShown = () {
       if (!isStillActive()) return;
       _adaptiveP2pUpgrade?.onDialogOrErrorShown();
       _firstFrameRecovery?.onAuthOrPermissionPrompted();
+    };
+    model.onKapiRemoteAutoUnlockState = (state) {
+      if (!isStillActive()) return;
+      _handleKapiRemoteAutoUnlockState(state);
+    };
+    model.onKapiRemoteAutoUnlockEnrollResponse = (result) {
+      if (!isStillActive()) return;
+      _handleKapiRemoteAutoUnlockEnrollResponse(result);
     };
     _adaptiveImageListener = () {
       if (!isStillActive()) return;
@@ -627,6 +649,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         _adaptiveP2pUpgrade?.onVideoFrameRendered(
           renderedFrameSeq: gFFI.imageModel.renderedFrameSeq,
         );
+        _maybeShowPendingAutoUnlockPrompt();
       }
     };
     gFFI.imageModel.addListener(_adaptiveImageListener!);
@@ -653,6 +676,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           waitForImageDialogShow: model.waitForImageDialogShow.isTrue,
           hasFrame: gFFI.imageModel.hasFrame,
         );
+        if (!waiting) {
+          _maybeShowPendingAutoUnlockPrompt();
+        }
+      }),
+      ever(model.waitForImageDialogShow, (bool shown) {
+        if (!shown) {
+          _maybeShowPendingAutoUnlockPrompt();
+        }
       }),
     ];
     _physicalFocusNode.requestFocus();
@@ -681,8 +712,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (gFFI.recordingModel.start) {
         showToast(translate('Automatically record outgoing sessions'));
       }
-      _disableAndroidSoftKeyboard(
-          isKeyboardVisible: keyboardVisibilityController.isVisible);
+      if (!_macLocalDialogInputActive) {
+        _disableAndroidSoftKeyboard(
+            isKeyboardVisible: keyboardVisibilityController.isVisible);
+      }
+      _maybeShowPendingAutoUnlockPrompt();
       final expectedConnId = bind.sessionGetConnSessionId(sessionId: sessionId);
       bool activeForMigration() =>
           mounted &&
@@ -754,6 +788,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     for (final worker in _keepaliveWorkers) {
       worker.dispose();
     }
+    _autoUnlockPromptFallbackTimer?.cancel();
+    _autoUnlockPromptFallbackTimer = null;
+    _pendingAutoUnlockPromptState = null;
+    _abortPendingKapiRemoteUnlockRequests();
     final keepalive = MobilePowerKeepalive.instance;
     final owner = keepalive.isCurrentOwner(_keepaliveToken);
     if (owner && _ownsStart) {
@@ -763,7 +801,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       gFFI.ffiModel.onAdaptiveP2pUpgradeReady = null;
       gFFI.ffiModel.isFirstFrameDiagnosticActive = null;
       gFFI.ffiModel.onSilentReconnectStarted = null;
+      gFFI.ffiModel.onSessionTransportReset = null;
       gFFI.ffiModel.onAuditDialogCanceledWhileClosed = null;
+      gFFI.ffiModel.onKapiRemoteAutoUnlockState = null;
+      gFFI.ffiModel.onKapiRemoteAutoUnlockEnrollResponse = null;
     }
     final restore = keepalive.detachSession(_keepaliveToken,
         closed: gFFI.closed || !_ownsStart);
@@ -1014,10 +1055,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (isIOS) {
         _iosKeyboardWorkaroundTimer?.cancel();
         _iosKeyboardWorkaroundTimer = Timer(Duration(milliseconds: 100), () {
-          if (!mounted || gFFI.chatModel.inputNode.hasFocus) return;
+          if (!mounted ||
+              _macLocalDialogInputActive ||
+              gFFI.chatModel.inputNode.hasFocus) {
+            return;
+          }
           _physicalFocusNode.unfocus();
           _iosKeyboardWorkaroundTimer = Timer(Duration(milliseconds: 50), () {
-            if (!mounted || gFFI.chatModel.inputNode.hasFocus) return;
+            if (!mounted ||
+                _macLocalDialogInputActive ||
+                gFFI.chatModel.inputNode.hasFocus) {
+              return;
+            }
             _physicalFocusNode.requestFocus();
           });
         });
@@ -1112,12 +1161,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     setState(() => _showEdit = false);
     _timer?.cancel();
     _timer = Timer(kMobileDelaySoftKeyboard, () {
+      if (!mounted || _macLocalDialogInputActive) return;
       // show now, and sleep a while to requestFocus to
       // make sure edit ready, so that keyboard won't show/hide/show/hide happen
       setState(() => _showEdit = true);
       _timer?.cancel();
       _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
-        if (!mounted) return;
+        if (!mounted || _macLocalDialogInputActive || !_showEdit) return;
         final isLandscape =
             MediaQuery.orientationOf(context) == Orientation.landscape;
         if (!(_useMacUnifiedChrome() && isLandscape)) {
@@ -1285,6 +1335,317 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
   }
 
+  void _abortPendingKapiRemoteUnlockRequests(
+      [String errorCode = kErrRemoteUnlockSessionNotConnected]) {
+    if (_kapiRemoteUnlockPending.isEmpty) return;
+    final pending =
+        Map<String, Completer<KapiRemoteAutoUnlockEnrollResult>>.from(
+            _kapiRemoteUnlockPending);
+    _kapiRemoteUnlockPending.clear();
+    for (final entry in pending.entries) {
+      if (!entry.value.isCompleted) {
+        entry.value.complete(KapiRemoteAutoUnlockEnrollResult(
+          requestId: entry.key,
+          ok: false,
+          errorCode: errorCode,
+          savedToHost: false,
+          unlocked: false,
+          screenLocked: false,
+          autoUnlockConfigured: false,
+          hasLiveState: false,
+        ));
+      }
+    }
+  }
+
+  void _handleKapiRemoteAutoUnlockState(KapiRemoteAutoUnlockState state) {
+    if (!state.supported || !state.screenLocked || state.isPrelogin) {
+      _pendingAutoUnlockPromptState = null;
+      _autoUnlockPromptFallbackTimer?.cancel();
+      _autoUnlockPromptFallbackTimer = null;
+      return;
+    }
+    if (!state.promptRecommended ||
+        _kapiRemoteUnlockPromptConsumed ||
+        _kapiRemoteUnlockDialogOpen) {
+      return;
+    }
+    _pendingAutoUnlockPromptState = state;
+    if (gFFI.imageModel.hasFrame &&
+        !gFFI.ffiModel.waitForImageDialogShow.value &&
+        !gFFI.dialogManager.existing('$sessionId-waiting-for-image')) {
+      _maybeShowPendingAutoUnlockPrompt();
+    } else {
+      _autoUnlockPromptFallbackTimer?.cancel();
+      _autoUnlockPromptFallbackTimer =
+          Timer(const Duration(milliseconds: 1200), () {
+        if (!mounted || !_ownsStart || gFFI.closed) return;
+        // Try showing now if waiting-for-image already cleared; otherwise keep
+        // `_pendingAutoUnlockPromptState` alive so `waitForFirstImage` /
+        // `waitForImageDialogShow` workers pop it as soon as the first frame clears.
+        _maybeShowPendingAutoUnlockPrompt(allowBeforeFirstFrame: true);
+      });
+    }
+  }
+
+  void _maybeShowPendingAutoUnlockPrompt({bool allowBeforeFirstFrame = false}) {
+    final pending = _pendingAutoUnlockPromptState;
+    if (pending == null ||
+        !mounted ||
+        !_ownsStart ||
+        gFFI.closed ||
+        _kapiRemoteUnlockPromptConsumed ||
+        _kapiRemoteUnlockDialogOpen ||
+        _openOwnedPopupCount > 0) {
+      return;
+    }
+    if (gFFI.dialogManager.existing('$sessionId-waiting-for-image') ||
+        gFFI.dialogManager.existing(firstFrameDiagnosticDialogTag(sessionId))) {
+      return;
+    }
+    if (!allowBeforeFirstFrame &&
+        (!gFFI.imageModel.hasFrame ||
+            gFFI.ffiModel.waitForImageDialogShow.value)) {
+      return;
+    }
+    _pendingAutoUnlockPromptState = null;
+    _autoUnlockPromptFallbackTimer?.cancel();
+    _autoUnlockPromptFallbackTimer = null;
+    _kapiRemoteUnlockPromptConsumed = true;
+    unawaited(_openKapiRemoteAutoUnlockDialog(initialState: pending));
+  }
+
+  void _handleKapiRemoteAutoUnlockEnrollResponse(
+      KapiRemoteAutoUnlockEnrollResult result) {
+    if (result.ok || (result.hasLiveState && !result.screenLocked)) {
+      _pendingAutoUnlockPromptState = null;
+      _autoUnlockPromptFallbackTimer?.cancel();
+      _autoUnlockPromptFallbackTimer = null;
+      _kapiRemoteUnlockPromptConsumed = true;
+    }
+    final completer = _kapiRemoteUnlockPending.remove(result.requestId);
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(result);
+    }
+  }
+
+  Future<KapiRemoteAutoUnlockEnrollResult> _submitKapiRemoteAutoUnlock({
+    required String username,
+    required String password,
+    required bool saveToHost,
+    required bool unlockNow,
+  }) async {
+    if (!mounted || !_ownsStart || gFFI.closed) {
+      return const KapiRemoteAutoUnlockEnrollResult(
+        requestId: '',
+        ok: false,
+        errorCode: kErrRemoteUnlockSessionNotConnected,
+        savedToHost: false,
+        unlocked: false,
+        screenLocked: false,
+        autoUnlockConfigured: false,
+        hasLiveState: false,
+      );
+    }
+    _kapiRemoteUnlockReqSeq += 1;
+    final requestId =
+        'kapi_unlock_${DateTime.now().millisecondsSinceEpoch}_$_kapiRemoteUnlockReqSeq';
+    final completer = Completer<KapiRemoteAutoUnlockEnrollResult>();
+    _kapiRemoteUnlockPending[requestId] = completer;
+    final payload = encodeKapiRemoteAutoUnlockEnrollPayload(
+      requestId: requestId,
+      username: username,
+      password: password,
+      saveToHost: saveToHost,
+      unlockNow: unlockNow,
+    );
+    try {
+      await bind.sessionSetCommon(
+        sessionId: sessionId,
+        key: kSessionCommonKapiRemoteAutoUnlockEnroll,
+        value: payload,
+      );
+      return await completer.future.timeout(
+        const Duration(seconds: 15),
+        onTimeout: () {
+          _kapiRemoteUnlockPending.remove(requestId);
+          return KapiRemoteAutoUnlockEnrollResult(
+            requestId: requestId,
+            ok: false,
+            errorCode: kErrRemoteUnlockClientTimeout,
+            savedToHost: false,
+            unlocked: false,
+            screenLocked:
+                gFFI.ffiModel.kapiRemoteAutoUnlockState?.screenLocked ?? false,
+            autoUnlockConfigured: gFFI.ffiModel.kapiRemoteAutoUnlockState
+                    ?.autoUnlockConfigured ??
+                false,
+            hasLiveState: false,
+          );
+        },
+      );
+    } catch (_) {
+      _kapiRemoteUnlockPending.remove(requestId);
+      return KapiRemoteAutoUnlockEnrollResult(
+        requestId: requestId,
+        ok: false,
+        errorCode: kErrRemoteUnlockSessionNotConnected,
+        savedToHost: false,
+        unlocked: false,
+        screenLocked:
+            gFFI.ffiModel.kapiRemoteAutoUnlockState?.screenLocked ?? false,
+        autoUnlockConfigured:
+            gFFI.ffiModel.kapiRemoteAutoUnlockState?.autoUnlockConfigured ??
+                false,
+        hasLiveState: false,
+      );
+    }
+  }
+
+  Future<void> _openKapiRemoteAutoUnlockDialog({
+    KapiRemoteAutoUnlockState? initialState,
+  }) async {
+    final state = initialState ?? gFFI.ffiModel.kapiRemoteAutoUnlockState;
+    if (!mounted ||
+        !_ownsStart ||
+        gFFI.closed ||
+        state == null ||
+        !state.supported ||
+        _kapiRemoteUnlockDialogOpen) {
+      return;
+    }
+    // Consume any pending auto-prompt so manual opening/completion never triggers
+    // a stale second popup after unlock or dismissal.
+    _kapiRemoteUnlockPromptConsumed = true;
+    _pendingAutoUnlockPromptState = null;
+    _autoUnlockPromptFallbackTimer?.cancel();
+    _autoUnlockPromptFallbackTimer = null;
+
+    final isZh = translate('Login') == '登录';
+    final pi = gFFI.ffiModel.pi;
+    final peerName = pi.hostname.trim().isNotEmpty ? pi.hostname.trim() : widget.id;
+
+    _kapiRemoteUnlockDialogOpen = true;
+    _macLocalDialogInputActive = true;
+    _openOwnedPopupCount++;
+    KapiRemoteAutoUnlockEnrollResult? result;
+    try {
+      _iosKeyboardWorkaroundTimer?.cancel();
+      _iosKeyboardWorkaroundTimer = null;
+      _timer?.cancel();
+      _timer = null;
+      if (_macKeyboardPanelOpen) {
+        _closeMacKeyboardPanel();
+      } else if (_showEdit && mounted) {
+        setState(() => _showEdit = false);
+      }
+      _physicalFocusNode.canRequestFocus = false;
+      _mobileFocusNode.canRequestFocus = false;
+      _physicalFocusNode.unfocus();
+      _mobileFocusNode.unfocus();
+      _adaptiveP2pUpgrade?.onDialogOrErrorShown();
+      if (isAndroid) {
+        try {
+          await gFFI.invokeMethod("enable_soft_keyboard", true);
+        } catch (e) {
+          debugPrint('enable_soft_keyboard(true) failed before unlock dialog: $e');
+        }
+      }
+      if (!mounted || gFFI.closed) return;
+      result = await showKapiRemoteAutoUnlockDialog(
+        context,
+        initialState: state,
+        peerPlatform: pi.platform,
+        isZh: isZh,
+        peerName: peerName,
+        onSubmit: _submitKapiRemoteAutoUnlock,
+      );
+    } finally {
+      _kapiRemoteUnlockDialogOpen = false;
+      _macLocalDialogInputActive = false;
+      _openOwnedPopupCount--;
+      _physicalFocusNode.canRequestFocus = true;
+      _mobileFocusNode.canRequestFocus = true;
+      if (mounted) {
+        unawaited(
+          SystemChannels.textInput
+              .invokeMethod<void>('TextInput.hide')
+              .catchError((_) {}),
+        );
+      }
+      if (mounted && !gFFI.closed && !_showEdit) {
+        unawaited(SystemChrome.setEnabledSystemUIMode(
+          SystemUiMode.manual,
+          overlays: [],
+        ));
+      }
+      if (isAndroid &&
+          mounted &&
+          !gFFI.closed &&
+          !_showEdit &&
+          gFFI.chatModel.chatWindowOverlayEntry == null) {
+        unawaited(
+          gFFI
+              .invokeMethod("enable_soft_keyboard", false)
+              .catchError((_) => false),
+        );
+      }
+      if (mounted &&
+          !gFFI.closed &&
+          !_showEdit &&
+          !_adaptiveP2pInputGuarded.value) {
+        if (isIOS) {
+          // Restore iOS physical keyboard input after soft-keyboard dismissal (Flutter #39900).
+          _iosKeyboardWorkaroundTimer?.cancel();
+          _iosKeyboardWorkaroundTimer =
+              Timer(const Duration(milliseconds: 100), () {
+            if (!mounted ||
+                !_ownsStart ||
+                gFFI.closed ||
+                _macLocalDialogInputActive ||
+                _showEdit ||
+                _adaptiveP2pInputGuarded.value ||
+                gFFI.chatModel.inputNode.hasFocus) {
+              return;
+            }
+            _physicalFocusNode.unfocus();
+            _iosKeyboardWorkaroundTimer =
+                Timer(const Duration(milliseconds: 50), () {
+              if (!mounted ||
+                  !_ownsStart ||
+                  gFFI.closed ||
+                  _macLocalDialogInputActive ||
+                  _showEdit ||
+                  _adaptiveP2pInputGuarded.value ||
+                  gFFI.chatModel.inputNode.hasFocus) {
+                return;
+              }
+              _physicalFocusNode.requestFocus();
+            });
+          });
+        } else {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted ||
+                !_ownsStart ||
+                gFFI.closed ||
+                _macLocalDialogInputActive ||
+                _showEdit ||
+                _adaptiveP2pInputGuarded.value) {
+              return;
+            }
+            _physicalFocusNode.requestFocus();
+          });
+        }
+      }
+    }
+    if (result != null && result.ok && mounted && !gFFI.closed) {
+      final msg = formatKapiRemoteAutoUnlockSuccessToast(result, isZh: isZh);
+      if (msg.isNotEmpty) {
+        showToast(msg, timeout: const Duration(seconds: 4));
+      }
+    }
+  }
+
   void _openMacActionDrawer(
       {MacActionDrawerPage initialPage = MacActionDrawerPage.root}) {
     if (_macKeyboardPanelOpen) {
@@ -1331,6 +1692,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       privacyNotifier.value = val.isNotEmpty;
     });
 
+    if (gFFI.ffiModel.kapiRemoteAutoUnlockState?.supported == true ||
+        pi.platform == kPeerPlatformMacOS) {
+      unawaited(bind.sessionSetCommon(
+        sessionId: sessionId,
+        key: kSessionCommonKapiRemoteAutoUnlockQuery,
+        value: '1',
+      ));
+    }
+
     _openOwnedPopupCount++;
     try {
       await showMacActionDrawer(
@@ -1351,6 +1721,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           gFFI.ffiModel.keyboard &&
           gFFI.ffiModel.permissions['privacy_mode'] != false,
       readViewOnly: () => gFFI.ffiModel.viewOnly,
+      readRemoteAutoUnlockState: () => gFFI.ffiModel.kapiRemoteAutoUnlockState,
+      onOpenRemoteAutoUnlock: () {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !_ownsStart || gFFI.closed) return;
+          unawaited(_openKapiRemoteAutoUnlockDialog());
+        });
+      },
       onSwitchDisplay: (i) {
         if (i == gFFI.ffiModel.pi.currentDisplay) return;
         openMonitorInTheSameTab(i, gFFI, gFFI.ffiModel.pi);
