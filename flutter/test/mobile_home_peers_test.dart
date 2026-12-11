@@ -87,18 +87,20 @@ void main() {
           ['153913802', '124562959', '884210931', '289873391']);
     });
 
-    test('computes macOS-aligned tabs without LAN, trims online IDs, and filters search/autocomplete', () {
+    test('computes UU-style 2-tab layout without Recent/LAN, trims online IDs, and filters search/autocomplete', () {
       expect(
         computeMobilePeerTabs(isLoggedIn: true),
         const [
           MobilePeerTabKind.myDevices,
           MobilePeerTabKind.shared,
-          MobilePeerTabKind.recent,
         ],
       );
       expect(
         computeMobilePeerTabs(isLoggedIn: false),
-        const [MobilePeerTabKind.recent],
+        const [
+          MobilePeerTabKind.myDevices,
+          MobilePeerTabKind.shared,
+        ],
       );
 
       final overrides = <String, bool>{};
@@ -299,7 +301,7 @@ void main() {
       );
     }
 
-    testWidgets('shows Recent tab when logged out and never renders LAN discovery',
+    testWidgets('shows My Devices & Shared tabs without Recent/LAN/search/refresh when logged out',
         (tester) async {
       final sections = buildMobileHomeSections(
         favPeers: const [],
@@ -320,12 +322,23 @@ void main() {
       )));
 
       expect(find.byKey(const Key('mobile_peers_segmented_bar')), findsOneWidget);
-      expect(find.byKey(const Key('mobile_peers_tab_recent')), findsOneWidget);
-      expect(find.byKey(const Key('mobile_peers_tab_myDevices')), findsNothing);
-      expect(find.text('最近'), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peers_tab_myDevices')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peers_tab_shared')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peers_tab_indicator_myDevices')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peers_tab_indicator_shared')), findsNothing);
+      expect(find.byKey(const Key('mobile_peers_search_btn')), findsNothing);
+      expect(find.byKey(const Key('mobile_peers_refresh_btn')), findsNothing);
+      expect(find.text('我的设备'), findsOneWidget);
+      expect(find.text('共享设备'), findsOneWidget);
+      expect(find.text('最近'), findsNothing);
       expect(find.text('局域网'), findsNothing);
       expect(find.text('局域网发现'), findsNothing);
       expect(find.byKey(const Key('mobile_peer_card_884210931')), findsNothing);
+
+      // Verify larger UU-style card height (>= 100px) and tap-to-connect.
+      final cardHeight =
+          tester.getSize(find.byKey(const Key('mobile_peer_card_153913802'))).height;
+      expect(cardHeight, greaterThanOrEqualTo(100));
 
       await tester.tap(find.byKey(const Key('mobile_peer_card_153913802')));
       expect(tappedId, '153913802');
@@ -398,50 +411,67 @@ void main() {
     });
 
     testWidgets(
-        'renders macOS-aligned segmented tabs, supports tab switching & search, and hides account tabs on logout',
+        'renders only My Devices & Shared tabs, highlights strictly one active tab on switch (light & dark), and omits search/refresh/Recent',
         (tester) async {
       await tester.binding.setSurfaceSize(const Size(320, 900));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       const owner = 'A team with a long display name';
-      Future<void> show({required bool signedIn, required bool zh}) async {
+      Future<void> show({
+        required bool signedIn,
+        required bool zh,
+        Brightness brightness = Brightness.light,
+      }) async {
         final sections = buildMobileHomeSections(
           favPeers: [_makePeer('pin', alias: 'A very long local device name')],
           lanPeers: [_makePeer('pin'), _makePeer('lan')],
           recentPeers: [_makePeer('recent', alias: 'Recent Box')],
-          personalAbPeers: signedIn ? [_makePeer('mine', alias: 'My Mac')] : const [],
+          personalAbPeers: signedIn ? [_makePeer('mine', alias: 'My Mac', online: true)] : const [],
           sharedPeers: signedIn
               ? [
-                  MobileSharedPeerInput(peer: _makePeer('pin'), ownerLabel: owner),
+                  MobileSharedPeerInput(peer: _makePeer('pin', online: true), ownerLabel: owner),
                   MobileSharedPeerInput(peer: _makePeer('shared'), ownerLabel: 'Studio'),
                 ]
               : const [],
         );
-        await tester.pumpWidget(wrap(MobileHomeSectionsList(
-          sections: sections,
-          isSignedIn: signedIn,
-          forceZh: zh,
-          platformIconBuilder: (_) => const Icon(Icons.computer),
-          onTapPeer: (_) {},
-          onToggleFavorite: (_) {},
-          onOpenMenu: (_, __) {},
-        )));
+        await tester.pumpWidget(MaterialApp(
+          theme: brightness == Brightness.dark ? ThemeData.dark() : ThemeData.light(),
+          home: Scaffold(
+            body: MobileHomeSectionsList(
+              sections: sections,
+              isSignedIn: signedIn,
+              forceZh: zh,
+              platformIconBuilder: (_) => const Icon(Icons.computer),
+              onTapPeer: (_) {},
+              onToggleFavorite: (_) {},
+              onOpenMenu: (_, __) {},
+            ),
+          ),
+        ));
       }
 
       await show(signedIn: true, zh: true);
       expect(find.byKey(const Key('mobile_peers_tab_myDevices')), findsOneWidget);
       expect(find.byKey(const Key('mobile_peers_tab_shared')), findsOneWidget);
-      expect(find.byKey(const Key('mobile_peers_tab_recent')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peers_search_btn')), findsNothing);
+      expect(find.byKey(const Key('mobile_peers_refresh_btn')), findsNothing);
       expect(find.text('我的设备'), findsOneWidget);
       expect(find.text('共享设备'), findsOneWidget);
-      expect(find.text('最近'), findsOneWidget);
+      expect(find.text('最近'), findsNothing);
       expect(find.text('局域网'), findsNothing);
-      // Defaults to 我的设备 (like macOS).
+      // Strictly only My Devices tab indicator is lit initially.
+      expect(find.byKey(const Key('mobile_peers_tab_indicator_myDevices')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peers_tab_indicator_shared')), findsNothing);
+      // Defaults to 我的设备.
       expect(find.byKey(const Key('mobile_peer_card_mine')), findsOneWidget);
       expect(find.byKey(const Key('mobile_peer_card_shared')), findsNothing);
       expect(find.byKey(const Key('mobile_peer_card_lan')), findsNothing);
+      expect(find.byKey(const Key('mobile_peer_card_recent')), findsNothing);
 
-      // Switch to 共享设备 tab.
+      // Switch to 共享设备 tab: indicator moves exclusively (never both lit).
       await tester.tap(find.byKey(const Key('mobile_peers_tab_shared')));
+      await tester.pump();
+      expect(find.byKey(const Key('mobile_peers_tab_indicator_myDevices')), findsNothing);
+      expect(find.byKey(const Key('mobile_peers_tab_indicator_shared')), findsOneWidget);
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('mobile_peer_card_pin')), findsOneWidget);
       expect(find.byKey(const Key('mobile_peer_card_shared')), findsOneWidget);
@@ -449,38 +479,24 @@ void main() {
       expect(find.text('来自 Studio'), findsOneWidget);
       expect(find.byKey(const Key('mobile_peer_shared_badge_pin')), findsOneWidget);
       expect(find.byKey(const Key('mobile_peer_lan_badge_pin')), findsNothing);
+      expect(tester.takeException(), isNull);
 
-      // Search inside 共享设备 filters live and shows empty state on miss.
-      await tester.tap(find.byKey(const Key('mobile_peers_search_btn')));
-      await tester.pumpAndSettle();
-      await tester.enterText(
-          find.byKey(const Key('mobile_peers_search_input')), 'studio');
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('mobile_peer_card_shared')), findsOneWidget);
-      expect(find.byKey(const Key('mobile_peer_card_pin')), findsNothing);
-      await tester.enterText(
-          find.byKey(const Key('mobile_peers_search_input')), 'no-such-device');
-      await tester.pumpAndSettle();
-      expect(find.text('无匹配设备'), findsOneWidget);
-      // Close search.
-      await tester.tap(find.byKey(const Key('mobile_peers_search_btn')));
-      await tester.pumpAndSettle();
-
-      // Switch to 最近 tab.
-      await tester.tap(find.byKey(const Key('mobile_peers_tab_recent')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('mobile_peer_card_recent')), findsOneWidget);
-      expect(find.byKey(const Key('mobile_peer_card_lan')), findsNothing);
+      // Verify Dark Mode tab switching also lights strictly one tab at a time.
+      await show(signedIn: true, zh: true, brightness: Brightness.dark);
+      await tester.tap(find.byKey(const Key('mobile_peers_tab_myDevices')));
+      await tester.pump();
+      expect(find.byKey(const Key('mobile_peers_tab_indicator_myDevices')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peers_tab_indicator_shared')), findsNothing);
       expect(tester.takeException(), isNull);
 
       await show(signedIn: true, zh: false);
       expect(find.text('My Devices'), findsOneWidget);
       expect(find.text('Shared'), findsOneWidget);
-      expect(find.text('Recent'), findsOneWidget);
+      expect(find.text('Recent'), findsNothing);
+
       await show(signedIn: false, zh: false);
-      expect(find.byKey(const Key('mobile_peers_tab_myDevices')), findsNothing);
-      expect(find.byKey(const Key('mobile_peers_tab_shared')), findsNothing);
-      expect(find.byKey(const Key('mobile_peers_tab_recent')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peers_tab_myDevices')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peers_tab_shared')), findsOneWidget);
       expect(find.byKey(const Key('mobile_peer_card_shared')), findsNothing);
       expect(find.byKey(const Key('mobile_peer_card_mine')), findsNothing);
       expect(find.byKey(const Key('mobile_peer_card_lan')), findsNothing);
@@ -647,15 +663,17 @@ void main() {
         await tester.pumpAndSettle();
       }
 
-      // Signed out: tap Recent explicitly (persists _internalActiveTab = recent).
+      // Signed out: tap Shared explicitly (persists _internalActiveTab = shared).
       await pumpState(signedIn: false);
-      await tester.tap(find.byKey(const Key('mobile_peers_tab_recent')));
+      await tester.tap(find.byKey(const Key('mobile_peers_tab_shared')));
       await tester.pumpAndSettle();
-      expect(find.text('Recent Laptop'), findsOneWidget);
+      expect(find.text('暂无共享设备'), findsOneWidget);
 
-      // Sign in: must reset active tab to My Devices rather than staying on Recent.
+      // Sign in: must reset active tab to My Devices rather than staying on Shared.
       await pumpState(signedIn: true);
       expect(find.byKey(const Key('mobile_peers_tab_myDevices')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peers_tab_indicator_myDevices')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peers_tab_indicator_shared')), findsNothing);
       expect(find.text('My Work Mac'), findsOneWidget);
       expect(find.text('Recent Laptop'), findsNothing);
     });

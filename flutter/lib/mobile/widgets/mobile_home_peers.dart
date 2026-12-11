@@ -16,23 +16,23 @@ import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart' show Obx, Worker, ever;
 
-enum MobilePeerTabKind { myDevices, shared, recent }
+enum MobilePeerTabKind { myDevices, shared }
 
-/// Computes the visible segmented tabs for mobile Home, aligned with macOS
-/// KapiDesk while keeping LAN discovery permanently disabled on mobile.
+/// Computes the visible tabs for mobile Home: strictly `我的设备` and
+/// `共享设备` (UU-style 2-tab layout; LAN discovery and `最近` tab removed).
 List<MobilePeerTabKind> computeMobilePeerTabs({
   required bool isLoggedIn,
   bool abEnabled = true,
   bool groupEnabled = true,
 }) {
-  if (isLoggedIn) {
-    return [
-      if (abEnabled) MobilePeerTabKind.myDevices,
-      if (abEnabled || groupEnabled) MobilePeerTabKind.shared,
-      MobilePeerTabKind.recent,
-    ];
+  final tabs = <MobilePeerTabKind>[
+    if (abEnabled || !isLoggedIn) MobilePeerTabKind.myDevices,
+    if (abEnabled || groupEnabled || !isLoggedIn) MobilePeerTabKind.shared,
+  ];
+  if (tabs.isEmpty) {
+    return const [MobilePeerTabKind.myDevices];
   }
-  return const [MobilePeerTabKind.recent];
+  return tabs;
 }
 
 String mobilePeerTabLabel(MobilePeerTabKind kind, {required bool isZh}) {
@@ -41,26 +41,25 @@ String mobilePeerTabLabel(MobilePeerTabKind kind, {required bool isZh}) {
       return isZh ? '我的设备' : 'My Devices';
     case MobilePeerTabKind.shared:
       return isZh ? '共享设备' : 'Shared';
-    case MobilePeerTabKind.recent:
-      return isZh ? '最近' : 'Recent';
   }
 }
 
 String mobilePeerEmptyLabel(
   MobilePeerTabKind kind, {
   required bool isZh,
-  required bool hasSearchQuery,
+  bool hasSearchQuery = false,
+  bool isSignedIn = true,
 }) {
   if (hasSearchQuery) {
     return isZh ? '无匹配设备' : 'No matching devices';
   }
   switch (kind) {
     case MobilePeerTabKind.myDevices:
-      return isZh ? '暂无云端设备' : 'No cloud devices';
+      return isSignedIn
+          ? (isZh ? '暂无云端设备' : 'No cloud devices')
+          : (isZh ? '暂无设备' : 'No devices yet');
     case MobilePeerTabKind.shared:
       return isZh ? '暂无共享设备' : 'No shared devices';
-    case MobilePeerTabKind.recent:
-      return isZh ? '暂无设备' : 'No devices yet';
   }
 }
 
@@ -746,9 +745,10 @@ bool _useChineseLabels(BuildContext context) {
   }
 }
 
-/// Pure presentation widget for the mobile Home peer list, aligned with macOS
-/// KapiDesk segmented tabs (`我的设备` | `共享设备` | `最近`), live search, and
-/// refresh toolbar (with LAN discovery completely omitted on mobile).
+/// Pure presentation widget for the mobile Home peer list using a clean
+/// UU-style 2-tab layout (`我的设备` | `共享设备`) and large touch-friendly
+/// device cards (pull-to-refresh only; search/refresh buttons and LAN discovery
+/// omitted).
 class MobileHomeSectionsList extends StatefulWidget {
   final MobileHomeSections sections;
   final void Function(MobileHomePeerEntry entry) onTapPeer;
@@ -767,12 +767,6 @@ class MobileHomeSectionsList extends StatefulWidget {
   final List<MobilePeerTabKind>? tabs;
   final MobilePeerTabKind? activeTab;
   final ValueChanged<MobilePeerTabKind>? onSelectTab;
-  final bool? searchExpanded;
-  final String? searchQuery;
-  final TextEditingController? searchController;
-  final FocusNode? searchFocusNode;
-  final VoidCallback? onToggleSearch;
-  final ValueChanged<String>? onSearchChanged;
   final VoidCallback? onRefreshTap;
   final bool isLoading;
   final String? errorMessage;
@@ -795,12 +789,6 @@ class MobileHomeSectionsList extends StatefulWidget {
     this.tabs,
     this.activeTab,
     this.onSelectTab,
-    this.searchExpanded,
-    this.searchQuery,
-    this.searchController,
-    this.searchFocusNode,
-    this.onToggleSearch,
-    this.onSearchChanged,
     this.onRefreshTap,
     this.isLoading = false,
     this.errorMessage,
@@ -812,17 +800,6 @@ class MobileHomeSectionsList extends StatefulWidget {
 
 class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
   MobilePeerTabKind? _internalActiveTab;
-  bool _internalSearchExpanded = false;
-  String _internalSearchQuery = '';
-  late final TextEditingController _ownedSearchController;
-  late final FocusNode _ownedSearchFocusNode;
-
-  @override
-  void initState() {
-    super.initState();
-    _ownedSearchController = TextEditingController();
-    _ownedSearchFocusNode = FocusNode();
-  }
 
   @override
   void didUpdateWidget(covariant MobileHomeSectionsList oldWidget) {
@@ -832,47 +809,38 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
     }
   }
 
-  @override
-  void dispose() {
-    _ownedSearchController.dispose();
-    _ownedSearchFocusNode.dispose();
-    super.dispose();
-  }
-
-  TextEditingController get _searchController =>
-      widget.searchController ?? _ownedSearchController;
-
-  FocusNode get _searchFocusNode =>
-      widget.searchFocusNode ?? _ownedSearchFocusNode;
-
-  bool get _searchExpanded => widget.searchExpanded ?? _internalSearchExpanded;
-
-  String get _searchQuery => widget.searchQuery ?? _internalSearchQuery;
-
-  List<MobileHomePeerEntry> _entriesForTab(MobilePeerTabKind tab) {
+  List<MobileHomePeerEntry> _entriesForTab(
+    MobilePeerTabKind tab, {
+    required bool isSignedIn,
+  }) {
     final s = widget.sections;
     switch (tab) {
       case MobilePeerTabKind.myDevices:
-        return s.syncedPersonal;
-      case MobilePeerTabKind.shared:
-        return s.shared;
-      case MobilePeerTabKind.recent:
-        if (s.favorites.isEmpty) return s.recent;
-        if (s.recent.isEmpty) return s.favorites;
+        if (isSignedIn) {
+          return s.syncedPersonal;
+        }
+        if (s.favorites.isEmpty && s.recent.isEmpty) {
+          return s.syncedPersonal;
+        }
         final seen = <String>{};
         return [
+          for (final e in s.syncedPersonal)
+            if (seen.add(e.peer.id)) e,
           for (final e in s.favorites)
             if (seen.add(e.peer.id)) e,
           for (final e in s.recent)
             if (seen.add(e.peer.id)) e,
         ];
+      case MobilePeerTabKind.shared:
+        return s.shared;
     }
   }
 
   MobilePeerTabKind _resolveActiveTab(
-    List<MobilePeerTabKind> tabs,
-    bool explicitSignedIn,
-  ) {
+    List<MobilePeerTabKind> tabs, {
+    required bool isSignedIn,
+    required bool explicitSignedIn,
+  }) {
     if (widget.activeTab != null && tabs.contains(widget.activeTab)) {
       return widget.activeTab!;
     }
@@ -883,7 +851,7 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
       return tabs.first;
     }
     for (final tab in tabs) {
-      if (_entriesForTab(tab).isNotEmpty) {
+      if (_entriesForTab(tab, isSignedIn: isSignedIn).isNotEmpty) {
         return tab;
       }
     }
@@ -895,33 +863,6 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
       widget.onSelectTab!(tab);
     } else {
       setState(() => _internalActiveTab = tab);
-    }
-  }
-
-  void _toggleSearch() {
-    if (widget.onToggleSearch != null) {
-      widget.onToggleSearch!();
-      return;
-    }
-    setState(() {
-      _internalSearchExpanded = !_internalSearchExpanded;
-      if (!_internalSearchExpanded) {
-        _internalSearchQuery = '';
-        _searchController.clear();
-      }
-    });
-    if (_internalSearchExpanded) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _searchFocusNode.requestFocus();
-      });
-    }
-  }
-
-  void _handleSearchChanged(String value) {
-    if (widget.onSearchChanged != null) {
-      widget.onSearchChanged!(value);
-    } else {
-      setState(() => _internalSearchQuery = value);
     }
   }
 
@@ -1004,132 +945,26 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
   }) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    final subtleBg = isDark
-        ? theme.colorScheme.onSurface.withOpacity(0.08)
-        : theme.colorScheme.onSurface.withOpacity(0.055);
-    final borderColor = theme.dividerColor.withOpacity(isDark ? 0.25 : 0.18);
-    final selectedBg = isDark ? theme.cardColor : theme.colorScheme.surface;
-    final hasRefresh = widget.onRefreshTap != null || widget.onRefresh != null;
+    final accentColor = isDark ? const Color(0xFF3B82F6) : MyTheme.accent;
+    final inactiveColor =
+        theme.colorScheme.onSurface.withOpacity(isDark ? 0.50 : 0.46);
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 4),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      child: Row(
+        key: const Key('mobile_peers_segmented_bar'),
+        mainAxisSize: MainAxisSize.max,
         children: [
-          Row(
-            children: [
-              Expanded(
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Container(
-                      key: const Key('mobile_peers_segmented_bar'),
-                      padding: const EdgeInsets.all(2.5),
-                      decoration: BoxDecoration(
-                        color: subtleBg,
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: borderColor),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          for (final tab in tabs)
-                            _buildTabPill(
-                              context,
-                              tab: tab,
-                              selected: tab == activeTab,
-                              isZh: isZh,
-                              selectedBg: selectedBg,
-                              isDark: isDark,
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 6),
-              _MobilePeersToolIconBtn(
-                key: const Key('mobile_peers_search_btn'),
-                icon:
-                    _searchExpanded ? Icons.close_rounded : Icons.search_rounded,
-                tooltip: isZh ? '搜索设备' : 'Search',
-                active: _searchExpanded,
-                onPressed: _toggleSearch,
-              ),
-              if (hasRefresh) ...[
-                const SizedBox(width: 4),
-                _MobilePeersToolIconBtn(
-                  key: const Key('mobile_peers_refresh_btn'),
-                  icon: Icons.refresh_rounded,
-                  tooltip: isZh ? '刷新' : 'Refresh',
-                  onPressed: () {
-                    if (widget.onRefreshTap != null) {
-                      widget.onRefreshTap!();
-                    } else if (widget.onRefresh != null) {
-                      unawaited(widget.onRefresh!());
-                    }
-                  },
-                ),
-              ],
-            ],
-          ),
-          if (_searchExpanded) ...[
-            const SizedBox(height: 8),
-            SizedBox(
-              height: 36,
-              child: TextField(
-                key: const Key('mobile_peers_search_input'),
-                controller: _searchController,
-                focusNode: _searchFocusNode,
-                onChanged: _handleSearchChanged,
-                style: theme.textTheme.bodyMedium?.copyWith(fontSize: 13.5),
-                decoration: InputDecoration(
-                  hintText: isZh ? '搜索设备名称、ID 或主机名' : 'Search devices',
-                  hintStyle: theme.textTheme.bodySmall?.copyWith(
-                    fontSize: 13,
-                    color: theme.colorScheme.onSurface.withOpacity(0.45),
-                  ),
-                  prefixIcon: Icon(
-                    Icons.search_rounded,
-                    size: 18,
-                    color: theme.colorScheme.onSurface.withOpacity(0.48),
-                  ),
-                  suffixIcon: _searchQuery.isNotEmpty
-                      ? IconButton(
-                          key: const Key('mobile_peers_search_clear_btn'),
-                          padding: EdgeInsets.zero,
-                          constraints:
-                              const BoxConstraints(minWidth: 32, minHeight: 32),
-                          icon: Icon(
-                            Icons.cancel_rounded,
-                            size: 16,
-                            color: theme.colorScheme.onSurface.withOpacity(0.45),
-                          ),
-                          onPressed: () {
-                            _searchController.clear();
-                            _handleSearchChanged('');
-                          },
-                        )
-                      : null,
-                  filled: true,
-                  fillColor: subtleBg,
-                  isDense: true,
-                  contentPadding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(10),
-                    borderSide: BorderSide(color: borderColor),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(10),
-                    borderSide: BorderSide(
-                      color: theme.colorScheme.primary,
-                      width: 1.3,
-                    ),
-                  ),
-                ),
+          for (var i = 0; i < tabs.length; i++) ...[
+            if (i > 0) const SizedBox(width: 20),
+            Flexible(
+              child: _buildTabItem(
+                context,
+                tab: tabs[i],
+                selected: tabs[i] == activeTab,
+                isZh: isZh,
+                accentColor: accentColor,
+                inactiveColor: inactiveColor,
               ),
             ),
           ],
@@ -1138,44 +973,50 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
     );
   }
 
-  Widget _buildTabPill(
+  Widget _buildTabItem(
     BuildContext context, {
     required MobilePeerTabKind tab,
     required bool selected,
     required bool isZh,
-    required Color selectedBg,
-    required bool isDark,
+    required Color accentColor,
+    required Color inactiveColor,
   }) {
     final theme = Theme.of(context);
     return GestureDetector(
       key: Key('mobile_peers_tab_${tab.name}'),
       onTap: () => _selectTab(tab),
       behavior: HitTestBehavior.opaque,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 140),
-        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5.5),
-        decoration: BoxDecoration(
-          color: selected ? selectedBg : Colors.transparent,
-          borderRadius: BorderRadius.circular(7.5),
-          boxShadow: selected && !isDark
-              ? [
-                  BoxShadow(
-                    color: Colors.black.withOpacity(0.06),
-                    blurRadius: 3,
-                    offset: const Offset(0, 1),
-                  ),
-                ]
-              : null,
-        ),
-        child: Text(
-          mobilePeerTabLabel(tab, isZh: isZh),
-          style: TextStyle(
-            fontSize: 12.5,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-            color: selected
-                ? theme.colorScheme.onSurface
-                : theme.colorScheme.onSurface.withOpacity(0.58),
-          ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Text(
+              mobilePeerTabLabel(tab, isZh: isZh),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: selected ? 16.5 : 15.5,
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                color: selected ? theme.colorScheme.onSurface : inactiveColor,
+                height: 1.25,
+              ),
+            ),
+            const SizedBox(height: 6),
+            if (selected)
+              Container(
+                key: Key('mobile_peers_tab_indicator_${tab.name}'),
+                width: 26,
+                height: 3.5,
+                decoration: BoxDecoration(
+                  color: accentColor,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              )
+            else
+              const SizedBox(width: 26, height: 3.5),
+          ],
         ),
       ),
     );
@@ -1183,24 +1024,23 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final canvasBg = isDark ? const Color(0xFF14151A) : const Color(0xFFF4F6FA);
     final isZh = widget.forceZh ?? _useChineseLabels(context);
     final inferredSignedIn = widget.sections.syncedPersonal.isNotEmpty ||
         widget.sections.shared.isNotEmpty;
     final effectiveSignedIn = widget.isSignedIn ?? inferredSignedIn;
     final tabs = widget.tabs ??
         computeMobilePeerTabs(isLoggedIn: effectiveSignedIn);
-    final activeTab =
-        _resolveActiveTab(tabs, widget.isSignedIn == true);
-    final entries = _entriesForTab(activeTab);
-    final hasQuery = _searchQuery.trim().isNotEmpty;
-    final filtered = filterMobilePeerEntries(entries, _searchQuery);
+    final activeTab = _resolveActiveTab(
+      tabs,
+      isSignedIn: effectiveSignedIn,
+      explicitSignedIn: widget.isSignedIn == true,
+    );
+    final entries = _entriesForTab(activeTab, isSignedIn: effectiveSignedIn);
     final showPreLoginBanner = widget.pendingPreLoginCount > 0 &&
         (activeTab == MobilePeerTabKind.myDevices || tabs.length == 1);
-    final showToolbar = tabs.length > 1 ||
-        !widget.sections.isEmpty ||
-        _searchExpanded ||
-        widget.isLoading ||
-        (widget.errorMessage != null && widget.errorMessage!.isNotEmpty);
 
     Widget body;
     if (widget.isLoading && entries.isEmpty) {
@@ -1219,12 +1059,9 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
               const SizedBox(height: 12),
               Text(
                 isZh ? '正在同步设备列表…' : 'Syncing devices…',
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: Theme.of(context)
-                          .colorScheme
-                          .onSurface
-                          .withOpacity(0.55),
-                    ),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurface.withOpacity(0.55),
+                ),
               ),
             ],
           ),
@@ -1234,24 +1071,24 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
         widget.errorMessage!.isNotEmpty &&
         entries.isEmpty) {
       body = _buildErrorState(context, widget.errorMessage!, isZh);
-    } else if (filtered.isEmpty && !showPreLoginBanner) {
+    } else if (entries.isEmpty && !showPreLoginBanner) {
       body = _buildEmptyState(
         context,
         activeTab: activeTab,
         isZh: isZh,
-        hasSearchQuery: hasQuery,
+        isSignedIn: effectiveSignedIn,
       );
     } else {
       final children = <Widget>[];
       if (showPreLoginBanner) {
         children.add(_buildPreLoginSyncBanner(context, isZh));
       }
-      for (final entry in filtered) {
+      for (final entry in entries) {
         children.add(_buildCard(context, entry, isZh));
       }
       body = ListView(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(14, 8, 14, 24),
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 28),
         children: children,
       );
     }
@@ -1263,21 +1100,20 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
       );
     }
 
-    if (!showToolbar) {
-      return body;
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _buildToolbar(
-          context,
-          tabs: tabs,
-          activeTab: activeTab,
-          isZh: isZh,
-        ),
-        Expanded(child: body),
-      ],
+    return ColoredBox(
+      color: canvasBg,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _buildToolbar(
+            context,
+            tabs: tabs,
+            activeTab: activeTab,
+            isZh: isZh,
+          ),
+          Expanded(child: body),
+        ],
+      ),
     );
   }
 
@@ -1326,27 +1162,28 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
     BuildContext context, {
     required MobilePeerTabKind activeTab,
     required bool isZh,
-    required bool hasSearchQuery,
+    required bool isSignedIn,
   }) {
     final theme = Theme.of(context);
     final muted = theme.colorScheme.onSurface.withOpacity(0.55);
     final title = mobilePeerEmptyLabel(
       activeTab,
       isZh: isZh,
-      hasSearchQuery: hasSearchQuery,
+      isSignedIn: isSignedIn,
     );
-    final subtitle = hasSearchQuery
-        ? (isZh ? '请尝试更换设备名称或 ID 关键词' : 'Try a different device name or ID')
-        : (activeTab == MobilePeerTabKind.shared
+    final subtitle = activeTab == MobilePeerTabKind.shared
+        ? (isSignedIn
             ? (isZh
                 ? '同事共享给你的设备会显示在这里'
                 : 'Devices shared with you will appear here')
             : (isZh
-                ? '点击右上角 + 输入远程 ID 或导入设备列表'
-                : 'Tap + in the top right to connect or import devices'));
-    final showNewConnBtn = !hasSearchQuery &&
-        widget.onTapNewConnection != null &&
-        activeTab != MobilePeerTabKind.shared;
+                ? '登录公司账号后可查看同事共享给你的设备'
+                : 'Sign in with your company account to view shared devices'))
+        : (isZh
+            ? '点击右上角 + 输入远程 ID 或导入设备列表'
+            : 'Tap + in the top right to connect or import devices');
+    final showNewConnBtn =
+        widget.onTapNewConnection != null && activeTab != MobilePeerTabKind.shared;
 
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
@@ -1356,19 +1193,17 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Container(
-              width: 64,
-              height: 64,
+              width: 68,
+              height: 68,
               decoration: BoxDecoration(
                 color: theme.colorScheme.primary.withOpacity(0.1),
                 borderRadius: BorderRadius.circular(20),
               ),
               child: Icon(
-                hasSearchQuery
-                    ? Icons.search_off_rounded
-                    : (activeTab == MobilePeerTabKind.shared
-                        ? Icons.people_outline_rounded
-                        : Icons.devices_rounded),
-                size: 32,
+                activeTab == MobilePeerTabKind.shared
+                    ? Icons.people_outline_rounded
+                    : Icons.devices_rounded,
+                size: 34,
                 color: theme.colorScheme.primary,
               ),
             ),
@@ -1394,7 +1229,7 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                 label: Text(isZh ? '新建连接' : 'New Connection'),
                 style: ElevatedButton.styleFrom(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                      const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(14),
                   ),
@@ -1415,233 +1250,340 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
     final peer = entry.peer;
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
+    final accentColor = isDark ? const Color(0xFF3B82F6) : MyTheme.accent;
     final title = peer.alias.isEmpty ? formatID(peer.id) : peer.alias;
     final userHost =
         '${peer.username}${peer.username.isNotEmpty && peer.hostname.isNotEmpty ? '@' : ''}${peer.hostname}';
-    final subtitle = userHost.isNotEmpty ? userHost : formatID(peer.id);
+    final subtitle = userHost.isNotEmpty
+        ? userHost
+        : (peer.platform.isNotEmpty ? peer.platform : '');
 
-    final borderColor = theme.dividerColor.withOpacity(isDark ? 0.22 : 0.14);
-
-    final cardColor = isDark ? theme.cardColor : theme.colorScheme.surface;
+    final cardColor = isDark ? const Color(0xFF21232B) : Colors.white;
+    final borderColor = isDark
+        ? Colors.white.withOpacity(0.08)
+        : const Color(0xFFE5E8F0);
+    final dividerColor = isDark
+        ? Colors.white.withOpacity(0.07)
+        : Colors.black.withOpacity(0.06);
+    final onlineColor = const Color(0xFF22C55E);
+    final onlineTextColor =
+        isDark ? const Color(0xFF4ADE80) : const Color(0xFF15803D);
 
     return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Material(
-        color: cardColor,
-        elevation: isDark ? 0 : 0.5,
-        shadowColor: Colors.black.withOpacity(0.08),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: borderColor, width: 1),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          key: Key('mobile_peer_card_${peer.id}'),
-          onTap: () => widget.onTapPeer(entry),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 11, 6, 11),
-            child: Row(
-              children: [
-                Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: str2color('${peer.id}${peer.platform}', 0x7f),
-                    borderRadius: BorderRadius.circular(12),
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(18),
+          boxShadow: isDark
+              ? null
+              : [
+                  BoxShadow(
+                    color: const Color(0xFF0F172A).withOpacity(0.05),
+                    blurRadius: 12,
+                    offset: const Offset(0, 4),
                   ),
-                  alignment: Alignment.center,
-                  padding: const EdgeInsets.all(6),
-                  child: widget.platformIconBuilder != null
-                      ? widget.platformIconBuilder!(peer.platform)
-                      : (peer.platform.isEmpty
-                          ? const Icon(Icons.devices_rounded,
-                              size: 26, color: Colors.white)
-                          : getPlatformImage(peer.platform, size: 32)),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
+                ],
+        ),
+        child: Material(
+          color: cardColor,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+            side: BorderSide(color: borderColor, width: 1),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            key: Key('mobile_peer_card_${peer.id}'),
+            onTap: () => widget.onTapPeer(entry),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 16, 10, 14),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
-                      Row(
-                        children: [
-                          Container(
-                            width: 7,
-                            height: 7,
-                            margin: const EdgeInsets.only(right: 6),
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: entry.online
-                                  ? const Color(0xFF22C55E)
-                                  : theme.colorScheme.onSurface
-                                      .withOpacity(0.28),
-                            ),
-                          ),
-                          Flexible(
-                            child: Text(
-                              title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.titleSmall?.copyWith(
-                                fontWeight: FontWeight.w600,
-                                fontSize: 15,
-                              ),
-                            ),
-                          ),
-                          if (peer.ownedByMe ||
-                              peer.passwordlessScope == 'shared') ...[
-                            const SizedBox(width: 6),
+                      SizedBox(
+                        width: 58,
+                        height: 58,
+                        child: Stack(
+                          clipBehavior: Clip.none,
+                          children: [
                             Container(
-                              key: Key(
-                                  'mobile_peer_passwordless_badge_${peer.id}'),
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 6, vertical: 1.5),
+                              width: 56,
+                              height: 56,
                               decoration: BoxDecoration(
-                                color: theme.colorScheme.primary
-                                    .withOpacity(0.12),
-                                borderRadius: BorderRadius.circular(6),
+                                color: str2color(
+                                    '${peer.id}${peer.platform}', 0x7f),
+                                borderRadius: BorderRadius.circular(16),
                               ),
-                              child: Text(
-                                isZh ? '免密' : 'Direct',
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: theme.colorScheme.primary,
-                                ),
-                              ),
+                              alignment: Alignment.center,
+                              padding: const EdgeInsets.all(9),
+                              child: widget.platformIconBuilder != null
+                                  ? widget.platformIconBuilder!(peer.platform)
+                                  : (peer.platform.isEmpty
+                                      ? const Icon(Icons.devices_rounded,
+                                          size: 32, color: Colors.white)
+                                      : getPlatformImage(peer.platform,
+                                          size: 36)),
                             ),
-                          ],
-                          if (entry.isShared && entry.ownerLabel.isNotEmpty) ...[
-                            const SizedBox(width: 4),
-                            Flexible(
+                            Positioned(
+                              right: 0,
+                              bottom: 0,
                               child: Container(
-                                key: Key('mobile_peer_shared_badge_${peer.id}'),
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 5, vertical: 2),
+                                width: 15,
+                                height: 15,
                                 decoration: BoxDecoration(
-                                  color: theme.colorScheme.secondaryContainer,
-                                  borderRadius: BorderRadius.circular(6),
-                                ),
-                                child: Text(
-                                  isZh
-                                      ? '来自 ${entry.ownerLabel}'
-                                      : 'From ${entry.ownerLabel}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 10.5,
-                                    color: theme.colorScheme.onSecondaryContainer,
+                                  shape: BoxShape.circle,
+                                  color: entry.online
+                                      ? onlineColor
+                                      : (isDark
+                                          ? const Color(0xFF6B7280)
+                                          : const Color(0xFFB5BCC9)),
+                                  border: Border.all(
+                                    color: cardColor,
+                                    width: 2.5,
                                   ),
                                 ),
                               ),
                             ),
                           ],
-                        ],
+                        ),
                       ),
-                      const SizedBox(height: 3),
-                      Text(
-                        subtitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          fontSize: 12.5,
-                          color: theme.colorScheme.onSurface.withOpacity(0.58),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w700,
+                                fontSize: 17,
+                                height: 1.25,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 7, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: entry.online
+                                        ? onlineColor.withOpacity(
+                                            isDark ? 0.18 : 0.12)
+                                        : theme.colorScheme.onSurface
+                                            .withOpacity(0.08),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    entry.online
+                                        ? (isZh ? '在线' : 'Online')
+                                        : (isZh ? '离线' : 'Offline'),
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: entry.online
+                                          ? onlineTextColor
+                                          : theme.colorScheme.onSurface
+                                              .withOpacity(0.52),
+                                    ),
+                                  ),
+                                ),
+                                if (subtitle.isNotEmpty) ...[
+                                  const SizedBox(width: 8),
+                                  Flexible(
+                                    child: Text(
+                                      subtitle,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: theme.textTheme.bodySmall?.copyWith(
+                                        fontSize: 13,
+                                        color: theme.colorScheme.onSurface
+                                            .withOpacity(0.58),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        key: Key('mobile_peer_star_${peer.id}'),
+                        tooltip: entry.isFavorite
+                            ? (isZh ? '取消收藏' : 'Remove from Favorites')
+                            : (isZh ? '加入收藏' : 'Add to Favorites'),
+                        padding: const EdgeInsets.all(8),
+                        constraints:
+                            const BoxConstraints(minWidth: 40, minHeight: 40),
+                        icon: Icon(
+                          entry.isFavorite
+                              ? Icons.star_rounded
+                              : Icons.star_outline_rounded,
+                          size: 22,
+                          color: entry.isFavorite
+                              ? const Color(0xFFF59E0B)
+                              : theme.colorScheme.onSurface.withOpacity(0.36),
+                        ),
+                        onPressed: () => widget.onToggleFavorite(entry),
+                      ),
+                      if (widget.onOpenMenu != null)
+                        GestureDetector(
+                          key: Key('mobile_peer_menu_btn_${peer.id}'),
+                          behavior: HitTestBehavior.opaque,
+                          onTapDown: (details) =>
+                              widget.onOpenMenu!(entry, details.globalPosition),
+                          child: SizedBox(
+                            width: 38,
+                            height: 40,
+                            child: Center(
+                              child: Icon(
+                                Icons.more_horiz_rounded,
+                                size: 22,
+                                color: theme.colorScheme.onSurface
+                                    .withOpacity(0.52),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                Divider(
+                  height: 1,
+                  thickness: 1,
+                  indent: 16,
+                  endIndent: 16,
+                  color: dividerColor,
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 11, 14, 13),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                formatID(peer.id),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: theme.colorScheme.onSurface
+                                      .withOpacity(0.48),
+                                ),
+                              ),
+                            ),
+                            if (peer.ownedByMe ||
+                                peer.passwordlessScope == 'shared') ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                key: Key(
+                                    'mobile_peer_passwordless_badge_${peer.id}'),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: accentColor.withOpacity(0.12),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  isZh ? '免密' : 'Direct',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: accentColor,
+                                  ),
+                                ),
+                              ),
+                            ],
+                            if (entry.isShared &&
+                                entry.ownerLabel.isNotEmpty) ...[
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Container(
+                                  key: Key(
+                                      'mobile_peer_shared_badge_${peer.id}'),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 6, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: isDark
+                                        ? Colors.white.withOpacity(0.1)
+                                        : theme
+                                            .colorScheme.secondaryContainer,
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    isZh
+                                        ? '来自 ${entry.ownerLabel}'
+                                        : 'From ${entry.ownerLabel}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: isDark
+                                          ? Colors.white.withOpacity(0.82)
+                                          : theme
+                                              .colorScheme.onSecondaryContainer,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Container(
+                        key: Key('mobile_peer_connect_btn_${peer.id}'),
+                        height: 36,
+                        padding: const EdgeInsets.symmetric(horizontal: 15),
+                        decoration: BoxDecoration(
+                          color: entry.online
+                              ? accentColor
+                              : theme.colorScheme.onSurface
+                                  .withOpacity(isDark ? 0.11 : 0.08),
+                          borderRadius: BorderRadius.circular(18),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.desktop_windows_rounded,
+                              size: 15,
+                              color: entry.online
+                                  ? Colors.white
+                                  : theme.colorScheme.onSurface
+                                      .withOpacity(0.55),
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              entry.online
+                                  ? (isZh ? '远程控制' : 'Control')
+                                  : (isZh ? '连接' : 'Connect'),
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: entry.online
+                                    ? Colors.white
+                                    : theme.colorScheme.onSurface
+                                        .withOpacity(0.58),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ],
                   ),
                 ),
-                IconButton(
-                  key: Key('mobile_peer_star_${peer.id}'),
-                  tooltip: entry.isFavorite
-                      ? (isZh ? '取消收藏' : 'Remove from Favorites')
-                      : (isZh ? '加入收藏' : 'Add to Favorites'),
-                  padding: const EdgeInsets.all(6),
-                  constraints:
-                      const BoxConstraints(minWidth: 38, minHeight: 38),
-                  icon: Icon(
-                    entry.isFavorite
-                        ? Icons.star_rounded
-                        : Icons.star_outline_rounded,
-                    size: 22,
-                    color: entry.isFavorite
-                        ? const Color(0xFFF59E0B)
-                        : theme.colorScheme.onSurface.withOpacity(0.36),
-                  ),
-                  onPressed: () => widget.onToggleFavorite(entry),
-                ),
-                if (widget.onOpenMenu != null)
-                  GestureDetector(
-                    key: Key('mobile_peer_menu_btn_${peer.id}'),
-                    behavior: HitTestBehavior.opaque,
-                    onTapDown: (details) =>
-                        widget.onOpenMenu!(entry, details.globalPosition),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 6, vertical: 8),
-                      child: Icon(
-                        Icons.more_vert_rounded,
-                        size: 20,
-                        color: theme.colorScheme.onSurface.withOpacity(0.45),
-                      ),
-                    ),
-                  ),
               ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _MobilePeersToolIconBtn extends StatelessWidget {
-  final IconData icon;
-  final String tooltip;
-  final bool active;
-  final VoidCallback onPressed;
-
-  const _MobilePeersToolIconBtn({
-    super.key,
-    required this.icon,
-    required this.tooltip,
-    this.active = false,
-    required this.onPressed,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
-    final bg = active
-        ? theme.colorScheme.primary.withOpacity(0.14)
-        : (isDark
-            ? theme.colorScheme.onSurface.withOpacity(0.08)
-            : theme.colorScheme.onSurface.withOpacity(0.055));
-    final border = active
-        ? theme.colorScheme.primary.withOpacity(0.38)
-        : theme.dividerColor.withOpacity(isDark ? 0.25 : 0.18);
-    return Tooltip(
-      message: tooltip,
-      child: Material(
-        color: bg,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(9),
-          side: BorderSide(color: border),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: onPressed,
-          child: SizedBox(
-            width: 34,
-            height: 34,
-            child: Icon(
-              icon,
-              size: 18,
-              color: active
-                  ? theme.colorScheme.primary
-                  : theme.colorScheme.onSurface.withOpacity(0.68),
             ),
           ),
         ),
@@ -2776,11 +2718,7 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
   List<TransferPeer> _importedPeers = const [];
   final Map<String, bool> _onlineOverrides = {};
   final Set<String> _syncedAliases = {};
-  MobilePeerTabKind _activeTab = MobilePeerTabKind.recent;
-  bool _searchExpanded = false;
-  String _searchQuery = '';
-  final TextEditingController _searchController = TextEditingController();
-  final FocusNode _searchFocusNode = FocusNode();
+  MobilePeerTabKind _activeTab = MobilePeerTabKind.myDevices;
 
   String _currentSessionKey() => gFFI.userModel.sessionKey;
 
@@ -2858,8 +2796,6 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
       _onlineHandlerName,
     );
     _onlineTimer?.cancel();
-    _searchController.dispose();
-    _searchFocusNode.dispose();
     super.dispose();
   }
 
@@ -3396,13 +3332,14 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
               ? gFFI.abModel.pendingPreLoginSyncPeers.length
               : 0;
       final isSyncing = gFFI.abModel.syncingPreLoginPeers.value;
-      final isCloudTab = activeTab == MobilePeerTabKind.myDevices ||
-          activeTab == MobilePeerTabKind.shared;
+      final isCloudTab = isLoggedIn &&
+          (activeTab == MobilePeerTabKind.myDevices ||
+              activeTab == MobilePeerTabKind.shared);
       final tabEmpty = activeTab == MobilePeerTabKind.myDevices
-          ? sections.syncedPersonal.isEmpty
-          : (activeTab == MobilePeerTabKind.shared
-              ? sections.shared.isEmpty
-              : (sections.favorites.isEmpty && sections.recent.isEmpty));
+          ? (isLoggedIn
+              ? sections.syncedPersonal.isEmpty
+              : (sections.favorites.isEmpty && sections.recent.isEmpty))
+          : sections.shared.isEmpty;
       final isLoading = isCloudTab &&
           tabEmpty &&
           (gFFI.abModel.currentAbLoading.value ||
@@ -3419,10 +3356,6 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
         isSignedIn: isLoggedIn,
         tabs: tabs,
         activeTab: activeTab,
-        searchExpanded: _searchExpanded,
-        searchQuery: _searchQuery,
-        searchController: _searchController,
-        searchFocusNode: _searchFocusNode,
         isLoading: isLoading,
         errorMessage: errorMessage,
         pendingPreLoginCount: pendingCount,
@@ -3430,23 +3363,6 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
         onSelectTab: (tab) {
           setState(() => _activeTab = tab);
           _queryAllOnlines(force: true);
-        },
-        onToggleSearch: () {
-          setState(() {
-            _searchExpanded = !_searchExpanded;
-            if (!_searchExpanded) {
-              _searchQuery = '';
-              _searchController.clear();
-            }
-          });
-          if (_searchExpanded) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (mounted) _searchFocusNode.requestFocus();
-            });
-          }
-        },
-        onSearchChanged: (value) {
-          setState(() => _searchQuery = value);
         },
         onRefreshTap: () => unawaited(_handleRefresh()),
         onSyncPreLoginPeers: () =>
