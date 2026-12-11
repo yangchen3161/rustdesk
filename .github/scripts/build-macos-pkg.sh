@@ -71,11 +71,16 @@ if [[ "$BUNDLE_ID" != "work.kapi.kapidesk" ]]; then
   exit 1
 fi
 
-BUNDLE_VER="$(/usr/bin/plutil -extract KapiReleaseVersion raw -o - "$INFO_PLIST" 2>/dev/null || /usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$INFO_PLIST")"
+KAPI_VER="$(/usr/bin/plutil -extract KapiReleaseVersion raw -o - "$INFO_PLIST" 2>/dev/null || true)"
 SHORT_VER="$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$INFO_PLIST")"
 BASE_EXPECTED="${VERSION%%[-+]*}"
-if [[ "$BUNDLE_VER" != "$VERSION" && "$SHORT_VER" != "$BASE_EXPECTED" ]]; then
-  echo "Error: app Info.plist version '${BUNDLE_VER}' (short='${SHORT_VER}') != expected '${VERSION}'" >&2
+if [[ -n "$KAPI_VER" ]]; then
+  if [[ "$KAPI_VER" != "$VERSION" ]]; then
+    echo "Error: app Info.plist KapiReleaseVersion '${KAPI_VER}' != expected '${VERSION}'" >&2
+    exit 1
+  fi
+elif [[ "$SHORT_VER" != "$BASE_EXPECTED" ]]; then
+  echo "Error: app Info.plist CFBundleShortVersionString '${SHORT_VER}' != expected '${BASE_EXPECTED}'" >&2
   exit 1
 fi
 
@@ -207,12 +212,8 @@ if [[ -n "$SIGN_IDENTITY" ]]; then
   echo "==> Verifying package signature..."
   SIG_INFO="$(/usr/sbin/pkgutil --check-signature "$OUT_PKG")"
   printf '%s\n' "$SIG_INFO"
-  if ! printf '%s\n' "$SIG_INFO" | /usr/bin/grep -q "Developer ID Installer:"; then
-    echo "Error: signed .pkg is missing Developer ID Installer signature" >&2
-    exit 1
-  fi
-  if ! printf '%s\n' "$SIG_INFO" | /usr/bin/grep -q "(${TEAM_ID})"; then
-    echo "Error: signed .pkg Team ID mismatch (expected ${TEAM_ID})" >&2
+  if ! printf '%s\n' "$SIG_INFO" | /usr/bin/grep -Eq "1\.[[:space:]]+Developer ID Installer:.*\(${TEAM_ID}\)"; then
+    echo "Error: signed .pkg is missing Developer ID Installer certificate for Team ID ${TEAM_ID}" >&2
     exit 1
   fi
 
