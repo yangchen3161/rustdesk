@@ -832,6 +832,40 @@ message MessageQuery {
   int32 switch_display = 1;
 }
 
+// KapiDesk remote lock-screen auto-unlock state pushed by macOS (and future Windows)
+// hosts to authenticated same-account `owner` remote sessions only.
+message KapiRemoteAutoUnlockState {
+  bool supported = 1;
+  bool screen_locked = 2;
+  bool auto_unlock_configured = 3;
+  bool is_prelogin = 4;
+  string os_username = 5;
+  bool prompt_recommended = 6;
+  string prompt_reason = 7;
+}
+
+// Sent exclusively over an authenticated E2E-encrypted same-account `owner` session.
+// Password is verified in-memory on the host and, if `save_to_host` is true, stored
+// solely in the host OS local Keychain (never persisted on mobile or cloud).
+message KapiRemoteAutoUnlockEnrollRequest {
+  string request_id = 1;
+  string username = 2;
+  string password = 3;
+  bool save_to_host = 4;
+  bool unlock_now = 5;
+}
+
+message KapiRemoteAutoUnlockEnrollResponse {
+  string request_id = 1;
+  bool ok = 2;
+  string error_code = 3;
+  bool saved_to_host = 4;
+  bool unlocked = 5;
+  bool screen_locked = 6;
+  bool auto_unlock_configured = 7;
+  bool has_live_state = 8;
+}
+
 message Misc {
   oneof union {
     ChatMessage chat_message = 4;
@@ -875,6 +909,10 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    KapiRemoteAutoUnlockState kapi_auto_unlock_state = 200;
+    KapiRemoteAutoUnlockEnrollRequest kapi_auto_unlock_enroll_request = 201;
+    KapiRemoteAutoUnlockEnrollResponse kapi_auto_unlock_enroll_response = 202;
+    bool kapi_auto_unlock_state_query = 203;
   }
 }
 

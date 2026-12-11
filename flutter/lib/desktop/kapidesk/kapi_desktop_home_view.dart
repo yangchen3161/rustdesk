@@ -8,6 +8,7 @@ import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/kapi_app_updater.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/autocomplete.dart';
+import 'package:flutter_hbb/common/widgets/kapi_auto_unlock_dialog.dart';
 import 'package:flutter_hbb/common/widgets/kapi_update_widgets.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -16,6 +17,7 @@ import 'package:flutter_hbb/desktop/kapidesk/kapi_macos_service_health.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_peers_panel.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_sso_login.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
+import 'package:flutter_hbb/models/kapi_privacy_guard.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
@@ -820,6 +822,30 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
         .catchError((_) => Process.start('/usr/bin/true', const [])));
   }
 
+  Future<void> _configureAutoUnlockFromHome() async {
+    final isZh = _isZhUi;
+    final saved = await showKapiAutoUnlockPasswordDialog(
+      context,
+      isZh: isZh,
+    );
+    if (!saved || !mounted) return;
+    try {
+      if (!isKapiPrivacyGuardEnabled()) {
+        await setKapiPrivacyGuardEnabled(true);
+      }
+      await setKapiAutoUnlockEnabled(true);
+      showToast(isZh ? '已开启锁屏免密自动解锁' : 'Lock-screen auto-unlock enabled');
+    } catch (e) {
+      showToast(formatKapiAutoUnlockError(
+        e,
+        isZh: isZh,
+        isPasswordVerification: false,
+      ));
+    } finally {
+      if (mounted) setState(() {});
+    }
+  }
+
   void _connectTo(String peerId, KapiConnectRequest request) {
     final trimmed = trimID(peerId);
     if (trimmed.isEmpty) return;
@@ -865,6 +891,17 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
             final systemPermissions = _collectPermissions(isOutgoingOnly);
             final isLoggedIn = gFFI.userModel.isLogin;
             final userDisplayName = gFFI.userModel.displayNameOrUserName;
+            final showPasswordlessQuickEntry =
+                !isOutgoingOnly && !disableSettings;
+            final sameAccountPasswordless = showPasswordlessQuickEntry &&
+                isKapiSameAccountConnectEnabled();
+            final privacyGuardEnabled = showPasswordlessQuickEntry &&
+                isMacOS &&
+                isKapiPrivacyGuardEnabled();
+            final autoUnlockEnabled =
+                privacyGuardEnabled && isKapiAutoUnlockEnabled();
+            final autoUnlockPasswordSet =
+                privacyGuardEnabled && hasKapiAutoUnlockPassword();
 
             if (isIncomingOnly) {
               final permSig = systemPermissions
@@ -964,6 +1001,13 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
               },
               onOpenSettings: widget.onOpenSettings,
               onOpenSafetySettings: widget.onOpenSafetySettings,
+              showPasswordlessQuickEntry: showPasswordlessQuickEntry,
+              sameAccountPasswordless: sameAccountPasswordless,
+              autoUnlockEnabled: autoUnlockEnabled,
+              autoUnlockPasswordSet: autoUnlockPasswordSet,
+              onConfigureAutoUnlock: isMacOS
+                  ? () => unawaited(_configureAutoUnlockFromHome())
+                  : null,
               onStartService: () => start_service(true),
               onQuitIncomingOnly: () => SystemNavigator.pop(),
               onConnect: (id, request) => _connectTo(id, request),
@@ -1021,6 +1065,11 @@ class KapiDesktopHomeContent extends StatelessWidget {
   final VoidCallback onRefreshPassword;
   final VoidCallback onOpenSettings;
   final VoidCallback onOpenSafetySettings;
+  final bool showPasswordlessQuickEntry;
+  final bool sameAccountPasswordless;
+  final bool autoUnlockEnabled;
+  final bool autoUnlockPasswordSet;
+  final VoidCallback? onConfigureAutoUnlock;
   final VoidCallback onStartService;
   final VoidCallback? onQuitIncomingOnly;
   final void Function(String peerId, KapiConnectRequest request) onConnect;
@@ -1069,6 +1118,11 @@ class KapiDesktopHomeContent extends StatelessWidget {
     required this.onRefreshPassword,
     required this.onOpenSettings,
     required this.onOpenSafetySettings,
+    this.showPasswordlessQuickEntry = false,
+    this.sameAccountPasswordless = true,
+    this.autoUnlockEnabled = false,
+    this.autoUnlockPasswordSet = false,
+    this.onConfigureAutoUnlock,
     required this.onStartService,
     this.onQuitIncomingOnly,
     required this.onConnect,
@@ -1380,6 +1434,19 @@ class KapiDesktopHomeContent extends StatelessWidget {
             onTap: () {},
           ),
           if (!disableSettings) ...[
+            const SizedBox(height: 3),
+            _SidebarNavItem(
+              key: const Key('kapi_home_sidebar_passwordless_btn'),
+              palette: p,
+              icon: Icons.vpn_key_outlined,
+              label: isZh ? '免密与安全' : 'Passwordless',
+              selected: false,
+              trailingDotColor: showPasswordlessQuickEntry &&
+                      !(autoUnlockEnabled && autoUnlockPasswordSet)
+                  ? p.amber
+                  : null,
+              onTap: onOpenSafetySettings,
+            ),
             const SizedBox(height: 3),
             _SidebarNavItem(
               key: const Key('kapi_home_sidebar_settings_btn'),
@@ -2164,6 +2231,125 @@ class KapiDesktopHomeContent extends StatelessWidget {
             child: Divider(height: 1, color: p.border),
           ),
           _buildAccessRow(p, isZh),
+          if (showPasswordlessQuickEntry) ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Divider(height: 1, color: p.border),
+            ),
+            _buildPasswordlessQuickRow(p, isZh),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPasswordlessQuickRow(KapiDesktopPalette p, bool isZh) {
+    final autoUnlockReady = autoUnlockEnabled && autoUnlockPasswordSet;
+    final canQuickConfigure = onConfigureAutoUnlock != null && !autoUnlockReady;
+    final String statusLabel;
+    if (autoUnlockReady) {
+      statusLabel = isZh ? '锁屏免密已开启' : 'Auto-unlock ready';
+    } else if (onConfigureAutoUnlock != null) {
+      statusLabel = sameAccountPasswordless
+          ? (isZh ? '锁屏免密未开启' : 'Lock-screen unlock off')
+          : (isZh ? '免密连接未开启' : 'Passwordless off');
+    } else {
+      statusLabel = sameAccountPasswordless
+          ? (isZh ? '同账号免密已开启' : 'Passwordless enabled')
+          : (isZh ? '免密连接未开启' : 'Passwordless off');
+    }
+
+    return Container(
+      key: const Key('kapi_home_passwordless_row'),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: autoUnlockReady ? p.greenSoft : p.accentSoft,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: autoUnlockReady
+              ? p.green.withOpacity(0.28)
+              : p.accent.withOpacity(0.28),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            autoUnlockReady
+                ? Icons.lock_open_rounded
+                : Icons.vpn_key_outlined,
+            size: 14,
+            color: autoUnlockReady ? p.green : p.accentText,
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              statusLabel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: autoUnlockReady ? p.green : p.accentText,
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          if (canQuickConfigure)
+            SizedBox(
+              height: 24,
+              child: ElevatedButton(
+                key: const Key('kapi_home_auto_unlock_btn'),
+                onPressed: onConfigureAutoUnlock,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: p.accent,
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
+                  minimumSize: const Size(0, 24),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                ),
+                child: Text(
+                  isZh ? '一键开启' : 'Set up',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            )
+          else
+            SizedBox(
+              height: 24,
+              child: OutlinedButton(
+                key: const Key('kapi_home_passwordless_settings_btn'),
+                onPressed: onOpenSafetySettings,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: autoUnlockReady ? p.green : p.accentText,
+                  side: BorderSide(
+                    color: autoUnlockReady
+                        ? p.green.withOpacity(0.35)
+                        : p.accent.withOpacity(0.35),
+                  ),
+                  backgroundColor: p.surface,
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
+                  minimumSize: const Size(0, 24),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                ),
+                child: Text(
+                  isZh ? '免密设置' : 'Manage',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
         ],
       ),
     );
@@ -2499,6 +2685,7 @@ class _SidebarNavItem extends StatelessWidget {
   final IconData icon;
   final String label;
   final bool selected;
+  final Color? trailingDotColor;
   final VoidCallback onTap;
 
   const _SidebarNavItem({
@@ -2507,6 +2694,7 @@ class _SidebarNavItem extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.selected,
+    this.trailingDotColor,
     required this.onTap,
   }) : super(key: key);
 
@@ -2542,6 +2730,17 @@ class _SidebarNavItem extends StatelessWidget {
                   ),
                 ),
               ),
+              if (trailingDotColor != null) ...[
+                const SizedBox(width: 6),
+                Container(
+                  width: 7,
+                  height: 7,
+                  decoration: BoxDecoration(
+                    color: trailingDotColor,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ],
             ],
           ),
         ),

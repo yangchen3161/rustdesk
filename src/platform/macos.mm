@@ -2551,6 +2551,78 @@ extern "C" bool MacLockScreenImmediate() {
     return true;
 }
 
+extern "C" bool MacGetCurrentUsername(char *buf, size_t bufLen) {
+    @autoreleasepool {
+        if (buf == NULL || bufLen == 0) {
+            return false;
+        }
+        buf[0] = '\0';
+        NSString *username = NSUserName();
+        if (username == nil || username.length == 0) {
+            return false;
+        }
+        const char *utf8 = [username UTF8String];
+        if (utf8 == NULL) {
+            return false;
+        }
+        size_t len = strlen(utf8);
+        if (len == 0 || len + 1 > bufLen) {
+            return false;
+        }
+        memcpy(buf, utf8, len + 1);
+        return true;
+    }
+}
+
+// Verifies password against the current local macOS user via OpenDirectory.
+// Returns: 0 = ok, 1 = invalid input, 2 = wrong password, 4 = OD error.
+static int32_t VerifyLocalUserPasswordOD(NSString *username,
+                                         const char *passwordUtf8,
+                                         size_t rawLen) {
+    if (username == nil || username.length == 0) {
+        return 4;
+    }
+    if (passwordUtf8 == NULL || rawLen == 0) {
+        return 1;
+    }
+    NSString *pwd = [[[NSString alloc] initWithBytes:passwordUtf8
+                                              length:rawLen
+                                            encoding:NSUTF8StringEncoding] autorelease];
+    if (pwd == nil || pwd.length == 0) {
+        return 1;
+    }
+    NSError *odErr = nil;
+    ODNode *node = [ODNode nodeWithSession:[ODSession defaultSession]
+                                      name:@"/Local/Default"
+                                     error:&odErr];
+    if (node == nil) {
+        return 4;
+    }
+    ODRecord *record = [node recordWithRecordType:kODRecordTypeUsers
+                                             name:username
+                                       attributes:nil
+                                            error:&odErr];
+    if (record == nil) {
+        return 4;
+    }
+    BOOL verified = [record verifyPassword:pwd error:&odErr];
+    return verified ? 0 : 2;
+}
+
+// Verifies password against the current local macOS user via OpenDirectory without
+// persisting to Keychain (used for one-shot remote unlock without saving).
+// Returns: 0 = ok, 1 = invalid input, 2 = wrong password, 4 = OD error.
+extern "C" int32_t MacVerifyAutoUnlockPasswordOnly(const char *passwordUtf8) {
+    @autoreleasepool {
+        if (passwordUtf8 == NULL || passwordUtf8[0] == '\0') {
+            return 1;
+        }
+        NSString *username = NSUserName();
+        size_t rawLen = strlen(passwordUtf8);
+        return VerifyLocalUserPasswordOD(username, passwordUtf8, rawLen);
+    }
+}
+
 // Verifies password against the current local macOS user via OpenDirectory before
 // saving exclusively in the user's local macOS Login Keychain.
 // Returns: 0 = ok, 1 = invalid input, 2 = wrong password, 3 = keychain write failed, 4 = OD error.
@@ -2564,30 +2636,9 @@ extern "C" int32_t MacVerifyAndStoreAutoUnlockPassword(const char *passwordUtf8)
             return 4;
         }
         size_t rawLen = strlen(passwordUtf8);
-        NSString *pwd = [[[NSString alloc] initWithBytes:passwordUtf8
-                                                  length:rawLen
-                                                encoding:NSUTF8StringEncoding] autorelease];
-        if (pwd == nil || pwd.length == 0) {
-            return 1;
-        }
-
-        NSError *odErr = nil;
-        ODNode *node = [ODNode nodeWithSession:[ODSession defaultSession]
-                                          name:@"/Local/Default"
-                                         error:&odErr];
-        if (node == nil) {
-            return 4;
-        }
-        ODRecord *record = [node recordWithRecordType:kODRecordTypeUsers
-                                                 name:username
-                                           attributes:nil
-                                                error:&odErr];
-        if (record == nil) {
-            return 4;
-        }
-        BOOL verified = [record verifyPassword:pwd error:&odErr];
-        if (!verified) {
-            return 2;
+        int32_t verifyRc = VerifyLocalUserPasswordOD(username, passwordUtf8, rawLen);
+        if (verifyRc != 0) {
+            return verifyRc;
         }
 
         NSMutableData *secretData = [[NSMutableData alloc] initWithBytes:passwordUtf8 length:rawLen];
@@ -2599,6 +2650,7 @@ extern "C" int32_t MacVerifyAndStoreAutoUnlockPassword(const char *passwordUtf8)
             (id)kSecClass: (id)kSecClassGenericPassword,
             (id)kSecAttrService: kKapiAutoUnlockKeychainService,
             (id)kSecAttrAccount: username,
+            (id)kSecUseAuthenticationUI: (id)kSecUseAuthenticationUIFail,
         };
         NSDictionary *attrs = @{
             (id)kSecValueData: secretData,
@@ -2877,19 +2929,38 @@ static void PostKapiTaggedUnicodeUnits(CGEventSourceRef src, const UniChar *unit
     }
 }
 
+// Shared Lock Screen password injection core. Always verifies Lock Screen state
+// before every keystroke and zeroizes all password buffers before returning.
 // Returns:
 //   2 = already unlocked before Return was submitted
 //   1 = unlocked after Return was submitted (MacIsScreenLocked() == false verified)
 //   0 = password & Return submitted, screen remained locked after grace wait (likely changed/wrong password)
-//  -1 = aborted BEFORE Return was submitted (privacy guard ended, epoch changed, or missing Keychain item)
+//  -1 = aborted BEFORE Return was submitted (privacy guard ended, epoch changed, or invalid input)
 //  -2 = aborted AFTER Return was submitted (privacy guard ended / epoch changed while waiting for unlock)
-extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
-                                                    uint32_t preKeyDelayMs,
-                                                    uint32_t unlockWaitBudgetMs) {
+static int32_t PerformLockScreenUnlockWithUtf8(uint64_t expectedEpoch,
+                                               bool requirePrivacyShield,
+                                               std::vector<uint8_t> &utf8Buf,
+                                               uint32_t preKeyDelayMs,
+                                               uint32_t unlockWaitBudgetMs) {
     @autoreleasepool {
+        auto zeroizeInput = [&]() {
+            if (!utf8Buf.empty()) {
+                ZeroizeBuffer(utf8Buf.data(), utf8Buf.size());
+                utf8Buf.clear();
+            }
+        };
         auto isEpochStillActive = [&]() -> bool {
+            if (!requirePrivacyShield) {
+                return true;
+            }
             std::lock_guard<std::mutex> lock(g_privacyModeMutex);
             return g_privacyModeActive && g_privacyModeEpoch == expectedEpoch;
+        };
+        auto isStillSafeToType = [&]() -> bool {
+            if (requirePrivacyShield) {
+                return IsAutoUnlockStillSafe(expectedEpoch);
+            }
+            return MacIsScreenLocked();
         };
         auto preReturnAbortCode = [&]() -> int32_t {
             if (!isEpochStillActive()) {
@@ -2898,47 +2969,26 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
             return !MacIsScreenLocked() ? 2 : -1;
         };
 
-        if (expectedEpoch == 0 || !isEpochStillActive()) {
+        if (utf8Buf.empty()) {
+            return -1;
+        }
+        if (requirePrivacyShield && (expectedEpoch == 0 || !isEpochStillActive())) {
+            zeroizeInput();
             return -1;
         }
         if (!MacIsScreenLocked()) {
+            zeroizeInput();
             return 2;
         }
-        // Fail closed: if Wallpaper Mode was carried over onto Lock Screen (e.g. rapid
-        // same-session reconnect during on_close's lock wait), re-enforce Gamma blackout
-        // BEFORE waking the display or posting any keystrokes so bystanders never see Lock Screen.
-        if (!MacEnsureBlackoutForLockScreen(expectedEpoch, true)) {
-            return -1;
-        }
-        NSString *username = NSUserName();
-        if (username == nil || username.length == 0) {
-            return -1;
-        }
-        NSDictionary *query = @{
-            (id)kSecClass: (id)kSecClassGenericPassword,
-            (id)kSecAttrService: kKapiAutoUnlockKeychainService,
-            (id)kSecAttrAccount: username,
-            (id)kSecReturnData: @YES,
-            (id)kSecMatchLimit: (id)kSecMatchLimitOne,
-            (id)kSecUseAuthenticationUI: (id)kSecUseAuthenticationUIFail,
-        };
-        CFTypeRef rawResult = NULL;
-        OSStatus status = SecItemCopyMatching((CFDictionaryRef)query, &rawResult);
-        if (status != errSecSuccess || rawResult == NULL) {
-            if (rawResult != NULL) {
-                CFRelease(rawResult);
+        if (requirePrivacyShield) {
+            // Fail closed: if Wallpaper Mode was carried over onto Lock Screen (e.g. rapid
+            // same-session reconnect during on_close's lock wait), re-enforce Gamma blackout
+            // BEFORE waking the display or posting any keystrokes so bystanders never see Lock Screen.
+            if (!MacEnsureBlackoutForLockScreen(expectedEpoch, true)) {
+                zeroizeInput();
+                return -1;
             }
-            return -1;
         }
-        CFDataRef secretRef = (CFDataRef)rawResult;
-        CFIndex byteLen = CFDataGetLength(secretRef);
-        if (byteLen <= 0) {
-            CFRelease(secretRef);
-            return -1;
-        }
-        std::vector<uint8_t> utf8Buf((size_t)byteLen);
-        CFDataGetBytes(secretRef, CFRangeMake(0, byteLen), utf8Buf.data());
-        CFRelease(secretRef);
 
         CFStringRef cfPwd = CFStringCreateWithBytes(
             kCFAllocatorDefault,
@@ -2946,7 +2996,7 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
             (CFIndex)utf8Buf.size(),
             kCFStringEncodingUTF8,
             false);
-        ZeroizeBuffer(utf8Buf.data(), utf8Buf.size());
+        zeroizeInput();
         if (cfPwd == NULL) {
             return -1;
         }
@@ -2978,7 +3028,7 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
             }
         }
 
-        if (!IsAutoUnlockStillSafe(expectedEpoch)) {
+        if (!isStillSafeToType()) {
             ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
             return preReturnAbortCode();
         }
@@ -2990,8 +3040,8 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
         }
 
         // Clear any stray partial characters in the Lock Screen password field (Cmd+A, Backspace),
-        // re-verifying Lock Screen + active Privacy Guard epoch before each step.
-        if (!IsAutoUnlockStillSafe(expectedEpoch)) {
+        // re-verifying Lock Screen (+ active Privacy Guard epoch when required) before each step.
+        if (!isStillSafeToType()) {
             CFRelease(src);
             ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
             return preReturnAbortCode();
@@ -3000,7 +3050,7 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
         PostKapiTaggedKey(src, 0x00 /* kVK_ANSI_A */, kCGEventFlagMaskCommand, false);
         usleep(10000);
 
-        if (!IsAutoUnlockStillSafe(expectedEpoch)) {
+        if (!isStillSafeToType()) {
             CFRelease(src);
             ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
             return preReturnAbortCode();
@@ -3010,7 +3060,7 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
         usleep(15000);
 
         for (size_t i = 0; i < chars.size(); i++) {
-            if (!IsAutoUnlockStillSafe(expectedEpoch)) {
+            if (!isStillSafeToType()) {
                 CFRelease(src);
                 ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
                 return preReturnAbortCode();
@@ -3032,7 +3082,7 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
         ZeroizeBuffer(chars.data(), chars.size() * sizeof(UniChar));
 
         usleep(15000);
-        if (!IsAutoUnlockStillSafe(expectedEpoch)) {
+        if (!isStillSafeToType()) {
             CFRelease(src);
             return preReturnAbortCode();
         }
@@ -3058,39 +3108,41 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
             }
         }
 
-        // Capture current generation AFTER MacWakeDisplay() and unlock polling (while still
-        // holding AUTO_UNLOCK_EXEC_LOCK) so display reconfigurations caused by waking the monitor
-        // do not suppress the post-unlock blackout monitor re-arm and instant wallpaper upgrade,
-        // while any subsequent preemptive lock-settle blackout still invalidates this block.
-        uint64_t postUnlockGen = 0;
-        bool postUnlockSafe = false;
-        {
-            std::lock_guard<std::mutex> lock(g_privacyModeMutex);
-            if (g_privacyModeActive && g_privacyModeEpoch == expectedEpoch &&
-                !g_deferWallpaperUpgradeForLockSettle && !g_privacyModeUsingWallpaper) {
-                postUnlockGen = g_wallpaperGeneration;
-                postUnlockSafe = true;
-            }
-        }
-        if (postUnlockSafe) {
-            dispatch_async(dispatch_get_main_queue(), ^{
+        if (requirePrivacyShield) {
+            // Capture current generation AFTER MacWakeDisplay() and unlock polling (while still
+            // holding AUTO_UNLOCK_EXEC_LOCK) so display reconfigurations caused by waking the monitor
+            // do not suppress the post-unlock blackout monitor re-arm and instant wallpaper upgrade,
+            // while any subsequent preemptive lock-settle blackout still invalidates this block.
+            uint64_t postUnlockGen = 0;
+            bool postUnlockSafe = false;
+            {
                 std::lock_guard<std::mutex> lock(g_privacyModeMutex);
                 if (g_privacyModeActive && g_privacyModeEpoch == expectedEpoch &&
-                    g_wallpaperGeneration == postUnlockGen &&
                     !g_deferWallpaperUpgradeForLockSettle && !g_privacyModeUsingWallpaper) {
-                    ScheduleDelayedBlackoutReapplication("after auto-unlock transition");
-                    if (g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported()) {
-                        if (unlocked && !MacIsScreenLocked() && !g_wallpaperUpgradeInFlight &&
-                            (g_eventTap != NULL || SetupEventTapOnMainThread()) &&
-                            KapiScrapIsSckSupported()) {
-                            g_unlockUpgradePollingActive = false;
-                            ScheduleWallpaperUpgradeFromBlackout(expectedEpoch, 10);
-                        } else {
-                            StartWallpaperUpgradeAfterUnlockLocked(expectedEpoch, 80);
+                    postUnlockGen = g_wallpaperGeneration;
+                    postUnlockSafe = true;
+                }
+            }
+            if (postUnlockSafe) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+                    if (g_privacyModeActive && g_privacyModeEpoch == expectedEpoch &&
+                        g_wallpaperGeneration == postUnlockGen &&
+                        !g_deferWallpaperUpgradeForLockSettle && !g_privacyModeUsingWallpaper) {
+                        ScheduleDelayedBlackoutReapplication("after auto-unlock transition");
+                        if (g_privacyModeWantsWallpaper && KapiScrapIsSckOsSupported()) {
+                            if (unlocked && !MacIsScreenLocked() && !g_wallpaperUpgradeInFlight &&
+                                (g_eventTap != NULL || SetupEventTapOnMainThread()) &&
+                                KapiScrapIsSckSupported()) {
+                                g_unlockUpgradePollingActive = false;
+                                ScheduleWallpaperUpgradeFromBlackout(expectedEpoch, 10);
+                            } else {
+                                StartWallpaperUpgradeAfterUnlockLocked(expectedEpoch, 80);
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
         }
 
         if (unlocked) {
@@ -3101,6 +3153,90 @@ extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
         }
         return 0;
     }
+}
+
+extern "C" int32_t MacPerformAutoUnlockFromKeychain(uint64_t expectedEpoch,
+                                                    uint32_t preKeyDelayMs,
+                                                    uint32_t unlockWaitBudgetMs) {
+    @autoreleasepool {
+        if (expectedEpoch == 0) {
+            return -1;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+            if (!g_privacyModeActive || g_privacyModeEpoch != expectedEpoch) {
+                return -1;
+            }
+        }
+        if (!MacIsScreenLocked()) {
+            return 2;
+        }
+        NSString *username = NSUserName();
+        if (username == nil || username.length == 0) {
+            return -1;
+        }
+        NSDictionary *query = @{
+            (id)kSecClass: (id)kSecClassGenericPassword,
+            (id)kSecAttrService: kKapiAutoUnlockKeychainService,
+            (id)kSecAttrAccount: username,
+            (id)kSecReturnData: @YES,
+            (id)kSecMatchLimit: (id)kSecMatchLimitOne,
+            (id)kSecUseAuthenticationUI: (id)kSecUseAuthenticationUIFail,
+        };
+        CFTypeRef rawResult = NULL;
+        OSStatus status = SecItemCopyMatching((CFDictionaryRef)query, &rawResult);
+        if (status != errSecSuccess || rawResult == NULL) {
+            if (rawResult != NULL) {
+                CFRelease(rawResult);
+            }
+            return -1;
+        }
+        CFDataRef secretRef = (CFDataRef)rawResult;
+        CFIndex byteLen = CFDataGetLength(secretRef);
+        if (byteLen <= 0) {
+            CFRelease(secretRef);
+            return -1;
+        }
+        std::vector<uint8_t> utf8Buf((size_t)byteLen);
+        CFDataGetBytes(secretRef, CFRangeMake(0, byteLen), utf8Buf.data());
+        CFRelease(secretRef);
+
+        int32_t rc = PerformLockScreenUnlockWithUtf8(
+            expectedEpoch,
+            true,
+            utf8Buf,
+            preKeyDelayMs,
+            unlockWaitBudgetMs);
+        if (!utf8Buf.empty()) {
+            ZeroizeBuffer(utf8Buf.data(), utf8Buf.size());
+        }
+        return rc;
+    }
+}
+
+extern "C" int32_t MacPerformOneShotUnlockWithPassword(uint64_t expectedEpoch,
+                                                       bool requirePrivacyShield,
+                                                       const char *passwordUtf8,
+                                                       uint32_t preKeyDelayMs,
+                                                       uint32_t unlockWaitBudgetMs) {
+    if (passwordUtf8 == NULL || passwordUtf8[0] == '\0') {
+        return -1;
+    }
+    size_t len = strlen(passwordUtf8);
+    if (len == 0) {
+        return -1;
+    }
+    std::vector<uint8_t> utf8Buf((const uint8_t *)passwordUtf8, (const uint8_t *)passwordUtf8 + len);
+    int32_t rc = PerformLockScreenUnlockWithUtf8(
+        expectedEpoch,
+        requirePrivacyShield,
+        utf8Buf,
+        preKeyDelayMs,
+        unlockWaitBudgetMs);
+    if (!utf8Buf.empty()) {
+        ZeroizeBuffer(utf8Buf.data(), utf8Buf.size());
+    }
+    return rc;
 }
 
 // Cooperatively hands macOS foreground activation from the --server / tray helper

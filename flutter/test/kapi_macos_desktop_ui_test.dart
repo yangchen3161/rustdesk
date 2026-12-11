@@ -2094,5 +2094,91 @@ void main() {
         expect(rest[i], greaterThan(rest[i - 1]));
       }
     });
+
+    testWidgets(
+        'macOS Home exposes prominent passwordless sidebar entry and one-click auto-unlock card strip',
+        (tester) async {
+      kapiTranslateOverride = (key) => key == 'Login' ? '登录' : key;
+      var safetyOpened = 0;
+      var autoUnlockTapped = 0;
+
+      Widget buildHome({
+        required bool autoUnlockEnabled,
+        required bool autoUnlockPasswordSet,
+        bool isIncomingOnly = false,
+      }) {
+        return _wrapTheme(
+          KapiDesktopHomeContent(
+            serverId: '124 562 959',
+            password: 'secret',
+            showOneTimePassword: true,
+            passwordVisible: false,
+            isIncomingOnly: isIncomingOnly,
+            isOutgoingOnly: false,
+            disableSettings: false,
+            serviceStopped: false,
+            serviceStatus: SvcStatus.ready,
+            systemError: '',
+            idController: IDTextEditingController(),
+            onCopyId: () {},
+            onCopyPassword: () {},
+            onTogglePasswordVisible: () {},
+            onRefreshPassword: () {},
+            onOpenSettings: () {},
+            onOpenSafetySettings: () => safetyOpened++,
+            showPasswordlessQuickEntry: true,
+            sameAccountPasswordless: true,
+            autoUnlockEnabled: autoUnlockEnabled,
+            autoUnlockPasswordSet: autoUnlockPasswordSet,
+            onConfigureAutoUnlock: () => autoUnlockTapped++,
+            onStartService: () {},
+            onConnect: (_, __) {},
+          ),
+        );
+      }
+
+      // When lock-screen auto-unlock is not yet configured -> prominent 一键开启 CTA + sidebar 免密与安全.
+      await tester.pumpWidget(buildHome(
+        autoUnlockEnabled: false,
+        autoUnlockPasswordSet: false,
+      ));
+      expect(find.byKey(const Key('kapi_home_sidebar_passwordless_btn')),
+          findsOneWidget);
+      expect(find.byKey(const Key('kapi_home_passwordless_row')),
+          findsOneWidget);
+      expect(find.text('锁屏免密未开启'), findsOneWidget);
+      expect(find.byKey(const Key('kapi_home_auto_unlock_btn')),
+          findsOneWidget);
+      await tester.tap(find.byKey(const Key('kapi_home_auto_unlock_btn')));
+      expect(autoUnlockTapped, 1);
+      await tester
+          .tap(find.byKey(const Key('kapi_home_sidebar_passwordless_btn')));
+      expect(safetyOpened, 1);
+      expect(tester.takeException(), isNull);
+
+      // When lock-screen auto-unlock is ready -> green status + 免密设置 manage button.
+      await tester.pumpWidget(buildHome(
+        autoUnlockEnabled: true,
+        autoUnlockPasswordSet: true,
+      ));
+      expect(find.text('锁屏免密已开启'), findsOneWidget);
+      expect(find.byKey(const Key('kapi_home_auto_unlock_btn')), findsNothing);
+      expect(find.byKey(const Key('kapi_home_passwordless_settings_btn')),
+          findsOneWidget);
+      await tester
+          .tap(find.byKey(const Key('kapi_home_passwordless_settings_btn')));
+      expect(safetyOpened, 2);
+      expect(tester.takeException(), isNull);
+
+      // Incoming-only narrow (280px) card renders cleanly with zero overflow.
+      await tester.pumpWidget(buildHome(
+        autoUnlockEnabled: false,
+        autoUnlockPasswordSet: false,
+        isIncomingOnly: true,
+      ));
+      expect(find.byKey(const Key('kapi_home_passwordless_row')),
+          findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
   });
 }

@@ -1728,6 +1728,62 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Message(msg));
     }
 
+    pub fn query_kapi_remote_auto_unlock_state(&self) {
+        let mut misc = Misc::new();
+        misc.set_kapi_auto_unlock_state_query(true);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.send(Data::Message(msg));
+    }
+
+    pub fn send_kapi_remote_auto_unlock_enroll(&self, mut req: KapiRemoteAutoUnlockEnrollRequest) {
+        let req_id = req.request_id.clone();
+        let mut misc = Misc::new();
+        misc.set_kapi_auto_unlock_enroll_request(std::mem::take(&mut req));
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        let send_err = match self.sender.read().unwrap().as_ref() {
+            Some(sender) => match sender.send(Data::Message(msg)) {
+                Ok(()) => None,
+                Err(mpsc::error::SendError(mut unsent)) => {
+                    if let Data::Message(ref mut m) = unsent {
+                        if let Some(message::Union::Misc(ref mut ms)) = m.union {
+                            if let Some(misc::Union::KapiAutoUnlockEnrollRequest(ref mut r)) =
+                                ms.union
+                            {
+                                crate::kapi_privacy_guard::zeroize_string_bytes(&mut r.password);
+                            }
+                        }
+                    }
+                    Some(crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_SESSION_NOT_CONNECTED)
+                }
+            },
+            None => {
+                if let Some(message::Union::Misc(ref mut ms)) = msg.union {
+                    if let Some(misc::Union::KapiAutoUnlockEnrollRequest(ref mut r)) = ms.union {
+                        crate::kapi_privacy_guard::zeroize_string_bytes(&mut r.password);
+                    }
+                }
+                Some(crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_SESSION_NOT_CONNECTED)
+            }
+        };
+        if let Some(err_code) = send_err {
+            self.ui_handler.push_custom_event(
+                "kapi_auto_unlock_enroll_response",
+                &[
+                    ("request_id", &req_id),
+                    ("ok", "false"),
+                    ("error_code", err_code),
+                    ("saved_to_host", "false"),
+                    ("unlocked", "false"),
+                    ("screen_locked", "false"),
+                    ("auto_unlock_configured", "false"),
+                    ("has_live_state", "false"),
+                ],
+            );
+        }
+    }
+
     pub fn get_conn_token(&self) -> Option<String> {
         self.lc.read().unwrap().get_conn_token()
     }

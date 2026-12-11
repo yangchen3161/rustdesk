@@ -414,6 +414,7 @@ pub struct Connection<'a> {
     lock_after_session_end: bool,
     kapi_ticket_scope: Option<String>,
     kapi_privacy_guard_active: bool,
+    kapi_auto_unlock_failed_on_connect: bool,
     show_remote_cursor: bool,
     // by peer
     ip: String,
@@ -661,6 +662,7 @@ impl Connection<'_> {
             lock_after_session_end: false,
             kapi_ticket_scope: None,
             kapi_privacy_guard_active: false,
+            kapi_auto_unlock_failed_on_connect: false,
             show_remote_cursor: false,
             follow_remote_cursor: false,
             follow_remote_window: false,
@@ -2559,6 +2561,7 @@ impl Connection<'_> {
                 if !self.apply_kapi_privacy_guard_on_connect().await {
                     return false;
                 }
+                self.send_kapi_remote_auto_unlock_state(true).await;
                 if privacy_mode::get_privacy_mode_conn_id().map_or(true, |id| {
                     id == privacy_mode::INVALID_PRIVACY_MODE_CONN_ID || id == self.inner.id()
                 }) {
@@ -2908,9 +2911,11 @@ impl Connection<'_> {
 
                         match unlock_outcome {
                             crate::kapi_privacy_guard::AutoUnlockOutcome::Unlocked => {
+                                self.kapi_auto_unlock_failed_on_connect = false;
                                 propagate_auto_unlocked(conn_id, &session_key);
                             }
                             crate::kapi_privacy_guard::AutoUnlockOutcome::FailedWrongOrBlocked => {
+                                self.kapi_auto_unlock_failed_on_connect = true;
                                 // Fail-closed: Return was already posted and LoginWindow may still
                                 // finish authenticating after the 2.2s grace wait (e.g. FileVault/MDM).
                                 // Keep `session_auto_unlocked` latched; locking an already-locked screen
@@ -2928,6 +2933,7 @@ impl Connection<'_> {
                                 propagate_auto_unlocked(conn_id, &session_key);
                             }
                             crate::kapi_privacy_guard::AutoUnlockOutcome::CooldownActive => {
+                                self.kapi_auto_unlock_failed_on_connect = true;
                                 crate::kapi_privacy_guard::abort_epoch_auto_unlock(initial_epoch);
                                 if !already_auto_unlocked
                                     && !crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
@@ -2977,6 +2983,567 @@ impl Connection<'_> {
             return false;
         }
         true
+    }
+
+    /// Sends current lock-screen & Keychain auto-unlock status exclusively to authenticated,
+    /// E2E-encrypted same-account `owner` remote desktop sessions on supported hosts (macOS).
+    async fn send_kapi_remote_auto_unlock_state(&mut self, allow_prompt: bool) {
+        if !crate::kapi_privacy_guard::is_remote_auto_unlock_supported_platform()
+            || !self.stream.is_secured()
+            || !self.is_authed_remote_conn()
+            || self.kapi_ticket_scope.as_deref() != Some("owner")
+            || !self.peer_keyboard_enabled()
+        {
+            return;
+        }
+        let saved_password_failed = self.kapi_auto_unlock_failed_on_connect;
+        let state = tokio::task::spawn_blocking(move || {
+            let screen_locked = crate::kapi_privacy_guard::is_screen_locked_fast();
+            let is_prelogin = crate::platform::is_prelogin();
+            let auto_unlock_configured = crate::kapi_privacy_guard::is_auto_unlock_enabled()
+                && crate::kapi_privacy_guard::has_auto_unlock_password();
+            let os_username = crate::kapi_privacy_guard::current_console_username();
+            let (prompt_recommended, prompt_reason) = if allow_prompt {
+                crate::kapi_privacy_guard::compute_remote_auto_unlock_prompt(
+                    true,
+                    screen_locked,
+                    is_prelogin,
+                    auto_unlock_configured,
+                    saved_password_failed,
+                )
+            } else {
+                (false, "")
+            };
+            KapiRemoteAutoUnlockState {
+                supported: true,
+                screen_locked,
+                auto_unlock_configured,
+                is_prelogin,
+                os_username,
+                prompt_recommended,
+                prompt_reason: prompt_reason.to_owned(),
+                ..Default::default()
+            }
+        })
+        .await;
+        if let Ok(state) = state {
+            let mut misc = Misc::new();
+            misc.set_kapi_auto_unlock_state(state);
+            let mut msg = Message::new();
+            msg.set_misc(misc);
+            self.send(msg).await;
+        }
+    }
+
+    async fn fetch_kapi_remote_auto_unlock_live_status() -> (bool, bool) {
+        tokio::task::spawn_blocking(|| {
+            let locked = crate::kapi_privacy_guard::is_screen_locked_fast();
+            let configured = crate::kapi_privacy_guard::is_auto_unlock_enabled()
+                && crate::kapi_privacy_guard::has_auto_unlock_password();
+            (locked, configured)
+        })
+        .await
+        .unwrap_or((false, false))
+    }
+
+    async fn send_kapi_remote_auto_unlock_enroll_response(
+        &mut self,
+        resp: KapiRemoteAutoUnlockEnrollResponse,
+    ) {
+        let mut misc = Misc::new();
+        misc.set_kapi_auto_unlock_enroll_response(resp);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.send(msg).await;
+    }
+
+    fn zeroize_kapi_unlock_secrets(msg: &mut Message) {
+        if let Some(message::Union::Misc(misc)) = &mut msg.union {
+            if let Some(misc::Union::KapiAutoUnlockEnrollRequest(req)) = &mut misc.union {
+                crate::kapi_privacy_guard::zeroize_string_bytes(&mut req.password);
+            }
+        }
+    }
+
+    async fn handle_kapi_remote_auto_unlock_enroll(
+        &mut self,
+        req: &mut KapiRemoteAutoUnlockEnrollRequest,
+    ) {
+        let request_id =
+            crate::kapi_privacy_guard::sanitize_remote_auto_unlock_request_id(&req.request_id);
+        let requested_username = std::mem::take(&mut req.username);
+        let password =
+            crate::kapi_privacy_guard::ZeroizingPassword::new(std::mem::take(&mut req.password));
+        let save_to_host = req.save_to_host;
+        let unlock_now = req.unlock_now;
+
+        // Check cheap in-memory platform / encryption / owner-scope gates FIRST before
+        // spawning external OS subprocesses (`is_prelogin`).
+        if let Err(err_code) = crate::kapi_privacy_guard::evaluate_remote_auto_unlock_access(
+            crate::kapi_privacy_guard::is_remote_auto_unlock_supported_platform(),
+            self.stream.is_secured(),
+            self.is_authed_remote_conn(),
+            self.kapi_ticket_scope.as_deref(),
+            self.peer_keyboard_enabled(),
+            false,
+        ) {
+            self.send_kapi_remote_auto_unlock_enroll_response(KapiRemoteAutoUnlockEnrollResponse {
+                request_id,
+                ok: false,
+                error_code: err_code.to_owned(),
+                has_live_state: false,
+                ..Default::default()
+            })
+            .await;
+            return;
+        }
+
+        let is_prelogin = tokio::task::spawn_blocking(crate::platform::is_prelogin)
+            .await
+            .unwrap_or(false);
+        if let Err(err_code) = crate::kapi_privacy_guard::evaluate_remote_auto_unlock_access(
+            true,
+            true,
+            true,
+            Some("owner"),
+            true,
+            is_prelogin,
+        ) {
+            self.send_kapi_remote_auto_unlock_enroll_response(KapiRemoteAutoUnlockEnrollResponse {
+                request_id,
+                ok: false,
+                error_code: err_code.to_owned(),
+                has_live_state: false,
+                ..Default::default()
+            })
+            .await;
+            return;
+        }
+
+        if let Err(err_code) =
+            crate::kapi_privacy_guard::validate_remote_auto_unlock_password(password.as_str())
+        {
+            let (screen_locked, auto_unlock_configured) =
+                Self::fetch_kapi_remote_auto_unlock_live_status().await;
+            self.send_kapi_remote_auto_unlock_enroll_response(KapiRemoteAutoUnlockEnrollResponse {
+                request_id,
+                ok: false,
+                error_code: err_code.to_owned(),
+                screen_locked,
+                auto_unlock_configured,
+                has_live_state: true,
+                ..Default::default()
+            })
+            .await;
+            return;
+        }
+
+        let host_username =
+            tokio::task::spawn_blocking(crate::kapi_privacy_guard::current_console_username)
+                .await
+                .unwrap_or_default();
+        if let Err(err_code) = crate::kapi_privacy_guard::validate_remote_auto_unlock_username(
+            &requested_username,
+            &host_username,
+        ) {
+            let (screen_locked, auto_unlock_configured) =
+                Self::fetch_kapi_remote_auto_unlock_live_status().await;
+            self.send_kapi_remote_auto_unlock_enroll_response(KapiRemoteAutoUnlockEnrollResponse {
+                request_id,
+                ok: false,
+                error_code: err_code.to_owned(),
+                screen_locked,
+                auto_unlock_configured,
+                has_live_state: true,
+                ..Default::default()
+            })
+            .await;
+            return;
+        }
+
+        if !save_to_host && (!unlock_now || !crate::kapi_privacy_guard::is_screen_locked_fast()) {
+            let (screen_locked, auto_unlock_configured) =
+                Self::fetch_kapi_remote_auto_unlock_live_status().await;
+            self.send_kapi_remote_auto_unlock_enroll_response(KapiRemoteAutoUnlockEnrollResponse {
+                request_id,
+                ok: false,
+                error_code: crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_NOT_LOCKED.to_owned(),
+                screen_locked,
+                auto_unlock_configured,
+                has_live_state: true,
+                ..Default::default()
+            })
+            .await;
+            return;
+        }
+
+        // Atomically serialize rate-limit check, Keychain snapshot, OpenDirectory verify/store,
+        // and failure recording so concurrent requests cannot bypass brute-force throttling.
+        let verify_pwd = crate::kapi_privacy_guard::ZeroizingPassword::new(
+            password.as_str().to_owned(),
+        );
+        let (had_password_before, verify_res) = tokio::task::spawn_blocking(move || {
+            let out = crate::kapi_privacy_guard::verify_remote_auto_unlock_credential_rate_limited(
+                verify_pwd.as_str(),
+                save_to_host,
+            );
+            drop(verify_pwd);
+            out
+        })
+        .await
+        .unwrap_or((
+            false,
+            Err(crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_OD_VERIFY_FAILED),
+        ));
+
+        if let Err(err_code) = verify_res {
+            let (screen_locked, auto_unlock_configured) =
+                Self::fetch_kapi_remote_auto_unlock_live_status().await;
+            self.send_kapi_remote_auto_unlock_enroll_response(KapiRemoteAutoUnlockEnrollResponse {
+                request_id,
+                ok: false,
+                error_code: err_code.to_owned(),
+                screen_locked,
+                auto_unlock_configured,
+                has_live_state: true,
+                ..Default::default()
+            })
+            .await;
+            return;
+        }
+
+        let mut saved_to_host = false;
+        if save_to_host {
+            let cfg_res = tokio::task::spawn_blocking(move || {
+                let res = crate::kapi_privacy_guard::persist_remote_auto_unlock_host_config();
+                if res.is_err() && !had_password_before {
+                    // Roll back newly enrolled Keychain item if host policy/persistence refused config sync.
+                    let _ = crate::kapi_privacy_guard::clear_auto_unlock_password();
+                }
+                res
+            })
+            .await
+            .unwrap_or_else(|e| {
+                Err(hbb_common::anyhow::anyhow!(
+                    "config persist join error: {}",
+                    e
+                ))
+            });
+            if let Err(e) = cfg_res {
+                log::error!(
+                    "#{} Failed to persist remote auto-unlock config on host: {}",
+                    self.inner.id(),
+                    e
+                );
+                let (screen_locked, auto_unlock_configured) =
+                    Self::fetch_kapi_remote_auto_unlock_live_status().await;
+                self.send_kapi_remote_auto_unlock_enroll_response(
+                    KapiRemoteAutoUnlockEnrollResponse {
+                        request_id,
+                        ok: false,
+                        error_code: crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_CONFIG_SYNC_FAILED
+                            .to_owned(),
+                        saved_to_host: false,
+                        screen_locked,
+                        auto_unlock_configured,
+                        has_live_state: true,
+                        ..Default::default()
+                    },
+                )
+                .await;
+                return;
+            }
+            saved_to_host = true;
+            self.kapi_auto_unlock_failed_on_connect = false;
+        }
+
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut unlocked = false;
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut error_code = String::new();
+
+        #[cfg(target_os = "macos")]
+        if unlock_now && crate::kapi_privacy_guard::is_screen_locked_fast() {
+            let conn_id = self.inner.id();
+            let session_key = self.session_key();
+            if privacy_mode::transfer_privacy_to_latest_session_remote(conn_id, &session_key, false)
+                .is_some()
+                || raii::AuthedConnID::transfer_auto_unlocked_to_latest_session_remote(
+                    conn_id,
+                    &session_key,
+                    false,
+                )
+                .is_some()
+            {
+                let (screen_locked, auto_unlock_configured) =
+                    Self::fetch_kapi_remote_auto_unlock_live_status().await;
+                self.send_kapi_remote_auto_unlock_enroll_response(
+                    KapiRemoteAutoUnlockEnrollResponse {
+                        request_id,
+                        ok: false,
+                        error_code: crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_SUPERSEDED_SESSION
+                            .to_owned(),
+                        saved_to_host,
+                        unlocked: false,
+                        screen_locked,
+                        auto_unlock_configured,
+                        has_live_state: true,
+                        ..Default::default()
+                    },
+                )
+                .await;
+                return;
+            }
+
+            // Fail-closed: if save_to_host enabled Privacy Guard, or host Privacy Guard is ON,
+            // OR this session already owns manual Privacy Mode, enforce physical blackout and
+            // epoch-level auto-unlock latching before injecting keystrokes.
+            let require_privacy_shield = save_to_host
+                || crate::kapi_privacy_guard::is_privacy_guard_enabled()
+                || privacy_mode::get_privacy_mode_conn_id() == Some(conn_id);
+            let mut unlock_epoch = 0u64;
+            let mut shield_ready = !require_privacy_shield;
+            let mut superseded_during_shield = false;
+
+            if require_privacy_shield {
+                if privacy_mode::get_privacy_mode_conn_id() != Some(conn_id)
+                    && privacy_mode::is_privacy_mode_supported()
+                {
+                    let impl_key = privacy_mode::DEFAULT_PRIVACY_MODE_IMPL.clone();
+                    let first_res = privacy_mode::turn_on_privacy(&impl_key, conn_id).await;
+                    if !matches!(first_res, Some(Ok(true))) {
+                        crate::kapi_privacy_guard::wake_display();
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        if !raii::AuthedConnID::session_reconnected(conn_id, &session_key) {
+                            let _ = privacy_mode::turn_on_privacy(&impl_key, conn_id).await;
+                        }
+                    }
+                    // Handover guard: NEVER call close_other_remote_connections_for_privacy
+                    // if a newer same-session reconnect arrived while turning on privacy mode.
+                    if privacy_mode::transfer_privacy_to_latest_session_remote(
+                        conn_id,
+                        &session_key,
+                        false,
+                    )
+                    .is_some()
+                        || raii::AuthedConnID::transfer_auto_unlocked_to_latest_session_remote(
+                            conn_id,
+                            &session_key,
+                            false,
+                        )
+                        .is_some()
+                    {
+                        self.kapi_privacy_guard_active = false;
+                        superseded_during_shield = true;
+                    } else if privacy_mode::get_privacy_mode_conn_id() == Some(conn_id) {
+                        self.kapi_privacy_guard_active = true;
+                        privacy_mode::close_other_remote_connections_for_privacy(conn_id);
+                        let active_impl = privacy_mode::get_cur_impl_key()
+                            .unwrap_or_else(|| privacy_mode::DEFAULT_PRIVACY_MODE_IMPL.clone());
+                        self.send(crate::common::make_privacy_mode_msg_with_details(
+                            back_notification::PrivacyModeState::PrvOnSucceeded,
+                            crate::kapi_privacy_guard::KAPI_PRIVACY_SILENT_DETAILS.to_owned(),
+                            active_impl,
+                        ))
+                        .await;
+                    }
+                }
+                if !superseded_during_shield
+                    && privacy_mode::is_in_privacy_mode()
+                    && privacy_mode::get_privacy_mode_conn_id() == Some(conn_id)
+                {
+                    let ep = crate::kapi_privacy_guard::current_privacy_mode_epoch();
+                    if ep != 0 {
+                        let mut blackout_ok = tokio::task::spawn_blocking(move || {
+                            crate::kapi_privacy_guard::ensure_blackout_for_lock_screen(ep, true)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        // Sleeping displays (0 online outputs) may need a wake + settle retry.
+                        if !blackout_ok {
+                            crate::kapi_privacy_guard::wake_display();
+                            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                            if privacy_mode::get_privacy_mode_conn_id() == Some(conn_id)
+                                && crate::kapi_privacy_guard::current_privacy_mode_epoch() == ep
+                            {
+                                blackout_ok = tokio::task::spawn_blocking(move || {
+                                    crate::kapi_privacy_guard::ensure_blackout_for_lock_screen(
+                                        ep, true,
+                                    )
+                                })
+                                .await
+                                .unwrap_or(false);
+                            }
+                        }
+                        if blackout_ok
+                            && privacy_mode::get_privacy_mode_conn_id() == Some(conn_id)
+                            && crate::kapi_privacy_guard::current_privacy_mode_epoch() == ep
+                        {
+                            unlock_epoch = ep;
+                            shield_ready = true;
+                        }
+                    }
+                }
+            }
+
+            if superseded_during_shield {
+                error_code =
+                    crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_SUPERSEDED_SESSION.to_owned();
+            } else if !shield_ready {
+                error_code =
+                    crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_PRIVACY_SHIELD_FAILED.to_owned();
+            } else {
+                let pre_key_delay_ms =
+                    crate::kapi_privacy_guard::compute_auto_unlock_pre_key_delay_ms(
+                        crate::kapi_privacy_guard::recent_lock_on_close_elapsed(),
+                    );
+                let already_auto_unlocked =
+                    crate::kapi_privacy_guard::is_session_auto_unlocked(conn_id);
+                // Always latch session_auto_unlocked BEFORE posting Return so `kapi-privacy-lock-on-exit=Y`
+                // and any subsequent Privacy Mode activation remain fail-closed even for one-shot unlocks.
+                crate::kapi_privacy_guard::mark_session_auto_unlocked(conn_id);
+                if require_privacy_shield {
+                    crate::kapi_privacy_guard::begin_epoch_auto_unlock(unlock_epoch);
+                }
+
+                let still_valid = !require_privacy_shield
+                    || (unlock_epoch != 0
+                        && privacy_mode::is_in_privacy_mode()
+                        && privacy_mode::get_privacy_mode_conn_id() == Some(conn_id)
+                        && crate::kapi_privacy_guard::current_privacy_mode_epoch() == unlock_epoch);
+
+                let outcome = if !still_valid {
+                    crate::kapi_privacy_guard::AutoUnlockOutcome::AbortedBeforeSubmit
+                } else if save_to_host {
+                    let ep = unlock_epoch;
+                    tokio::task::spawn_blocking(move || {
+                        crate::kapi_privacy_guard::perform_auto_unlock_from_keychain(
+                            ep,
+                            pre_key_delay_ms,
+                        )
+                    })
+                    .await
+                    .unwrap_or(crate::kapi_privacy_guard::AutoUnlockOutcome::AbortedAfterSubmit)
+                } else {
+                    let ep = unlock_epoch;
+                    let unlock_pwd = crate::kapi_privacy_guard::ZeroizingPassword::new(
+                        password.as_str().to_owned(),
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        let out = crate::kapi_privacy_guard::perform_one_shot_unlock_with_password(
+                            ep,
+                            require_privacy_shield,
+                            unlock_pwd.as_str(),
+                            pre_key_delay_ms,
+                        );
+                        drop(unlock_pwd);
+                        out
+                    })
+                    .await
+                    .unwrap_or(crate::kapi_privacy_guard::AutoUnlockOutcome::AbortedAfterSubmit)
+                };
+
+                let propagate_session_auto_unlocked = |orig_conn_id: i32, sk: &SessionKey| {
+                    if require_privacy_shield {
+                        crate::kapi_privacy_guard::commit_epoch_auto_unlock(unlock_epoch);
+                    }
+                    if (!require_privacy_shield
+                        || privacy_mode::get_privacy_mode_conn_id() != Some(orig_conn_id))
+                        && raii::AuthedConnID::transfer_auto_unlocked_to_latest_session_remote(
+                            orig_conn_id,
+                            sk,
+                            true,
+                        )
+                        .is_some()
+                    {
+                        return;
+                    }
+                    crate::kapi_privacy_guard::mark_session_auto_unlocked(orig_conn_id);
+                };
+
+                match outcome {
+                    crate::kapi_privacy_guard::AutoUnlockOutcome::Unlocked => {
+                        propagate_session_auto_unlocked(conn_id, &session_key);
+                        unlocked = true;
+                    }
+                    crate::kapi_privacy_guard::AutoUnlockOutcome::SkippedNotLocked => {
+                        if require_privacy_shield {
+                            crate::kapi_privacy_guard::abort_epoch_auto_unlock(unlock_epoch);
+                        }
+                        if !already_auto_unlocked
+                            && (!require_privacy_shield
+                                || !crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
+                                    unlock_epoch,
+                                ))
+                        {
+                            crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
+                        }
+                        unlocked = true;
+                    }
+                    crate::kapi_privacy_guard::AutoUnlockOutcome::FailedWrongOrBlocked
+                    | crate::kapi_privacy_guard::AutoUnlockOutcome::AbortedAfterSubmit => {
+                        propagate_session_auto_unlocked(conn_id, &session_key);
+                        error_code =
+                            crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_UNLOCK_TIMEOUT.to_owned();
+                    }
+                    crate::kapi_privacy_guard::AutoUnlockOutcome::CooldownActive => {
+                        if require_privacy_shield {
+                            crate::kapi_privacy_guard::abort_epoch_auto_unlock(unlock_epoch);
+                        }
+                        if !already_auto_unlocked
+                            && (!require_privacy_shield
+                                || !crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
+                                    unlock_epoch,
+                                ))
+                        {
+                            crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
+                        }
+                        error_code =
+                            crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_COOLDOWN_ACTIVE.to_owned();
+                    }
+                    crate::kapi_privacy_guard::AutoUnlockOutcome::AbortedBeforeSubmit => {
+                        if require_privacy_shield {
+                            crate::kapi_privacy_guard::abort_epoch_auto_unlock(unlock_epoch);
+                        }
+                        if !already_auto_unlocked
+                            && (!require_privacy_shield
+                                || !crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
+                                    unlock_epoch,
+                                ))
+                        {
+                            crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
+                        }
+                        error_code = if require_privacy_shield {
+                            crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_PRIVACY_SHIELD_FAILED
+                                .to_owned()
+                        } else {
+                            crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_UNLOCK_TIMEOUT.to_owned()
+                        };
+                    }
+                }
+
+                if unlocked {
+                    self.refresh_video_display(None);
+                }
+            }
+        }
+
+        drop(password);
+        let (final_locked, final_configured) =
+            Self::fetch_kapi_remote_auto_unlock_live_status().await;
+        let ok = error_code.is_empty();
+        self.send_kapi_remote_auto_unlock_enroll_response(KapiRemoteAutoUnlockEnrollResponse {
+            request_id,
+            ok,
+            error_code,
+            saved_to_host,
+            unlocked,
+            screen_locked: final_locked,
+            auto_unlock_configured: final_configured,
+            has_live_state: true,
+            ..Default::default()
+        })
+        .await;
     }
 
     fn try_sub_camera_displays(&mut self) {
@@ -3648,7 +4215,7 @@ impl Connection<'_> {
         }
     }
 
-    async fn on_message(&mut self, msg: Message) -> bool {
+    async fn on_message(&mut self, mut msg: Message) -> bool {
         if let Some(message::Union::Misc(misc)) = &msg.union {
             // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
             if let Some(misc::Union::CloseReason(s)) = &misc.union {
@@ -3663,6 +4230,7 @@ impl Connection<'_> {
                 return true;
             }
             if let Some(message) = self.authorized_scope_violation(&msg) {
+                Self::zeroize_kapi_unlock_secrets(&mut msg);
                 return self.handle_authorized_scope_violation(message).await;
             }
         }
@@ -4016,6 +4584,7 @@ impl Connection<'_> {
             }
         } else if self.authorized {
             if self.port_forward_socket.is_some() {
+                Self::zeroize_kapi_unlock_secrets(&mut msg);
                 return true;
             }
             match msg.union {
@@ -4899,6 +5468,7 @@ impl Connection<'_> {
                                 if !self.apply_kapi_privacy_guard_on_connect().await {
                                     return false;
                                 }
+                                self.send_kapi_remote_auto_unlock_state(true).await;
                                 if privacy_mode::get_privacy_mode_conn_id().map_or(true, |id| {
                                     id == privacy_mode::INVALID_PRIVACY_MODE_CONN_ID
                                         || id == self.inner.id()
@@ -4927,6 +5497,13 @@ impl Connection<'_> {
                                 self.send((*msg).clone()).await;
                             }
                         }
+                    }
+                    Some(misc::Union::KapiAutoUnlockStateQuery(true)) => {
+                        self.send_kapi_remote_auto_unlock_state(false).await;
+                    }
+                    Some(misc::Union::KapiAutoUnlockEnrollRequest(mut req)) => {
+                        self.handle_kapi_remote_auto_unlock_enroll(&mut req).await;
+                        self.update_auto_disconnect_timer();
                     }
                     _ => {}
                 },
@@ -4976,6 +5553,8 @@ impl Connection<'_> {
                 }
                 _ => {}
             }
+        } else {
+            Self::zeroize_kapi_unlock_secrets(&mut msg);
         }
         true
     }
@@ -7432,6 +8011,14 @@ impl Connection<'_> {
             Some(misc::Union::MessageQuery(_)) => "misc.message_query",
             Some(misc::Union::FollowCurrentDisplay(_)) => "misc.follow_current_display",
             Some(misc::Union::SwitchSidesRequest(_)) => "misc.switch_sides_request",
+            Some(misc::Union::KapiAutoUnlockState(_)) => "misc.kapi_auto_unlock_state",
+            Some(misc::Union::KapiAutoUnlockEnrollRequest(_)) => {
+                "misc.kapi_auto_unlock_enroll_request"
+            }
+            Some(misc::Union::KapiAutoUnlockEnrollResponse(_)) => {
+                "misc.kapi_auto_unlock_enroll_response"
+            }
+            Some(misc::Union::KapiAutoUnlockStateQuery(_)) => "misc.kapi_auto_unlock_state_query",
             Some(_) => "misc.other",
             None => "misc.empty",
         }
@@ -9289,5 +9876,42 @@ mod test {
         // is all three fields, and either of those is someone else's screen to lock.
         assert!(!replaced_by(&conn(3, remote, key(8, "peer")), 2, &mine));
         assert!(!replaced_by(&conn(3, remote, key(7, "other")), 2, &mine));
+    }
+
+    #[test]
+    fn kapi_remote_auto_unlock_messages_are_restricted_to_remote_session_scope() {
+        let mut enroll_misc = Misc::new();
+        enroll_misc.set_kapi_auto_unlock_enroll_request(KapiRemoteAutoUnlockEnrollRequest::new());
+        let mut enroll_msg = Message::new();
+        enroll_msg.set_misc(enroll_misc);
+
+        let mut query_misc = Misc::new();
+        query_misc.set_kapi_auto_unlock_state_query(true);
+        let mut query_msg = Message::new();
+        query_msg.set_misc(query_misc);
+
+        assert_eq!(
+            Connection::authorized_message_scope_violation(AuthConnType::Remote, &enroll_msg),
+            None
+        );
+        assert_eq!(
+            Connection::authorized_message_scope_violation(AuthConnType::Remote, &query_msg),
+            None
+        );
+        for restricted in [
+            AuthConnType::FileTransfer,
+            AuthConnType::PortForward,
+            AuthConnType::ViewCamera,
+            AuthConnType::Terminal,
+        ] {
+            assert_eq!(
+                Connection::authorized_message_scope_violation(restricted, &enroll_msg),
+                Some("misc.kapi_auto_unlock_enroll_request")
+            );
+            assert_eq!(
+                Connection::authorized_message_scope_violation(restricted, &query_msg),
+                Some("misc.kapi_auto_unlock_state_query")
+            );
+        }
     }
 }

@@ -3065,10 +3065,48 @@ pub fn main_set_common(_key: String, _value: String) {
     }
 }
 
-pub fn session_set_common(session_id: SessionID, key: String, value: String) {
+pub fn session_set_common(session_id: SessionID, key: String, mut value: String) {
+    if key == crate::kapi_privacy_guard::SESSION_COMMON_KEY_KAPI_REMOTE_AUTO_UNLOCK_QUERY {
+        if let Some(s) = sessions::get_session_by_session_id(&session_id) {
+            s.query_kapi_remote_auto_unlock_state();
+        }
+        return;
+    }
+    if key == crate::kapi_privacy_guard::SESSION_COMMON_KEY_KAPI_REMOTE_AUTO_UNLOCK_ENROLL {
+        #[derive(serde_derive::Deserialize)]
+        struct EnrollPayload {
+            #[serde(default)]
+            request_id: String,
+            #[serde(default)]
+            username: String,
+            #[serde(default)]
+            password: String,
+            #[serde(default)]
+            save_to_host: bool,
+            #[serde(default)]
+            unlock_now: bool,
+        }
+        let parsed = serde_json::from_str::<EnrollPayload>(&value);
+        crate::kapi_privacy_guard::zeroize_string_bytes(&mut value);
+        if let Ok(mut payload) = parsed {
+            if let Some(s) = sessions::get_session_by_session_id(&session_id) {
+                let req = base::message_proto::KapiRemoteAutoUnlockEnrollRequest {
+                    request_id: std::mem::take(&mut payload.request_id),
+                    username: std::mem::take(&mut payload.username),
+                    password: std::mem::take(&mut payload.password),
+                    save_to_host: payload.save_to_host,
+                    unlock_now: payload.unlock_now,
+                    ..Default::default()
+                };
+                s.send_kapi_remote_auto_unlock_enroll(req);
+            } else {
+                crate::kapi_privacy_guard::zeroize_string_bytes(&mut payload.password);
+            }
+        }
+        return;
+    }
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
-        if key == "continue-insecure-connection"
-        {
+        if key == "continue-insecure-connection" {
             s.continue_insecure_connection(value == "Y");
             return;
         }

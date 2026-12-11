@@ -58,6 +58,41 @@ pub const KAPI_PRIVACY_SILENT_DETAILS: &str = "kapi_silent";
 pub const KAPI_AUTO_UNLOCK_FAILED_DETAILS: &str = "kapi_auto_unlock_failed";
 pub const KAPI_AUTO_UNLOCK_COOLDOWN_DETAILS: &str = "kapi_auto_unlock_cooldown";
 
+/// Session-common FFI bridge keys for remote lock-screen auto-unlock enrollment and state query.
+/// Reuses existing `session_set_common` so Flutter/Rust ABI remains 100% unchanged.
+pub const SESSION_COMMON_KEY_KAPI_REMOTE_AUTO_UNLOCK_ENROLL: &str =
+    "kapi-remote-auto-unlock-enroll";
+pub const SESSION_COMMON_KEY_KAPI_REMOTE_AUTO_UNLOCK_QUERY: &str =
+    "kapi-remote-auto-unlock-query";
+
+/// Stable `prompt_reason` values on `KapiRemoteAutoUnlockState`.
+pub const KAPI_REMOTE_AUTO_UNLOCK_PROMPT_NOT_CONFIGURED: &str = "not_configured";
+pub const KAPI_REMOTE_AUTO_UNLOCK_PROMPT_SAVED_PASSWORD_FAILED: &str = "saved_password_failed";
+
+/// Stable machine-readable `error_code` values on `KapiRemoteAutoUnlockEnrollResponse`.
+pub const ERR_REMOTE_UNLOCK_UNSUPPORTED_PLATFORM: &str = "unsupported_platform";
+pub const ERR_REMOTE_UNLOCK_UNAUTHORIZED_SCOPE: &str = "unauthorized_scope";
+pub const ERR_REMOTE_UNLOCK_PRELOGIN_UNSUPPORTED: &str = "prelogin_unsupported";
+pub const ERR_REMOTE_UNLOCK_USERNAME_MISMATCH: &str = "username_mismatch";
+pub const ERR_REMOTE_UNLOCK_EMPTY_PASSWORD: &str = "empty_password";
+pub const ERR_REMOTE_UNLOCK_INVALID_PASSWORD: &str = "invalid_password";
+pub const ERR_REMOTE_UNLOCK_COOLDOWN_ACTIVE: &str = "cooldown_active";
+pub const ERR_REMOTE_UNLOCK_WRONG_PASSWORD: &str = "wrong_password";
+pub const ERR_REMOTE_UNLOCK_KEYCHAIN_STORE_FAILED: &str = "keychain_store_failed";
+pub const ERR_REMOTE_UNLOCK_OD_VERIFY_FAILED: &str = "od_verify_failed";
+pub const ERR_REMOTE_UNLOCK_CONFIG_SYNC_FAILED: &str = "config_sync_failed";
+pub const ERR_REMOTE_UNLOCK_PRIVACY_SHIELD_FAILED: &str = "privacy_shield_failed";
+pub const ERR_REMOTE_UNLOCK_UNLOCK_TIMEOUT: &str = "unlock_timeout";
+pub const ERR_REMOTE_UNLOCK_NOT_LOCKED: &str = "not_locked";
+pub const ERR_REMOTE_UNLOCK_SUPERSEDED_SESSION: &str = "superseded_session";
+pub const ERR_REMOTE_UNLOCK_SESSION_NOT_CONNECTED: &str = "session_not_connected";
+pub const ERR_REMOTE_UNLOCK_INSECURE_SESSION: &str = "insecure_session";
+
+pub const MAX_REMOTE_AUTO_UNLOCK_PASSWORD_BYTES: usize = 1024;
+pub const MAX_REMOTE_AUTO_UNLOCK_REQUEST_ID_BYTES: usize = 128;
+pub const REMOTE_ENROLL_MAX_QUICK_FAILURES: u32 = 3;
+pub const REMOTE_ENROLL_COOLDOWN: Duration = Duration::from_secs(30);
+
 pub const PRIVACY_DISPLAY_MODE_WALLPAPER: &str = "wallpaper";
 pub const PRIVACY_DISPLAY_MODE_BLACK: &str = "black";
 
@@ -102,7 +137,105 @@ struct EpochAutoUnlockState {
     latched: bool,
 }
 
+#[derive(Debug, Default)]
+pub struct RemoteEnrollRateLimiter {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+}
+
+impl RemoteEnrollRateLimiter {
+    pub fn check_allowed(&mut self, now: Instant) -> bool {
+        if let Some(until) = self.cooldown_until {
+            if now < until {
+                return false;
+            }
+            self.cooldown_until = None;
+            self.consecutive_failures = 0;
+        }
+        true
+    }
+
+    pub fn record_wrong_password(&mut self, now: Instant) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= REMOTE_ENROLL_MAX_QUICK_FAILURES {
+            self.cooldown_until = Some(now + REMOTE_ENROLL_COOLDOWN);
+        }
+    }
+
+    pub fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.cooldown_until = None;
+    }
+}
+
+/// Owned secret string that volatile-zeroizes its backing UTF-8 buffer on drop.
+pub struct ZeroizingPassword(String);
+
+impl ZeroizingPassword {
+    pub fn new(s: String) -> Self {
+        Self(s)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingPassword {
+    fn drop(&mut self) {
+        zeroize_string_bytes(&mut self.0);
+    }
+}
+
+pub fn zeroize_string_bytes(s: &mut String) {
+    // SAFETY: writing 0 bytes preserves valid UTF-8 (all NUL bytes are valid UTF-8).
+    let bytes = unsafe { s.as_bytes_mut() };
+    for b in bytes.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    s.clear();
+}
+
+/// Single-allocation NUL-terminated secret buffer that volatile-zeroizes on drop.
+/// Avoids `[u8]::to_vec() + push(0)` reallocation that would leave an un-zeroized copy on the heap.
+#[cfg(any(target_os = "macos", test))]
+pub struct ZeroizingCBytes(Vec<u8>);
+
+#[cfg(any(target_os = "macos", test))]
+impl ZeroizingCBytes {
+    pub fn from_str_nul(s: &str) -> Self {
+        let mut buf = Vec::with_capacity(s.len().saturating_add(1));
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+        Self(buf)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn as_c_ptr(&self) -> *const std::os::raw::c_char {
+        self.0.as_ptr() as *const std::os::raw::c_char
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Drop for ZeroizingCBytes {
+    fn drop(&mut self) {
+        for b in self.0.iter_mut() {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        self.0.clear();
+    }
+}
+
 static LAST_AUTO_UNLOCK_FAILURE: Mutex<Option<Instant>> = Mutex::new(None);
+static REMOTE_ENROLL_VERIFY_LOCK: Mutex<()> = Mutex::new(());
+static REMOTE_ENROLL_RATE_LIMITER: Mutex<RemoteEnrollRateLimiter> = Mutex::new(
+    RemoteEnrollRateLimiter {
+        consecutive_failures: 0,
+        cooldown_until: None,
+    },
+);
 #[cfg(target_os = "macos")]
 static AUTO_UNLOCK_EXEC_LOCK: Mutex<()> = Mutex::new(());
 static LAST_AUTO_UNLOCK_SUBMITTED_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -124,6 +257,7 @@ extern "C" {
     fn MacLockScreenImmediate() -> bool;
     fn MacIsScreenLocked() -> bool;
     fn MacGetPrivacyModeEpoch() -> u64;
+    fn MacGetCurrentUsername(buf: *mut std::os::raw::c_char, buf_len: usize) -> bool;
     fn MacConfigurePrivacyPresentation(
         use_wallpaper: bool,
         preset_utf8: *const std::os::raw::c_char,
@@ -134,11 +268,19 @@ extern "C" {
     fn MacFallbackPrivacyWallpaperToBlackout();
     fn MacEnsureBlackoutForLockScreen(expected_epoch: u64, schedule_upgrade_after_unlock: bool) -> bool;
     fn MacResumeWallpaperUpgradeIfUnlocked(expected_epoch: u64, delay_ms: u32);
+    fn MacVerifyAutoUnlockPasswordOnly(password_utf8: *const std::os::raw::c_char) -> i32;
     fn MacVerifyAndStoreAutoUnlockPassword(password_utf8: *const std::os::raw::c_char) -> i32;
     fn MacClearAutoUnlockPassword() -> bool;
     fn MacHasAutoUnlockPassword() -> bool;
     fn MacPerformAutoUnlockFromKeychain(
         expected_epoch: u64,
+        pre_key_delay_ms: u32,
+        unlock_wait_budget_ms: u32,
+    ) -> i32;
+    fn MacPerformOneShotUnlockWithPassword(
+        expected_epoch: u64,
+        require_privacy_shield: bool,
+        password_utf8: *const std::os::raw::c_char,
         pre_key_delay_ms: u32,
         unlock_wait_budget_ms: u32,
     ) -> i32;
@@ -996,6 +1138,310 @@ pub fn resume_wallpaper_upgrade_if_unlocked(expected_epoch: u64, delay_ms: u32) 
     }
 }
 
+pub fn is_remote_auto_unlock_supported_platform() -> bool {
+    cfg!(target_os = "macos")
+}
+
+pub fn current_console_username() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 256];
+        let ok = unsafe {
+            MacGetCurrentUsername(buf.as_mut_ptr() as *mut std::os::raw::c_char, buf.len())
+        };
+        if !ok {
+            return String::new();
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..end]).trim().to_owned()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        String::new()
+    }
+}
+
+/// Pure security gate for remote lock-screen unlock / Keychain auto-unlock enrollment.
+/// Strictly requires:
+/// 1. Supported host platform (macOS)
+/// 2. E2E-encrypted transport (`is_secured == true`)
+/// 3. Authenticated remote desktop session
+/// 4. Same-account `owner` Ed25519 connect ticket (NEVER shared / password-only / click-approve)
+/// 5. Host keyboard control enabled
+/// 6. Host is NOT at FileVault / prelogin boot screen
+pub fn evaluate_remote_auto_unlock_access(
+    supported_platform: bool,
+    is_secured: bool,
+    is_authed_remote: bool,
+    ticket_scope: Option<&str>,
+    keyboard_enabled: bool,
+    is_prelogin: bool,
+) -> Result<(), &'static str> {
+    if !supported_platform {
+        return Err(ERR_REMOTE_UNLOCK_UNSUPPORTED_PLATFORM);
+    }
+    if !is_secured {
+        return Err(ERR_REMOTE_UNLOCK_INSECURE_SESSION);
+    }
+    if !is_authed_remote || ticket_scope != Some("owner") || !keyboard_enabled {
+        return Err(ERR_REMOTE_UNLOCK_UNAUTHORIZED_SCOPE);
+    }
+    if is_prelogin {
+        return Err(ERR_REMOTE_UNLOCK_PRELOGIN_UNSUPPORTED);
+    }
+    Ok(())
+}
+
+pub fn validate_remote_auto_unlock_username(
+    requested: &str,
+    host_username: &str,
+) -> Result<(), &'static str> {
+    let host_trimmed = host_username.trim();
+    if host_trimmed.is_empty() {
+        return Err(ERR_REMOTE_UNLOCK_OD_VERIFY_FAILED);
+    }
+    let req_trimmed = requested.trim();
+    if req_trimmed.is_empty() || req_trimmed != host_trimmed {
+        return Err(ERR_REMOTE_UNLOCK_USERNAME_MISMATCH);
+    }
+    Ok(())
+}
+
+pub fn validate_remote_auto_unlock_password(password: &str) -> Result<(), &'static str> {
+    if password.is_empty() {
+        return Err(ERR_REMOTE_UNLOCK_EMPTY_PASSWORD);
+    }
+    if password.len() > MAX_REMOTE_AUTO_UNLOCK_PASSWORD_BYTES || password.as_bytes().contains(&0) {
+        return Err(ERR_REMOTE_UNLOCK_INVALID_PASSWORD);
+    }
+    Ok(())
+}
+
+pub fn sanitize_remote_auto_unlock_request_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= MAX_REMOTE_AUTO_UNLOCK_REQUEST_ID_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = MAX_REMOTE_AUTO_UNLOCK_REQUEST_ID_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_owned()
+}
+
+pub fn compute_remote_auto_unlock_prompt(
+    supported: bool,
+    screen_locked: bool,
+    is_prelogin: bool,
+    auto_unlock_configured: bool,
+    saved_password_failed: bool,
+) -> (bool, &'static str) {
+    if !supported || !screen_locked || is_prelogin {
+        return (false, "");
+    }
+    if saved_password_failed {
+        return (true, KAPI_REMOTE_AUTO_UNLOCK_PROMPT_SAVED_PASSWORD_FAILED);
+    }
+    if !auto_unlock_configured {
+        return (true, KAPI_REMOTE_AUTO_UNLOCK_PROMPT_NOT_CONFIGURED);
+    }
+    (false, "")
+}
+
+pub fn check_remote_enroll_rate_limit() -> Result<(), &'static str> {
+    let mut guard = REMOTE_ENROLL_RATE_LIMITER
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if guard.check_allowed(Instant::now()) {
+        Ok(())
+    } else {
+        Err(ERR_REMOTE_UNLOCK_COOLDOWN_ACTIVE)
+    }
+}
+
+pub fn record_remote_enroll_wrong_password() {
+    let mut guard = REMOTE_ENROLL_RATE_LIMITER
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    guard.record_wrong_password(Instant::now());
+}
+
+pub fn record_remote_enroll_success() {
+    let mut guard = REMOTE_ENROLL_RATE_LIMITER
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    guard.record_success();
+}
+
+/// Atomically serializes remote OpenDirectory password verification against
+/// `REMOTE_ENROLL_RATE_LIMITER` so concurrent connections cannot bypass the
+/// brute-force threshold via TOCTOU. Returns `(had_password_before, result)`.
+pub fn verify_remote_auto_unlock_credential_rate_limited(
+    password: &str,
+    save_to_host: bool,
+) -> (bool, Result<(), &'static str>) {
+    let _verify_guard = REMOTE_ENROLL_VERIFY_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let had_password_before = has_auto_unlock_password();
+    if let Err(code) = check_remote_enroll_rate_limit() {
+        return (had_password_before, Err(code));
+    }
+    let res = if save_to_host {
+        verify_and_store_auto_unlock_password_code(password)
+    } else {
+        verify_auto_unlock_password_only(password)
+    };
+    match res {
+        Ok(()) => {
+            record_remote_enroll_success();
+            (had_password_before, Ok(()))
+        }
+        Err(code) => {
+            if code == ERR_REMOTE_UNLOCK_WRONG_PASSWORD {
+                record_remote_enroll_wrong_password();
+            }
+            (had_password_before, Err(code))
+        }
+    }
+}
+
+pub fn verify_auto_unlock_password_only(password: &str) -> Result<(), &'static str> {
+    validate_remote_auto_unlock_password(password)?;
+    #[cfg(target_os = "macos")]
+    {
+        let c_pwd = ZeroizingCBytes::from_str_nul(password);
+        let rc = unsafe { MacVerifyAutoUnlockPasswordOnly(c_pwd.as_c_ptr()) };
+        drop(c_pwd);
+        match rc {
+            0 => Ok(()),
+            1 => Err(ERR_REMOTE_UNLOCK_INVALID_PASSWORD),
+            2 => Err(ERR_REMOTE_UNLOCK_WRONG_PASSWORD),
+            _ => Err(ERR_REMOTE_UNLOCK_OD_VERIFY_FAILED),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = password;
+        Err(ERR_REMOTE_UNLOCK_UNSUPPORTED_PLATFORM)
+    }
+}
+
+pub fn verify_and_store_auto_unlock_password_code(password: &str) -> Result<(), &'static str> {
+    validate_remote_auto_unlock_password(password)?;
+    #[cfg(target_os = "macos")]
+    {
+        let c_pwd = ZeroizingCBytes::from_str_nul(password);
+        let rc = unsafe { MacVerifyAndStoreAutoUnlockPassword(c_pwd.as_c_ptr()) };
+        drop(c_pwd);
+        match rc {
+            0 => {
+                reset_auto_unlock_failure_cooldown();
+                Ok(())
+            }
+            1 => Err(ERR_REMOTE_UNLOCK_INVALID_PASSWORD),
+            2 => Err(ERR_REMOTE_UNLOCK_WRONG_PASSWORD),
+            3 => Err(ERR_REMOTE_UNLOCK_KEYCHAIN_STORE_FAILED),
+            _ => Err(ERR_REMOTE_UNLOCK_OD_VERIFY_FAILED),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = password;
+        Err(ERR_REMOTE_UNLOCK_UNSUPPORTED_PLATFORM)
+    }
+}
+
+/// Persists host-side Privacy Guard + Lock-Screen Auto-Unlock toggles directly inside
+/// the host daemon (`--server`) after Keychain storage succeeds, verifying the effective
+/// config actually took hold (rejects policy-pinned overrides cleanly).
+pub fn persist_remote_auto_unlock_host_config() -> ResultType<()> {
+    if !is_privacy_guard_enabled() {
+        Config::set_option(OPTION_KAPI_PRIVACY_GUARD.to_owned(), "Y".to_owned());
+    }
+    Config::set_option(OPTION_KAPI_AUTO_UNLOCK_ENABLED.to_owned(), "Y".to_owned());
+    if !is_privacy_guard_enabled() || !is_auto_unlock_enabled() {
+        bail!("Host policy prevented enabling Privacy Guard or lock-screen auto-unlock");
+    }
+    sync_macos_privacy_preferences();
+    Ok(())
+}
+
+pub fn perform_one_shot_unlock_with_password(
+    expected_epoch: u64,
+    require_privacy_shield: bool,
+    password: &str,
+    pre_key_delay_ms: u32,
+) -> AutoUnlockOutcome {
+    if validate_remote_auto_unlock_password(password).is_err() {
+        return AutoUnlockOutcome::AbortedBeforeSubmit;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if require_privacy_shield && expected_epoch == 0 {
+            return AutoUnlockOutcome::AbortedBeforeSubmit;
+        }
+        let _exec_guard = AUTO_UNLOCK_EXEC_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !is_screen_locked_fast() {
+            if require_privacy_shield && epoch_has_submitted_auto_unlock(expected_epoch) {
+                return AutoUnlockOutcome::Unlocked;
+            }
+            return AutoUnlockOutcome::SkippedNotLocked;
+        }
+        let c_pwd = ZeroizingCBytes::from_str_nul(password);
+        let attempt_started = Instant::now();
+        let rc = unsafe {
+            MacPerformOneShotUnlockWithPassword(
+                expected_epoch,
+                require_privacy_shield,
+                c_pwd.as_c_ptr(),
+                pre_key_delay_ms,
+                2200,
+            )
+        };
+        drop(c_pwd);
+        let outcome = match rc {
+            1 => {
+                if require_privacy_shield && expected_epoch != 0 {
+                    LAST_AUTO_UNLOCK_SUBMITTED_EPOCH.store(expected_epoch, Ordering::Release);
+                }
+                AutoUnlockOutcome::Unlocked
+            }
+            0 => {
+                if require_privacy_shield && expected_epoch != 0 {
+                    LAST_AUTO_UNLOCK_SUBMITTED_EPOCH.store(expected_epoch, Ordering::Release);
+                }
+                AutoUnlockOutcome::FailedWrongOrBlocked
+            }
+            -2 => {
+                if require_privacy_shield && expected_epoch != 0 {
+                    LAST_AUTO_UNLOCK_SUBMITTED_EPOCH.store(expected_epoch, Ordering::Release);
+                }
+                AutoUnlockOutcome::AbortedAfterSubmit
+            }
+            2 => {
+                if require_privacy_shield && epoch_has_submitted_auto_unlock(expected_epoch) {
+                    AutoUnlockOutcome::Unlocked
+                } else {
+                    AutoUnlockOutcome::SkippedNotLocked
+                }
+            }
+            _ => AutoUnlockOutcome::AbortedBeforeSubmit,
+        };
+        if outcome == AutoUnlockOutcome::Unlocked {
+            clear_recent_lock_on_close_before(attempt_started);
+        }
+        outcome
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (expected_epoch, require_privacy_shield, pre_key_delay_ms);
+        AutoUnlockOutcome::AbortedBeforeSubmit
+    }
+}
+
 pub fn has_auto_unlock_password() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -1016,16 +1462,9 @@ pub fn verify_and_store_auto_unlock_password(password: &str) -> ResultType<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        let mut bytes = password.as_bytes().to_vec();
-        bytes.push(0);
-        let rc = unsafe {
-            MacVerifyAndStoreAutoUnlockPassword(bytes.as_ptr() as *const std::os::raw::c_char)
-        };
-        // Volatile zeroize local C-string buffer immediately.
-        for b in bytes.iter_mut() {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        let c_pwd = ZeroizingCBytes::from_str_nul(password);
+        let rc = unsafe { MacVerifyAndStoreAutoUnlockPassword(c_pwd.as_c_ptr()) };
+        drop(c_pwd);
         match rc {
             0 => {
                 reset_auto_unlock_failure_cooldown();
@@ -1535,5 +1974,164 @@ mod tests {
             assert!(validate_wallpaper_path_value(link_img.to_str().unwrap(), true).is_err());
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn remote_auto_unlock_access_enforces_owner_scope_and_prelogin_boundaries() {
+        // All gates satisfied.
+        assert_eq!(
+            evaluate_remote_auto_unlock_access(true, true, true, Some("owner"), true, false),
+            Ok(())
+        );
+        // Unsupported platform rejected.
+        assert_eq!(
+            evaluate_remote_auto_unlock_access(false, true, true, Some("owner"), true, false),
+            Err(ERR_REMOTE_UNLOCK_UNSUPPORTED_PLATFORM)
+        );
+        // Unencrypted transport MUST be rejected.
+        assert_eq!(
+            evaluate_remote_auto_unlock_access(true, false, true, Some("owner"), true, false),
+            Err(ERR_REMOTE_UNLOCK_INSECURE_SESSION)
+        );
+        // Shared colleague ticket MUST be rejected.
+        assert_eq!(
+            evaluate_remote_auto_unlock_access(true, true, true, Some("shared"), true, false),
+            Err(ERR_REMOTE_UNLOCK_UNAUTHORIZED_SCOPE)
+        );
+        // Password-only / non-ticket connection MUST be rejected.
+        assert_eq!(
+            evaluate_remote_auto_unlock_access(true, true, true, None, true, false),
+            Err(ERR_REMOTE_UNLOCK_UNAUTHORIZED_SCOPE)
+        );
+        // Unauthenticated or non-remote connection MUST be rejected.
+        assert_eq!(
+            evaluate_remote_auto_unlock_access(true, true, false, Some("owner"), true, false),
+            Err(ERR_REMOTE_UNLOCK_UNAUTHORIZED_SCOPE)
+        );
+        // Keyboard disabled (host view-only) MUST be rejected.
+        assert_eq!(
+            evaluate_remote_auto_unlock_access(true, true, true, Some("owner"), false, false),
+            Err(ERR_REMOTE_UNLOCK_UNAUTHORIZED_SCOPE)
+        );
+        // FileVault / prelogin boot screen MUST be rejected with explicit code.
+        assert_eq!(
+            evaluate_remote_auto_unlock_access(true, true, true, Some("owner"), true, true),
+            Err(ERR_REMOTE_UNLOCK_PRELOGIN_UNSUPPORTED)
+        );
+    }
+
+    #[test]
+    fn remote_auto_unlock_username_password_and_request_id_validation() {
+        assert_eq!(
+            validate_remote_auto_unlock_username("miyongpeng", "miyongpeng"),
+            Ok(())
+        );
+        assert_eq!(
+            validate_remote_auto_unlock_username(" miyongpeng ", "miyongpeng"),
+            Ok(())
+        );
+        assert_eq!(
+            validate_remote_auto_unlock_username("", "miyongpeng"),
+            Err(ERR_REMOTE_UNLOCK_USERNAME_MISMATCH)
+        );
+        assert_eq!(
+            validate_remote_auto_unlock_username("other", "miyongpeng"),
+            Err(ERR_REMOTE_UNLOCK_USERNAME_MISMATCH)
+        );
+        assert_eq!(
+            validate_remote_auto_unlock_username("miyongpeng", ""),
+            Err(ERR_REMOTE_UNLOCK_OD_VERIFY_FAILED)
+        );
+
+        assert_eq!(validate_remote_auto_unlock_password("s3cr3t"), Ok(()));
+        assert_eq!(
+            validate_remote_auto_unlock_password(""),
+            Err(ERR_REMOTE_UNLOCK_EMPTY_PASSWORD)
+        );
+        assert_eq!(
+            validate_remote_auto_unlock_password("abc\0def"),
+            Err(ERR_REMOTE_UNLOCK_INVALID_PASSWORD)
+        );
+        let too_long = "x".repeat(MAX_REMOTE_AUTO_UNLOCK_PASSWORD_BYTES + 1);
+        assert_eq!(
+            validate_remote_auto_unlock_password(&too_long),
+            Err(ERR_REMOTE_UNLOCK_INVALID_PASSWORD)
+        );
+
+        assert_eq!(sanitize_remote_auto_unlock_request_id("  req-1  "), "req-1");
+        let long_id = "你".repeat(60);
+        let sanitized = sanitize_remote_auto_unlock_request_id(&long_id);
+        assert!(sanitized.len() <= MAX_REMOTE_AUTO_UNLOCK_REQUEST_ID_BYTES);
+        assert!(sanitized.is_char_boundary(sanitized.len()));
+    }
+
+    #[test]
+    fn remote_auto_unlock_prompt_recommendation_matrix() {
+        // Locked + not configured -> prompt with not_configured.
+        assert_eq!(
+            compute_remote_auto_unlock_prompt(true, true, false, false, false),
+            (true, KAPI_REMOTE_AUTO_UNLOCK_PROMPT_NOT_CONFIGURED)
+        );
+        // Locked + saved password failed -> prompt with saved_password_failed even if configured.
+        assert_eq!(
+            compute_remote_auto_unlock_prompt(true, true, false, true, true),
+            (true, KAPI_REMOTE_AUTO_UNLOCK_PROMPT_SAVED_PASSWORD_FAILED)
+        );
+        // Locked + configured + no failure -> do not nag.
+        assert_eq!(
+            compute_remote_auto_unlock_prompt(true, true, false, true, false),
+            (false, "")
+        );
+        // Unlocked desktop -> never auto-prompt.
+        assert_eq!(
+            compute_remote_auto_unlock_prompt(true, false, false, false, false),
+            (false, "")
+        );
+        // Prelogin/FileVault -> never auto-prompt.
+        assert_eq!(
+            compute_remote_auto_unlock_prompt(true, true, true, false, false),
+            (false, "")
+        );
+        // Unsupported host -> never auto-prompt.
+        assert_eq!(
+            compute_remote_auto_unlock_prompt(false, true, false, false, false),
+            (false, "")
+        );
+    }
+
+    #[test]
+    fn remote_enroll_rate_limiter_allows_typos_then_enforces_cooldown_and_resets_on_success() {
+        let mut limiter = RemoteEnrollRateLimiter::default();
+        let t0 = Instant::now();
+        assert!(limiter.check_allowed(t0));
+        limiter.record_wrong_password(t0);
+        assert!(limiter.check_allowed(t0 + Duration::from_secs(1)));
+        limiter.record_wrong_password(t0 + Duration::from_secs(1));
+        assert!(limiter.check_allowed(t0 + Duration::from_secs(2)));
+        // 3rd consecutive wrong password triggers 30s lockout.
+        limiter.record_wrong_password(t0 + Duration::from_secs(2));
+        assert!(!limiter.check_allowed(t0 + Duration::from_secs(3)));
+        assert!(!limiter.check_allowed(t0 + Duration::from_secs(31)));
+        // Expires cleanly after REMOTE_ENROLL_COOLDOWN.
+        assert!(limiter.check_allowed(t0 + Duration::from_secs(33)));
+        // Success resets counter so partial failures do not accumulate forever.
+        limiter.record_wrong_password(t0 + Duration::from_secs(34));
+        limiter.record_wrong_password(t0 + Duration::from_secs(35));
+        limiter.record_success();
+        limiter.record_wrong_password(t0 + Duration::from_secs(36));
+        assert!(limiter.check_allowed(t0 + Duration::from_secs(37)));
+    }
+
+    #[test]
+    fn zeroize_string_bytes_and_c_bytes_allocate_once_and_clear_buffer() {
+        let mut s = String::from("super-secret-password");
+        zeroize_string_bytes(&mut s);
+        assert!(s.is_empty());
+
+        let c_bytes = ZeroizingCBytes::from_str_nul("abc123");
+        assert_eq!(c_bytes.0.len(), 7);
+        assert_eq!(c_bytes.0.capacity(), 7);
+        assert_eq!(c_bytes.0[6], 0);
+        drop(c_bytes);
     }
 }

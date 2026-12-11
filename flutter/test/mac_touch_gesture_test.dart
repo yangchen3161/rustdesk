@@ -3247,6 +3247,67 @@ void main() {
       expect(drawerDisconnects, 1);
     });
 
+    testWidgets(
+      'Portrait action drawer pins 退出远控 at bottom-left without exceeding 50% height cap',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final sink = _RecordingSink();
+        int drawerDisconnects = 0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () {
+                      showMacActionDrawer(
+                        context: context,
+                        sink: sink,
+                        onToggleMute: () {},
+                        onToggleLandscapeHandleSide: () {},
+                        onDisconnect: () => drawerDisconnects++,
+                      );
+                    },
+                    child: const Text('open-portrait'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('open-portrait'));
+        await tester.pumpAndSettle();
+
+        final shellRect =
+            tester.getRect(find.byKey(const ValueKey('mac-action-drawer-shell')));
+        expect(shellRect.height, lessThanOrEqualTo(844 * 0.50 + 0.5));
+
+        final exitFinder =
+            find.byKey(const ValueKey('drawer-portrait-disconnect-btn'));
+        expect(exitFinder, findsOneWidget);
+        expect(find.text('退出远控'), findsOneWidget);
+        final exitRect = tester.getRect(exitFinder);
+        // Bottom-left alignment inside portrait drawer footer.
+        expect(exitRect.left, lessThan(shellRect.left + 32));
+        expect(exitRect.right, lessThan(shellRect.center.dx));
+        expect(exitRect.bottom, lessThanOrEqualTo(shellRect.bottom));
+        expect(exitRect.top, greaterThan(shellRect.center.dy));
+
+        await tester.tap(exitFinder);
+        await tester.pumpAndSettle();
+        expect(drawerDisconnects, 1);
+        expect(exitFinder, findsNothing);
+      },
+    );
+
     test('MacPerFrameInputCoalescer keeps orthogonal single-axis scrolls strictly separated', () {
       final emitted = <(int, int)>[];
       void Function()? pendingFlush;

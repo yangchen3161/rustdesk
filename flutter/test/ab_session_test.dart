@@ -531,13 +531,13 @@ void main() {
       expect(paths.where((p) => p == '/api/ab/shared/profiles'), hasLength(1));
       expect(paths.where((p) => p == '/api/peers'), hasLength(1));
       expect(showedLoading, isFalse);
-      // Revoked share disappears from 共享设备 and falls back to 最近 without shared password.
+      // Revoked share disappears from 共享设备 and does not leak into 我的设备
+      // (mobile keeps only 我的设备 and 共享设备 tabs).
       expect(card, findsNothing);
-      await tester.tap(find.byKey(const Key('mobile_peers_tab_recent')));
+      await tester.tap(find.byKey(const Key('mobile_peers_tab_myDevices')));
       await tester.pumpAndSettle();
-      await tester.tap(card);
-      await tester.pump();
-      expect(connections, [('shared', 'old', true), ('shared', '', false)]);
+      expect(card, findsNothing);
+      expect(connections, [('shared', 'old', true)]);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
