@@ -5676,6 +5676,9 @@ impl Connection<'_> {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn change_resolution(&mut self, d: Option<usize>, r: &Resolution) {
+        if r.width <= 0 || r.height <= 0 {
+            return;
+        }
         if self.keyboard {
             if let Ok(displays) = display_service::try_get_displays() {
                 let display_idx = d.unwrap_or(self.display_idx);
@@ -5697,21 +5700,25 @@ impl Connection<'_> {
                     if virtual_display_manager::amyuni_idd::is_my_display(&name) {
                         record_changed = false;
                     }
+                    let cur_resolution = crate::platform::current_resolution(&name).ok();
+                    if let Some(cur) = cur_resolution.as_ref() {
+                        if cur.width == r.width && cur.height == r.height {
+                            return;
+                        }
+                    }
+                    let original_hidpi = crate::platform::is_current_mode_hidpi(&name);
                     #[cfg(not(target_os = "macos"))]
                     let scale = 1.0;
                     #[cfg(target_os = "macos")]
                     let scale = display.scale();
-                    let original = (
-                        ((display.width() as f64) / scale).round() as _,
-                        (display.height() as f64 / scale).round() as _,
-                    );
-                    if record_changed {
-                        display_service::set_last_changed_resolution(
-                            &name,
-                            original,
-                            (r.width, r.height),
-                        );
-                    }
+                    let original = cur_resolution
+                        .map(|cur| (cur.width, cur.height))
+                        .unwrap_or_else(|| {
+                            (
+                                ((display.width() as f64) / scale).round() as _,
+                                (display.height() as f64 / scale).round() as _,
+                            )
+                        });
                     if let Err(e) =
                         crate::platform::change_resolution(&name, r.width as _, r.height as _)
                     {
@@ -5721,6 +5728,13 @@ impl Connection<'_> {
                             r.width,
                             r.height,
                             e
+                        );
+                    } else if record_changed {
+                        display_service::set_last_changed_resolution(
+                            &name,
+                            original,
+                            original_hidpi,
+                            (r.width, r.height),
                         );
                     }
                 }

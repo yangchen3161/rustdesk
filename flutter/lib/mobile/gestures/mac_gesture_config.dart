@@ -986,7 +986,10 @@ List<ClassifiedResolutionOption> classifyResolutionOptions({
 
   final isMac = peerPlatform == kPeerPlatformMacOS;
   var hasHiDpiSplit = false;
-  if (isMac) {
+  // Only split Retina HiDPI vs 1x physical modes when the active display is
+  // actually running at a HiDPI backing scale (> 1x); non-HiDPI 1x monitors
+  // (e.g. 2560x1440 @ 1x with 1280x720) must remain unsplit.
+  if (isMac && current.isHiDpi) {
     for (final r in unique) {
       if (r.width.isEven &&
           r.height.isEven &&

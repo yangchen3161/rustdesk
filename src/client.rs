@@ -5411,28 +5411,29 @@ impl LoginConfigHandler {
     }
 
     #[inline]
-    pub fn get_custom_resolution(&self, display: i32) -> Option<(i32, i32)> {
-        self.config
-            .custom_resolutions
-            .get(&display.to_string())
-            .map(|r| (r.w, r.h))
+    pub fn get_custom_resolution(&self, _display: i32) -> Option<(i32, i32)> {
+        // KapiDesk disables automatic replaying of persisted custom resolutions
+        // across connections/display switches to prevent mutating host desktop
+        // DPI/resolution unexpectedly.
+        None
     }
 
     #[inline]
-    pub fn set_custom_resolution(&mut self, display: i32, wh: Option<(i32, i32)>) {
-        let display = display.to_string();
-        let mut config = self.load_config();
-        match wh {
-            Some((w, h)) => {
-                config
-                    .custom_resolutions
-                    .insert(display, Resolution { w, h });
-            }
-            None => {
-                config.custom_resolutions.remove(&display);
-            }
+    pub fn set_custom_resolution(&mut self, _display: i32, _wh: Option<(i32, i32)>) {
+        // Always scrub any legacy persisted custom_resolutions instead of storing new ones.
+        // Fast-path when already empty to avoid unnecessary disk reads on every connect/switch.
+        if self.config.custom_resolutions.is_empty() {
+            return;
         }
-        self.save_config(config);
+        self.config.custom_resolutions.clear();
+        if self.id.is_empty() {
+            return;
+        }
+        let mut config = self.load_config();
+        if !config.custom_resolutions.is_empty() {
+            config.custom_resolutions.clear();
+            self.save_config(config);
+        }
     }
 
     /// Get user name.
@@ -8944,5 +8945,24 @@ mod personal_ab_password_authority_tests {
                 "initial option message must never enable lock_after_session_end"
             );
         }
+    }
+
+    #[test]
+    fn custom_resolution_persistence_and_auto_replay_are_disabled() {
+        let mut lc = LoginConfigHandler::default();
+        lc.id = format!("test-no-auto-res-{}", std::process::id());
+        lc.config.custom_resolutions.insert(
+            "0".to_owned(),
+            hbb_common::config::Resolution { w: 3024, h: 1964 },
+        );
+        // Never replay legacy persisted resolution on connect / switch_display.
+        assert_eq!(lc.get_custom_resolution(0), None);
+        // Attempting to persist a resolution scrubs the legacy entry instead.
+        lc.set_custom_resolution(0, Some((3024, 1964)));
+        assert_eq!(lc.get_custom_resolution(0), None);
+        assert!(
+            !lc.config.custom_resolutions.contains_key("0"),
+            "legacy in-memory custom_resolutions entry must be cleared"
+        );
     }
 }

@@ -2396,7 +2396,8 @@ Future<void> showMacActionDrawer({
                       ),
                     ),
                   )
-                else if (options.length <= 1)
+                else if (options.isEmpty ||
+                    (options.length == 1 && options.first.isCurrent))
                   Container(
                     width: double.infinity,
                     padding: const EdgeInsets.all(12),

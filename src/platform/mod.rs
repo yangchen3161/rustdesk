@@ -93,6 +93,19 @@ pub fn breakdown_callback() {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn is_current_mode_hidpi(name: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_current_mode_hidpi(name)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = name;
+        false
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn change_resolution(name: &str, width: usize, height: usize) -> ResultType<()> {
     let cur_resolution = current_resolution(name)?;
     // For MacOS
@@ -107,6 +120,38 @@ pub fn change_resolution(name: &str, width: usize, height: usize) -> ResultType<
     }
     hbb_common::log::warn!("Change resolution of '{}' to ({},{})", name, width, height);
     change_resolution_directly(name, width, height)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn restore_resolution(
+    name: &str,
+    width: usize,
+    height: usize,
+    prefer_hidpi: bool,
+) -> ResultType<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let cur_resolution = current_resolution(name)?;
+        if cur_resolution.width as usize == width
+            && cur_resolution.height as usize == height
+            && is_current_mode_hidpi(name) == prefer_hidpi
+        {
+            return Ok(());
+        }
+        hbb_common::log::warn!(
+            "Restore resolution of '{}' to ({},{}) hidpi={}",
+            name,
+            width,
+            height,
+            prefer_hidpi
+        );
+        macos::restore_resolution_directly(name, width, height, prefer_hidpi)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = prefer_hidpi;
+        change_resolution(name, width, height)
+    }
 }
 
 // Android

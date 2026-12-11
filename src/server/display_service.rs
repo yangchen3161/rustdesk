@@ -19,6 +19,7 @@ const DUMMY_DISPLAY_SIDE_MAX_SIZE: usize = 1024;
 
 struct ChangedResolution {
     original: (i32, i32),
+    original_hidpi: bool,
     changed: (i32, i32),
 }
 
@@ -573,16 +574,28 @@ pub(super) fn check_display_changed(
 }
 
 #[inline]
-pub fn set_last_changed_resolution(display_name: &str, original: (i32, i32), changed: (i32, i32)) {
+pub fn set_last_changed_resolution(
+    display_name: &str,
+    original: (i32, i32),
+    original_hidpi: bool,
+    changed: (i32, i32),
+) {
     let mut lock = CHANGED_RESOLUTIONS.write().unwrap();
-    match lock.get_mut(display_name) {
-        Some(res) => res.changed = changed,
-        None => {
-            lock.insert(
-                display_name.to_owned(),
-                ChangedResolution { original, changed },
-            );
+    if let Some(res) = lock.get_mut(display_name) {
+        if res.original == changed {
+            lock.remove(display_name);
+        } else {
+            res.changed = changed;
         }
+    } else if original != changed {
+        lock.insert(
+            display_name.to_owned(),
+            ChangedResolution {
+                original,
+                original_hidpi,
+                changed,
+            },
+        );
     }
 }
 
@@ -591,8 +604,16 @@ pub fn set_last_changed_resolution(display_name: &str, original: (i32, i32), cha
 pub fn restore_resolutions() {
     for (name, res) in CHANGED_RESOLUTIONS.read().unwrap().iter() {
         let (w, h) = res.original;
-        log::info!("Restore resolution of display '{}' to ({}, {})", name, w, h);
-        if let Err(e) = crate::platform::change_resolution(name, w as _, h as _) {
+        log::info!(
+            "Restore resolution of display '{}' to ({}, {}) (hidpi={})",
+            name,
+            w,
+            h,
+            res.original_hidpi
+        );
+        if let Err(e) =
+            crate::platform::restore_resolution(name, w as _, h as _, res.original_hidpi)
+        {
             log::error!(
                 "Failed to restore resolution of display '{}' to ({},{}): {}",
                 name,
@@ -1132,5 +1153,35 @@ mod wayland_layout_tests {
         l.observe(&rotated);
         l.reset_baseline(rotated.clone());
         assert!(!l.edge(&rotated, false, 0));
+    }
+}
+
+#[cfg(test)]
+mod resolution_tracking_tests {
+    use super::*;
+
+    #[test]
+    fn set_last_changed_resolution_skips_noops_and_clears_when_restored_to_original() {
+        let name = format!("test-display-{}", std::process::id());
+        CHANGED_RESOLUTIONS.write().unwrap().remove(&name);
+
+        // No-op change (original == changed) must not pollute CHANGED_RESOLUTIONS.
+        set_last_changed_resolution(&name, (1352, 878), true, (1352, 878));
+        assert!(!CHANGED_RESOLUTIONS.read().unwrap().contains_key(&name));
+
+        // Real change records original + original_hidpi and updates changed on subsequent switches.
+        set_last_changed_resolution(&name, (3840, 2160), false, (1920, 1080));
+        set_last_changed_resolution(&name, (1920, 1080), true, (2560, 1440));
+        {
+            let lock = CHANGED_RESOLUTIONS.read().unwrap();
+            let rec = lock.get(&name).expect("changed resolution recorded");
+            assert_eq!(rec.original, (3840, 2160));
+            assert!(!rec.original_hidpi);
+            assert_eq!(rec.changed, (2560, 1440));
+        }
+
+        // Switching back to original clears the restore entry cleanly.
+        set_last_changed_resolution(&name, (2560, 1440), true, (3840, 2160));
+        assert!(!CHANGED_RESOLUTIONS.read().unwrap().contains_key(&name));
     }
 }

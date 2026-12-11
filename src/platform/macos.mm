@@ -180,6 +180,21 @@ static bool isHiDPIMode(CGDisplayModeRef mode) {
     return CGDisplayModeGetPixelWidth(mode) > CGDisplayModeGetWidth(mode);
 }
 
+static bool displayHasHiDPIMode(CGDisplayModeRef currentMode, CFArrayRef allModes) {
+    uint32_t allModeCount = CFArrayGetCount(allModes);
+    double currentRate = CGDisplayModeGetRefreshRate(currentMode);
+    size_t currentDepth = bitDepth(currentMode);
+    for (uint32_t i = 0; i < allModeCount; i++) {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);
+        if (CGDisplayModeGetRefreshRate(mode) == currentRate &&
+            bitDepth(mode) == currentDepth &&
+            isHiDPIMode(mode)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 CFArrayRef getAllModes(CGDirectDisplayID display) {
     // Create options dictionary to include HiDPI modes
     CFMutableDictionaryRef options = CFDictionaryCreateMutable(
@@ -214,15 +229,23 @@ extern "C" bool MacGetModes(CGDirectDisplayID display, uint32_t *widths, uint32_
         CGDisplayModeRelease(currentMode);
         return false;
     }
+    // Retina / HiDPI displays must never advertise non-HiDPI 1x physical modes
+    // (e.g. 3024x1964 @ 1x): switching between 2x and 1x triggers system-wide
+    // backingScaleFactor whiplash that breaks DPI scaling in macOS apps (WeChat, Qt, etc.).
+    bool hasHiDPI = isHiDPIMode(currentMode) || displayHasHiDPIMode(currentMode, allModes);
     uint32_t allModeCount = CFArrayGetCount(allModes);
     uint32_t realNum = 0;
     for (uint32_t i = 0; i < allModeCount && realNum < max; i++) {
         CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);
         if (CGDisplayModeGetRefreshRate(currentMode) == CGDisplayModeGetRefreshRate(mode) &&
             bitDepth(currentMode) == bitDepth(mode)) {
+            bool modeHiDPI = isHiDPIMode(mode);
+            if (hasHiDPI && !modeHiDPI) {
+                continue;
+            }
             widths[realNum] = (uint32_t)CGDisplayModeGetWidth(mode);
             heights[realNum] = (uint32_t)CGDisplayModeGetHeight(mode);
-            hidpis[realNum] = isHiDPIMode(mode);
+            hidpis[realNum] = modeHiDPI;
             realNum++;
         }
     }
@@ -243,6 +266,16 @@ extern "C" bool MacGetMode(CGDirectDisplayID display, uint32_t *width, uint32_t 
     return true;
 }
 
+extern "C" bool MacIsCurrentModeHiDPI(CGDirectDisplayID display) {
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+    if (mode == NULL) {
+        return false;
+    }
+    bool hidpi = isHiDPIMode(mode);
+    CGDisplayModeRelease(mode);
+    return hidpi;
+}
+
 static bool setDisplayToMode(CGDirectDisplayID display, CGDisplayModeRef mode) {
     CGError rc;
     CGDisplayConfigRef config;
@@ -252,6 +285,7 @@ static bool setDisplayToMode(CGDirectDisplayID display, CGDisplayModeRef mode) {
     }
     rc = CGConfigureDisplayWithDisplayMode(config, display, mode, NULL);
     if (rc != kCGErrorSuccess) {
+        CGCancelDisplayConfiguration(config);
         return false;
     }
     rc = CGCompleteDisplayConfiguration(config, kCGConfigureForSession);
@@ -265,9 +299,10 @@ static bool setDisplayToMode(CGDirectDisplayID display, CGDisplayModeRef mode) {
 // Returns true if the display mode was successfully changed, false otherwise.
 // If no such mode is available, it will not change the display mode.
 //
-// If `tryHiDPI` is true, it will try to set the display to a HiDPI mode if available.
-// If no HiDPI mode is available, it will fall back to a non-HiDPI mode with the same resolution.
-// If `tryHiDPI` is false, it sets the display to the first mode with the same resolution, no matter if it's HiDPI or not.
+// If `tryHiDPI` is true and the display supports HiDPI modes, it strictly requires
+// a HiDPI mode and refuses to downgrade a Retina display to a 1x non-HiDPI mode
+// (which also protects against stale 1x custom_resolutions sent by older clients).
+// Non-HiDPI displays still fall back normally.
 extern "C" bool MacSetMode(CGDirectDisplayID display, uint32_t width, uint32_t height, bool tryHiDPI)
 {
     bool ret = false;
@@ -281,6 +316,7 @@ extern "C" bool MacSetMode(CGDirectDisplayID display, uint32_t width, uint32_t h
         CGDisplayModeRelease(currentMode);
         return ret;
     }
+    bool hasHiDPI = isHiDPIMode(currentMode) || displayHasHiDPIMode(currentMode, allModes);
     int numModes = CFArrayGetCount(allModes);
     CGDisplayModeRef preferredHiDPIMode = NULL;
     CGDisplayModeRef fallbackMode = NULL;
@@ -293,7 +329,9 @@ extern "C" bool MacSetMode(CGDirectDisplayID display, uint32_t width, uint32_t h
 
             if (isHiDPIMode(mode)) {
                 preferredHiDPIMode = mode;
-                break;
+                if (tryHiDPI) {
+                    break;
+                }
             } else {
                 fallbackMode = mode;
                 if (!tryHiDPI) {
@@ -303,10 +341,18 @@ extern "C" bool MacSetMode(CGDirectDisplayID display, uint32_t width, uint32_t h
         }
     }
 
-    if (preferredHiDPIMode) {
-        ret = setDisplayToMode(display, preferredHiDPIMode);
-    } else if (fallbackMode) {
-        ret = setDisplayToMode(display, fallbackMode);
+    if (tryHiDPI) {
+        if (preferredHiDPIMode) {
+            ret = setDisplayToMode(display, preferredHiDPIMode);
+        } else if (fallbackMode && !hasHiDPI) {
+            ret = setDisplayToMode(display, fallbackMode);
+        }
+    } else {
+        if (fallbackMode) {
+            ret = setDisplayToMode(display, fallbackMode);
+        } else if (preferredHiDPIMode) {
+            ret = setDisplayToMode(display, preferredHiDPIMode);
+        }
     }
 
     CGDisplayModeRelease(currentMode);

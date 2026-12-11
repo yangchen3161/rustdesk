@@ -870,16 +870,18 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn switch_display(&self, display: i32) {
-        let (w, h) = match self.lc.read().unwrap().get_custom_resolution(display) {
-            Some((w, h)) => (w, h),
-            None => (0, 0),
-        };
+        // Scrub any legacy persisted custom resolution and never silently mutate
+        // the host's resolution when switching monitors.
+        self.lc
+            .write()
+            .unwrap()
+            .set_custom_resolution(display, None);
 
         let mut misc = Misc::new();
         misc.set_switch_display(SwitchDisplay {
             display,
-            width: w,
-            height: h,
+            width: 0,
+            height: 0,
             ..Default::default()
         });
         let mut msg_out = Message::new();
@@ -1606,32 +1608,12 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     fn set_custom_resolution(&self, display: &SwitchDisplay) {
-        if display.width == display.original_resolution.width
-            && display.height == display.original_resolution.height
-        {
-            self.lc
-                .write()
-                .unwrap()
-                .set_custom_resolution(display.display, None);
-        } else {
-            let last_change_display = self.last_change_display.lock().unwrap();
-            if last_change_display.display == display.display {
-                let wh = if last_change_display.is_the_same_record(
-                    display.display,
-                    display.width,
-                    display.height,
-                ) {
-                    Some((display.width, display.height))
-                } else {
-                    // display origin is changed, or some other events.
-                    None
-                };
-                self.lc
-                    .write()
-                    .unwrap()
-                    .set_custom_resolution(display.display, wh);
-            }
-        }
+        // Resolution changes are session-only in KapiDesk: clear any legacy saved
+        // custom resolution instead of persisting it across reconnects.
+        self.lc
+            .write()
+            .unwrap()
+            .set_custom_resolution(display.display, None);
     }
 
     #[inline]
@@ -1649,10 +1631,12 @@ impl<T: InvokeUiSession> Session<T> {
 
     #[inline]
     fn try_change_init_resolution(&self, display: i32) {
-        let Some((w, h)) = self.lc.read().unwrap().get_custom_resolution(display) else {
-            return;
-        };
-        self.change_resolution(display, w, h);
+        // Never auto-change the host desktop resolution on connect; scrub any
+        // legacy custom_resolutions entry saved by earlier builds.
+        self.lc
+            .write()
+            .unwrap()
+            .set_custom_resolution(display, None);
     }
 
     fn do_change_resolution(&self, display: i32, width: i32, height: i32) {

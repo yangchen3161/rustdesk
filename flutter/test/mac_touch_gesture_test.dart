@@ -2567,6 +2567,29 @@ void main() {
       );
       expect(winOpts.every((o) => !o.isHiDpi && !o.isPhysical1x), isTrue);
       expect(winOpts.singleWhere((o) => o.isCurrent).key, '1920x1080');
+
+      // Non-HiDPI 1x macOS external monitor (e.g. 2560x1440 @ 1x with 1280x720)
+      // must NOT be falsely split or labeled Retina HiDPI.
+      final mac1xOpts = classifyResolutionOptions(
+        resolutions: const [
+          RemoteResolutionPair(2560, 1440),
+          RemoteResolutionPair(1920, 1080),
+          RemoteResolutionPair(1280, 720),
+        ],
+        peerPlatform: kPeerPlatformMacOS,
+        current: const EffectiveDisplayResolution(
+          width: 2560,
+          height: 1440,
+          physicalWidth: 2560,
+          physicalHeight: 1440,
+          scale: 1.0,
+          isHiDpi: false,
+        ),
+        originalWidth: 2560,
+        originalHeight: 1440,
+      );
+      expect(mac1xOpts.every((o) => !o.isHiDpi && !o.isPhysical1x), isTrue);
+      expect(mac1xOpts.singleWhere((o) => o.isCurrent).key, '2560x1440');
     });
 
     testWidgets(

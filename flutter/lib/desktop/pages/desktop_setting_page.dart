@@ -956,37 +956,106 @@ class _Safety extends StatefulWidget {
 class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
   @override
   bool get wantKeepAlive => true;
-  bool locked = bind.mainIsInstalled();
+  final bool _lockable = bind.mainIsInstalled();
+  late bool locked = _lockable;
   bool _advancedExpanded = false;
+  bool _highlightUnlockBanner = false;
+  Timer? _highlightTimer;
+  DateTime? _lastLockedToastAt;
   final scrollController = ScrollController();
+
+  @override
+  void dispose() {
+    _highlightTimer?.cancel();
+    scrollController.dispose();
+    super.dispose();
+  }
+
+  void _onLockedContentTap(bool isZh) {
+    if (!locked) return;
+    _highlightTimer?.cancel();
+    setState(() => _highlightUnlockBanner = true);
+    _highlightTimer = Timer(const Duration(milliseconds: 900), () {
+      if (mounted) {
+        setState(() => _highlightUnlockBanner = false);
+      }
+    });
+    final now = DateTime.now();
+    if (_lastLockedToastAt == null ||
+        now.difference(_lastLockedToastAt!) > const Duration(seconds: 2)) {
+      _lastLockedToastAt = now;
+      showToast(isZh
+          ? '请先点击上方「解锁设置」验证管理员权限'
+          : 'Click Unlock above to modify security settings');
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     super.build(context);
     final isZh = translate('Login') == '登录';
-    return SingleChildScrollView(
-        controller: scrollController,
-        child: KapiSafetyLayout(
-          locked: locked,
-          lockBanner: _lock(locked, 'Unlock Security Settings', () {
-            locked = false;
-            setState(() => {});
-          }),
-          primaryChildren: [
-            kapiPasswordlessAccess(context),
-            if (isMacOS || isWindows) kapiPrivacyGuard(context),
-            password(context),
-          ],
-          advancedTitle: isZh ? '高级安全设置' : 'Advanced Security',
-          advancedExpanded: _advancedExpanded,
-          onToggleAdvanced: () {
-            setState(() => _advancedExpanded = !_advancedExpanded);
-          },
-          advancedChildrenBuilder: () => [
-            permissions(context),
-            more(context),
-          ],
-        )).marginOnly(bottom: _kListViewBottomMargin);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (_lockable)
+          Container(
+            width: double.infinity,
+            decoration: BoxDecoration(
+              color: Theme.of(context).scaffoldBackgroundColor,
+              border: Border(
+                bottom: BorderSide(
+                  color: Theme.of(context)
+                      .dividerColor
+                      .withOpacity(locked ? 0.35 : 0.2),
+                ),
+              ),
+            ),
+            padding: const EdgeInsets.only(top: 12, bottom: 10),
+            child: KapiSecurityLockBanner(
+              locked: locked,
+              showUnlockedBar: true,
+              highlighted: _highlightUnlockBanner,
+              isZh: isZh,
+              onUnlocked: () {
+                if (!mounted) return;
+                _highlightTimer?.cancel();
+                setState(() {
+                  locked = false;
+                  _highlightUnlockBanner = false;
+                });
+              },
+              onRelock: () {
+                if (!mounted) return;
+                setState(() => locked = true);
+              },
+            ),
+          ),
+        Expanded(
+          child: SingleChildScrollView(
+            controller: scrollController,
+            child: KapiSafetyLayout(
+              locked: locked,
+              lockBanner: const SizedBox.shrink(),
+              onLockedTap: () => _onLockedContentTap(isZh),
+              primaryChildren: [
+                kapiPasswordlessAccess(context),
+                if (isMacOS || isWindows) kapiPrivacyGuard(context),
+                password(context),
+              ],
+              advancedTitle: isZh ? '高级安全设置' : 'Advanced Security',
+              advancedExpanded: _advancedExpanded,
+              onToggleAdvanced: () {
+                setState(() => _advancedExpanded = !_advancedExpanded);
+              },
+              advancedChildrenBuilder: () => [
+                permissions(context),
+                more(context),
+              ],
+            ).marginOnly(bottom: _kListViewBottomMargin),
+          ),
+        ),
+      ],
+    );
   }
 
   Widget tfa() {
@@ -3709,6 +3778,7 @@ class _KapiWallpaperGallery extends StatelessWidget {
 class KapiSafetyLayout extends StatelessWidget {
   final bool locked;
   final Widget lockBanner;
+  final VoidCallback? onLockedTap;
   final List<Widget> primaryChildren;
   final String advancedTitle;
   final bool advancedExpanded;
@@ -3719,6 +3789,7 @@ class KapiSafetyLayout extends StatelessWidget {
     super.key,
     required this.locked,
     required this.lockBanner,
+    this.onLockedTap,
     required this.primaryChildren,
     required this.advancedTitle,
     required this.advancedExpanded,
@@ -3726,15 +3797,24 @@ class KapiSafetyLayout extends StatelessWidget {
     required this.advancedChildrenBuilder,
   });
 
+  Widget _wrapLockedSection(Widget child) {
+    final blocked = preventMouseKeyBuilder(block: locked, child: child);
+    if (!locked || onLockedTap == null) {
+      return blocked;
+    }
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: onLockedTap,
+      child: blocked,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Column(
       children: [
         lockBanner,
-        preventMouseKeyBuilder(
-          block: locked,
-          child: Column(children: primaryChildren),
-        ),
+        _wrapLockedSection(Column(children: primaryChildren)),
         KapiCollapsibleSection(
           toggleKey: const Key('desktop_safety_advanced_toggle'),
           contentKey: const Key('desktop_safety_advanced_content'),
@@ -3742,10 +3822,7 @@ class KapiSafetyLayout extends StatelessWidget {
           expanded: advancedExpanded,
           onToggle: onToggleAdvanced,
           childrenBuilder: () => [
-            preventMouseKeyBuilder(
-              block: locked,
-              child: Column(children: advancedChildrenBuilder()),
-            ),
+            _wrapLockedSection(Column(children: advancedChildrenBuilder())),
           ],
         ),
       ],
@@ -4163,48 +4240,325 @@ Widget _SubLabeledWidget(BuildContext context, String label, Widget child,
   ).marginOnly(left: _kContentHSubMargin);
 }
 
+/// High-contrast security lock banner with a dedicated tactile Unlock CTA
+/// (and optional unlocked status bar with re-lock action).
+class KapiSecurityLockBanner extends StatefulWidget {
+  final bool locked;
+  final bool showUnlockedBar;
+  final bool highlighted;
+  final bool? isZh;
+  final String keyPrefix;
+  final String? lockedTitle;
+  final String? lockedSubtitle;
+  final String? unlockButtonLabel;
+  final Future<bool> Function()? onAuthenticate;
+  final VoidCallback onUnlocked;
+  final VoidCallback? onRelock;
+
+  const KapiSecurityLockBanner({
+    super.key,
+    required this.locked,
+    this.showUnlockedBar = false,
+    this.highlighted = false,
+    this.isZh,
+    this.keyPrefix = 'desktop_safety',
+    this.lockedTitle,
+    this.lockedSubtitle,
+    this.unlockButtonLabel,
+    this.onAuthenticate,
+    required this.onUnlocked,
+    this.onRelock,
+  });
+
+  @override
+  State<KapiSecurityLockBanner> createState() => _KapiSecurityLockBannerState();
+}
+
+class _KapiSecurityLockBannerState extends State<KapiSecurityLockBanner> {
+  bool _unlocking = false;
+
+  Future<void> _handleUnlockPressed() async {
+    if (_unlocking) return;
+    setState(() => _unlocking = true);
+    try {
+      if (widget.onAuthenticate != null) {
+        final ok = await widget.onAuthenticate!();
+        if (ok && mounted) {
+          widget.onUnlocked();
+        }
+        return;
+      }
+      final unlockPin = bind.mainGetUnlockPin();
+      if (unlockPin.isEmpty || isUnlockPinDisabled()) {
+        final checked = await callMainCheckSuperUserPermission();
+        if (checked && mounted) {
+          widget.onUnlocked();
+        }
+      } else {
+        checkUnlockPinDialog(unlockPin, widget.onUnlocked);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _unlocking = false);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isZh = widget.isZh ?? (translate('Login') == '登录');
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final animDuration =
+        reduceMotion ? Duration.zero : const Duration(milliseconds: 180);
+
+    if (!widget.locked) {
+      if (!widget.showUnlockedBar) {
+        return const SizedBox.shrink();
+      }
+      final bg = isDark ? const Color(0xFF13261E) : const Color(0xFFECFDF5);
+      final border = const Color(0xFF10B981).withOpacity(isDark ? 0.4 : 0.35);
+      final fg = isDark ? const Color(0xFFA7F3D0) : const Color(0xFF065F46);
+      final iconColor =
+          isDark ? const Color(0xFF34D399) : const Color(0xFF059669);
+      return Align(
+        alignment: Alignment.centerLeft,
+        widthFactor: 1.0,
+        child: Padding(
+          padding: const EdgeInsets.only(left: _kCardLeftMargin, right: 15),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: _kCardFixedWidth),
+            child: Container(
+              key: Key('${widget.keyPrefix}_unlocked_bar'),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+              decoration: BoxDecoration(
+                color: bg,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: border),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.verified_user_rounded, size: 18, color: iconColor),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      isZh
+                          ? '安全设置已解锁，可直接修改下方配置'
+                          : 'Security settings unlocked for editing',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                        color: fg,
+                      ),
+                    ),
+                  ),
+                  if (widget.onRelock != null) ...[
+                    const SizedBox(width: 8),
+                    OutlinedButton.icon(
+                      key: Key('${widget.keyPrefix}_relock_btn'),
+                      onPressed: widget.onRelock,
+                      icon: Icon(Icons.lock_outline_rounded,
+                          size: 14, color: fg),
+                      label: Text(
+                        isZh ? '重新锁定' : 'Lock',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: fg,
+                        ),
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 6),
+                        minimumSize: const Size(0, 30),
+                        side: BorderSide(color: border),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final title = widget.lockedTitle ??
+        (isZh ? '安全设置已锁定' : 'Security settings are locked');
+    final subtitle = widget.lockedSubtitle ??
+        (isZh
+            ? '下方配置当前为只读，解锁管理员权限后可修改'
+            : 'Options below are read-only until administrator unlock');
+    final buttonText = _unlocking
+        ? (isZh ? '验证中…' : 'Verifying…')
+        : (widget.unlockButtonLabel ?? (isZh ? '解锁设置' : 'Unlock'));
+
+    final bg = widget.highlighted
+        ? (isDark ? const Color(0xFF3A2A14) : const Color(0xFFFFF1D6))
+        : (isDark ? const Color(0xFF2B2113) : const Color(0xFFFFF8EB));
+    final borderColor = widget.highlighted
+        ? const Color(0xFFD97706)
+        : const Color(0xFFF59E0B).withOpacity(isDark ? 0.55 : 0.6);
+    final badgeBg =
+        const Color(0xFFF59E0B).withOpacity(isDark ? 0.24 : 0.16);
+    final badgeIconColor =
+        isDark ? const Color(0xFFFBBF24) : const Color(0xFFD97706);
+    final titleColor =
+        isDark ? const Color(0xFFFEF3C7) : const Color(0xFF78350F);
+    final subtitleColor = isDark
+        ? const Color(0xFFFDE68A).withOpacity(0.84)
+        : const Color(0xFF92400E).withOpacity(0.88);
+
+    return Align(
+      alignment: Alignment.centerLeft,
+      widthFactor: 1.0,
+      child: Padding(
+        padding: const EdgeInsets.only(left: _kCardLeftMargin, right: 15),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: _kCardFixedWidth),
+          child: AnimatedContainer(
+            key: Key('${widget.keyPrefix}_lock_banner'),
+            duration: animDuration,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            decoration: BoxDecoration(
+              color: bg,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: borderColor,
+                width: 1.5,
+              ),
+              boxShadow: [
+                if (widget.highlighted)
+                  const BoxShadow(
+                    color: Color(0x66D97706),
+                    blurRadius: 0,
+                    spreadRadius: 1.5,
+                  ),
+                BoxShadow(
+                  color: widget.highlighted
+                      ? const Color(0x38D97706)
+                      : (isDark
+                          ? const Color(0x33000000)
+                          : const Color(0x1AD97706)),
+                  blurRadius: widget.highlighted ? 14 : 10,
+                  offset: const Offset(0, 3),
+                ),
+              ],
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: badgeBg,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Icon(
+                    Icons.lock_rounded,
+                    size: 20,
+                    color: badgeIconColor,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        title,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w600,
+                          color: titleColor,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.35,
+                          color: subtitleColor,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 14),
+                ElevatedButton(
+                  key: Key('${widget.keyPrefix}_unlock_btn'),
+                  onPressed: _unlocking ? null : _handleUnlockPressed,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: _accentColor,
+                    disabledBackgroundColor: _accentColor.withOpacity(0.6),
+                    foregroundColor: Colors.white,
+                    disabledForegroundColor: Colors.white.withOpacity(0.9),
+                    elevation: 2,
+                    shadowColor: _accentColor.withOpacity(0.45),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 10),
+                    minimumSize: const Size(0, 38),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(9),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_unlocking)
+                        const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            valueColor:
+                                AlwaysStoppedAnimation<Color>(Colors.white),
+                          ),
+                        )
+                      else
+                        const Icon(Icons.lock_open_rounded, size: 17),
+                      const SizedBox(width: 6),
+                      Text(
+                        buttonText,
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 Widget _lock(
   bool locked,
   String label,
   Function() onUnlock,
 ) {
-  return Offstage(
-      offstage: !locked,
-      child: Row(
-        children: [
-          Flexible(
-            child: SizedBox(
-              width: _kCardFixedWidth,
-              child: Card(
-                child: ElevatedButton(
-                  child: SizedBox(
-                      height: 25,
-                      child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            const Icon(
-                              Icons.security_sharp,
-                              size: 20,
-                            ),
-                            Text(translate(label)).marginOnly(left: 5),
-                          ]).marginSymmetric(vertical: 2)),
-                  onPressed: () async {
-                    final unlockPin = bind.mainGetUnlockPin();
-                    if (unlockPin.isEmpty || isUnlockPinDisabled()) {
-                      bool checked = await callMainCheckSuperUserPermission();
-                      if (checked) {
-                        onUnlock();
-                      }
-                    } else {
-                      checkUnlockPinDialog(unlockPin, onUnlock);
-                    }
-                  },
-                ).marginSymmetric(horizontal: 2, vertical: 4),
-              ).marginOnly(left: _kCardLeftMargin),
-            ).marginOnly(top: 10),
-          ),
-        ],
-      ));
+  if (!locked) {
+    return const SizedBox.shrink();
+  }
+  return Padding(
+    padding: const EdgeInsets.only(top: 12),
+    child: KapiSecurityLockBanner(
+      locked: true,
+      keyPrefix: 'desktop_lock',
+      lockedTitle: translate(label),
+      onUnlocked: onUnlock,
+    ),
+  );
 }
 
 _LabeledTextField(
