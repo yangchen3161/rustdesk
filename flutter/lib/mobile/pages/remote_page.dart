@@ -151,6 +151,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
   final MacBackNavigationGuard _macBackGuard = MacBackNavigationGuard();
+  final MacVirtualKeyboardController _macKeyboardController =
+      MacVirtualKeyboardController();
   late final FfiMacGestureActionSink _macDockSink;
   bool _macKeyboardPanelOpen = false;
   MacKeyboardTab _macKeyboardTab = MacKeyboardTab.ime;
@@ -185,6 +187,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       onAutoPairReset: isAndroid ? _openKeyboardUnlocked : null,
     );
     inputModel.mobileIme = _imeBridge;
+    inputModel.virtualKeyboardModifiers =
+        () => _macKeyboardController.activeModifiers;
+    inputModel.consumeVirtualKeyboardModifiers =
+        _macKeyboardController.consumeModifiersForAction;
     assert(_value.isEmpty);
   }
 
@@ -796,6 +802,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _waylandKeyboardGateWorker?.dispose();
     _iosKeyboardWorkaroundTimer?.cancel();
     if (!mayClose()) {
+      _macKeyboardController.clearModifiers(notify: false);
+      if (inputModel.mobileIme == _imeBridge) {
+        inputModel.virtualKeyboardModifiers = null;
+        inputModel.consumeVirtualKeyboardModifiers = null;
+      }
+      _macKeyboardController.dispose();
       _mobileFocusNode.dispose();
       _physicalFocusNode.dispose();
       _timer?.cancel();
@@ -808,7 +820,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     gFFI.cursorModel.disposeImages();
     if (inputModel.mobileIme == _imeBridge) {
       inputModel.mobileIme = null;
+      inputModel.virtualKeyboardModifiers = null;
+      inputModel.consumeVirtualKeyboardModifiers = null;
     }
+    _macKeyboardController.clearModifiers(notify: false);
+    _macKeyboardController.dispose();
     _imeBridge.dispose();
     await gFFI.invokeMethod("enable_soft_keyboard", true);
     _textController.dispose();
@@ -1184,6 +1200,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
     if (targetTab == MacKeyboardTab.pcKeyboard) {
       _hideSystemImeOnly();
+    } else {
+      _macKeyboardController.clearModifiers();
     }
     setState(() {
       _macKeyboardPanelOpen = true;
@@ -1215,6 +1233,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   void _closeMacKeyboardPanel() {
     if (!_macKeyboardPanelOpen) return;
+    _macKeyboardController.clearModifiers();
     _hideSystemImeOnly();
     setState(() => _macKeyboardPanelOpen = false);
     gFFI.canvasModel.setMobileBottomOverscroll(0.0, clampNow: true);
@@ -1697,6 +1716,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 if (unifiedNow && _macKeyboardPanelOpen)
                   MacKeyboardPanel(
                     activeTab: _macKeyboardTab,
+                    controller: _macKeyboardController,
                     bottomSafeInset: outerBottomSafeInset,
                     sink: _macDockSink,
                     peerPlatform: gFFI.ffiModel.pi.platform,

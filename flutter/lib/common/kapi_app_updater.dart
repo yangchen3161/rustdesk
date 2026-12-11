@@ -785,8 +785,33 @@ if /bin/launchctl print "gui/${UID_NUM}/com.carriez.RustDesk_server" >/dev/null 
   done
 fi
 
+stop_target_procs() {
+  PREFIX="$TARGET/Contents/MacOS/"
+  PIDS="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$PREFIX" -v self="$$" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if (pid != self && substr($0, 1, length(pfx)) == pfx) print pid}' || true)"
+  if [ -n "$PIDS" ]; then
+    /bin/kill -TERM $PIDS 2>/dev/null || true
+    w=0
+    REM="$PIDS"
+    while [ "$w" -lt 20 ]; do
+      REM="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$PREFIX" -v self="$$" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if (pid != self && substr($0, 1, length(pfx)) == pfx) print pid}' || true)"
+      if [ -z "$REM" ]; then
+        break
+      fi
+      /bin/sleep 0.1
+      w=$((w + 1))
+    done
+    if [ -n "$REM" ]; then
+      /bin/kill -KILL $REM 2>/dev/null || true
+      /bin/sleep 0.2
+    fi
+  fi
+}
+
+stop_target_procs
+
 restore_agent() {
   if [ -n "$PLIST" ]; then
+    /bin/launchctl enable "gui/${UID_NUM}/com.carriez.RustDesk_server" >/dev/null 2>&1 || true
     if ! /bin/launchctl bootstrap "gui/${UID_NUM}" "$PLIST" >/dev/null 2>&1; then
       /bin/sleep 0.5
       /bin/launchctl bootstrap "gui/${UID_NUM}" "$PLIST" >/dev/null 2>&1 || /bin/launchctl load -w "$PLIST" >/dev/null 2>&1 || true
@@ -903,7 +928,30 @@ on run argv
     "EXPECTED_VER=" & quoted form of expectedVer & "; " & ¬
     "UID_NUM=" & quoted form of uidStr & "; " & ¬
     "AGENT_PLIST='/Library/LaunchAgents/com.carriez.RustDesk_server.plist'; " & ¬
+    "if [ ! -f \"$AGENT_PLIST\" ]; then " & ¬
+    "  USER_NAME=$(/usr/bin/id -un \"$UID_NUM\" 2>/dev/null || true); " & ¬
+    "  if [ -n \"$USER_NAME\" ]; then " & ¬
+    "    USER_HOME=$(/usr/bin/dscl . -read \"/Users/$USER_NAME\" NFSHomeDirectory 2>/dev/null | /usr/bin/sed -n 's/^NFSHomeDirectory:[[:space:]]*//p' || true); " & ¬
+    "    if [ -n \"$USER_HOME\" ] && [ -f \"$USER_HOME/Library/LaunchAgents/com.carriez.RustDesk_server.plist\" ] && [ ! -L \"$USER_HOME/Library/LaunchAgents/com.carriez.RustDesk_server.plist\" ]; then " & ¬
+    "      AGENT_PLIST=\"$USER_HOME/Library/LaunchAgents/com.carriez.RustDesk_server.plist\"; " & ¬
+    "    fi; " & ¬
+    "  fi; " & ¬
+    "fi; " & ¬
     "DAEMON_PLIST='/Library/LaunchDaemons/com.carriez.RustDesk_service.plist'; " & ¬
+    "stop_bg_procs() { " & ¬
+    "  PREFIX=\"$TARGET/Contents/MacOS/\"; " & ¬
+    "  PIDS=$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx=\"$PREFIX\" -v self=\"$$\" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, \"\"); if (pid == self || substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == \"service\" || index(rest, \"service \") == 1 || rest ~ /(^|[[:space:]])--(server|tray|cm)([[:space:]]|$)/) print pid}' || true); " & ¬
+    "  if [ -n \"$PIDS\" ]; then " & ¬
+    "    /bin/kill -TERM $PIDS 2>/dev/null || true; " & ¬
+    "    w=0; REM=\"$PIDS\"; " & ¬
+    "    while [ \"$w\" -lt 20 ]; do " & ¬
+    "      REM=$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx=\"$PREFIX\" -v self=\"$$\" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, \"\"); if (pid == self || substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == \"service\" || index(rest, \"service \") == 1 || rest ~ /(^|[[:space:]])--(server|tray|cm)([[:space:]]|$)/) print pid}' || true); " & ¬
+    "      if [ -z \"$REM\" ]; then break; fi; " & ¬
+    "      /bin/sleep 0.1; w=$((w + 1)); " & ¬
+    "    done; " & ¬
+    "    if [ -n \"$REM\" ]; then /bin/kill -KILL $REM 2>/dev/null || true; /bin/sleep 0.2; fi; " & ¬
+    "  fi; " & ¬
+    "}; " & ¬
     "if [ -L \"$TARGET\" ]; then echo 'Refusing symlink target' >&2; exit 1; fi; " & ¬
     "VDIR=$(/usr/bin/mktemp -d /private/tmp/.kapidesk-update-root.XXXXXX); " & ¬
     "/usr/sbin/chown root:wheel \"$VDIR\"; " & ¬
@@ -977,6 +1025,7 @@ on run argv
     "  /bin/launchctl bootout system/com.carriez.RustDesk_service >/dev/null 2>&1 || /bin/launchctl unload \"$DAEMON_PLIST\" >/dev/null 2>&1 || true; " & ¬
     "  j=0; while [ \"$j\" -lt 10 ]; do if ! /bin/launchctl print system/com.carriez.RustDesk_service >/dev/null 2>&1; then break; fi; /bin/sleep 0.2; j=$((j + 1)); done; " & ¬
     "fi; " & ¬
+    "stop_bg_procs; " & ¬
     "if [ -e \"$TARGET\" ]; then /bin/mv \"$TARGET\" \"$BACKUP\"; BACKED_UP=1; fi; " & ¬
     "/bin/mv \"$STAGING\" \"$TARGET\"; SWAPPED=1; " & ¬
     "if [ -L \"$TARGET\" ]; then echo 'Target became symlink after swap' >&2; exit 1; fi; " & ¬

@@ -1323,11 +1323,16 @@ void main() {
         kOptionEnableUdpPunch: 'Y',
         kOptionEnableIpv6Punch: 'Y',
         kOptionEnableWebrtc: 'Y',
+        kOptionRelayFallbackDelay: '2.5',
         kOptionKeepAwakeDuringOutgoingSessions: 'Y',
+        'disable-discovery-panel': 'Y',
         kOptionEnableCheckUpdate: 'N',
       });
       expect(plan.globalOptions, {
         kOptionDisableUdp: 'N',
+        kOptionEnableHwcodec: 'Y',
+        kOptionEnableAbr: 'Y',
+        kOptionEnableLanDiscovery: 'N',
       });
       expect(plan.userDefaultOptions, {
         kOptionImageQuality: kRemoteImageQualityBalanced,
@@ -1344,6 +1349,9 @@ void main() {
         },
         currentGlobalOptions: {
           kOptionDisableUdp: 'Y',
+          kOptionEnableHwcodec: 'N',
+          kOptionEnableAbr: 'N',
+          kOptionEnableLanDiscovery: 'Y',
         },
         currentUserDefaultOptions: {
           kOptionImageQuality: kRemoteImageQualityBest,

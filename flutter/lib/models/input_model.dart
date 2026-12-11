@@ -337,11 +337,25 @@ typedef _PointerSequence = ({MacImeInputBridge ime, MacImeModifiers modifiers});
 
 class InputModel {
   MacImeInputBridge? mobileIme;
+  MacImeModifiers Function()? virtualKeyboardModifiers;
+  MacImeModifiers Function()? consumeVirtualKeyboardModifiers;
+  List<int> _heldMacMouseMapModifiers = const [];
+  String? _heldMacMouseMapPrevMode;
   final _pointerSequenceSlot = Object();
   _PointerSequence? get _pointerSequence =>
       Zone.current[_pointerSequenceSlot] as _PointerSequence?;
-  MacImeModifiers get imeModifiers =>
-      (alt: alt, ctrl: ctrl, shift: shift, command: command);
+  MacImeModifiers get imeModifiers {
+    final v = virtualKeyboardModifiers?.call();
+    if (v == null) {
+      return (alt: alt, ctrl: ctrl, shift: shift, command: command);
+    }
+    return (
+      alt: alt || v.alt,
+      ctrl: ctrl || v.ctrl,
+      shift: shift || v.shift,
+      command: command || v.command,
+    );
+  }
 
   bool enqueueRemoteAfterPendingIme(FutureOr<void> Function() action,
           {bool resetBaseline = false,
@@ -1540,6 +1554,8 @@ class InputModel {
       return;
     }
     if (sendDown && (!keyboardPerm || isViewCamera)) return;
+    final virtualMods = virtualKeyboardModifiers?.call();
+    final hasVirtualMods = _hasVirtualModifiers(virtualMods);
     final move = json.encode(modify({
       'x': '${pos.dx.toInt()}',
       'y': '${pos.dy.toInt()}',
@@ -1551,17 +1567,36 @@ class InputModel {
     // slot directly so concurrent keyboard input cannot split the gesture.
     await ime.enqueueRemoteAction(() async {
       var release = !sendDown; // The pan may have already pressed the button.
+      var shouldConsumeVirtualMods = !sendDown && hasVirtualMods;
       try {
         if (!keyboardPerm || isViewCamera) return;
         await bind.sessionSendMouse(sessionId: sessionId, msg: move);
         if (sendDown && !ime.queue.isDisposed && keyboardPerm && !isViewCamera) {
+          if (hasVirtualMods) {
+            await _pressMacMouseMapModifiers(virtualMods!);
+            shouldConsumeVirtualMods = true;
+          }
           release = true;
           await sendButton('down');
         }
       } finally {
-        if (release && !ime.queue.isDisposed) await sendButton('up');
+        try {
+          if (release && !ime.queue.isDisposed) await sendButton('up');
+        } finally {
+          if (release) {
+            await _releaseMacMouseMapModifiers();
+            if (shouldConsumeVirtualMods) {
+              consumeVirtualKeyboardModifiers?.call();
+            }
+          }
+        }
       }
     }, resetBaseline: true, alwaysRunWhileLive: !sendDown);
+    if (!sendDown &&
+        (_heldMacMouseMapModifiers.isNotEmpty ||
+            _heldMacMouseMapPrevMode != null)) {
+      await _releaseMacMouseMapModifiers();
+    }
   }
 
   /// Send scroll event with scroll distance [y].
@@ -1620,14 +1655,26 @@ class InputModel {
       await run;
       return;
     }
+    // Legacy mode ignores or releases Shift on printable Key::Chr events across
+    // Windows, Linux, and macOS. Convert Shift-only ANSI keys to their shifted
+    // character so `Shift + letter/digit/symbol` works reliably everywhere.
+    var sendName = name;
+    var sendShift = shift;
+    if (shift && !alt && !ctrl && !command) {
+      final shifted = resolveLegacyShiftedKeyName(name);
+      if (shifted != null) {
+        sendName = shifted;
+        sendShift = false;
+      }
+    }
     await bind.sessionInputKey(
       sessionId: sessionId,
-      name: name,
+      name: sendName,
       down: false,
       press: true,
       alt: alt,
       ctrl: ctrl,
-      shift: shift,
+      shift: sendShift,
       command: command,
     );
   }
@@ -1642,6 +1689,7 @@ class InputModel {
           sessionId: sessionId, value: kKeyMapMode);
     }
     final sentDown = <int>[];
+    final isSingleUnmodifiedKey = sequence.length == 2;
     try {
       for (var i = 0; i < sequence.length; i++) {
         final (usbHid, down) = sequence[i];
@@ -1659,9 +1707,12 @@ class InputModel {
         }
         if (i + 1 < sequence.length) {
           final nextDown = sequence[i + 1].$2;
-          // Hold arrow key briefly after modifier settles so macOS WindowServer
-          // registers Spaces / Mission Control reliably.
-          final delayMs = down && !nextDown ? 30 : 20;
+          // Hold key briefly after modifiers settle so macOS WindowServer and
+          // apps register system/Option/Shift shortcuts reliably, while keeping
+          // unmodified repeatable keys snappy.
+          final delayMs = isSingleUnmodifiedKey
+              ? 15
+              : (down && !nextDown ? 30 : 20);
           await Future<void>.delayed(Duration(milliseconds: delayMs));
         }
       }
@@ -1686,9 +1737,115 @@ class InputModel {
     }
   }
 
+  List<int> _usbHidModifiersFor(MacImeModifiers mods) => [
+        if (mods.ctrl) kUsbHidControlLeft,
+        if (mods.alt) kUsbHidAltLeft,
+        if (mods.shift) kUsbHidShiftLeft,
+        if (mods.command) kUsbHidCommandLeft,
+      ];
+
+  Future<void> _pressMacMouseMapModifiers(MacImeModifiers mods) async {
+    final hids = _usbHidModifiersFor(mods);
+    if (hids.isEmpty) return;
+    if (peerPlatform != kPeerPlatformMacOS ||
+        !(isAndroid || isIOS) ||
+        !bind.sessionIsKeyboardModeSupported(
+            sessionId: sessionId, mode: kKeyMapMode)) {
+      return;
+    }
+    final run = _macMapComboTail.then((_) async {
+      await _releaseHeldMacMouseMapModifiersUnlocked();
+      final prevMode =
+          await bind.sessionGetKeyboardMode(sessionId: sessionId) ??
+              kKeyLegacyMode;
+      final switchedMode = prevMode != kKeyMapMode;
+      if (switchedMode) {
+        await bind.sessionSetKeyboardMode(
+            sessionId: sessionId, value: kKeyMapMode);
+      }
+      final pressed = <int>[];
+      try {
+        for (final usbHid in hids) {
+          await bind.sessionHandleFlutterKeyEvent(
+            sessionId: sessionId,
+            character: '',
+            usbHid: usbHid,
+            lockModes: 0,
+            downOrUp: true,
+          );
+          pressed.add(usbHid);
+          await Future<void>.delayed(const Duration(milliseconds: 12));
+        }
+        _heldMacMouseMapModifiers = pressed;
+        _heldMacMouseMapPrevMode = switchedMode ? prevMode : null;
+      } catch (_) {
+        for (final usbHid in pressed.reversed) {
+          try {
+            await bind.sessionHandleFlutterKeyEvent(
+              sessionId: sessionId,
+              character: '',
+              usbHid: usbHid,
+              lockModes: 0,
+              downOrUp: false,
+            );
+          } catch (_) {}
+        }
+        if (switchedMode) {
+          try {
+            await bind.sessionSetKeyboardMode(
+                sessionId: sessionId, value: prevMode);
+          } catch (_) {}
+        }
+        rethrow;
+      }
+    });
+    _macMapComboTail = run.catchError((_) {});
+    await run;
+  }
+
+  Future<void> _releaseHeldMacMouseMapModifiersUnlocked() async {
+    final held = _heldMacMouseMapModifiers;
+    final prevMode = _heldMacMouseMapPrevMode;
+    if (held.isEmpty && prevMode == null) return;
+    _heldMacMouseMapModifiers = const [];
+    _heldMacMouseMapPrevMode = null;
+    for (final usbHid in held.reversed) {
+      try {
+        await bind.sessionHandleFlutterKeyEvent(
+          sessionId: sessionId,
+          character: '',
+          usbHid: usbHid,
+          lockModes: 0,
+          downOrUp: false,
+        );
+      } catch (_) {}
+    }
+    if (prevMode != null) {
+      try {
+        await bind.sessionSetKeyboardMode(
+            sessionId: sessionId, value: prevMode);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _releaseMacMouseMapModifiers() async {
+    if (_heldMacMouseMapModifiers.isEmpty && _heldMacMouseMapPrevMode == null) {
+      return;
+    }
+    final run = _macMapComboTail.then((_) async {
+      await _releaseHeldMacMouseMapModifiersUnlocked();
+    });
+    _macMapComboTail = run.catchError((_) {});
+    await run;
+  }
+
   /// Reset key modifiers to false, including [shift], [ctrl], [alt] and [command].
   void resetModifiers() {
     shift = ctrl = alt = command = false;
+    if (_heldMacMouseMapModifiers.isNotEmpty ||
+        _heldMacMouseMapPrevMode != null) {
+      unawaited(_releaseMacMouseMapModifiers());
+    }
     if (parent.target?.closed == true) _localFlutterShortcuts.clear();
   }
 
@@ -1705,10 +1862,18 @@ class InputModel {
   /// Send mouse event unconditionally (no permission checks).
   /// Used for side button releases that must go through even if permissions
   /// changed after the matching down was sent.
-  Future<void> _sendMouseUnchecked(String type, MouseButtons button) {
+  Future<void> _sendMouseUnchecked(
+    String type,
+    MouseButtons button, {
+    Future<void> Function()? beforeSend,
+  }) {
     final msg = json.encode(modify({'type': type, 'buttons': button.value}));
-    return _dispatchMouseInput(
-        type, () => bind.sessionSendMouse(sessionId: sessionId, msg: msg));
+    return _dispatchMouseInput(type, () async {
+      if (beforeSend != null) {
+        await beforeSend();
+      }
+      await bind.sessionSendMouse(sessionId: sessionId, msg: msg);
+    });
   }
 
   Future<void> _dispatchMouseInput(String type, Future<void> Function() send,
@@ -1736,11 +1901,30 @@ class InputModel {
         serializeEvenWhenIdle: down);
   }
 
+  bool _hasVirtualModifiers(MacImeModifiers? mods) =>
+      mods != null && (mods.alt || mods.ctrl || mods.shift || mods.command);
+
   /// Send mouse press event.
   Future<void> sendMouse(String type, MouseButtons button) async {
-    if (!keyboardPerm || isViewCamera) return;
+    final virtualMods = virtualKeyboardModifiers?.call();
+    final hasVirtualMods = _hasVirtualModifiers(virtualMods);
+    if (!keyboardPerm || isViewCamera) {
+      if (type == kMouseEventTypeUp) {
+        await _releaseMacMouseMapModifiers();
+        if (hasVirtualMods) {
+          consumeVirtualKeyboardModifiers?.call();
+        }
+      }
+      return;
+    }
     try {
-      await _sendMouseUnchecked(type, button);
+      await _sendMouseUnchecked(
+        type,
+        button,
+        beforeSend: type == kMouseEventTypeDown && hasVirtualMods
+            ? () => _pressMacMouseMapModifiers(virtualMods!)
+            : null,
+      );
     } catch (_) {
       // A failed down may already have reached the peer. Release in the same
       // slot before the FIFO cancels typing that depended on this click.
@@ -1751,7 +1935,17 @@ class InputModel {
           await _sendMouseUnchecked(kMouseEventTypeUp, button);
         }
       } finally {
+        if (type == kMouseEventTypeDown) {
+          await _releaseMacMouseMapModifiers();
+        }
         rethrow;
+      }
+    } finally {
+      if (type == kMouseEventTypeUp) {
+        await _releaseMacMouseMapModifiers();
+        if (hasVirtualMods) {
+          consumeVirtualKeyboardModifiers?.call();
+        }
       }
     }
   }
@@ -2806,10 +3000,196 @@ const int kUsbHidShiftLeft = 0xE1;
 const int kUsbHidAltLeft = 0xE2;
 const int kUsbHidCommandLeft = 0xE3;
 
-/// Returns a `KeyboardMode::Map` USB HID sequence for macOS `Ctrl + Arrow`
-/// system shortcuts (Spaces / Mission Control / App Exposé) so the macOS host
-/// injects them through `rdev` preserving `SecondaryFn | NumericPad` flags
-/// instead of Legacy `enigo` mode wiping them out.
+/// Complete USB HID Usage Page 0x07 mapping for mobile PC keyboard (`MacKeyboardPanel`)
+/// and `MacShortcutDispatcher` keys targeting macOS (`rdev::usb_hid_code_to_macos_code`).
+const Map<String, int> kMacVirtualKeyUsbHidCodes = {
+  // Letters
+  'VK_A': 0x04,
+  'VK_B': 0x05,
+  'VK_C': 0x06,
+  'VK_D': 0x07,
+  'VK_E': 0x08,
+  'VK_F': 0x09,
+  'VK_G': 0x0A,
+  'VK_H': 0x0B,
+  'VK_I': 0x0C,
+  'VK_J': 0x0D,
+  'VK_K': 0x0E,
+  'VK_L': 0x0F,
+  'VK_M': 0x10,
+  'VK_N': 0x11,
+  'VK_O': 0x12,
+  'VK_P': 0x13,
+  'VK_Q': 0x14,
+  'VK_R': 0x15,
+  'VK_S': 0x16,
+  'VK_T': 0x17,
+  'VK_U': 0x18,
+  'VK_V': 0x19,
+  'VK_W': 0x1A,
+  'VK_X': 0x1B,
+  'VK_Y': 0x1C,
+  'VK_Z': 0x1D,
+  // Number row
+  'VK_1': 0x1E,
+  'VK_2': 0x1F,
+  'VK_3': 0x20,
+  'VK_4': 0x21,
+  'VK_5': 0x22,
+  'VK_6': 0x23,
+  'VK_7': 0x24,
+  'VK_8': 0x25,
+  'VK_9': 0x26,
+  'VK_0': 0x27,
+  // Core control keys
+  'VK_RETURN': 0x28,
+  'VK_ENTER': 0x28,
+  'VK_ESCAPE': 0x29,
+  'VK_BACK': 0x2A,
+  'VK_TAB': 0x2B,
+  'VK_SPACE': 0x2C,
+  // Symbols
+  'VK_MINUS': 0x2D,
+  'VK_PLUS': 0x2E, // '=' in KEY_MAP
+  'VK_LBRACKET': 0x2F,
+  'VK_RBRACKET': 0x30,
+  'VK_BACKSLASH': 0x31,
+  'VK_SEMICOLON': 0x33,
+  'VK_QUOTE': 0x34,
+  '`': 0x35,
+  'VK_COMMA': 0x36,
+  '.': 0x37,
+  'VK_SLASH': 0x38,
+  'VK_CAPITAL': 0x39,
+  // Function keys
+  'VK_F1': 0x3A,
+  'VK_F2': 0x3B,
+  'VK_F3': 0x3C,
+  'VK_F4': 0x3D,
+  'VK_F5': 0x3E,
+  'VK_F6': 0x3F,
+  'VK_F7': 0x40,
+  'VK_F8': 0x41,
+  'VK_F9': 0x42,
+  'VK_F10': 0x43,
+  'VK_F11': 0x44,
+  'VK_F12': 0x45,
+  // Apple keyboards map PrintScreen / ScrollLock / Pause to F13 / F14 / F15
+  // (rdev's macOS table maps F13..F15 -> kVK_F13..kVK_F15, while 0x46..0x48 are unmapped).
+  'VK_SNAPSHOT': 0x68,
+  'VK_SCROLL': 0x69,
+  'VK_PAUSE': 0x6A,
+  // Navigation & editing
+  'VK_INSERT': 0x49,
+  'VK_HOME': 0x4A,
+  'VK_PRIOR': 0x4B,
+  'VK_DELETE': 0x4C,
+  'VK_END': 0x4D,
+  'VK_NEXT': 0x4E,
+  ...kMacMapArrowUsbHidCodes,
+  // Standalone modifiers
+  'VK_CONTROL': kUsbHidControlLeft,
+  'VK_SHIFT': kUsbHidShiftLeft,
+  'VK_MENU': kUsbHidAltLeft,
+  'Meta': kUsbHidCommandLeft,
+};
+
+/// Unmodified keys that still require `KeyboardMode::Map` on macOS because
+/// Legacy `enigo` either drops them (`VK_INSERT`/`VK_SCROLL`/`VK_PAUSE`) or
+/// strips `SecondaryFn | NumericPad` flags (F-keys, navigation, arrows).
+const Set<String> kMacMapUnmodifiedRequiredKeys = {
+  'VK_F1',
+  'VK_F2',
+  'VK_F3',
+  'VK_F4',
+  'VK_F5',
+  'VK_F6',
+  'VK_F7',
+  'VK_F8',
+  'VK_F9',
+  'VK_F10',
+  'VK_F11',
+  'VK_F12',
+  'VK_SNAPSHOT',
+  'VK_SCROLL',
+  'VK_PAUSE',
+  'VK_INSERT',
+  'VK_HOME',
+  'VK_PRIOR',
+  'VK_DELETE',
+  'VK_END',
+  'VK_NEXT',
+  'VK_LEFT',
+  'VK_RIGHT',
+  'VK_UP',
+  'VK_DOWN',
+};
+
+const Map<String, String> _kLegacyShiftedKeyNames = {
+  'VK_A': 'A',
+  'VK_B': 'B',
+  'VK_C': 'C',
+  'VK_D': 'D',
+  'VK_E': 'E',
+  'VK_F': 'F',
+  'VK_G': 'G',
+  'VK_H': 'H',
+  'VK_I': 'I',
+  'VK_J': 'J',
+  'VK_K': 'K',
+  'VK_L': 'L',
+  'VK_M': 'M',
+  'VK_N': 'N',
+  'VK_O': 'O',
+  'VK_P': 'P',
+  'VK_Q': 'Q',
+  'VK_R': 'R',
+  'VK_S': 'S',
+  'VK_T': 'T',
+  'VK_U': 'U',
+  'VK_V': 'V',
+  'VK_W': 'W',
+  'VK_X': 'X',
+  'VK_Y': 'Y',
+  'VK_Z': 'Z',
+  'VK_1': '!',
+  'VK_2': '@',
+  'VK_3': '#',
+  'VK_4': r'$',
+  'VK_5': '%',
+  'VK_6': '^',
+  'VK_7': '&',
+  'VK_8': '*',
+  'VK_9': '(',
+  'VK_0': ')',
+  'VK_MINUS': '_',
+  'VK_PLUS': '+',
+  'VK_LBRACKET': '{',
+  'VK_RBRACKET': '}',
+  'VK_BACKSLASH': '|',
+  'VK_SEMICOLON': ':',
+  'VK_QUOTE': '"',
+  'VK_COMMA': '<',
+  '.': '>',
+  'VK_SLASH': '?',
+  '`': '~',
+};
+
+/// Resolves a Shift-only virtual key name (`VK_A`, `VK_MINUS`, `VK_1`, etc.)
+/// to its shifted ASCII character for Legacy mode fallback on non-macOS peers
+/// (and older macOS hosts without Map mode support).
+String? resolveLegacyShiftedKeyName(String vkName) =>
+    _kLegacyShiftedKeyNames[vkName];
+
+/// Returns a `KeyboardMode::Map` USB HID sequence for macOS virtual keyboard
+/// shortcuts and special keys so the macOS host injects genuine virtual
+/// keycodes + hardware modifier events via `rdev`:
+/// - Fixes `Option + <key>` (macOS Legacy `has_hotkey_modifiers` ignores Alt).
+/// - Fixes `Shift + <letter/digit/symbol>` (Legacy `en.key_sequence` ignores Shift).
+/// - Preserves `SecondaryFn | NumericPad` on arrows, navigation, and F1..F12.
+/// - Fixes `VK_INSERT` / `VK_SCROLL` / `VK_PAUSE` dropped by macOS `enigo`.
+/// - Keeps plain unmodified ASCII typing on Legacy so Chinese IME on macOS does
+///   not hijack plain PC keyboard letters/symbols.
 List<(int, bool)>? resolveMacMapShortcutHidSequence({
   required String peerPlatform,
   required String vkName,
@@ -2818,15 +3198,20 @@ List<(int, bool)>? resolveMacMapShortcutHidSequence({
   required bool shift,
   required bool command,
 }) {
-  if (peerPlatform != kPeerPlatformMacOS || !ctrl) return null;
-  final keyHid = kMacMapArrowUsbHidCodes[vkName];
+  if (peerPlatform != kPeerPlatformMacOS) return null;
+  final keyHid = kMacVirtualKeyUsbHidCodes[vkName];
   if (keyHid == null) return null;
 
+  final hasModifiers = alt || ctrl || shift || command;
+  if (!hasModifiers && !kMacMapUnmodifiedRequiredKeys.contains(vkName)) {
+    return null;
+  }
+
   final mods = <int>[
-    kUsbHidControlLeft,
-    if (alt) kUsbHidAltLeft,
-    if (shift) kUsbHidShiftLeft,
-    if (command) kUsbHidCommandLeft,
+    if (ctrl && keyHid != kUsbHidControlLeft) kUsbHidControlLeft,
+    if (alt && keyHid != kUsbHidAltLeft) kUsbHidAltLeft,
+    if (shift && keyHid != kUsbHidShiftLeft) kUsbHidShiftLeft,
+    if (command && keyHid != kUsbHidCommandLeft) kUsbHidCommandLeft,
   ];
   return [
     for (final m in mods) (m, true),

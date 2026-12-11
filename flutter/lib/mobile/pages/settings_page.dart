@@ -68,10 +68,33 @@ bool _mobileSettingsUseZh(BuildContext context) {
   }
 }
 
+/// Unified mobile Settings presentation platform so Android and iOS share the
+/// exact same inset-grouped card layout, switches, chevrons, and spacing.
+const DevicePlatform kMobileSettingsPlatform = DevicePlatform.iOS;
+
+/// Builds a mobile switch tile that toggles whether the user taps the switch
+/// itself or anywhere on the row label (matching both Android and iOS ergonomics).
+SettingsTile _mobileSwitchTile({
+  Key? key,
+  required Widget title,
+  Widget? leading,
+  required bool initialValue,
+  required ValueChanged<bool>? onToggle,
+}) {
+  return SettingsTile.switchTile(
+    key: key,
+    title: title,
+    leading: leading,
+    initialValue: initialValue,
+    onToggle: onToggle,
+    onPressed: onToggle == null ? null : (_) => onToggle(!initialValue),
+  );
+}
+
 /// Builds the consumer-grade top-level mobile Settings sections below Account:
 /// 1. General (`常用`: Touch & Trackpad, Keep screen awake, Language, Theme)
 /// 2. Advanced (`高级`: single entry opening [MobileAdvancedSettingsPage])
-/// 3. About (`关于`: KapiDesk version info only)
+/// 3. About (`关于`: KapiDesk version info, Check for Updates, Download Page)
 List<AbstractSettingsSection> buildMobileEssentialSettingsSections({
   required BuildContext context,
   required bool isZh,
@@ -85,35 +108,55 @@ List<AbstractSettingsSection> buildMobileEssentialSettingsSections({
   required VoidCallback onTapAdvanced,
   required String appVersion,
   VoidCallback? onTapVersion,
+  bool checkingUpdate = false,
+  VoidCallback? onCheckUpdate,
+  VoidCallback? onOpenDownloadPage,
 }) {
-  final isLight = Theme.of(context).brightness == Brightness.light;
+  final theme = Theme.of(context);
+  final isLight = theme.brightness == Brightness.light;
+  final mutedColor = theme.colorScheme.onSurface.withOpacity(0.55);
   final trimmedVersion = appVersion.trim();
   return [
     SettingsSection(
       title: Text(isZh ? '常用' : 'General'),
       tiles: [
-        SettingsTile(
+        SettingsTile.navigation(
           key: const Key('mobile_settings_touch_gesture_tile'),
-          title: Text(isZh ? '触控手势' : 'Touch & Trackpad'),
-          description: Text(gestureSummary),
+          title: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(isZh ? '触控手势' : 'Touch & Trackpad'),
+              const SizedBox(height: 2),
+              Text(
+                gestureSummary,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: mutedColor,
+                ),
+              ),
+            ],
+          ),
           leading: const Icon(Icons.touch_app_outlined),
           onPressed: (_) => onTapTouchGesture(),
         ),
         if (showKeepAwake)
-          SettingsTile.switchTile(
+          _mobileSwitchTile(
             key: const Key('mobile_settings_keep_awake_tile'),
             title: Text(isZh ? '保持屏幕常亮' : 'Keep screen on'),
             leading: const Icon(Icons.brightness_high_outlined),
             initialValue: preventSleepWhileConnected,
             onToggle: onToggleKeepAwake,
           ),
-        SettingsTile(
+        SettingsTile.navigation(
           key: const Key('mobile_settings_language_tile'),
           title: Text(isZh ? '语言' : 'Language'),
           leading: const Icon(Icons.translate),
           onPressed: (_) => onTapLanguage(),
         ),
-        SettingsTile(
+        SettingsTile.navigation(
           key: const Key('mobile_settings_theme_tile'),
           title: Text(isZh ? '主题外观' : 'Appearance'),
           value: Text(isLight
@@ -131,7 +174,6 @@ List<AbstractSettingsSection> buildMobileEssentialSettingsSections({
           key: const Key('mobile_settings_advanced_tile'),
           title: Text(isZh ? '高级设置' : 'Advanced Settings'),
           leading: const Icon(Icons.tune_rounded),
-          trailing: const Icon(Icons.arrow_forward_ios, size: 16),
           onPressed: (_) => onTapAdvanced(),
         ),
       ],
@@ -142,10 +184,36 @@ List<AbstractSettingsSection> buildMobileEssentialSettingsSections({
         SettingsTile(
           key: const Key('mobile_settings_about_version_tile'),
           title: Text(isZh ? 'KapiDesk 版本' : 'KapiDesk Version'),
-          value: Text(trimmedVersion.isEmpty ? '—' : 'v$trimmedVersion'),
+          value: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 160),
+            child: Text(
+              trimmedVersion.isEmpty ? '—' : 'v$trimmedVersion',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.end,
+              style: TextStyle(fontSize: 15, color: mutedColor),
+            ),
+          ),
           leading: const Icon(Icons.info_outline),
           onPressed: onTapVersion == null ? null : (_) => onTapVersion(),
         ),
+        if (onCheckUpdate != null)
+          SettingsTile.navigation(
+            key: const Key('mobile_settings_check_update_tile'),
+            title: Text(checkingUpdate
+                ? (isZh ? '正在检查更新…' : 'Checking…')
+                : (isZh ? '检查更新' : 'Check for Updates')),
+            leading: const Icon(Icons.system_update_alt_rounded),
+            enabled: !checkingUpdate,
+            onPressed: checkingUpdate ? null : (_) => onCheckUpdate(),
+          ),
+        if (onOpenDownloadPage != null)
+          SettingsTile.navigation(
+            key: const Key('mobile_settings_download_page_tile'),
+            title: Text(isZh ? '打开下载页' : 'Download Page'),
+            leading: const Icon(Icons.open_in_new_rounded),
+            onPressed: (_) => onOpenDownloadPage(),
+          ),
       ],
     ),
   ];
@@ -154,10 +222,57 @@ List<AbstractSettingsSection> buildMobileEssentialSettingsSections({
 class _SettingsState extends State<SettingsPage> {
   var _preventSleepWhileConnected = true;
   var _checkingUpdate = false;
+  var _resolvedAppVersion = '';
 
   _SettingsState() {
     _preventSleepWhileConnected =
         mainGetLocalBoolOptionSync(kOptionKeepAwakeDuringOutgoingSessions);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadResolvedVersion());
+  }
+
+  Future<void> _loadResolvedVersion() async {
+    try {
+      final kapiVer = (await resolveCurrentKapiVersion()).trim();
+      if (mounted && kapiVer.isNotEmpty && kapiVer != _resolvedAppVersion) {
+        setState(() => _resolvedAppVersion = kapiVer);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _onCheckForUpdates(bool isZh) async {
+    if (_checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    try {
+      final updater = KapiAppUpdateController.instance;
+      final eval = await updater.checkNow(userInitiated: true);
+      if (!mounted) return;
+      if (eval.hasUpdate) {
+        unawaited(showKapiUpdateDialog(
+          context,
+          controller: updater,
+          autoStart: false,
+          forceZh: isZh,
+        ));
+      } else if (updater.lastCheckFailed) {
+        showToast(isZh
+            ? '检查更新失败，请检查网络后重试'
+            : 'Failed to check for updates. Please retry.');
+      } else {
+        final cur = eval.currentVersion.isNotEmpty
+            ? ' (v${eval.currentVersion})'
+            : '';
+        showToast(isZh ? '当前已是最新版本$cur' : 'Already up to date$cur');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _checkingUpdate = false);
+      }
+    }
   }
 
   @override
@@ -175,13 +290,14 @@ class _SettingsState extends State<SettingsPage> {
       ],
     ));
     final settings = SettingsList(
+      platform: kMobileSettingsPlatform,
       sections: [
         customClientSection,
         if (!bind.isDisableAccount())
           SettingsSection(
             title: Text(translate('Account')),
             tiles: [
-              SettingsTile(
+              SettingsTile.navigation(
                 title: Obx(() => Text(gFFI.userModel.userName.value.isEmpty
                     ? (translate('Login') == '登录'
                         ? '公司 SSO 登录'
@@ -242,34 +358,14 @@ class _SettingsState extends State<SettingsPage> {
               ),
             );
           },
-          appVersion: version,
-          onTapVersion: () async {
-            if (_checkingUpdate) return;
-            _checkingUpdate = true;
-            try {
-              final updater = KapiAppUpdateController.instance;
-              final eval = await updater.checkNow(userInitiated: true);
-              if (!mounted) return;
-              if (eval.hasUpdate) {
-                unawaited(showKapiUpdateDialog(
-                  context,
-                  controller: updater,
-                  autoStart: false,
-                  forceZh: isZh,
-                ));
-              } else if (updater.lastCheckFailed) {
-                showToast(isZh
-                    ? '检查更新失败，请检查网络后重试'
-                    : 'Failed to check for updates. Please retry.');
-              } else {
-                final cur = eval.currentVersion.isNotEmpty
-                    ? ' (v${eval.currentVersion})'
-                    : '';
-                showToast(isZh ? '当前已是最新版本$cur' : 'Already up to date$cur');
-              }
-            } finally {
-              _checkingUpdate = false;
-            }
+          appVersion:
+              _resolvedAppVersion.isNotEmpty ? _resolvedAppVersion : version,
+          onTapVersion: () => unawaited(_onCheckForUpdates(isZh)),
+          checkingUpdate: _checkingUpdate,
+          onCheckUpdate: () => unawaited(_onCheckForUpdates(isZh)),
+          onOpenDownloadPage: () {
+            unawaited(
+                KapiAppUpdateController.instance.openFallbackDownloadPage());
           },
         ),
       ],
@@ -397,14 +493,14 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
           onPressed: onTapProxy == null ? null : (_) => onTapProxy!(),
         ),
       if (showWebSocket)
-        SettingsTile.switchTile(
+        _mobileSwitchTile(
           key: const Key('mobile_adv_websocket_tile'),
           title: Text(isZh ? '使用 WebSocket' : 'Use WebSocket'),
           initialValue: allowWebSocket,
           onToggle: onToggleWebSocket,
         ),
       if (showInsecureTls)
-        SettingsTile.switchTile(
+        _mobileSwitchTile(
           key: const Key('mobile_adv_insecure_tls_tile'),
           title: Text(
               isZh ? '允许不安全的 TLS 回退' : 'Allow insecure TLS fallback'),
@@ -412,7 +508,7 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
           onToggle: onToggleInsecureTls,
         ),
       if (showDisableUdp)
-        SettingsTile.switchTile(
+        _mobileSwitchTile(
           key: const Key('mobile_adv_disable_udp_tile'),
           title: Text(isZh ? '禁用 UDP' : 'Disable UDP'),
           initialValue: disableUdp,
@@ -422,26 +518,26 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
 
     final p2pTiles = <AbstractSettingsTile>[
       if (showP2p) ...[
-        SettingsTile.switchTile(
+        _mobileSwitchTile(
           key: const Key('mobile_adv_tcp_punch_tile'),
           title: Text(isZh ? '启用 TCP 打洞' : 'Enable TCP hole punching'),
           initialValue: enableTcpPunch,
           onToggle: onToggleTcpPunch,
         ),
-        SettingsTile.switchTile(
+        _mobileSwitchTile(
           key: const Key('mobile_adv_udp_punch_tile'),
           title: Text(isZh ? '启用 UDP 打洞' : 'Enable UDP hole punching'),
           initialValue: enableUdpPunch,
           onToggle: onToggleUdpPunch,
         ),
-        SettingsTile.switchTile(
+        _mobileSwitchTile(
           key: const Key('mobile_adv_ipv6_punch_tile'),
           title:
               Text(isZh ? '启用 IPv6 P2P 连接' : 'Enable IPv6 P2P connection'),
           initialValue: enableIpv6Punch,
           onToggle: onToggleIpv6Punch,
         ),
-        SettingsTile.switchTile(
+        _mobileSwitchTile(
           key: const Key('mobile_adv_webrtc_tile'),
           title: Text(
               isZh ? '启用 WebRTC P2P 连接' : 'Enable WebRTC P2P connection'),
@@ -457,7 +553,6 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
           key: const Key('mobile_adv_display_tile'),
           title: Text(isZh ? '显示设置' : 'Display Settings'),
           leading: const Icon(Icons.desktop_windows_outlined),
-          trailing: const Icon(Icons.arrow_forward_ios, size: 16),
           onPressed:
               onTapDisplaySettings == null ? null : (_) => onTapDisplaySettings!(),
         ),
@@ -469,32 +564,31 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
           value: Text(keyboardShortcutsEnabled
               ? (isZh ? '已开启' : 'On')
               : (isZh ? '已关闭' : 'Off')),
-          trailing: const Icon(Icons.arrow_forward_ios, size: 16),
           onPressed: onTapKeyboardShortcuts == null
               ? null
               : (_) => onTapKeyboardShortcuts!(),
         ),
       if (showHardwareCodec)
-        SettingsTile.switchTile(
+        _mobileSwitchTile(
           key: const Key('mobile_adv_hwcodec_tile'),
           title: Text(isZh ? '启用硬件编解码' : 'Enable hardware codec'),
           initialValue: enableHardwareCodec,
           onToggle: onToggleHardwareCodec,
         ),
       if (showAndroidHostNetworkOptions) ...[
-        SettingsTile.switchTile(
+        _mobileSwitchTile(
           key: const Key('mobile_adv_abr_tile'),
           title: Text(isZh ? '自适应码率' : 'Adaptive bitrate'),
           initialValue: enableAbr,
           onToggle: onToggleAbr,
         ),
-        SettingsTile.switchTile(
+        _mobileSwitchTile(
           key: const Key('mobile_adv_deny_lan_tile'),
           title: Text(isZh ? '禁止局域网发现' : 'Deny LAN discovery'),
           initialValue: denyLanDiscovery,
           onToggle: onToggleDenyLanDiscovery,
         ),
-        SettingsTile.switchTile(
+        _mobileSwitchTile(
           key: const Key('mobile_adv_direct_ip_tile'),
           title: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -528,7 +622,7 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
           initialValue: enableDirectIpAccess,
           onToggle: onToggleDirectIpAccess,
         ),
-        SettingsTile.switchTile(
+        _mobileSwitchTile(
           key: const Key('mobile_adv_same_account_connect_tile'),
           title: Text(isZh
               ? '允许同账号设备免密连接'
@@ -536,7 +630,7 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
           initialValue: allowSameAccountConnect,
           onToggle: onToggleSameAccountConnect,
         ),
-        SettingsTile.switchTile(
+        _mobileSwitchTile(
           key: const Key('mobile_adv_shared_account_connect_tile'),
           title: Text(isZh
               ? '允许共享给同事的设备免密连接'
@@ -557,6 +651,7 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
         centerTitle: true,
       ),
       body: SettingsList(
+        platform: kMobileSettingsPlatform,
         sections: [
           if (networkTiles.isNotEmpty)
             SettingsSection(
@@ -954,7 +1049,9 @@ class __DisplayPageState extends State<_DisplayPage> {
         title: Text(translate('Display Settings')),
         centerTitle: true,
       ),
-      body: SettingsList(sections: [
+      body: SettingsList(
+        platform: kMobileSettingsPlatform,
+        sections: [
         SettingsSection(
           tiles: [
             _getPopupDialogRadioEntry(
@@ -1024,7 +1121,7 @@ class __DisplayPageState extends State<_DisplayPage> {
   SettingsTile otherRow(String label, String key) {
     final value = getOtherDefaultSettingOption(key) == 'Y';
     final isOptFixed = isOtherDefaultSettingReadOnly(key);
-    return SettingsTile.switchTile(
+    return _mobileSwitchTile(
       initialValue: value,
       title: Text(translate(label)),
       onToggle: isOptFixed
@@ -1101,12 +1198,17 @@ SettingsTile _getPopupDialogRadioEntry({
     }, backDismiss: true, clickMaskDismiss: true);
   }
 
-  return SettingsTile(
+  return SettingsTile.navigation(
     title: Text(translate(title)),
     onPressed: asyncSetter == null ? null : (context) => showDialog(),
-    value: Padding(
-      padding: EdgeInsets.symmetric(vertical: 8),
-      child: Obx(() => Text(translate(valueText.value))),
+    value: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 150),
+      child: Obx(() => Text(
+            translate(valueText.value),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.end,
+          )),
     ),
   );
 }

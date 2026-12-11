@@ -2813,7 +2813,10 @@ void main() {
       }
     });
 
-    test('resolveMacMapShortcutHidSequence routes macOS Ctrl+Arrow to Map HID sequence', () {
+    test(
+        'resolveMacMapShortcutHidSequence routes macOS Option, Shift, Ctrl, Cmd combos and special keys to Map HID sequence',
+        () {
+      // Ctrl + Arrow (Spaces / Mission Control)
       expect(
         resolveMacMapShortcutHidSequence(
           peerPlatform: kPeerPlatformMacOS,
@@ -2836,7 +2839,157 @@ void main() {
         ),
         const [(0xE0, true), (0x4F, true), (0x4F, false), (0xE0, false)],
       );
-      // Non-macOS or non-Ctrl+Arrow combos keep the legacy path.
+
+      // Option + letter / digit / symbol / arrow / backspace / space / Cmd+D
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_A',
+          alt: true,
+          ctrl: false,
+          shift: false,
+          command: false,
+        ),
+        const [(0xE2, true), (0x04, true), (0x04, false), (0xE2, false)],
+      );
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_LEFT',
+          alt: true,
+          ctrl: false,
+          shift: false,
+          command: false,
+        ),
+        const [(0xE2, true), (0x50, true), (0x50, false), (0xE2, false)],
+      );
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_BACK',
+          alt: true,
+          ctrl: false,
+          shift: false,
+          command: false,
+        ),
+        const [(0xE2, true), (0x2A, true), (0x2A, false), (0xE2, false)],
+      );
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_D',
+          alt: true,
+          ctrl: false,
+          shift: false,
+          command: true,
+        ),
+        const [
+          (0xE2, true),
+          (0xE3, true),
+          (0x07, true),
+          (0x07, false),
+          (0xE3, false),
+          (0xE2, false),
+        ],
+      );
+
+      // Shift + letter / digit / symbol (previously ignored by Legacy en.key_sequence)
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_MINUS',
+          alt: false,
+          ctrl: false,
+          shift: true,
+          command: false,
+        ),
+        const [(0xE1, true), (0x2D, true), (0x2D, false), (0xE1, false)],
+      );
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_1',
+          alt: false,
+          ctrl: false,
+          shift: true,
+          command: false,
+        ),
+        const [(0xE1, true), (0x1E, true), (0x1E, false), (0xE1, false)],
+      );
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: '`',
+          alt: false,
+          ctrl: false,
+          shift: true,
+          command: false,
+        ),
+        const [(0xE1, true), (0x35, true), (0x35, false), (0xE1, false)],
+      );
+
+      // Cmd + C uses real hardware Command + KeyC in Map mode
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_C',
+          alt: false,
+          ctrl: false,
+          shift: false,
+          command: true,
+        ),
+        const [(0xE3, true), (0x06, true), (0x06, false), (0xE3, false)],
+      );
+
+      // Unmodified special/F/nav keys (dropped or stripped in Legacy enigo) use Map mode
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_INSERT',
+          alt: false,
+          ctrl: false,
+          shift: false,
+          command: false,
+        ),
+        const [(0x49, true), (0x49, false)],
+      );
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_SCROLL',
+          alt: false,
+          ctrl: false,
+          shift: false,
+          command: false,
+        ),
+        const [(0x69, true), (0x69, false)],
+      );
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_PAUSE',
+          alt: false,
+          ctrl: false,
+          shift: false,
+          command: false,
+        ),
+        const [(0x6A, true), (0x6A, false)],
+      );
+
+      // Plain unmodified ASCII keys stay on Legacy (so macOS Chinese IME does not hijack them)
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_C',
+          alt: false,
+          ctrl: false,
+          shift: false,
+          command: false,
+        ),
+        isNull,
+      );
+
+      // Non-macOS peers keep the legacy path (with Shift char resolution).
       expect(
         resolveMacMapShortcutHidSequence(
           peerPlatform: kPeerPlatformWindows,
@@ -2848,17 +3001,38 @@ void main() {
         ),
         isNull,
       );
-      expect(
-        resolveMacMapShortcutHidSequence(
-          peerPlatform: kPeerPlatformMacOS,
-          vkName: 'VK_C',
-          alt: false,
-          ctrl: false,
-          shift: false,
-          command: true,
-        ),
-        isNull,
-      );
+      expect(resolveLegacyShiftedKeyName('VK_A'), 'A');
+      expect(resolveLegacyShiftedKeyName('VK_MINUS'), '_');
+      expect(resolveLegacyShiftedKeyName('VK_1'), '!');
+      expect(resolveLegacyShiftedKeyName('.'), '>');
+      expect(resolveLegacyShiftedKeyName('`'), '~');
+      expect(resolveLegacyShiftedKeyName('VK_TAB'), isNull);
+    });
+
+    test('MacVirtualKeyboardController notifies listeners and consumes one-shot modifiers for mouse clicks', () {
+      final ctrl = MacVirtualKeyboardController();
+      var notifications = 0;
+      ctrl.addListener(() => notifications++);
+
+      ctrl.toggleOption();
+      expect(ctrl.activeModifiers,
+          (alt: true, ctrl: false, shift: false, command: false));
+      expect(notifications, 1);
+
+      // One-shot consume returns active modifiers and clears them immediately.
+      final consumed = ctrl.consumeModifiersForAction();
+      expect(consumed.alt, isTrue);
+      expect(ctrl.hasAnyModifier, isFalse);
+      expect(notifications, 2);
+
+      // Combo mode keeps modifiers latched across clicks.
+      ctrl.toggleComboMode();
+      ctrl.toggleOption();
+      final latched = ctrl.consumeModifiersForAction();
+      expect(latched.alt, isTrue);
+      expect(ctrl.option, isTrue);
+
+      ctrl.dispose();
     });
 
     test('computeVirtualMouseScrollSample maps 4 directions, deadzone, axis-lock, and nonlinear speed', () {
@@ -3153,6 +3327,48 @@ void main() {
         bus.resetAll();
         await store.update(const MacGestureConfig());
       }
+    });
+
+    testWidgets(
+        'MacKeyboardPanel landscape dual-label number/grave keys render without overflow and clearModifiers(notify: false) is silent',
+        (tester) async {
+      tester.view.physicalSize = const Size(844, 390);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final sink = _RecordingSink();
+      final ctrl = MacVirtualKeyboardController();
+      var notifications = 0;
+      ctrl.addListener(() => notifications++);
+      addTearDown(ctrl.dispose);
+
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Align(
+            alignment: Alignment.bottomCenter,
+            child: MacKeyboardPanel(
+              activeTab: MacKeyboardTab.pcKeyboard,
+              sink: sink,
+              controller: ctrl,
+              onSelectTab: (_) {},
+              onClose: () {},
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      ctrl.toggleShift();
+      await tester.pumpAndSettle();
+      expect(find.text('!'), findsOneWidget);
+      expect(find.text(')'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      final countBeforeSilentClear = notifications;
+      ctrl.clearModifiers(notify: false);
+      expect(ctrl.hasAnyModifier, isFalse);
+      expect(notifications, countBeforeSilentClear);
     });
   });
 }

@@ -23,6 +23,31 @@ import 'package:flutter/material.dart';
 import '../../common.dart';
 import '../../common/widgets/keyboard_shortcuts/page_body.dart';
 
+/// Builds the unified centered AppBar shared across Android and iOS for
+/// [MobileKeyboardShortcutsPage].
+AppBar buildMobileKeyboardShortcutsAppBar({
+  required VoidCallback onBack,
+  required String title,
+  required String resetTooltip,
+  required VoidCallback onReset,
+}) {
+  return AppBar(
+    leading: IconButton(
+      onPressed: onBack,
+      icon: const Icon(Icons.arrow_back_ios),
+    ),
+    title: Text(title),
+    centerTitle: true,
+    actions: [
+      IconButton(
+        tooltip: resetTooltip,
+        onPressed: onReset,
+        icon: const Icon(Icons.restore),
+      ),
+    ],
+  );
+}
+
 class MobileKeyboardShortcutsPage extends StatefulWidget {
   const MobileKeyboardShortcutsPage({Key? key}) : super(key: key);
 
@@ -39,16 +64,11 @@ class _MobileKeyboardShortcutsPageState
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(
-        title: Text(translate('Keyboard shortcuts')),
-        actions: [
-          IconButton(
-            tooltip: translate('Reset to defaults'),
-            onPressed: () =>
-                _bodyKey.currentState?.resetToDefaultsWithConfirm(),
-            icon: const Icon(Icons.restore),
-          ),
-        ],
+      appBar: buildMobileKeyboardShortcutsAppBar(
+        onBack: () => Navigator.pop(context),
+        title: translate('Keyboard shortcuts'),
+        resetTooltip: translate('Reset to defaults'),
+        onReset: () => _bodyKey.currentState?.resetToDefaultsWithConfirm(),
       ),
       body: KeyboardShortcutsPageBody(
         key: _bodyKey,

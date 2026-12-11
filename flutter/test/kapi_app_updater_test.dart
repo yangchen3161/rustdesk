@@ -733,6 +733,40 @@ void main() {
         osascriptArgs![1],
         contains('/Library/LaunchDaemons/com.carriez.RustDesk_service.plist'),
       );
+      expect(osascriptArgs![1], contains('NFSHomeDirectory'));
+      expect(osascriptArgs![1], contains('stop_bg_procs'));
+      expect(osascriptArgs![1], contains('--(server|tray|cm)'));
+      if (Platform.isMacOS) {
+        final inspectScript = osascriptArgs![1].replaceFirst(
+          RegExp(r'do shell script shCmd.*'),
+          'return shCmd',
+        );
+        final rendered = await Process.run('/usr/bin/osascript', [
+          '-e',
+          inspectScript,
+          '--',
+          '/tmp/fake.dmg',
+          _kValidSha,
+          installedApp.path,
+          kKapiMacCodesignRequirement,
+          '1.5.3-kapi.8',
+          '501',
+        ]);
+        expect(
+          rendered.exitCode,
+          0,
+          reason: 'AppleScript compile/render failed: ${rendered.stderr}',
+        );
+        final shellText = rendered.stdout.toString();
+        expect(shellText, contains('stop_bg_procs'));
+        expect(shellText, contains('NFSHomeDirectory'));
+        final syntaxCheck = await Process.run('/bin/sh', ['-n', '-c', shellText]);
+        expect(
+          syntaxCheck.exitCode,
+          0,
+          reason: 'Rendered privileged shell syntax error: ${syntaxCheck.stderr}',
+        );
+      }
       expect(osascriptArgs![4], _kValidSha);
       expect(osascriptArgs![5], installedApp.path);
       expect(osascriptArgs![6], kKapiMacCodesignRequirement);
@@ -852,6 +886,8 @@ void main() {
       expect(swapArgs![1], contains('/tmp/RustDesk-\${UID_NUM}/ipc'));
       expect(swapArgs![1], contains('/tmp/RustDesk-\${UID_NUM}/ipc.pid'));
       expect(swapArgs![1], contains(r'"$AGENT_PID"'));
+      expect(swapArgs![1], contains('stop_target_procs'));
+      expect(swapArgs![1], contains('/bin/launchctl enable'));
       if (Platform.isMacOS) {
         final syntaxCheck = await Process.run('/bin/sh', ['-n', '-c', swapArgs![1]]);
         expect(syntaxCheck.exitCode, 0, reason: syntaxCheck.stderr.toString());
