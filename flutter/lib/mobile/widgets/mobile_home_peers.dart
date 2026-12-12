@@ -1299,6 +1299,47 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
     return getPlatformImage(platform, size: size);
   }
 
+  (Color, Color, Color) _placeholderPalette(String platform, bool isDark) {
+    final lower = platform.toLowerCase();
+    if (lower.contains('win')) {
+      return isDark
+          ? (
+              const Color(0xFF1A2538),
+              const Color(0xFF141B29),
+              const Color(0xFF2563EB),
+            )
+          : (
+              const Color(0xFFEAF2FE),
+              const Color(0xFFDCE9FC),
+              const Color(0xFF2563EB),
+            );
+    }
+    if (lower.contains('mac') || lower.contains('darwin')) {
+      return isDark
+          ? (
+              const Color(0xFF1F2433),
+              const Color(0xFF161A26),
+              const Color(0xFF4F46E5),
+            )
+          : (
+              const Color(0xFFEEF1FA),
+              const Color(0xFFE1E6F5),
+              const Color(0xFF4F46E5),
+            );
+    }
+    return isDark
+        ? (
+            const Color(0xFF1A282B),
+            const Color(0xFF131D20),
+            const Color(0xFF0D9488),
+          )
+        : (
+            const Color(0xFFEAF5F4),
+            const Color(0xFFDAEBE9),
+            const Color(0xFF0D9488),
+          );
+  }
+
   Widget _buildThumbnailPlaceholder(
     BuildContext context, {
     required MobileHomePeerEntry entry,
@@ -1306,23 +1347,8 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
     required bool isDark,
   }) {
     final peer = entry.peer;
-    final tint = str2color('${peer.id}${peer.platform}', 0xFF);
-    final bgTop = Color.lerp(
-      isDark ? const Color(0xFF1A1E2B) : const Color(0xFFEDF2FA),
-      tint,
-      isDark ? 0.20 : 0.14,
-    )!;
-    final bgBottom = Color.lerp(
-      isDark ? const Color(0xFF12151F) : const Color(0xFFE2E9F6),
-      tint,
-      isDark ? 0.10 : 0.08,
-    )!;
-    final frameBorder = isDark
-        ? Colors.white.withOpacity(0.10)
-        : Colors.black.withOpacity(0.08);
-    final frameFill = isDark
-        ? Colors.white.withOpacity(0.04)
-        : Colors.white.withOpacity(0.52);
+    final (bgTop, bgBottom, badgeAccent) =
+        _placeholderPalette(peer.platform, isDark);
 
     return Container(
       key: Key('mobile_peer_thumbnail_placeholder_${peer.id}'),
@@ -1336,44 +1362,15 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          // Subtle desktop window silhouette for a clean UU-style preview feel.
-          Positioned(
-            left: 24,
-            right: 24,
-            top: 22,
-            bottom: -8,
-            child: Container(
-              decoration: BoxDecoration(
-                color: frameFill,
-                borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(12),
-                ),
-                border: Border.all(color: frameBorder, width: 1),
-              ),
-              child: Align(
-                alignment: Alignment.topLeft,
-                child: Padding(
-                  padding: const EdgeInsets.only(left: 10, top: 8),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (final c in const [
-                        Color(0x66FF5F56),
-                        Color(0x66FFBD2E),
-                        Color(0x6627C93F),
-                      ])
-                        Container(
-                          width: 6,
-                          height: 6,
-                          margin: const EdgeInsets.only(right: 4),
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: c,
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: RadialGradient(
+                center: const Alignment(0.0, -0.15),
+                radius: 0.85,
+                colors: [
+                  badgeAccent.withOpacity(isDark ? 0.16 : 0.10),
+                  badgeAccent.withOpacity(0.0),
+                ],
               ),
             ),
           ),
@@ -1385,30 +1382,30 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                   width: 44,
                   height: 44,
                   decoration: BoxDecoration(
-                    color: str2color('${peer.id}${peer.platform}', 0x99),
+                    color: badgeAccent.withOpacity(isDark ? 0.88 : 0.90),
                     borderRadius: BorderRadius.circular(13),
                     boxShadow: [
                       BoxShadow(
-                        color: Colors.black.withOpacity(isDark ? 0.28 : 0.10),
-                        blurRadius: 10,
-                        offset: const Offset(0, 3),
+                        color: badgeAccent.withOpacity(isDark ? 0.30 : 0.22),
+                        blurRadius: 12,
+                        offset: const Offset(0, 4),
                       ),
                     ],
                   ),
                   alignment: Alignment.center,
-                  padding: const EdgeInsets.all(8),
-                  child: _buildPlatformIcon(peer.platform, size: 26),
+                  padding: const EdgeInsets.all(9),
+                  child: _buildPlatformIcon(peer.platform, size: 24),
                 ),
-                const SizedBox(height: 7),
+                const SizedBox(height: 8),
                 Text(
                   isZh ? '连接后显示桌面缩略图' : 'Preview after first session',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 11,
+                    fontSize: 11.5,
                     fontWeight: FontWeight.w500,
-                    color: (isDark ? Colors.white : const Color(0xFF1E293B))
-                        .withOpacity(0.54),
+                    color: (isDark ? Colors.white : const Color(0xFF334155))
+                        .withOpacity(0.58),
                   ),
                 ),
               ],
@@ -1524,17 +1521,69 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                                 height: 1.25,
                               ),
                             ),
-                            if (subtitle.isNotEmpty) ...[
-                              const SizedBox(height: 3),
-                              Text(
-                                subtitle,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  fontSize: 12.5,
-                                  color: theme.colorScheme.onSurface
-                                      .withOpacity(0.56),
-                                ),
+                            if (subtitle.isNotEmpty ||
+                                (entry.isShared &&
+                                    entry.ownerLabel.isNotEmpty)) ...[
+                              const SizedBox(height: 4),
+                              Row(
+                                children: [
+                                  if (entry.isShared &&
+                                      entry.ownerLabel.isNotEmpty) ...[
+                                    Flexible(
+                                      flex: 0,
+                                      child: ConstrainedBox(
+                                        constraints: const BoxConstraints(
+                                            maxWidth: 140),
+                                        child: Container(
+                                          key: Key(
+                                              'mobile_peer_shared_badge_${peer.id}'),
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 6, vertical: 1.5),
+                                          decoration: BoxDecoration(
+                                            color: isDark
+                                                ? Colors.white.withOpacity(0.10)
+                                                : theme.colorScheme
+                                                    .secondaryContainer,
+                                            borderRadius:
+                                                BorderRadius.circular(6),
+                                          ),
+                                          child: Text(
+                                            isZh
+                                                ? '来自 ${entry.ownerLabel}'
+                                                : 'From ${entry.ownerLabel}',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w500,
+                                              color: isDark
+                                                  ? Colors.white
+                                                      .withOpacity(0.84)
+                                                  : theme.colorScheme
+                                                      .onSecondaryContainer,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    if (subtitle.isNotEmpty)
+                                      const SizedBox(width: 6),
+                                  ],
+                                  if (subtitle.isNotEmpty)
+                                    Flexible(
+                                      child: Text(
+                                        subtitle,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style:
+                                            theme.textTheme.bodySmall?.copyWith(
+                                          fontSize: 12.5,
+                                          color: theme.colorScheme.onSurface
+                                              .withOpacity(0.56),
+                                        ),
+                                      ),
+                                    ),
+                                ],
                               ),
                             ],
                           ],
@@ -1617,7 +1666,8 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                                 padding: const EdgeInsets.symmetric(
                                     horizontal: 6, vertical: 2),
                                 decoration: BoxDecoration(
-                                  color: accentColor.withOpacity(0.12),
+                                  color: accentColor
+                                      .withOpacity(isDark ? 0.18 : 0.12),
                                   borderRadius: BorderRadius.circular(6),
                                 ),
                                 child: Text(
@@ -1625,41 +1675,9 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                                   style: TextStyle(
                                     fontSize: 10.5,
                                     fontWeight: FontWeight.w600,
-                                    color: accentColor,
-                                  ),
-                                ),
-                              ),
-                            ],
-                            if (entry.isShared &&
-                                entry.ownerLabel.isNotEmpty) ...[
-                              const SizedBox(width: 6),
-                              Flexible(
-                                child: Container(
-                                  key: Key(
-                                      'mobile_peer_shared_badge_${peer.id}'),
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 6, vertical: 2),
-                                  decoration: BoxDecoration(
                                     color: isDark
-                                        ? Colors.white.withOpacity(0.1)
-                                        : theme
-                                            .colorScheme.secondaryContainer,
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
-                                  child: Text(
-                                    isZh
-                                        ? '来自 ${entry.ownerLabel}'
-                                        : 'From ${entry.ownerLabel}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 10.5,
-                                      fontWeight: FontWeight.w500,
-                                      color: isDark
-                                          ? Colors.white.withOpacity(0.82)
-                                          : theme
-                                              .colorScheme.onSecondaryContainer,
-                                    ),
+                                        ? const Color(0xFF60A5FA)
+                                        : accentColor,
                                   ),
                                 ),
                               ),
@@ -1797,24 +1815,29 @@ class _MobilePeerThumbnailBannerState
               if (showThumb)
                 KeyedSubtree(
                   key: Key('mobile_peer_thumbnail_${peer.id}'),
-                  child: Image.file(
-                    File(thumbnail!.filePath),
-                    key: ValueKey(sig),
-                    fit: BoxFit.cover,
-                    width: double.infinity,
-                    height: double.infinity,
-                    gaplessPlayback: true,
-                    filterQuality: FilterQuality.medium,
-                    errorBuilder: (_, __, ___) {
-                      _handleLoadError(sig);
-                      return widget.placeholder;
-                    },
+                  child: ColoredBox(
+                    color: widget.isDark
+                        ? const Color(0xFF1A1D26)
+                        : const Color(0xFFE7ECF5),
+                    child: Image.file(
+                      File(thumbnail!.filePath),
+                      key: ValueKey(sig),
+                      fit: BoxFit.cover,
+                      width: double.infinity,
+                      height: double.infinity,
+                      gaplessPlayback: true,
+                      filterQuality: FilterQuality.medium,
+                      errorBuilder: (_, __, ___) {
+                        _handleLoadError(sig);
+                        return widget.placeholder;
+                      },
+                    ),
                   ),
                 )
               else
                 widget.placeholder,
               if (showThumb && !widget.entry.online)
-                ColoredBox(color: Colors.black.withOpacity(0.24)),
+                ColoredBox(color: Colors.black.withOpacity(0.28)),
               if (showThumb)
                 IgnorePointer(
                   child: DecoratedBox(
@@ -1822,12 +1845,11 @@ class _MobilePeerThumbnailBannerState
                       gradient: LinearGradient(
                         begin: Alignment.topCenter,
                         end: Alignment.bottomCenter,
-                        stops: const [0.0, 0.34, 0.68, 1.0],
+                        stops: const [0.0, 0.62, 1.0],
                         colors: [
-                          Colors.black.withOpacity(0.32),
                           Colors.transparent,
                           Colors.transparent,
-                          Colors.black.withOpacity(0.42),
+                          Colors.black.withOpacity(0.36),
                         ],
                       ),
                     ),
@@ -1910,14 +1932,18 @@ class _MobilePeerThumbnailBannerState
                 ),
                 Positioned(
                   left: 12,
-                  bottom: 8,
+                  bottom: 10,
                   child: Container(
                     key: Key('mobile_peer_thumb_age_${peer.id}'),
                     padding:
                         const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
                     decoration: BoxDecoration(
-                      color: const Color(0x9E11141C),
-                      borderRadius: BorderRadius.circular(7),
+                      color: const Color(0xA611141C),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: Colors.white.withOpacity(0.12),
+                        width: 0.7,
+                      ),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
