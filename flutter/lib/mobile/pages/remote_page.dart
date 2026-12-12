@@ -1,11 +1,15 @@
 import 'dart:async';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/kapi_remote_auto_unlock_dialog.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/kapi_peer_thumbnail_store.dart';
 import 'package:flutter_hbb/models/kapi_privacy_guard.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_bottom_dock.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
@@ -215,6 +219,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _kapiRemoteUnlockDialogOpen = false;
   KapiRemoteAutoUnlockState? _pendingAutoUnlockPromptState;
   Timer? _autoUnlockPromptFallbackTimer;
+  final GlobalKey _thumbnailBoundaryKey = GlobalKey();
+  Timer? _thumbnailInitialTimer;
+  Timer? _thumbnailPeriodicTimer;
+  DateTime? _lastThumbnailCapturedAt;
+  bool _thumbnailCaptureInFlight = false;
+  bool _remoteHostLockedForThumbnail = false;
+  bool _closingSessionWithThumbnail = false;
+  late final int _thumbnailSessionStoreGen;
+  late final String _thumbnailSessionAuthKey;
 
   void _completeKeepaliveHandoff(bool completedCleanly) {
     final completer = _keepaliveHandoffCompleter;
@@ -226,6 +239,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _thumbnailSessionStoreGen = KapiPeerThumbnailStore.instance.globalGeneration;
+    _thumbnailSessionAuthKey = gFFI.userModel.sessionKey;
     _connectStopwatch
       ..reset()
       ..start();
@@ -678,6 +693,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         );
         if (!waiting) {
           _maybeShowPendingAutoUnlockPrompt();
+          _schedulePeerThumbnailCaptures();
         }
       }),
       ever(model.waitForImageDialogShow, (bool shown) {
@@ -717,6 +733,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             isKeyboardVisible: keyboardVisibilityController.isVisible);
       }
       _maybeShowPendingAutoUnlockPrompt();
+      _schedulePeerThumbnailCaptures();
       final expectedConnId = bind.sessionGetConnSessionId(sessionId: sessionId);
       bool activeForMigration() =>
           mounted &&
@@ -790,6 +807,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
     _autoUnlockPromptFallbackTimer?.cancel();
     _autoUnlockPromptFallbackTimer = null;
+    _thumbnailInitialTimer?.cancel();
+    _thumbnailInitialTimer = null;
+    _thumbnailPeriodicTimer?.cancel();
+    _thumbnailPeriodicTimer = null;
     _pendingAutoUnlockPromptState = null;
     _abortPendingKapiRemoteUnlockRequests();
     final keepalive = MobilePowerKeepalive.instance;
@@ -907,6 +928,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive) {
+      unawaited(_capturePeerThumbnail(
+        force: false,
+        readbackBudget: const Duration(milliseconds: 180),
+      ));
+    }
     if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
       _wasBackgrounded = true;
       gFFI.ffiModel.markMobileBackgrounded();
@@ -1358,7 +1385,237 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
   }
 
+  void _schedulePeerThumbnailCaptures({bool forceInitialRefresh = false}) {
+    if (!mounted || !_ownsStart || gFFI.closed) return;
+    if (forceInitialRefresh ||
+        (_thumbnailInitialTimer == null && _lastThumbnailCapturedAt == null)) {
+      _thumbnailInitialTimer?.cancel();
+      _thumbnailInitialTimer = Timer(const Duration(milliseconds: 2500), () {
+        _thumbnailInitialTimer = null;
+        unawaited(_capturePeerThumbnail(force: forceInitialRefresh));
+      });
+    }
+    _thumbnailPeriodicTimer ??=
+        Timer.periodic(const Duration(seconds: 45), (_) {
+      unawaited(_capturePeerThumbnail(force: false));
+    });
+  }
+
+  Future<({Uint8List bytes, int width, int height})?> _readbackImageWithBudget(
+    Future<ui.Image> imageFuture,
+    Duration? budget,
+  ) async {
+    final sw = budget != null ? (Stopwatch()..start()) : null;
+    var timedOut = false;
+    // Always dispose the native GPU-backed ui.Image if `imageFuture` completes
+    // after a timeout so we never leak texture memory.
+    final guardedImageFuture = imageFuture.then<ui.Image?>((img) {
+      if (timedOut) {
+        img.dispose();
+        return null;
+      }
+      return img;
+    });
+
+    ui.Image? image;
+    try {
+      if (budget != null) {
+        image = await guardedImageFuture.timeout(budget);
+      } else {
+        image = await guardedImageFuture;
+      }
+      if (image == null) return null;
+
+      final bdFuture = image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      final ByteData? byteData;
+      if (budget != null && sw != null) {
+        final remaining = budget - sw.elapsed;
+        if (remaining <= Duration.zero) {
+          return null;
+        }
+        byteData = await bdFuture.timeout(remaining);
+      } else {
+        byteData = await bdFuture;
+      }
+      if (byteData == null) return null;
+      return (
+        bytes: Uint8List.fromList(byteData.buffer.asUint8List(
+          byteData.offsetInBytes,
+          byteData.lengthInBytes,
+        )),
+        width: image.width,
+        height: image.height,
+      );
+    } on TimeoutException {
+      timedOut = true;
+      return null;
+    } finally {
+      image?.dispose();
+    }
+  }
+
+  Future<void> _capturePeerThumbnail({
+    required bool force,
+    Duration? readbackBudget,
+  }) async {
+    if (!mounted ||
+        !_ownsStart ||
+        gFFI.closed ||
+        _wasBackgrounded ||
+        _thumbnailCaptureInFlight) {
+      return;
+    }
+    if (gFFI.ffiModel.waitForFirstImage.isTrue ||
+        gFFI.ffiModel.silentResumeReconnecting.value ||
+        _remoteHostLockedForThumbnail) {
+      return;
+    }
+    final last = _lastThumbnailCapturedAt;
+    if (!force &&
+        last != null &&
+        DateTime.now().difference(last) < const Duration(seconds: 20)) {
+      return;
+    }
+
+    // Verify the session's initial auth/store generation (captured once in
+    // `initState`) BEFORE and AFTER awaits so a 401 logout occurring while
+    // `RemotePage` is open can never write User A's screenshot after `clearAll`.
+    if (KapiPeerThumbnailStore.instance.globalGeneration !=
+            _thumbnailSessionStoreGen ||
+        (_thumbnailSessionAuthKey.isNotEmpty &&
+            gFFI.userModel.sessionKey != _thumbnailSessionAuthKey)) {
+      return;
+    }
+
+    _thumbnailCaptureInFlight = true;
+    try {
+      ({Uint8List bytes, int width, int height})? frame;
+
+      final imageModel = gFFI.imageModel;
+      final softImage = imageModel.image;
+      final usingTexture = imageModel.useTextureRender &&
+          imageModel.hasTextureFrame &&
+          gFFI.textureModel.mobileTextureId.value >= 0;
+      if (!usingTexture && softImage != null) {
+        final srcW = softImage.width;
+        final srcH = softImage.height;
+        if (srcW > 0 && srcH > 0) {
+          final scale = math.min(
+            1.0,
+            math.min(
+              kKapiThumbnailMaxWidth / srcW,
+              kKapiThumbnailMaxHeight / srcH,
+            ),
+          );
+          final targetW = math.max(1, (srcW * scale).round());
+          final targetH = math.max(1, (srcH * scale).round());
+          final recorder = ui.PictureRecorder();
+          final canvas = Canvas(recorder);
+          canvas.drawImageRect(
+            softImage,
+            Rect.fromLTWH(0, 0, srcW.toDouble(), srcH.toDouble()),
+            Rect.fromLTWH(0, 0, targetW.toDouble(), targetH.toDouble()),
+            Paint()..filterQuality = FilterQuality.medium,
+          );
+          final picture = recorder.endRecording();
+          try {
+            frame = await _readbackImageWithBudget(
+              picture.toImage(targetW, targetH),
+              readbackBudget,
+            );
+          } finally {
+            picture.dispose();
+          }
+        }
+      } else {
+        final renderObj =
+            _thumbnailBoundaryKey.currentContext?.findRenderObject();
+        if (renderObj is RenderRepaintBoundary &&
+            renderObj.attached &&
+            renderObj.hasSize &&
+            renderObj.size.width > 0 &&
+            renderObj.size.height > 0) {
+          // `debugNeedsPaint` throws `LateInitializationError` in release/profile
+          // builds; only check it inside `assert`.
+          var debugNeedsPaint = false;
+          assert(() {
+            debugNeedsPaint = renderObj.debugNeedsPaint;
+            return true;
+          }());
+          if (!debugNeedsPaint) {
+            final ratio = math
+                .min(
+                  kKapiThumbnailMaxWidth / renderObj.size.width,
+                  kKapiThumbnailMaxHeight / renderObj.size.height,
+                )
+                .clamp(0.05, 1.0)
+                .toDouble();
+            frame = await _readbackImageWithBudget(
+              renderObj.toImage(pixelRatio: ratio),
+              readbackBudget,
+            );
+          }
+        }
+      }
+
+      if (frame != null &&
+          frame.width > 0 &&
+          frame.height > 0 &&
+          mounted &&
+          _ownsStart &&
+          !gFFI.closed &&
+          !_remoteHostLockedForThumbnail &&
+          (_thumbnailSessionAuthKey.isEmpty ||
+              gFFI.userModel.sessionKey == _thumbnailSessionAuthKey) &&
+          KapiPeerThumbnailStore.instance.globalGeneration ==
+              _thumbnailSessionStoreGen) {
+        _lastThumbnailCapturedAt = DateTime.now();
+        unawaited(KapiPeerThumbnailStore.instance.saveRgba(
+          peerId: widget.id,
+          rgba: frame.bytes,
+          width: frame.width,
+          height: frame.height,
+          expectedGlobalGeneration: _thumbnailSessionStoreGen,
+        ));
+      }
+    } catch (e) {
+      debugPrint('[kapi_thumb] mobile capture skipped: $e');
+    } finally {
+      _thumbnailCaptureInFlight = false;
+    }
+  }
+
+  Future<void> _closeRemoteSessionWithThumbnail() async {
+    if (_closingSessionWithThumbnail) return;
+    _closingSessionWithThumbnail = true;
+    try {
+      final last = _lastThumbnailCapturedAt;
+      final needsFresh = last == null ||
+          DateTime.now().difference(last) > const Duration(seconds: 10);
+      if (needsFresh) {
+        await _capturePeerThumbnail(
+          force: true,
+          readbackBudget: const Duration(milliseconds: 180),
+        );
+      }
+    } finally {
+      _closingSessionWithThumbnail = false;
+      if (mounted && _ownsStart) {
+        if (gFFI.closed) {
+          closeConnection();
+        } else {
+          clientClose(sessionId, gFFI);
+        }
+      }
+    }
+  }
+
   void _handleKapiRemoteAutoUnlockState(KapiRemoteAutoUnlockState state) {
+    final wasLocked = _remoteHostLockedForThumbnail;
+    _remoteHostLockedForThumbnail = state.supported && state.screenLocked;
+    if (wasLocked && !_remoteHostLockedForThumbnail) {
+      _schedulePeerThumbnailCaptures(forceInitialRefresh: true);
+    }
     if (!state.supported || !state.screenLocked || state.isPrelogin) {
       _pendingAutoUnlockPromptState = null;
       _autoUnlockPromptFallbackTimer?.cancel();
@@ -1834,7 +2091,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         unawaited(bind.sessionToggleOption(
             sessionId: sessionId, value: 'disable-clipboard'));
       },
-      onDisconnect: () => clientClose(sessionId, gFFI),
+      onDisconnect: () => unawaited(_closeRemoteSessionWithThumbnail()),
     );
     } finally {
       await privacySub.cancel();
@@ -1863,7 +2120,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           sink: _macDockSink,
           peerPlatform: gFFI.ffiModel.pi.platform,
           isKeyboardOpen: _macKeyboardPanelOpen,
-          onDisconnect: () => clientClose(sessionId, gFFI),
+          onDisconnect: () => unawaited(_closeRemoteSessionWithThumbnail()),
           onToggleRotation: _toggleForcedRotation,
           onToggleKeyboard: _toggleMacKeyboardPanel,
           onOpenActions: _openMacActionDrawer,
@@ -1906,7 +2163,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             return false;
           }
         }
-        clientClose(sessionId, gFFI);
+        unawaited(_closeRemoteSessionWithThumbnail());
         return false;
       },
       child: Scaffold(
@@ -2077,7 +2334,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                     initialPage: MacActionDrawerPage.monitors,
                                   ),
                                   onToggleRotation: _toggleForcedRotation,
-                                  onDisconnect: () => clientClose(sessionId, gFFI),
+                                  onDisconnect: () => unawaited(_closeRemoteSessionWithThumbnail()),
                                 ),
                               ],
                             ),
@@ -2150,7 +2407,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                       color: Colors.white,
                       icon: Icon(Icons.clear),
                       onPressed: () {
-                        clientClose(sessionId, gFFI);
+                        unawaited(_closeRemoteSessionWithThumbnail());
                       },
                     ),
                     IconButton(
@@ -2251,7 +2508,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         child: Stack(children: () {
           final paints = [
             RepaintBoundary(
-              child: ImagePaint(ffiModel: gFFI.ffiModel),
+              child: ImagePaint(
+                ffiModel: gFFI.ffiModel,
+                thumbnailBoundaryKey: _thumbnailBoundaryKey,
+              ),
             ),
             Positioned(
               top: 10,
@@ -2754,7 +3014,12 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
 
 class ImagePaint extends StatelessWidget {
   final FfiModel ffiModel;
-  ImagePaint({Key? key, required this.ffiModel}) : super(key: key);
+  final GlobalKey? thumbnailBoundaryKey;
+  ImagePaint({
+    Key? key,
+    required this.ffiModel,
+    this.thumbnailBoundaryKey,
+  }) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
@@ -2810,9 +3075,12 @@ class ImagePaint extends StatelessWidget {
                 top: c.y + adjust,
                 width: frameW * s,
                 height: frameH * s,
-                child: Texture(
-                  textureId: tid,
-                  filterQuality: filterQuality,
+                child: RepaintBoundary(
+                  key: thumbnailBoundaryKey,
+                  child: Texture(
+                    textureId: tid,
+                    filterQuality: filterQuality,
+                  ),
                 ),
               ),
             ],

@@ -2904,22 +2904,24 @@ class _KapiPrivacyGuardCardState extends State<KapiPrivacyGuardCard> {
                 },
         ),
         if (showMacControls)
-          Container(
-            key: const Key('desktop_safety_auto_unlock_box'),
-            margin: const EdgeInsets.fromLTRB(
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
                 _kContentHMargin, 4, _kContentHMargin, 8),
-            decoration: BoxDecoration(
+            child: Material(
+              key: const Key('desktop_safety_auto_unlock_box'),
               color: theme.colorScheme.primary.withOpacity(0.06),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: theme.colorScheme.primary.withOpacity(0.22),
+              clipBehavior: Clip.antiAlias,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+                side: BorderSide(
+                  color: theme.colorScheme.primary.withOpacity(0.22),
+                ),
               ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                CheckboxListTile(
-                  key: const Key('desktop_safety_auto_unlock'),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  CheckboxListTile(
+                    key: const Key('desktop_safety_auto_unlock'),
                   contentPadding: const EdgeInsets.only(left: 8, right: 12),
                   controlAffinity: ListTileControlAffinity.leading,
                   dense: true,
@@ -3051,6 +3053,7 @@ class _KapiPrivacyGuardCardState extends State<KapiPrivacyGuardCard> {
                   ),
                 ),
               ],
+            ),
             ),
           ),
         if (guardEnabled)

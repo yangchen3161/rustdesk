@@ -3248,7 +3248,7 @@ void main() {
     });
 
     testWidgets(
-      'Portrait action drawer pins 退出远控 at bottom-left without exceeding 50% height cap',
+      'Portrait action drawer pins full-width 退出远控 bar matching landscape without exceeding 50% height cap',
       (tester) async {
         tester.view.physicalSize = const Size(390, 844);
         tester.view.devicePixelRatio = 1.0;
@@ -3295,9 +3295,11 @@ void main() {
         expect(exitFinder, findsOneWidget);
         expect(find.text('退出远控'), findsOneWidget);
         final exitRect = tester.getRect(exitFinder);
-        // Bottom-left alignment inside portrait drawer footer.
-        expect(exitRect.left, lessThan(shellRect.left + 32));
-        expect(exitRect.right, lessThan(shellRect.center.dx));
+        // Full-width centered bottom bar matching landscape drawer footer.
+        expect(exitRect.left, closeTo(shellRect.left + 14, 1.0));
+        expect(exitRect.right, closeTo(shellRect.right - 14, 1.0));
+        expect((exitRect.center.dx - shellRect.center.dx).abs(),
+            lessThanOrEqualTo(1.0));
         expect(exitRect.bottom, lessThanOrEqualTo(shellRect.bottom));
         expect(exitRect.top, greaterThan(shellRect.center.dy));
 

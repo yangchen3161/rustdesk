@@ -212,7 +212,10 @@ void main() {
       await tester.tap(find.byKey(const Key('mobile_peer_menu_btn_153913802')));
       await tester.pumpAndSettle();
 
-      // Unified 4 items present.
+      // Top ID copy row + unified 4 items present.
+      expect(find.byKey(const Key('mobile_peer_menu_item_copyId')),
+          findsOneWidget);
+      expect(find.text('153 913 802'), findsOneWidget);
       expect(find.text('传输文件'), findsOneWidget);
       expect(find.text('收藏'), findsOneWidget);
       expect(find.text('重命名'), findsOneWidget);
@@ -244,6 +247,13 @@ void main() {
       final removeText = tester.widget<Text>(find.text('移除'));
       expect(removeText.style?.color, isNotNull);
 
+      await tester.tap(find.byKey(const Key('mobile_peer_menu_item_copyId')));
+      await tester.pumpAndSettle();
+      expect(chosen, MobilePeerMenuAction.copyId);
+
+      // Reopen menu and confirm primary action still works.
+      await tester.tap(find.byKey(const Key('mobile_peer_menu_btn_153913802')));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('传输文件'));
       await tester.pumpAndSettle();
       expect(chosen, MobilePeerMenuAction.fileTransfer);

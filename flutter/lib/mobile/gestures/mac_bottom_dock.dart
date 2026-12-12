@@ -2815,50 +2815,47 @@ Future<void> showMacActionDrawer({
                           ),
                         ),
                       ),
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: Material(
-                          color: const Color(0xFFFF5D6C).withOpacity(0.14),
+                      child: Material(
+                        color: const Color(0xFFFF5D6C).withOpacity(0.14),
+                        borderRadius: BorderRadius.circular(10),
+                        child: InkWell(
+                          key: const ValueKey(
+                              'drawer-portrait-disconnect-btn'),
                           borderRadius: BorderRadius.circular(10),
-                          child: InkWell(
-                            key: const ValueKey(
-                                'drawer-portrait-disconnect-btn'),
-                            borderRadius: BorderRadius.circular(10),
-                            onTap: () {
-                              sink.triggerHaptic(MacHapticType.selection);
-                              Navigator.of(sheetCtx).pop();
-                              onDisconnect();
-                            },
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 14, vertical: 8),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(
-                                  color: const Color(0xFFFF5D6C)
-                                      .withOpacity(0.32),
-                                  width: 0.8,
+                          onTap: () {
+                            sink.triggerHaptic(MacHapticType.selection);
+                            Navigator.of(sheetCtx).pop();
+                            onDisconnect();
+                          },
+                          child: Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.symmetric(vertical: 9),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: const Color(0xFFFF5D6C)
+                                    .withOpacity(0.32),
+                                width: 0.8,
+                              ),
+                            ),
+                            child: const Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(
+                                  Icons.exit_to_app_rounded,
+                                  size: 16,
+                                  color: Color(0xFFFF7B88),
                                 ),
-                              ),
-                              child: const Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.exit_to_app_rounded,
-                                    size: 16,
+                                SizedBox(width: 6),
+                                Text(
+                                  '退出远控',
+                                  style: TextStyle(
                                     color: Color(0xFFFF7B88),
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
                                   ),
-                                  SizedBox(width: 6),
-                                  Text(
-                                    '退出远控',
-                                    style: TextStyle(
-                                      color: Color(0xFFFF7B88),
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ],
-                              ),
+                                ),
+                              ],
                             ),
                           ),
                         ),

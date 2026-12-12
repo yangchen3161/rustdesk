@@ -1,5 +1,6 @@
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
+import 'package:flutter_hbb/models/kapi_peer_thumbnail_store.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 
 const kKapiDeskDefaultIdServerHost = 'uu.kapi.work';
@@ -434,6 +435,7 @@ Future<void> ensureLumeDeskMobileDefaults({
       await bind.mainSetLocalOption(key: 'access_token', value: '');
       await bind.mainSetLocalOption(key: 'user_info', value: '');
       await clearKapiAccountTrust(skipIfAlreadyEmpty: true);
+      await KapiPeerThumbnailStore.instance.clearAll();
       await bind.mainClearAb();
       await bind.mainSaveGroup(json: '');
     }
