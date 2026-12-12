@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import 'package:flutter_hbb/common/widgets/peer_card.dart';
 import 'package:flutter_hbb/mobile/peer_transfer.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
+import 'package:flutter_hbb/models/kapi_peer_thumbnail_store.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -42,6 +44,41 @@ String mobilePeerTabLabel(MobilePeerTabKind kind, {required bool isZh}) {
     case MobilePeerTabKind.shared:
       return isZh ? '共享设备' : 'Shared';
   }
+}
+
+/// Computes whether mobile Home should display a loading indicator instead of
+/// flashing the empty-device placeholder during cold start, session restore,
+/// or initial cloud/local peer hydration.
+bool computeMobileHomePeersLoading({
+  required bool isLoggedIn,
+  required bool hasAccessToken,
+  required bool hasSessionError,
+  required bool isCloudTab,
+  required bool tabEmpty,
+  required bool hasSyncedSession,
+  required bool accountSyncInFlight,
+  required bool accountSyncAttempted,
+  required bool modelLoading,
+  required bool localPeersLoaded,
+  required bool cloudPanelsEnabled,
+  required MobilePeerTabKind activeTab,
+  bool hasSessionKey = true,
+}) {
+  if (!tabEmpty || hasSessionError) return false;
+  if (!isLoggedIn && hasAccessToken && cloudPanelsEnabled) {
+    return true;
+  }
+  if (isCloudTab) {
+    if (!cloudPanelsEnabled) return false;
+    if (!hasSessionKey) return modelLoading;
+    return accountSyncInFlight ||
+        modelLoading ||
+        (!hasSyncedSession && !accountSyncAttempted);
+  }
+  if (!isLoggedIn && activeTab == MobilePeerTabKind.myDevices) {
+    return !localPeersLoaded;
+  }
+  return false;
 }
 
 String mobilePeerEmptyLabel(
@@ -305,6 +342,7 @@ Future<void> removeMobileHomePeer({
   void Function(List<String> updatedFavs)? onFavoritesUpdated,
   Future<void> Function(String id)? deleteFromWritableAb,
   Future<void> Function(String id)? deleteFromPersonalAb,
+  Future<void> Function(String id)? removeThumbnail,
 }) async {
   final id = entry.peer.id;
 
@@ -337,6 +375,9 @@ Future<void> removeMobileHomePeer({
     if (entry.isSyncedPersonal && deleteFromPersonalAb != null) {
       await deleteFromPersonalAb(id);
     }
+  }
+  if (removeThumbnail != null) {
+    await removeThumbnail(id);
   }
 }
 
@@ -770,6 +811,9 @@ class MobileHomeSectionsList extends StatefulWidget {
   final VoidCallback? onRefreshTap;
   final bool isLoading;
   final String? errorMessage;
+  final KapiPeerThumbnailMeta? Function(String peerId)? thumbnailLookup;
+  final void Function(String peerId)? onThumbnailBroken;
+  final DateTime? nowForThumbnailAge;
 
   const MobileHomeSectionsList({
     super.key,
@@ -792,6 +836,9 @@ class MobileHomeSectionsList extends StatefulWidget {
     this.onRefreshTap,
     this.isLoading = false,
     this.errorMessage,
+    this.thumbnailLookup,
+    this.onThumbnailBroken,
+    this.nowForThumbnailAge,
   });
 
   @override
@@ -1242,6 +1289,161 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
     );
   }
 
+  Widget _buildPlatformIcon(String platform, {required double size}) {
+    if (widget.platformIconBuilder != null) {
+      return widget.platformIconBuilder!(platform);
+    }
+    if (platform.isEmpty) {
+      return Icon(Icons.devices_rounded, size: size, color: Colors.white);
+    }
+    return getPlatformImage(platform, size: size);
+  }
+
+  Widget _buildThumbnailPlaceholder(
+    BuildContext context, {
+    required MobileHomePeerEntry entry,
+    required bool isZh,
+    required bool isDark,
+  }) {
+    final peer = entry.peer;
+    final tint = str2color('${peer.id}${peer.platform}', 0xFF);
+    final bgTop = Color.lerp(
+      isDark ? const Color(0xFF1A1E2B) : const Color(0xFFEDF2FA),
+      tint,
+      isDark ? 0.20 : 0.14,
+    )!;
+    final bgBottom = Color.lerp(
+      isDark ? const Color(0xFF12151F) : const Color(0xFFE2E9F6),
+      tint,
+      isDark ? 0.10 : 0.08,
+    )!;
+    final frameBorder = isDark
+        ? Colors.white.withOpacity(0.10)
+        : Colors.black.withOpacity(0.08);
+    final frameFill = isDark
+        ? Colors.white.withOpacity(0.04)
+        : Colors.white.withOpacity(0.52);
+
+    return Container(
+      key: Key('mobile_peer_thumbnail_placeholder_${peer.id}'),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [bgTop, bgBottom],
+        ),
+      ),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          // Subtle desktop window silhouette for a clean UU-style preview feel.
+          Positioned(
+            left: 24,
+            right: 24,
+            top: 22,
+            bottom: -8,
+            child: Container(
+              decoration: BoxDecoration(
+                color: frameFill,
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(12),
+                ),
+                border: Border.all(color: frameBorder, width: 1),
+              ),
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 10, top: 8),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (final c in const [
+                        Color(0x66FF5F56),
+                        Color(0x66FFBD2E),
+                        Color(0x6627C93F),
+                      ])
+                        Container(
+                          width: 6,
+                          height: 6,
+                          margin: const EdgeInsets.only(right: 4),
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: c,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 44,
+                  height: 44,
+                  decoration: BoxDecoration(
+                    color: str2color('${peer.id}${peer.platform}', 0x99),
+                    borderRadius: BorderRadius.circular(13),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withOpacity(isDark ? 0.28 : 0.10),
+                        blurRadius: 10,
+                        offset: const Offset(0, 3),
+                      ),
+                    ],
+                  ),
+                  alignment: Alignment.center,
+                  padding: const EdgeInsets.all(8),
+                  child: _buildPlatformIcon(peer.platform, size: 26),
+                ),
+                const SizedBox(height: 7),
+                Text(
+                  isZh ? '连接后显示桌面缩略图' : 'Preview after first session',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                    color: (isDark ? Colors.white : const Color(0xFF1E293B))
+                        .withOpacity(0.54),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildThumbnailPreview(
+    BuildContext context, {
+    required MobileHomePeerEntry entry,
+    required KapiPeerThumbnailMeta? thumbnail,
+    required bool isZh,
+    required bool isDark,
+  }) {
+    final placeholder = _buildThumbnailPlaceholder(
+      context,
+      entry: entry,
+      isZh: isZh,
+      isDark: isDark,
+    );
+    return _MobilePeerThumbnailBanner(
+      entry: entry,
+      thumbnail: thumbnail,
+      placeholder: placeholder,
+      platformIcon: _buildPlatformIcon(entry.peer.platform, size: 16),
+      isZh: isZh,
+      isDark: isDark,
+      nowForThumbnailAge: widget.nowForThumbnailAge,
+      onThumbnailBroken: widget.onThumbnailBroken,
+    );
+  }
+
   Widget _buildCard(
     BuildContext context,
     MobileHomePeerEntry entry,
@@ -1257,6 +1459,7 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
     final subtitle = userHost.isNotEmpty
         ? userHost
         : (peer.platform.isNotEmpty ? peer.platform : '');
+    final thumbnail = widget.thumbnailLookup?.call(peer.id);
 
     final cardColor = isDark ? const Color(0xFF21232B) : Colors.white;
     final borderColor = isDark
@@ -1265,9 +1468,6 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
     final dividerColor = isDark
         ? Colors.white.withOpacity(0.07)
         : Colors.black.withOpacity(0.06);
-    final onlineColor = const Color(0xFF22C55E);
-    final onlineTextColor =
-        isDark ? const Color(0xFF4ADE80) : const Color(0xFF15803D);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 14),
@@ -1297,59 +1497,18 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                _buildThumbnailPreview(
+                  context,
+                  entry: entry,
+                  thumbnail: thumbnail,
+                  isZh: isZh,
+                  isDark: isDark,
+                ),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 16, 10, 14),
+                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 10),
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
-                      SizedBox(
-                        width: 58,
-                        height: 58,
-                        child: Stack(
-                          clipBehavior: Clip.none,
-                          children: [
-                            Container(
-                              width: 56,
-                              height: 56,
-                              decoration: BoxDecoration(
-                                color: str2color(
-                                    '${peer.id}${peer.platform}', 0x7f),
-                                borderRadius: BorderRadius.circular(16),
-                              ),
-                              alignment: Alignment.center,
-                              padding: const EdgeInsets.all(9),
-                              child: widget.platformIconBuilder != null
-                                  ? widget.platformIconBuilder!(peer.platform)
-                                  : (peer.platform.isEmpty
-                                      ? const Icon(Icons.devices_rounded,
-                                          size: 32, color: Colors.white)
-                                      : getPlatformImage(peer.platform,
-                                          size: 36)),
-                            ),
-                            Positioned(
-                              right: 0,
-                              bottom: 0,
-                              child: Container(
-                                width: 15,
-                                height: 15,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: entry.online
-                                      ? onlineColor
-                                      : (isDark
-                                          ? const Color(0xFF6B7280)
-                                          : const Color(0xFFB5BCC9)),
-                                  border: Border.all(
-                                    color: cardColor,
-                                    width: 2.5,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 14),
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -1361,55 +1520,23 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                               overflow: TextOverflow.ellipsis,
                               style: theme.textTheme.titleMedium?.copyWith(
                                 fontWeight: FontWeight.w700,
-                                fontSize: 17,
+                                fontSize: 16.5,
                                 height: 1.25,
                               ),
                             ),
-                            const SizedBox(height: 6),
-                            Row(
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 7, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: entry.online
-                                        ? onlineColor.withOpacity(
-                                            isDark ? 0.18 : 0.12)
-                                        : theme.colorScheme.onSurface
-                                            .withOpacity(0.08),
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
-                                  child: Text(
-                                    entry.online
-                                        ? (isZh ? '在线' : 'Online')
-                                        : (isZh ? '离线' : 'Offline'),
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w600,
-                                      color: entry.online
-                                          ? onlineTextColor
-                                          : theme.colorScheme.onSurface
-                                              .withOpacity(0.52),
-                                    ),
-                                  ),
+                            if (subtitle.isNotEmpty) ...[
+                              const SizedBox(height: 3),
+                              Text(
+                                subtitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  fontSize: 12.5,
+                                  color: theme.colorScheme.onSurface
+                                      .withOpacity(0.56),
                                 ),
-                                if (subtitle.isNotEmpty) ...[
-                                  const SizedBox(width: 8),
-                                  Flexible(
-                                    child: Text(
-                                      subtitle,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: theme.textTheme.bodySmall?.copyWith(
-                                        fontSize: 13,
-                                        color: theme.colorScheme.onSurface
-                                            .withOpacity(0.58),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
+                              ),
+                            ],
                           ],
                         ),
                       ),
@@ -1462,7 +1589,7 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                   color: dividerColor,
                 ),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 11, 14, 13),
+                  padding: const EdgeInsets.fromLTRB(16, 10, 14, 12),
                   child: Row(
                     children: [
                       Expanded(
@@ -1588,6 +1715,240 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _MobilePeerThumbnailBanner extends StatefulWidget {
+  final MobileHomePeerEntry entry;
+  final KapiPeerThumbnailMeta? thumbnail;
+  final Widget placeholder;
+  final Widget platformIcon;
+  final bool isZh;
+  final bool isDark;
+  final DateTime? nowForThumbnailAge;
+  final void Function(String peerId)? onThumbnailBroken;
+
+  const _MobilePeerThumbnailBanner({
+    required this.entry,
+    required this.thumbnail,
+    required this.placeholder,
+    required this.platformIcon,
+    required this.isZh,
+    required this.isDark,
+    this.nowForThumbnailAge,
+    this.onThumbnailBroken,
+  });
+
+  @override
+  State<_MobilePeerThumbnailBanner> createState() =>
+      _MobilePeerThumbnailBannerState();
+}
+
+class _MobilePeerThumbnailBannerState
+    extends State<_MobilePeerThumbnailBanner> {
+  String? _brokenSignature;
+
+  String? _thumbSignature(KapiPeerThumbnailMeta? meta) {
+    if (meta == null || meta.filePath.isEmpty) return null;
+    return '${meta.filePath}#${meta.version}';
+  }
+
+  @override
+  void didUpdateWidget(covariant _MobilePeerThumbnailBanner oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_thumbSignature(widget.thumbnail) !=
+        _thumbSignature(oldWidget.thumbnail)) {
+      _brokenSignature = null;
+    }
+  }
+
+  void _handleLoadError(String sig) {
+    if (_brokenSignature == sig) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _brokenSignature == sig ||
+          _thumbSignature(widget.thumbnail) != sig) {
+        return;
+      }
+      setState(() => _brokenSignature = sig);
+      widget.onThumbnailBroken?.call(widget.entry.peer.id);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final peer = widget.entry.peer;
+    final thumbnail = widget.thumbnail;
+    final sig = _thumbSignature(thumbnail);
+    final showThumb = sig != null && _brokenSignature != sig;
+    final onlineColor = const Color(0xFF22C55E);
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final w = constraints.maxWidth.isFinite ? constraints.maxWidth : 340.0;
+        final previewHeight = (w * 0.42).clamp(132.0, 196.0);
+        return SizedBox(
+          height: previewHeight,
+          width: double.infinity,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              if (showThumb)
+                KeyedSubtree(
+                  key: Key('mobile_peer_thumbnail_${peer.id}'),
+                  child: Image.file(
+                    File(thumbnail!.filePath),
+                    key: ValueKey(sig),
+                    fit: BoxFit.cover,
+                    width: double.infinity,
+                    height: double.infinity,
+                    gaplessPlayback: true,
+                    filterQuality: FilterQuality.medium,
+                    errorBuilder: (_, __, ___) {
+                      _handleLoadError(sig);
+                      return widget.placeholder;
+                    },
+                  ),
+                )
+              else
+                widget.placeholder,
+              if (showThumb && !widget.entry.online)
+                ColoredBox(color: Colors.black.withOpacity(0.24)),
+              if (showThumb)
+                IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        stops: const [0.0, 0.34, 0.68, 1.0],
+                        colors: [
+                          Colors.black.withOpacity(0.32),
+                          Colors.transparent,
+                          Colors.transparent,
+                          Colors.black.withOpacity(0.42),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              Positioned(
+                top: 10,
+                left: 12,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+                  decoration: BoxDecoration(
+                    color: showThumb
+                        ? const Color(0xAD11141C)
+                        : (widget.isDark
+                            ? const Color(0xB811141C)
+                            : Colors.white.withOpacity(0.88)),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: showThumb || widget.isDark
+                          ? Colors.white.withOpacity(0.14)
+                          : Colors.black.withOpacity(0.06),
+                      width: 0.7,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: widget.entry.online
+                              ? onlineColor
+                              : (showThumb || widget.isDark
+                                  ? const Color(0xFF9CA3AF)
+                                  : const Color(0xFF94A3B8)),
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        widget.entry.online
+                            ? (widget.isZh ? '在线' : 'Online')
+                            : (widget.isZh ? '离线' : 'Offline'),
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: showThumb || widget.isDark
+                              ? Colors.white
+                                  .withOpacity(widget.entry.online ? 0.96 : 0.78)
+                              : (widget.entry.online
+                                  ? const Color(0xFF15803D)
+                                  : const Color(0xFF475569)),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (showThumb) ...[
+                Positioned(
+                  top: 10,
+                  right: 12,
+                  child: Container(
+                    width: 28,
+                    height: 28,
+                    padding: const EdgeInsets.all(5),
+                    decoration: BoxDecoration(
+                      color: const Color(0xAD11141C),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: Colors.white.withOpacity(0.14),
+                        width: 0.7,
+                      ),
+                    ),
+                    alignment: Alignment.center,
+                    child: widget.platformIcon,
+                  ),
+                ),
+                Positioned(
+                  left: 12,
+                  bottom: 8,
+                  child: Container(
+                    key: Key('mobile_peer_thumb_age_${peer.id}'),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                    decoration: BoxDecoration(
+                      color: const Color(0x9E11141C),
+                      borderRadius: BorderRadius.circular(7),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.desktop_windows_rounded,
+                          size: 11,
+                          color: Colors.white.withOpacity(0.82),
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          formatKapiThumbnailAge(
+                            thumbnail!.updatedAt,
+                            isZh: widget.isZh,
+                            now: widget.nowForThumbnailAge,
+                          ),
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w500,
+                            color: Colors.white.withOpacity(0.90),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
     );
   }
 }
@@ -2707,11 +3068,18 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
   static const _groupListenerKey = 'mobile_home_groups';
 
   Timer? _onlineTimer;
+  Timer? _localLoadFallbackTimer;
   Worker? _userNameWorker;
+  Worker? _sessionRevisionWorker;
   Future<void>? _accountLoad;
   DateTime? _lastAccountSync;
   List<String> _accountFavoriteIds = const [];
   String _syncedSessionKey = '';
+  String _accountSyncAttemptedSessionKey = '';
+  bool _accountSyncInFlight = false;
+  bool _favPeersLoaded = false;
+  bool _recentPeersLoaded = false;
+  bool _localPeersLoaded = false;
   String _myId = '';
   Set<String> _lastQueriedIds = {};
   bool _isResumed = true;
@@ -2745,11 +3113,12 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
             ? MobilePeerTabKind.myDevices
             : initialTabs.first;
     gFFI.favoritePeersModel.addListener(_onFavoritesChanged);
-    gFFI.recentPeersModel.addListener(_onPeersChanged);
+    gFFI.recentPeersModel.addListener(_onRecentPeersChanged);
     _userNameWorker = ever(gFFI.userModel.userName, (String name) {
       if (!mounted) return;
       final nowLoggedIn = name.isNotEmpty;
       _syncedSessionKey = '';
+      _accountSyncAttemptedSessionKey = '';
       _accountFavoriteIds = const [];
       _lastQueriedIds = _currentSections().allPeerIds.toSet();
       final tabs = _visibleTabs(nowLoggedIn);
@@ -2763,12 +3132,27 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
       if (name.isEmpty) return;
       _loadSyncedAccountPeers(force: true);
     });
+    // Handles SSO/password logins where `userName` is published before
+    // `access_token` is persisted: once `refreshCurrentUser` completes and
+    // bumps `sessionRevision`, kick off the cloud sync cleanly.
+    _sessionRevisionWorker = ever(gFFI.userModel.sessionRevision, (_) {
+      if (!mounted) return;
+      final sessionKey = _currentSessionKey();
+      if (sessionKey.isEmpty) return;
+      if (_accountLoad == null &&
+          _syncedSessionKey != sessionKey &&
+          _accountSyncAttemptedSessionKey != sessionKey) {
+        _loadSyncedAccountPeers();
+      }
+    });
     gFFI.abModel.addPeerUpdateListener(_abListenerKey, _onAccountPeersChanged);
     gFFI.groupModel
         .addPeerUpdateListener(_groupListenerKey, _onAccountPeersChanged);
     gFFI.abModel.peersModel.addListener(_onPeersChanged);
     gFFI.groupModel.peersModel.addListener(_onPeersChanged);
     mobileImportedPeersRevision.addListener(_onImportedChanged);
+    KapiPeerThumbnailStore.instance.revision.addListener(_onThumbnailsChanged);
+    unawaited(KapiPeerThumbnailStore.instance.ensureInitialized());
     platformFFI.registerEventHandler(
       'callback_query_onlines',
       _onlineHandlerName,
@@ -2776,26 +3160,53 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
         _handleOnlineEvent(evt);
       },
     );
+    _favPeersLoaded = gFFI.favoritePeersModel.peers.isNotEmpty;
+    _recentPeersLoaded = gFFI.recentPeersModel.peers.isNotEmpty;
+    _localPeersLoaded =
+        _favPeersLoaded || _recentPeersLoaded || _importedPeers.isNotEmpty;
+    if (!_localPeersLoaded) {
+      _localLoadFallbackTimer = Timer(const Duration(milliseconds: 600), () {
+        if (!mounted || _localPeersLoaded) return;
+        setState(() => _localPeersLoaded = true);
+      });
+    }
+    _hydrateLocalFavorites();
     _loadAllPeers();
     _startOnlinePolling();
+  }
+
+  void _onThumbnailsChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  void _hydrateLocalFavorites() {
+    unawaited(bind.mainGetFav().then((favs) {
+      if (!mounted || listEquals(favs, _accountFavoriteIds)) return;
+      setState(() => _accountFavoriteIds = favs);
+    }).catchError((_) {}));
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     gFFI.favoritePeersModel.removeListener(_onFavoritesChanged);
-    gFFI.recentPeersModel.removeListener(_onPeersChanged);
+    gFFI.recentPeersModel.removeListener(_onRecentPeersChanged);
     _userNameWorker?.dispose();
+    _sessionRevisionWorker?.dispose();
     gFFI.abModel.removePeerUpdateListener(_abListenerKey);
     gFFI.groupModel.removePeerUpdateListener(_groupListenerKey);
     gFFI.abModel.peersModel.removeListener(_onPeersChanged);
     gFFI.groupModel.peersModel.removeListener(_onPeersChanged);
     mobileImportedPeersRevision.removeListener(_onImportedChanged);
+    KapiPeerThumbnailStore.instance.revision
+        .removeListener(_onThumbnailsChanged);
     platformFFI.unregisterEventHandler(
       'callback_query_onlines',
       _onlineHandlerName,
     );
     _onlineTimer?.cancel();
+    _localLoadFallbackTimer?.cancel();
     super.dispose();
   }
 
@@ -2859,11 +3270,19 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     final sessionKey = _currentSessionKey();
     if (sessionKey.isEmpty) return;
     if (gFFI.userModel.networkError.value.isNotEmpty) {
-      if (!force) return;
+      if (!force) {
+        if (mounted && _accountSyncAttemptedSessionKey != sessionKey) {
+          setState(() => _accountSyncAttemptedSessionKey = sessionKey);
+        }
+        return;
+      }
       await gFFI.userModel.refreshCurrentUser(refreshOtherModels: false);
       if (!mounted ||
           sessionKey != _currentSessionKey() ||
           gFFI.userModel.networkError.value.isNotEmpty) {
+        if (mounted && sessionKey == _currentSessionKey()) {
+          setState(() => _accountSyncAttemptedSessionKey = sessionKey);
+        }
         return;
       }
     }
@@ -2872,12 +3291,22 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
       if (!mounted || sessionKey != _currentSessionKey()) return;
       if (!force && _syncedSessionKey == sessionKey) return;
     }
+    if (mounted) {
+      setState(() => _accountSyncInFlight = true);
+    }
     try {
       if (_isResumed) _lastAccountSync = DateTime.now();
       _accountLoad = _pullAccountPeers(sessionKey, force: force);
       await _accountLoad;
     } finally {
       _accountLoad = null;
+      _accountSyncInFlight = false;
+      if (mounted && sessionKey == _currentSessionKey()) {
+        _accountSyncAttemptedSessionKey = sessionKey;
+      }
+      if (mounted) {
+        setState(() {});
+      }
     }
   }
 
@@ -2924,12 +3353,30 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     final shared = <MobileSharedPeerInput>[];
     List<Peer> groups = const [];
     final user = gFFI.userModel;
-    final synced = _syncedSessionKey.isNotEmpty &&
-        _syncedSessionKey == _currentSessionKey();
-    if (synced) {
-      final abModel = gFFI.abModel;
+    final currentSession = _currentSessionKey();
+    final synced =
+        _syncedSessionKey.isNotEmpty && _syncedSessionKey == currentSession;
+    final abModel = gFFI.abModel;
+    final groupModel = gFFI.groupModel;
+    // If live in-memory books/groups are already initialized for this session
+    // (e.g. returning from Settings tab), render them immediately on Frame 1.
+    final hasLiveAb = !bind.isDisableAb() &&
+        currentSession.isNotEmpty &&
+        abModel.listInitialized;
+    final hasLiveGroups = !bind.isDisableGroupPanel() &&
+        currentSession.isNotEmpty &&
+        groupModel.initialized;
+    // Cold-start personal AB disk cache (verified against current access_token)
+    // renders immediately on My Devices; shared AB & group caches wait for live
+    // sync because disk cache omits sharedPassword/owner/loginName.
+    final hasPersonalAbCache = !synced &&
+        !hasLiveAb &&
+        user.isLogin &&
+        !bind.isDisableAb() &&
+        abModel.hasLoadedCacheForCurrentSession;
+    if (synced || hasLiveAb || hasLiveGroups || hasPersonalAbCache) {
       bool otherDevice(Peer peer) => isIOS || _myId.isEmpty || peer.id != _myId;
-      if (!bind.isDisableAb() && abModel.listInitialized) {
+      if (hasLiveAb) {
         for (final ab in abModel.addressbooks.values) {
           if (!ab.initialized) continue;
           if (ab.isPersonal()) {
@@ -2952,9 +3399,16 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
             ));
           }
         }
+      } else if (hasPersonalAbCache) {
+        for (final ab in abModel.addressbooks.values) {
+          if (!ab.isPersonal() || ab.peers.isEmpty) continue;
+          if (ab.isLegacy() == abModel.legacyMode.value) {
+            personal = ab.peers.where(otherDevice).toList();
+          }
+        }
       }
-      if (!bind.isDisableGroupPanel() && gFFI.groupModel.initialized) {
-        groups = gFFI.groupModel.peers.where(otherDevice).toList();
+      if (hasLiveGroups) {
+        groups = groupModel.peers.where(otherDevice).toList();
       }
     }
     return buildMobileHomeSections(
@@ -2967,7 +3421,10 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
       sharedPeers: shared,
       groupPeers: groups,
       currentUserName: user.userName.value,
-      accountFavoriteIds: synced ? _accountFavoriteIds : const [],
+      accountFavoriteIds:
+          (synced || hasLiveAb || hasLiveGroups || hasPersonalAbCache)
+              ? _accountFavoriteIds
+              : const [],
       allowLanDiscovery: false,
     );
   }
@@ -3003,16 +3460,44 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     }
   }
 
+  void _markLocalPeersLoadedIfReady() {
+    if (_localPeersLoaded) return;
+    if ((_favPeersLoaded && _recentPeersLoaded) ||
+        gFFI.favoritePeersModel.peers.isNotEmpty ||
+        gFFI.recentPeersModel.peers.isNotEmpty ||
+        _importedPeers.isNotEmpty) {
+      _localPeersLoaded = true;
+      _localLoadFallbackTimer?.cancel();
+      _localLoadFallbackTimer = null;
+    }
+  }
+
   void _onFavoritesChanged() async {
+    if (gFFI.favoritePeersModel.event == UpdateEvent.load ||
+        gFFI.favoritePeersModel.peers.isNotEmpty) {
+      _favPeersLoaded = true;
+      _markLocalPeersLoadedIfReady();
+    }
     _onPeersChanged();
     final sessionKey = _syncedSessionKey;
-    if (sessionKey.isEmpty || sessionKey != _currentSessionKey() ||
+    if (sessionKey.isEmpty ||
+        sessionKey != _currentSessionKey() ||
         gFFI.favoritePeersModel.event != UpdateEvent.load) return;
     final favs = await bind.mainGetFav();
-    if (mounted && sessionKey == _currentSessionKey() &&
+    if (mounted &&
+        sessionKey == _currentSessionKey() &&
         !listEquals(favs, _accountFavoriteIds)) {
       setState(() => _accountFavoriteIds = favs);
     }
+  }
+
+  void _onRecentPeersChanged() {
+    if (gFFI.recentPeersModel.event == UpdateEvent.load ||
+        gFFI.recentPeersModel.peers.isNotEmpty) {
+      _recentPeersLoaded = true;
+      _markLocalPeersLoadedIfReady();
+    }
+    _onPeersChanged();
   }
 
   void _onPeersChanged() {
@@ -3043,12 +3528,19 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     await Future.delayed(const Duration(milliseconds: 300));
   }
 
-  bool _canUseEntry(MobileHomePeerEntry entry, String sessionKey) =>
-      mounted &&
-      (!(entry.isShared || entry.isSyncedPersonal) ||
-          (sessionKey.isNotEmpty &&
-              sessionKey == _syncedSessionKey &&
-              sessionKey == _currentSessionKey()));
+  bool _canUseEntry(MobileHomePeerEntry entry, String sessionKey) {
+    if (!mounted) return false;
+    if (!(entry.isShared || entry.isSyncedPersonal)) return true;
+    final current = _currentSessionKey();
+    if (sessionKey.isEmpty || sessionKey != current) return false;
+    if (sessionKey == _syncedSessionKey) return true;
+    if ((!bind.isDisableAb() && gFFI.abModel.listInitialized) ||
+        (!bind.isDisableGroupPanel() && gFFI.groupModel.initialized)) {
+      return true;
+    }
+    return entry.isSyncedPersonal &&
+        gFFI.abModel.hasLoadedCacheForCurrentSession;
+  }
 
   Future<void> _handleToggleFavorite(
       MobileHomePeerEntry entry, String sessionKey) async {
@@ -3228,6 +3720,7 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
           },
         );
         if (unbound) {
+          unawaited(KapiPeerThumbnailStore.instance.deleteThumbnail(peer.id));
           showToast(isZh ? '已解绑设备' : 'Device unbound');
         }
         break;
@@ -3310,6 +3803,7 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
                         await personalAb.pullAb(quiet: true);
                       }
                     : null,
+            removeThumbnail: KapiPeerThumbnailStore.instance.deleteThumbnail,
           );
           showToast(translate('Successful'));
         }, '${isZh ? '移除' : translate('Remove')} "${peer.alias.isEmpty ? formatID(peer.id) : peer.alias}"?');
@@ -3320,37 +3814,87 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
   @override
   Widget build(BuildContext context) {
     return Obx(() {
-      final sessionKey = _syncedSessionKey;
-      final sections = _currentSections();
+      // Observe UserModel session revision & refresh state so expired-token
+      // 401 resets (when userName was already empty) always trigger a rebuild.
+      final sessionRev = gFFI.userModel.sessionRevision.value;
+      final refreshingUser = gFFI.userModel.refreshingCurrentUser.value;
+      final currentSession = _currentSessionKey();
       final isLoggedIn = gFFI.userModel.isLogin;
+      final hasAccessToken =
+          bind.mainGetLocalOption(key: 'access_token').isNotEmpty;
+      final restoringSession = !isLoggedIn &&
+          hasAccessToken &&
+          (refreshingUser || sessionRev == 0);
+      final hasSyncedSession =
+          _syncedSessionKey.isNotEmpty && _syncedSessionKey == currentSession;
+      final hasLiveInMemorySession = !hasSyncedSession &&
+          isLoggedIn &&
+          currentSession.isNotEmpty &&
+          ((!bind.isDisableAb() && gFFI.abModel.listInitialized) ||
+              (!bind.isDisableGroupPanel() && gFFI.groupModel.initialized));
+      final hasCachedSession = !hasSyncedSession &&
+          !hasLiveInMemorySession &&
+          isLoggedIn &&
+          !bind.isDisableAb() &&
+          gFFI.abModel.hasLoadedCacheForCurrentSession;
+      final sessionKey = hasSyncedSession
+          ? _syncedSessionKey
+          : ((hasLiveInMemorySession || hasCachedSession)
+              ? currentSession
+              : '');
+      final sections = _currentSections();
       final tabs = _visibleTabs(isLoggedIn);
       final activeTab = tabs.contains(_activeTab) ? _activeTab : tabs.first;
-      final hasSyncedSession =
-          sessionKey.isNotEmpty && sessionKey == _currentSessionKey();
       final pendingCount =
-          hasSyncedSession && activeTab == MobilePeerTabKind.myDevices
+          (hasSyncedSession || hasLiveInMemorySession) &&
+                  activeTab == MobilePeerTabKind.myDevices
               ? gFFI.abModel.pendingPreLoginSyncPeers.length
               : 0;
       final isSyncing = gFFI.abModel.syncingPreLoginPeers.value;
+      final abEnabled = !bind.isDisableAb();
+      final groupEnabled = !bind.isDisableGroupPanel();
+      final cloudPanelsEnabled =
+          !bind.isDisableAccount() && (abEnabled || groupEnabled);
       final isCloudTab = isLoggedIn &&
           (activeTab == MobilePeerTabKind.myDevices ||
               activeTab == MobilePeerTabKind.shared);
+      final isCloudContext =
+          isCloudTab || (restoringSession && cloudPanelsEnabled);
       final tabEmpty = activeTab == MobilePeerTabKind.myDevices
           ? (isLoggedIn
               ? sections.syncedPersonal.isEmpty
               : (sections.favorites.isEmpty && sections.recent.isEmpty))
           : sections.shared.isEmpty;
-      final isLoading = isCloudTab &&
-          tabEmpty &&
-          (gFFI.abModel.currentAbLoading.value ||
-              gFFI.groupModel.groupLoading.value);
-      final errorMessage = isCloudTab && tabEmpty
+      final groupErr = groupEnabled ? gFFI.groupModel.groupLoadError.value : '';
+      final abErr = abEnabled ? gFFI.abModel.abPullError.value : '';
+      final errorMessage = isCloudContext && tabEmpty
           ? (gFFI.userModel.networkError.value.isNotEmpty
               ? gFFI.userModel.networkError.value
-              : (gFFI.abModel.abPullError.value.isNotEmpty
-                  ? gFFI.abModel.abPullError.value
-                  : null))
+              : (abErr.isNotEmpty
+                  ? abErr
+                  : ((groupErr.isNotEmpty &&
+                          (!abEnabled ||
+                              activeTab == MobilePeerTabKind.shared))
+                      ? groupErr
+                      : null)))
           : null;
+      final isLoading = computeMobileHomePeersLoading(
+        isLoggedIn: isLoggedIn,
+        hasAccessToken: restoringSession,
+        hasSessionError: errorMessage != null && errorMessage.isNotEmpty,
+        isCloudTab: isCloudTab,
+        tabEmpty: tabEmpty,
+        hasSyncedSession: hasSyncedSession || hasLiveInMemorySession,
+        accountSyncInFlight: _accountSyncInFlight,
+        accountSyncAttempted: currentSession.isNotEmpty &&
+            _accountSyncAttemptedSessionKey == currentSession,
+        modelLoading: gFFI.abModel.currentAbLoading.value ||
+            gFFI.groupModel.groupLoading.value,
+        localPeersLoaded: _localPeersLoaded,
+        cloudPanelsEnabled: cloudPanelsEnabled,
+        activeTab: activeTab,
+        hasSessionKey: currentSession.isNotEmpty,
+      );
       return MobileHomeSectionsList(
         sections: sections,
         isSignedIn: isLoggedIn,
@@ -3358,6 +3902,9 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
         activeTab: activeTab,
         isLoading: isLoading,
         errorMessage: errorMessage,
+        thumbnailLookup: KapiPeerThumbnailStore.instance.thumbnailFor,
+        onThumbnailBroken: (id) =>
+            unawaited(KapiPeerThumbnailStore.instance.deleteThumbnail(id)),
         pendingPreLoginCount: pendingCount,
         isSyncingPreLogin: isSyncing,
         onSelectTab: (tab) {

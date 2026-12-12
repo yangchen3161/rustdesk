@@ -7,6 +7,7 @@ import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
 import 'package:flutter_hbb/models/kapi_client_bootstrap.dart';
+import 'package:flutter_hbb/models/kapi_peer_thumbnail_store.dart';
 import 'package:get/get.dart';
 
 import '../common.dart';
@@ -23,6 +24,8 @@ class UserModel {
   final RxString avatar = ''.obs;
   final RxBool isAdmin = false.obs;
   final RxString networkError = ''.obs;
+  final RxBool refreshingCurrentUser = false.obs;
+  final RxInt sessionRevision = 0.obs;
   // True when networkError carries a server-reported error rather than a
   // connectivity failure; netWorkErrorWidget hides the network tip then.
   final RxBool networkErrorFromServer = false.obs;
@@ -77,12 +80,15 @@ class UserModel {
       if (sameRequest || !isCurrentUserToken(token)) return;
     }
     try {
+      refreshingCurrentUser.value = true;
       _refreshToken = token;
       _refresh = _refreshCurrentUser(token);
       await _refresh;
     } finally {
       _refresh = null;
       _refreshToken = '';
+      refreshingCurrentUser.value = false;
+      sessionRevision.value++;
     }
     if (refreshOtherModels && isCurrentUserToken(token)) {
       await updateOtherModels();
@@ -166,9 +172,11 @@ class UserModel {
     await bind.mainSetLocalOption(key: 'access_token', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
     await clearKapiAccountTrust();
+    await KapiPeerThumbnailStore.instance.clearAll();
     userName.value = '';
     displayName.value = '';
     avatar.value = '';
+    sessionRevision.value++;
     if (resetOther) {
       await gFFI.abModel.reset();
       await gFFI.groupModel.reset();

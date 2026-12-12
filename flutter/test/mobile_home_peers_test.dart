@@ -1,5 +1,9 @@
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/mobile/widgets/mobile_home_peers.dart';
+import 'package:flutter_hbb/models/kapi_peer_thumbnail_store.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -676,6 +680,293 @@ void main() {
       expect(find.byKey(const Key('mobile_peers_tab_indicator_shared')), findsNothing);
       expect(find.text('My Work Mac'), findsOneWidget);
       expect(find.text('Recent Laptop'), findsNothing);
+    });
+  });
+
+  group('cold-start loading gate and desktop thumbnail preview cards', () {
+    test('computeMobileHomePeersLoading prevents cold-start empty-device flash without infinite spin', () {
+      // 1. Cached peers already available on Frame 1 -> never spin.
+      expect(
+        computeMobileHomePeersLoading(
+          isLoggedIn: true,
+          hasAccessToken: true,
+          hasSessionError: false,
+          isCloudTab: true,
+          tabEmpty: false,
+          hasSyncedSession: false,
+          accountSyncInFlight: true,
+          accountSyncAttempted: false,
+          modelLoading: true,
+          localPeersLoaded: false,
+          cloudPanelsEnabled: true,
+          activeTab: MobilePeerTabKind.myDevices,
+        ),
+        isFalse,
+      );
+
+      // 2. Cold start restoring saved access_token before userName arrives -> loading.
+      expect(
+        computeMobileHomePeersLoading(
+          isLoggedIn: false,
+          hasAccessToken: true,
+          hasSessionError: false,
+          isCloudTab: false,
+          tabEmpty: true,
+          hasSyncedSession: false,
+          accountSyncInFlight: false,
+          accountSyncAttempted: false,
+          modelLoading: false,
+          localPeersLoaded: false,
+          cloudPanelsEnabled: true,
+          activeTab: MobilePeerTabKind.myDevices,
+        ),
+        isTrue,
+      );
+
+      // 3. Logged-in cloud tab before initial sync settles (even when modelLoading==false
+      //    during list fetch or bind.mainGetFav gap) -> loading (prevents 暂无云端设备 flash).
+      expect(
+        computeMobileHomePeersLoading(
+          isLoggedIn: true,
+          hasAccessToken: true,
+          hasSessionError: false,
+          isCloudTab: true,
+          tabEmpty: true,
+          hasSyncedSession: false,
+          accountSyncInFlight: false,
+          accountSyncAttempted: false,
+          modelLoading: false,
+          localPeersLoaded: true,
+          cloudPanelsEnabled: true,
+          activeTab: MobilePeerTabKind.myDevices,
+        ),
+        isTrue,
+      );
+      expect(
+        computeMobileHomePeersLoading(
+          isLoggedIn: true,
+          hasAccessToken: true,
+          hasSessionError: false,
+          isCloudTab: true,
+          tabEmpty: true,
+          hasSyncedSession: false,
+          accountSyncInFlight: true,
+          accountSyncAttempted: false,
+          modelLoading: false,
+          localPeersLoaded: true,
+          cloudPanelsEnabled: true,
+          activeTab: MobilePeerTabKind.shared,
+        ),
+        isTrue,
+      );
+
+      // 4. Sync settled cleanly with 0 devices -> stops loading and allows empty state.
+      expect(
+        computeMobileHomePeersLoading(
+          isLoggedIn: true,
+          hasAccessToken: true,
+          hasSessionError: false,
+          isCloudTab: true,
+          tabEmpty: true,
+          hasSyncedSession: true,
+          accountSyncInFlight: false,
+          accountSyncAttempted: true,
+          modelLoading: false,
+          localPeersLoaded: true,
+          cloudPanelsEnabled: true,
+          activeTab: MobilePeerTabKind.myDevices,
+        ),
+        isFalse,
+      );
+
+      // 5. Sync failed / network error -> stops loading so error retry state renders.
+      expect(
+        computeMobileHomePeersLoading(
+          isLoggedIn: true,
+          hasAccessToken: true,
+          hasSessionError: true,
+          isCloudTab: true,
+          tabEmpty: true,
+          hasSyncedSession: false,
+          accountSyncInFlight: false,
+          accountSyncAttempted: true,
+          modelLoading: false,
+          localPeersLoaded: true,
+          cloudPanelsEnabled: true,
+          activeTab: MobilePeerTabKind.myDevices,
+        ),
+        isFalse,
+      );
+
+      // 6. Signed-out cold start waits for local fav/recent FFI load on My Devices,
+      //    but shows sign-in guidance immediately on Shared tab.
+      expect(
+        computeMobileHomePeersLoading(
+          isLoggedIn: false,
+          hasAccessToken: false,
+          hasSessionError: false,
+          isCloudTab: false,
+          tabEmpty: true,
+          hasSyncedSession: false,
+          accountSyncInFlight: false,
+          accountSyncAttempted: false,
+          modelLoading: false,
+          localPeersLoaded: false,
+          cloudPanelsEnabled: true,
+          activeTab: MobilePeerTabKind.myDevices,
+        ),
+        isTrue,
+      );
+      expect(
+        computeMobileHomePeersLoading(
+          isLoggedIn: false,
+          hasAccessToken: false,
+          hasSessionError: false,
+          isCloudTab: false,
+          tabEmpty: true,
+          hasSyncedSession: false,
+          accountSyncInFlight: false,
+          accountSyncAttempted: false,
+          modelLoading: false,
+          localPeersLoaded: true,
+          cloudPanelsEnabled: true,
+          activeTab: MobilePeerTabKind.myDevices,
+        ),
+        isFalse,
+      );
+      expect(
+        computeMobileHomePeersLoading(
+          isLoggedIn: false,
+          hasAccessToken: false,
+          hasSessionError: false,
+          isCloudTab: false,
+          tabEmpty: true,
+          hasSyncedSession: false,
+          accountSyncInFlight: false,
+          accountSyncAttempted: false,
+          modelLoading: false,
+          localPeersLoaded: false,
+          cloudPanelsEnabled: true,
+          activeTab: MobilePeerTabKind.shared,
+        ),
+        isFalse,
+      );
+
+      // 7. Logged-in state without a sessionKey (empty access_token) must not spin infinitely.
+      expect(
+        computeMobileHomePeersLoading(
+          isLoggedIn: true,
+          hasAccessToken: false,
+          hasSessionError: false,
+          isCloudTab: true,
+          tabEmpty: true,
+          hasSyncedSession: false,
+          accountSyncInFlight: false,
+          accountSyncAttempted: false,
+          modelLoading: false,
+          localPeersLoaded: true,
+          cloudPanelsEnabled: true,
+          activeTab: MobilePeerTabKind.myDevices,
+          hasSessionKey: false,
+        ),
+        isFalse,
+      );
+    });
+
+    testWidgets(
+        'renders cached desktop thumbnail and placeholder cleanly on 320px cards in light & dark themes',
+        (tester) async {
+      late Directory tempDir;
+      late KapiPeerThumbnailStore store;
+      final saved = await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('kapi_card_thumb_');
+        store = KapiPeerThumbnailStore.forTesting(tempDir);
+        final rgba = Uint8List(64 * 36 * 4);
+        for (var i = 0; i < rgba.length; i += 4) {
+          rgba[i] = 60;
+          rgba[i + 1] = 130;
+          rgba[i + 2] = 220;
+          rgba[i + 3] = 255;
+        }
+        return store.saveRgba(
+          peerId: '100001',
+          rgba: rgba,
+          width: 64,
+          height: 36,
+          runInIsolate: false,
+        );
+      });
+      addTearDown(() {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+      expect(saved, isTrue);
+
+      final withThumb = _makePeer('100001', alias: 'Studio MacBook Pro', platform: 'Mac OS', online: true);
+      final withoutThumb = _makePeer('100002', alias: 'Office Windows PC', platform: 'Windows', online: false);
+      final sections = buildMobileHomeSections(
+        favPeers: const [],
+        recentPeers: const [],
+        personalAbPeers: [withThumb, withoutThumb],
+      );
+
+      final fixedNow = store.thumbnailFor('100001')!.updatedAt.add(const Duration(minutes: 5));
+
+      for (final brightness in [Brightness.light, Brightness.dark]) {
+        await tester.pumpWidget(MaterialApp(
+          theme: ThemeData(brightness: brightness),
+          home: MediaQuery(
+            data: const MediaQueryData(size: Size(320, 720)),
+            child: Scaffold(
+              body: MobileHomeSectionsList(
+                sections: sections,
+                isSignedIn: true,
+                forceZh: true,
+                platformIconBuilder: (_) => const Icon(Icons.laptop_mac, size: 18),
+                thumbnailLookup: store.thumbnailFor,
+                nowForThumbnailAge: fixedNow,
+                onTapPeer: (_) {},
+                onToggleFavorite: (_) {},
+                onOpenMenu: (_, __) {},
+              ),
+            ),
+          ),
+        ));
+        await tester.pump();
+
+        expect(find.byKey(const Key('mobile_peer_thumbnail_100001')), findsOneWidget);
+        expect(find.byKey(const Key('mobile_peer_thumb_age_100001')), findsOneWidget);
+        expect(find.text('5分钟前'), findsOneWidget);
+        expect(find.byKey(const Key('mobile_peer_thumbnail_placeholder_100002')), findsOneWidget);
+        expect(find.text('连接后显示桌面缩略图'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+    });
+
+    test('removeMobileHomePeer invokes removeThumbnail cleanup', () async {
+      final deletedThumbs = <String>[];
+      final entry = MobileHomePeerEntry(
+        peer: _makePeer('153913802', alias: 'Old PC'),
+        isFavorite: false,
+        isLan: false,
+        online: false,
+        sourceTab: PeerTabIndex.recent,
+      );
+      await removeMobileHomePeer(
+        entry: entry,
+        getFavs: () async => const [],
+        storeFavs: (_) async {},
+        loadFavPeers: () {},
+        setImportedFav: (_, __) async {},
+        removeImportedPeer: (_) async {},
+        removeLocalPeer: (_) async {},
+        loadRecentPeers: () {},
+        removeDiscoveredPeer: (_) async {},
+        loadLanPeers: () {},
+        removeThumbnail: (id) async => deletedThumbs.add(id),
+      );
+      expect(deletedThumbs, ['153913802']);
     });
   });
 }

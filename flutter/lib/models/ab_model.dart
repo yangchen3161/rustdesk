@@ -72,6 +72,14 @@ class AbModel {
   var _syncFromRecentLock = false;
   var _timerCounter = 0;
   String? _cacheLoadToken;
+  String? _loadedCacheToken;
+
+  bool get hasLoadedCacheForCurrentSession {
+    final token = _loadedCacheToken;
+    return token != null &&
+        isCurrentUserToken(token) &&
+        addressbooks.isNotEmpty;
+  }
   // Personal peers can be loaded before the shared profile list is complete.
   String _booksSessionKey = '';
   String _listSessionKey = '';
@@ -113,6 +121,7 @@ class AbModel {
     _listPullError.value = '';
     _booksSessionKey = '';
     _listSessionKey = '';
+    _loadedCacheToken = null;
     _migratedPreLoginSessionKey = '';
     pendingPreLoginSyncPeers.clear();
     syncingPreLoginPeers.value = false;
@@ -205,6 +214,7 @@ class AbModel {
           addressbooks.clear();
           _currentName.value = '';
           _listSessionKey = '';
+          _loadedCacheToken = null;
           _migratedPreLoginSessionKey = '';
           pendingPreLoginSyncPeers.clear();
           _callbackPeerUpdate();
@@ -1100,6 +1110,9 @@ class AbModel {
       final data = jsonDecode(cache);
       if (data == null || data['access_token'] != access_token) return;
       _deserializeCache(data);
+      if (addressbooks.isNotEmpty) {
+        _loadedCacheToken = access_token;
+      }
       legacyMode.value = addressbooks.containsKey(_legacyAddressBookName);
       trySetCurrentToLast();
     } catch (e) {
@@ -1115,6 +1128,7 @@ class AbModel {
     _listPullError.value = '';
     _booksSessionKey = '';
     _listSessionKey = '';
+    _loadedCacheToken = null;
     _migratedPreLoginSessionKey = '';
     final abEntries = data['ab_entries'];
     if (abEntries is List) {
