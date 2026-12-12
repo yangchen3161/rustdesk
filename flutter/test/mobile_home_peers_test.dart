@@ -339,10 +339,11 @@ void main() {
       expect(find.text('局域网发现'), findsNothing);
       expect(find.byKey(const Key('mobile_peer_card_884210931')), findsNothing);
 
-      // Verify larger UU-style card height (>= 100px) and tap-to-connect.
+      // Verify compact Plan A horizontal card height (64..104px) and tap-to-connect.
       final cardHeight =
           tester.getSize(find.byKey(const Key('mobile_peer_card_153913802'))).height;
-      expect(cardHeight, greaterThanOrEqualTo(100));
+      expect(cardHeight, greaterThanOrEqualTo(64));
+      expect(cardHeight, lessThan(105));
 
       await tester.tap(find.byKey(const Key('mobile_peer_card_153913802')));
       expect(tappedId, '153913802');
@@ -939,7 +940,10 @@ void main() {
         expect(find.byKey(const Key('mobile_peer_thumb_age_100001')), findsOneWidget);
         expect(find.text('5分钟前'), findsOneWidget);
         expect(find.byKey(const Key('mobile_peer_thumbnail_placeholder_100002')), findsOneWidget);
-        expect(find.text('连接后显示桌面缩略图'), findsOneWidget);
+        expect(find.text('离线'), findsOneWidget);
+        // Must remain a single unified list without split Favorites / All section headers.
+        expect(find.textContaining('置顶收藏'), findsNothing);
+        expect(find.textContaining('全部设备'), findsNothing);
         expect(tester.takeException(), isNull);
       }
     });
@@ -1033,6 +1037,291 @@ void main() {
       expect(find.text('124 562 959'), findsNothing);
       expect(find.text('153 913 802'), findsNothing);
       expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('drag-to-reorder with favorites always pinned on top', () {
+    MobileHomePeerEntry mkEntry(String id, {required bool fav, String alias = ''}) {
+      return MobileHomePeerEntry(
+        peer: _makePeer(id, alias: alias.isEmpty ? 'Dev-$id' : alias, online: true),
+        isFavorite: fav,
+        isLan: false,
+        online: true,
+        sourceTab: PeerTabIndex.ab,
+      );
+    }
+
+    test('applyMobilePeerCustomOrder preserves custom order within each zone and always keeps favorites above non-favorites', () {
+      final raw = [
+        mkEntry('fav1', fav: true),
+        mkEntry('fav2', fav: true),
+        mkEntry('fav3', fav: true),
+        mkEntry('non1', fav: false),
+        mkEntry('non2', fav: false),
+        mkEntry('non3', fav: false),
+      ];
+      // Even if savedOrderIds lists non2 first, favorites MUST stay pinned above all non-favorites.
+      final ordered = applyMobilePeerCustomOrder(
+        raw,
+        const ['non2', 'fav3', 'fav1', 'non3', 'non1'],
+      );
+      expect(
+        ordered.map((e) => e.peer.id).toList(),
+        ['fav3', 'fav1', 'fav2', 'non2', 'non3', 'non1'],
+      );
+    });
+
+    test('reorderMobilePeerListWithinFavoritePartition allows in-zone drags and strictly clamps cross-boundary drags', () {
+      final list = [
+        mkEntry('100001', fav: true),
+        mkEntry('100002', fav: true),
+        mkEntry('200001', fav: false),
+        mkEntry('200002', fav: false),
+        mkEntry('200003', fav: false),
+      ];
+
+      // 1. Reorder inside favorites: move fav0 -> after fav1 (newIndex=2).
+      final favMove = reorderMobilePeerListWithinFavoritePartition(
+        entries: list,
+        oldIndex: 0,
+        newIndex: 2,
+      );
+      expect(favMove.clampedByFavoriteBoundary, isFalse);
+      expect(favMove.updatedOrderIds, ['100002', '100001', '200001', '200002', '200003']);
+
+      // 2. Reorder inside non-favorites: move non2 (idx 4) -> before non0 (newIndex=2).
+      final nonMove = reorderMobilePeerListWithinFavoritePartition(
+        entries: list,
+        oldIndex: 4,
+        newIndex: 2,
+      );
+      expect(nonMove.clampedByFavoriteBoundary, isFalse);
+      expect(nonMove.updatedOrderIds, ['100001', '100002', '200003', '200001', '200002']);
+
+      // 3. Cross-boundary: drag non2 (idx 4) up to top (newIndex=0) -> clamped to index 2 (below favs!).
+      final nonToTop = reorderMobilePeerListWithinFavoritePartition(
+        entries: list,
+        oldIndex: 4,
+        newIndex: 0,
+        previousSavedOrderIds: const ['999999'],
+      );
+      expect(nonToTop.clampedByFavoriteBoundary, isTrue);
+      expect(
+        nonToTop.updatedOrderIds,
+        ['100001', '100002', '200003', '200001', '200002', '999999'],
+      );
+
+      // 4. Cross-boundary no-op: drag first non-fav (idx 2) up to index 0 -> clamped back to 2 (null).
+      final blockedUp = reorderMobilePeerListWithinFavoritePartition(
+        entries: list,
+        oldIndex: 2,
+        newIndex: 0,
+      );
+      expect(blockedUp.clampedByFavoriteBoundary, isTrue);
+      expect(blockedUp.updatedOrderIds, isNull);
+
+      // 5. Cross-boundary: drag first fav (idx 0) all the way to bottom (newIndex=5) -> clamped to idx 1.
+      final favToBottom = reorderMobilePeerListWithinFavoritePartition(
+        entries: list,
+        oldIndex: 0,
+        newIndex: 5,
+      );
+      expect(favToBottom.clampedByFavoriteBoundary, isTrue);
+      expect(favToBottom.updatedOrderIds, ['100002', '100001', '200001', '200002', '200003']);
+
+      // 6. Cross-boundary no-op: drag last fav (idx 1) to bottom (newIndex=5) -> stays idx 1 (null).
+      final blockedDown = reorderMobilePeerListWithinFavoritePartition(
+        entries: list,
+        oldIndex: 1,
+        newIndex: 5,
+      );
+      expect(blockedDown.clampedByFavoriteBoundary, isTrue);
+      expect(blockedDown.updatedOrderIds, isNull);
+    });
+
+    test('MobilePeerOrderStore encodes, decodes, caps scopes, and handles corrupted input safely', () {
+      expect(MobilePeerOrderStore.decodeAll(''), isEmpty);
+      expect(MobilePeerOrderStore.decodeAll('{invalid'), isEmpty);
+      // Non-string items in JSON array must be ignored rather than coerced to "null"/"true".
+      final nonStringDecoded = MobilePeerOrderStore.decodeAll(
+        '{"v":1,"scopes":{"local":{"myDevices":[null,true,{},123," 124 562 959 "]}}}',
+      );
+      expect(nonStringDecoded['local']?[MobilePeerTabKind.myDevices], ['124562959']);
+
+      final encoded = MobilePeerOrderStore.encodeAll({
+        for (var i = 0; i < 10; i++)
+          'u:user$i': {
+            MobilePeerTabKind.myDevices: [' 124 562 959 ', '153913802', '124562959'],
+            MobilePeerTabKind.shared: ['900112233'],
+          },
+      });
+      final decoded = MobilePeerOrderStore.decodeAll(encoded);
+      // Capped to latest maxScopes (8): user0 & user1 dropped, user2..user9 retained.
+      expect(decoded.length, MobilePeerOrderStore.maxScopes);
+      expect(decoded.containsKey('u:user0'), isFalse);
+      expect(decoded['u:user9']?[MobilePeerTabKind.myDevices], ['124562959', '153913802']);
+      expect(decoded['u:user9']?[MobilePeerTabKind.shared], ['900112233']);
+    });
+
+    testWidgets('MobileHomeSectionsList reorders within a single flat list and keeps favorites pinned above non-favorites', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final sections = buildMobileHomeSections(
+        favPeers: const [],
+        recentPeers: const [],
+        personalAbPeers: [
+          _makePeer('100001', alias: 'Fav A', online: true),
+          _makePeer('100002', alias: 'Fav B', online: true),
+          _makePeer('200001', alias: 'Normal 1', online: true),
+          _makePeer('200002', alias: 'Normal 2', online: true),
+        ],
+        accountFavoriteIds: const ['100001', '100002'],
+      );
+
+      var orderByTab = <MobilePeerTabKind, List<String>>{};
+      var blockedCount = 0;
+
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) => MobileHomeSectionsList(
+              sections: sections,
+              isSignedIn: true,
+              forceZh: true,
+              platformIconBuilder: (_) => const Icon(Icons.laptop_mac, size: 16),
+              customOrderByTab: orderByTab,
+              onReorderPeers: (tab, nextOrder) {
+                setState(() => orderByTab = {...orderByTab, tab: nextOrder});
+              },
+              onReorderBlockedByFavorites: () => blockedCount++,
+              onTapPeer: (_) {},
+              onToggleFavorite: (_) {},
+              onOpenMenu: (_, __) {},
+            ),
+          ),
+        ),
+      ));
+      await tester.pump();
+
+      // Flat unified list: zero section headers!
+      expect(find.textContaining('置顶收藏'), findsNothing);
+      expect(find.textContaining('全部设备'), findsNothing);
+
+      final reorderable = tester.widget<ReorderableListView>(
+        find.byKey(const Key('mobile_peers_reorderable_list_myDevices')),
+      );
+
+      // Drag Normal 2 (index 3) up to index 0 (above favorites) -> clamped to index 2 (still below Fav A & Fav B!).
+      final ReorderCallback? onReorder1 = reorderable.onReorder;
+      onReorder1!(3, 0);
+      await tester.pumpAndSettle();
+
+      expect(blockedCount, 1);
+      expect(orderByTab[MobilePeerTabKind.myDevices], ['100001', '100002', '200002', '200001']);
+
+      final favAY = tester.getTopLeft(find.byKey(const Key('mobile_peer_card_100001'))).dy;
+      final favBY = tester.getTopLeft(find.byKey(const Key('mobile_peer_card_100002'))).dy;
+      final n2Y = tester.getTopLeft(find.byKey(const Key('mobile_peer_card_200002'))).dy;
+      final n1Y = tester.getTopLeft(find.byKey(const Key('mobile_peer_card_200001'))).dy;
+      expect(favAY, lessThan(favBY));
+      expect(favBY, lessThan(n2Y));
+      expect(n2Y, lessThan(n1Y));
+
+      // Drag Fav A (index 0) down to index 4 (bottom) -> clamped to index 1 (below Fav B, still above Normal 2!).
+      final reorderable2 = tester.widget<ReorderableListView>(
+        find.byKey(const Key('mobile_peers_reorderable_list_myDevices')),
+      );
+      final ReorderCallback? onReorder2 = reorderable2.onReorder;
+      onReorder2!(0, 4);
+      await tester.pumpAndSettle();
+
+      expect(blockedCount, 2);
+      expect(orderByTab[MobilePeerTabKind.myDevices], ['100002', '100001', '200002', '200001']);
+
+      final favB2Y = tester.getTopLeft(find.byKey(const Key('mobile_peer_card_100002'))).dy;
+      final favA2Y = tester.getTopLeft(find.byKey(const Key('mobile_peer_card_100001'))).dy;
+      final n2AfterY = tester.getTopLeft(find.byKey(const Key('mobile_peer_card_200002'))).dy;
+      expect(favB2Y, lessThan(favA2Y));
+      expect(favA2Y, lessThan(n2AfterY));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'compact Plan A cards have zero RenderFlex overflow at 320px across M2/M3 and EN/ZH and ... menu ignores long-press drags',
+        (tester) async {
+      await tester.binding.setSurfaceSize(const Size(320, 720));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final ownedWithThumb = _makePeer('100001', alias: 'M4 Max MacBook Pro', online: true)
+        ..ownedByMe = true;
+      final offlineSharedPw = _makePeer('200001', alias: 'Shared Build Server', online: false)
+        ..passwordlessScope = 'shared';
+      final sections = buildMobileHomeSections(
+        favPeers: const [],
+        recentPeers: const [],
+        personalAbPeers: [ownedWithThumb],
+        sharedPeers: [
+          MobileSharedPeerInput(
+            peer: offlineSharedPw,
+            ownerLabel: 'A very long colleague display name',
+          ),
+        ],
+      );
+
+      final now = DateTime.now();
+      final fakeThumb = KapiPeerThumbnailMeta(
+        peerKey: '100001',
+        filePath: '/nonexistent/path/thumb.jpg',
+        updatedAt: now.subtract(const Duration(minutes: 59)),
+        version: 1,
+      );
+
+      for (final useM3 in [false, true]) {
+        for (final isZh in [false, true]) {
+          for (final tab in [MobilePeerTabKind.myDevices, MobilePeerTabKind.shared]) {
+            var menuOpened = 0;
+            await tester.pumpWidget(MaterialApp(
+              theme: ThemeData(useMaterial3: useM3),
+              home: Scaffold(
+                body: MobileHomeSectionsList(
+                  sections: sections,
+                  isSignedIn: true,
+                  activeTab: tab,
+                  forceZh: isZh,
+                  platformIconBuilder: (_) => const Icon(Icons.laptop_mac, size: 16),
+                  thumbnailLookup: (id) => id == '100001' ? fakeThumb : null,
+                  nowForThumbnailAge: now,
+                  onTapPeer: (_) {},
+                  onToggleFavorite: (_) {},
+                  onOpenMenu: (_, __) => menuOpened++,
+                ),
+              ),
+            ));
+            await tester.pump();
+            expect(tester.takeException(), isNull,
+                reason: 'Overflow at 320px (useM3=$useM3, isZh=$isZh, tab=$tab)');
+
+            // Verify menu button does NOT fire prematurely on pointer-down (before release).
+            if (tab == MobilePeerTabKind.myDevices) {
+              final menuBtn = find.byKey(const Key('mobile_peer_menu_btn_100001'));
+              final gesture = await tester.startGesture(tester.getCenter(menuBtn));
+              await tester.pump(const Duration(milliseconds: 150));
+              expect(menuOpened, 0);
+              await gesture.moveBy(const Offset(0, 60));
+              await tester.pump();
+              await gesture.up();
+              await tester.pump();
+              expect(menuOpened, 0);
+
+              // Normal tap DOES open menu cleanly.
+              await tester.tap(menuBtn);
+              await tester.pump();
+              expect(menuOpened, 1);
+            }
+          }
+        }
+      }
     });
   });
 }

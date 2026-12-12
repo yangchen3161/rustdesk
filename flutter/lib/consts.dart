@@ -242,6 +242,7 @@ const String kOptionKeepAwakeDuringOutgoingSessions = "keep-awake-during-outgoin
 const String kOptionShowMobileAction = "showMobileActions";
 const String kOptionMobileManualRemoteIdDraft = "mobile-manual-remote-id-draft";
 const String kOptionMobileImportedPeers = "mobile-imported-peers-v1";
+const String kOptionMobilePeerOrder = "mobile-peer-order-v1";
 const String kOptionLumeServerDefaultsInit = "lume-server-defaults-init-v1";
 const kOptionLumeApiServerDefaultsInit = 'lume-api-server-defaults-init';
 const kOptionLumeApiServerAutoBoundId = 'lume-api-server-auto-bound-id';
