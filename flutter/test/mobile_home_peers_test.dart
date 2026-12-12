@@ -968,5 +968,71 @@ void main() {
       );
       expect(deletedThumbs, ['153913802']);
     });
+
+    testWidgets(
+        'shows only a single resolved device name on cards without user@host or client ID',
+        (tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 1200));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final named = _makePeer(
+        '124562959',
+        alias: 'M4 Max MacBook Pro',
+        username: 'miyongpeng',
+        hostname: 'Studio-MBP',
+        platform: 'Mac OS',
+        online: true,
+      );
+      final hostOnly = _makePeer(
+        '153913802',
+        alias: '',
+        username: 'dev',
+        hostname: 'WIN11-BUILD-01',
+        platform: 'Windows',
+        online: true,
+      );
+      final idOnly = _makePeer(
+        '884210931',
+        alias: '',
+        username: '',
+        hostname: '',
+        platform: 'Linux',
+        online: false,
+      );
+
+      expect(resolveMobilePeerDisplayName(named), 'M4 Max MacBook Pro');
+      expect(resolveMobilePeerDisplayName(hostOnly), 'WIN11-BUILD-01');
+      expect(resolveMobilePeerDisplayName(idOnly), '884 210 931');
+
+      final sections = buildMobileHomeSections(
+        favPeers: const [],
+        recentPeers: const [],
+        personalAbPeers: [named, hostOnly, idOnly],
+      );
+
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: MobileHomeSectionsList(
+            sections: sections,
+            isSignedIn: true,
+            forceZh: true,
+            platformIconBuilder: (_) => const Icon(Icons.laptop_mac, size: 18),
+            onTapPeer: (_) {},
+            onToggleFavorite: (_) {},
+            onOpenMenu: (_, __) {},
+          ),
+        ),
+      ));
+      await tester.pump();
+
+      expect(find.text('M4 Max MacBook Pro'), findsOneWidget);
+      expect(find.text('WIN11-BUILD-01'), findsOneWidget);
+      expect(find.text('884 210 931'), findsOneWidget);
+      // Never show redundant username@hostname or duplicate 9-digit IDs on cards.
+      expect(find.text('miyongpeng@Studio-MBP'), findsNothing);
+      expect(find.text('dev@WIN11-BUILD-01'), findsNothing);
+      expect(find.text('124 562 959'), findsNothing);
+      expect(find.text('153 913 802'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
   });
 }

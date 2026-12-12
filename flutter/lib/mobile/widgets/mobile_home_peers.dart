@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
@@ -191,6 +192,7 @@ class MobileSharedPeerInput {
 }
 
 enum MobilePeerMenuAction {
+  copyId,
   fileTransfer,
   shareDevice,
   toggleFavorite,
@@ -199,6 +201,16 @@ enum MobilePeerMenuAction {
   forgetPassword,
   unbindDevice,
   remove,
+}
+
+/// Resolves the single display name shown on a mobile Home device card:
+/// `alias > hostname > formatted ID` (never duplicating ID or username@host).
+String resolveMobilePeerDisplayName(Peer peer) {
+  final alias = peer.alias.trim();
+  if (alias.isNotEmpty) return alias;
+  final hostname = peer.hostname.trim();
+  if (hostname.isNotEmpty) return hostname;
+  return formatID(peer.id);
 }
 
 @immutable
@@ -306,8 +318,53 @@ List<PopupMenuEntry<MobilePeerMenuAction>> buildMobilePeerPopupMenuEntries({
     canRemove: canRemove,
   );
   final items = <PopupMenuEntry<MobilePeerMenuAction>>[];
+  final peerIdDisplay = formatID(entry.peer.id).trim();
+  if (peerIdDisplay.isNotEmpty) {
+    final theme = Theme.of(context);
+    final mutedColor = theme.colorScheme.onSurface.withOpacity(0.54);
+    items.add(PopupMenuItem<MobilePeerMenuAction>(
+      key: const Key('mobile_peer_menu_item_copyId'),
+      value: MobilePeerMenuAction.copyId,
+      height: 40,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            'ID',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: mutedColor,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              peerIdDisplay,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w500,
+                color: theme.colorScheme.onSurface.withOpacity(0.86),
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Icon(
+            Icons.copy_rounded,
+            size: 15,
+            color: mutedColor,
+          ),
+        ],
+      ),
+    ));
+    if (specs.isNotEmpty) {
+      items.add(const PopupMenuDivider(height: 8));
+    }
+  }
   for (final spec in specs) {
-    if (spec.dividerBefore && items.isNotEmpty) {
+    if (spec.dividerBefore && items.isNotEmpty && items.last is! PopupMenuDivider) {
       items.add(const PopupMenuDivider(height: 8));
     }
     items.add(PopupMenuItem<MobilePeerMenuAction>(
@@ -1450,21 +1507,16 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final accentColor = isDark ? const Color(0xFF3B82F6) : MyTheme.accent;
-    final title = peer.alias.isEmpty ? formatID(peer.id) : peer.alias;
-    final userHost =
-        '${peer.username}${peer.username.isNotEmpty && peer.hostname.isNotEmpty ? '@' : ''}${peer.hostname}';
-    final subtitle = userHost.isNotEmpty
-        ? userHost
-        : (peer.platform.isNotEmpty ? peer.platform : '');
+    final title = resolveMobilePeerDisplayName(peer);
+    final showSharedOwner = entry.isShared && entry.ownerLabel.isNotEmpty;
+    final showPasswordless =
+        peer.ownedByMe || peer.passwordlessScope == 'shared';
     final thumbnail = widget.thumbnailLookup?.call(peer.id);
 
     final cardColor = isDark ? const Color(0xFF21232B) : Colors.white;
     final borderColor = isDark
         ? Colors.white.withOpacity(0.08)
         : const Color(0xFFE5E8F0);
-    final dividerColor = isDark
-        ? Colors.white.withOpacity(0.07)
-        : Colors.black.withOpacity(0.06);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 14),
@@ -1502,91 +1554,20 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                   isDark: isDark,
                 ),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 10),
+                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
                       Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.titleMedium?.copyWith(
-                                fontWeight: FontWeight.w700,
-                                fontSize: 16.5,
-                                height: 1.25,
-                              ),
-                            ),
-                            if (subtitle.isNotEmpty ||
-                                (entry.isShared &&
-                                    entry.ownerLabel.isNotEmpty)) ...[
-                              const SizedBox(height: 4),
-                              Row(
-                                children: [
-                                  if (entry.isShared &&
-                                      entry.ownerLabel.isNotEmpty) ...[
-                                    Flexible(
-                                      flex: 0,
-                                      child: ConstrainedBox(
-                                        constraints: const BoxConstraints(
-                                            maxWidth: 140),
-                                        child: Container(
-                                          key: Key(
-                                              'mobile_peer_shared_badge_${peer.id}'),
-                                          padding: const EdgeInsets.symmetric(
-                                              horizontal: 6, vertical: 1.5),
-                                          decoration: BoxDecoration(
-                                            color: isDark
-                                                ? Colors.white.withOpacity(0.10)
-                                                : theme.colorScheme
-                                                    .secondaryContainer,
-                                            borderRadius:
-                                                BorderRadius.circular(6),
-                                          ),
-                                          child: Text(
-                                            isZh
-                                                ? '来自 ${entry.ownerLabel}'
-                                                : 'From ${entry.ownerLabel}',
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.w500,
-                                              color: isDark
-                                                  ? Colors.white
-                                                      .withOpacity(0.84)
-                                                  : theme.colorScheme
-                                                      .onSecondaryContainer,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    if (subtitle.isNotEmpty)
-                                      const SizedBox(width: 6),
-                                  ],
-                                  if (subtitle.isNotEmpty)
-                                    Flexible(
-                                      child: Text(
-                                        subtitle,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style:
-                                            theme.textTheme.bodySmall?.copyWith(
-                                          fontSize: 12.5,
-                                          color: theme.colorScheme.onSurface
-                                              .withOpacity(0.56),
-                                        ),
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ],
-                          ],
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 16.5,
+                            height: 1.25,
+                          ),
                         ),
                       ),
                       IconButton(
@@ -1630,41 +1611,51 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                     ],
                   ),
                 ),
-                Divider(
-                  height: 1,
-                  thickness: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: dividerColor,
-                ),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 10, 14, 12),
+                  padding: const EdgeInsets.fromLTRB(16, 2, 14, 14),
                   child: Row(
                     children: [
                       Expanded(
                         child: Row(
                           children: [
-                            Flexible(
-                              child: Text(
-                                formatID(peer.id),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w500,
-                                  color: theme.colorScheme.onSurface
-                                      .withOpacity(0.48),
+                            if (showSharedOwner) ...[
+                              Flexible(
+                                child: Container(
+                                  key: Key(
+                                      'mobile_peer_shared_badge_${peer.id}'),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 7, vertical: 2.5),
+                                  decoration: BoxDecoration(
+                                    color: isDark
+                                        ? Colors.white.withOpacity(0.10)
+                                        : theme.colorScheme.secondaryContainer,
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    isZh
+                                        ? '来自 ${entry.ownerLabel}'
+                                        : 'From ${entry.ownerLabel}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: isDark
+                                          ? Colors.white.withOpacity(0.84)
+                                          : theme.colorScheme
+                                              .onSecondaryContainer,
+                                    ),
+                                  ),
                                 ),
                               ),
-                            ),
-                            if (peer.ownedByMe ||
-                                peer.passwordlessScope == 'shared') ...[
-                              const SizedBox(width: 6),
+                              if (showPasswordless) const SizedBox(width: 6),
+                            ],
+                            if (showPasswordless)
                               Container(
                                 key: Key(
                                     'mobile_peer_passwordless_badge_${peer.id}'),
                                 padding: const EdgeInsets.symmetric(
-                                    horizontal: 6, vertical: 2),
+                                    horizontal: 7, vertical: 2.5),
                                 decoration: BoxDecoration(
                                   color: accentColor
                                       .withOpacity(isDark ? 0.18 : 0.12),
@@ -1673,7 +1664,7 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                                 child: Text(
                                   isZh ? '免密' : 'Direct',
                                   style: TextStyle(
-                                    fontSize: 10.5,
+                                    fontSize: 11,
                                     fontWeight: FontWeight.w600,
                                     color: isDark
                                         ? const Color(0xFF60A5FA)
@@ -1681,7 +1672,6 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                                   ),
                                 ),
                               ),
-                            ],
                           ],
                         ),
                       ),
@@ -3718,6 +3708,14 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     if (!_canUseEntry(entry, sessionKey) || selected == null) return;
 
     switch (selected) {
+      case MobilePeerMenuAction.copyId:
+        final normalized = normalizePeerId(peer.id);
+        final toCopy = normalized.isNotEmpty ? normalized : peer.id.trim();
+        if (toCopy.isNotEmpty) {
+          await Clipboard.setData(ClipboardData(text: toCopy));
+          showToast(isZh ? '已复制设备 ID' : 'Device ID copied');
+        }
+        break;
       case MobilePeerMenuAction.fileTransfer:
         await _handleTapPeer(entry, sessionKey, isFileTransfer: true);
         break;
