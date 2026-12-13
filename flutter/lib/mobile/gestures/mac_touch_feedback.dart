@@ -55,6 +55,62 @@ class MacMagnifierState {
       Object.hash(mode, anchorLocalPos, isDirectTouch, rightClickReady);
 }
 
+/// Ephemeral floating action pill shown right above a completed magnifier
+/// drag-selection so users can Copy / Paste / Cut / Right-click in 1 tap
+/// without needing to aim a two-finger tap onto a tiny line of selected text.
+@immutable
+class MacSelectionActionMenuState {
+  /// Screen-local anchor X/Y in direct-touch mode; `null` in trackpad mode
+  /// where the pill follows the remote cursor offset.
+  final Offset? anchorLocalPos;
+
+  /// Exact screen-local midpoint of the selection in direct-touch mode used
+  /// when the user taps the pill's Right-click action.
+  final Offset? selectionMidpoint;
+  final double? selectionTopY;
+  final double? selectionBottomY;
+  final bool isDirectTouch;
+  final bool isMacPeer;
+  final bool autoCopied;
+  final Duration autoDismiss;
+
+  const MacSelectionActionMenuState({
+    required this.anchorLocalPos,
+    required this.selectionMidpoint,
+    this.selectionTopY,
+    this.selectionBottomY,
+    required this.isDirectTouch,
+    required this.isMacPeer,
+    this.autoCopied = false,
+    this.autoDismiss = const Duration(seconds: 4),
+  });
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is MacSelectionActionMenuState &&
+          other.anchorLocalPos == anchorLocalPos &&
+          other.selectionMidpoint == selectionMidpoint &&
+          other.selectionTopY == selectionTopY &&
+          other.selectionBottomY == selectionBottomY &&
+          other.isDirectTouch == isDirectTouch &&
+          other.isMacPeer == isMacPeer &&
+          other.autoCopied == autoCopied &&
+          other.autoDismiss == autoDismiss);
+
+  @override
+  int get hashCode => Object.hash(
+        anchorLocalPos,
+        selectionMidpoint,
+        selectionTopY,
+        selectionBottomY,
+        isDirectTouch,
+        isMacPeer,
+        autoCopied,
+        autoDismiss,
+      );
+}
+
 // One native down/up pair. Teardown can interrupt its pulse or wait directly
 // for an in-flight down, even when cursor motion is blocking the input queue.
 class _NativeButtonPress {
@@ -203,6 +259,7 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   bool _holdArmed = false;
   Offset? _dragPosition;
   MacMagnifierState? _magnifier;
+  MacSelectionActionMenuState? _selectionMenu;
   Rect? virtualMouseAvoidRect;
   bool _reticleVisible = false;
   bool _reticleSticky = false;
@@ -230,6 +287,7 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   bool get holdArmed => _holdArmed;
   Offset? get dragPosition => _dragPosition;
   MacMagnifierState? get magnifier => _magnifier;
+  MacSelectionActionMenuState? get selectionMenu => _selectionMenu;
   bool get reticleVisible => _reticleVisible;
   bool get virtualLeftButtonHeld =>
       _activeHoldTokens.containsKey(MacLeftHolder.virtualLeft);
@@ -644,12 +702,27 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   }
 
   void updateMagnifier(MacMagnifierState? next) {
-    if (_magnifier == next) return;
+    final hadMenu = next != null && _selectionMenu != null;
+    if (hadMenu) {
+      _selectionMenu = null;
+    }
+    if (_magnifier == next && !hadMenu) return;
     _magnifier = next;
     notifyListeners();
   }
 
   void clearMagnifier() => updateMagnifier(null);
+
+  void showSelectionMenu(MacSelectionActionMenuState state) {
+    _selectionMenu = state;
+    notifyListeners();
+  }
+
+  void clearSelectionMenu() {
+    if (_selectionMenu == null) return;
+    _selectionMenu = null;
+    notifyListeners();
+  }
 
   /// Shows the iPadOS-style dot reticle. If [sticky] is false, it auto-fades
   /// after [kReticleIdleFadeDelay] of inactivity.
@@ -702,6 +775,7 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     _holdArmed = false;
     _dragPosition = null;
     _magnifier = null;
+    _selectionMenu = null;
     _reticleVisible = false;
     _reticleSticky = false;
     // The canvas resets these visuals on disposal. Its sibling overlay can

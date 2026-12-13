@@ -183,6 +183,8 @@ class MacGestureConfig {
   final bool enableThreeFingerSwipeDown;
   // Optional floating Left/Right virtual mouse buttons (default off).
   final bool showVirtualMouseButtons;
+  // Optional auto-copy (⌘C) right after magnifier drag-select releases on macOS peers (default off).
+  final bool autoCopyOnMagnifierSelectMacOs;
 
   const MacGestureConfig({
     this.enabledOverride,
@@ -202,6 +204,7 @@ class MacGestureConfig {
     this.enableThreeFingerSwipeUp = true,
     this.enableThreeFingerSwipeDown = false,
     this.showVirtualMouseButtons = false,
+    this.autoCopyOnMagnifierSelectMacOs = false,
   });
 
   /// Human-readable summary of the active control mode for Settings/Drawer UI.
@@ -247,6 +250,7 @@ class MacGestureConfig {
     bool? enableThreeFingerSwipeUp,
     bool? enableThreeFingerSwipeDown,
     bool? showVirtualMouseButtons,
+    bool? autoCopyOnMagnifierSelectMacOs,
   }) {
     return MacGestureConfig(
       enabledOverride: clearEnabledOverride
@@ -279,6 +283,8 @@ class MacGestureConfig {
           enableThreeFingerSwipeDown ?? this.enableThreeFingerSwipeDown,
       showVirtualMouseButtons:
           showVirtualMouseButtons ?? this.showVirtualMouseButtons,
+      autoCopyOnMagnifierSelectMacOs:
+          autoCopyOnMagnifierSelectMacOs ?? this.autoCopyOnMagnifierSelectMacOs,
     );
   }
 
@@ -299,6 +305,7 @@ class MacGestureConfig {
         'enableThreeFingerSwipeUp': enableThreeFingerSwipeUp,
         'enableThreeFingerSwipeDown': enableThreeFingerSwipeDown,
         'showVirtualMouseButtons': showVirtualMouseButtons,
+        'autoCopyOnMagnifierSelectMacOs': autoCopyOnMagnifierSelectMacOs,
       };
 
   static MacGestureConfig fromJson(Map<String, dynamic> json) {
@@ -356,6 +363,10 @@ class MacGestureConfig {
       showVirtualMouseButtons: json['showVirtualMouseButtons'] is bool
           ? json['showVirtualMouseButtons'] as bool
           : false,
+      autoCopyOnMagnifierSelectMacOs:
+          json['autoCopyOnMagnifierSelectMacOs'] is bool
+              ? json['autoCopyOnMagnifierSelectMacOs'] as bool
+              : false,
     );
   }
 
@@ -399,7 +410,9 @@ class MacGestureConfig {
             other.enableThreeFingerHorizontal == enableThreeFingerHorizontal &&
             other.enableThreeFingerSwipeUp == enableThreeFingerSwipeUp &&
             other.enableThreeFingerSwipeDown == enableThreeFingerSwipeDown &&
-            other.showVirtualMouseButtons == showVirtualMouseButtons);
+            other.showVirtualMouseButtons == showVirtualMouseButtons &&
+            other.autoCopyOnMagnifierSelectMacOs ==
+                autoCopyOnMagnifierSelectMacOs);
   }
 
   @override
@@ -420,6 +433,7 @@ class MacGestureConfig {
         enableThreeFingerSwipeUp,
         enableThreeFingerSwipeDown,
         showVirtualMouseButtons,
+        autoCopyOnMagnifierSelectMacOs,
       );
 }
 

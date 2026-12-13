@@ -2112,6 +2112,19 @@ Future<void> showMacActionDrawer({
                       ),
                       _divider(),
                       _switchTile(
+                        switchKey: const ValueKey(
+                            'mac-gesture-auto-copy-macos-switch'),
+                        title: '放大镜选字松手自动复制（仅 Mac）',
+                        subtitle: '连接 Mac 时松手自动发 ⌘C，可能覆盖待粘贴剪贴板',
+                        value: cfg.autoCopyOnMagnifierSelectMacOs,
+                        onChanged: (v) {
+                          unawaited(store.update(cfg.copyWith(
+                              autoCopyOnMagnifierSelectMacOs: v)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _divider(),
+                      _switchTile(
                         title: '三指下滑切换窗口（可能触发截屏）',
                         value: cfg.enableThreeFingerSwipeDown,
                         onChanged: (v) {
