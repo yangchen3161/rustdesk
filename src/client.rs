@@ -5301,6 +5301,16 @@ impl LoginConfigHandler {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_disable_clipboard_for_test(&mut self, value: bool) {
+        self.config.disable_clipboard.v = value;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_view_only_for_test(&mut self, value: bool) {
+        self.config.view_only.v = value;
+    }
+
     pub fn is_privacy_mode_supported(&self) -> bool {
         if let Some(features) = &self.features {
             features.privacy_mode

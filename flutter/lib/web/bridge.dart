@@ -1969,6 +1969,12 @@ class RustdeskImpl {
     if (key == 'login_method') {
       return js.context.callMethod('getByName', ['login_method']);
     }
+    if (key == 'is_text_clipboard_ready') {
+      return 'false';
+    }
+    if (key == 'text_clipboard_sent_seq') {
+      return '0';
+    }
     throw UnimplementedError("sessionGetCommonSync");
   }
 

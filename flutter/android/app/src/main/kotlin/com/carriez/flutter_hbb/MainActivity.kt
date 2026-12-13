@@ -84,6 +84,8 @@ class MainActivity : FlutterActivity() {
     private val audioRecordHandle = AudioRecordHandle(this, { false }, { isAudioStart })
     private var videoTextureManager: LumeVideoTextureManager? = null
     private var networkPathMonitor: NetworkPathMonitor? = null
+    private var pendingClientClipboardSync = false
+    private var pendingClientClipboardSyncForce = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -175,6 +177,37 @@ class MainActivity : FlutterActivity() {
                 mapOf("name" to "input", "value" to inputPer.toString())
             )
         }
+    }
+
+    override fun onPause() {
+        pendingClientClipboardSync = false
+        pendingClientClipboardSyncForce = false
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && pendingClientClipboardSync) {
+            val force = pendingClientClipboardSyncForce
+            pendingClientClipboardSync = false
+            pendingClientClipboardSyncForce = false
+            rdClipboardManager?.syncClipboard(true, force)
+        }
+    }
+
+    private fun syncClientClipboardOrDefer(force: Boolean): String {
+        val manager = rdClipboardManager ?: return "unavailable"
+        if (!hasWindowFocus()) {
+            // Android 10+ (API 29+) returns null from ClipboardManager.primaryClip while the
+            // Activity lacks window focus (common during onResume transitions). Defer until
+            // onWindowFocusChanged(true) so we neither drop the sync nor touch dedupe state.
+            pendingClientClipboardSync = true
+            pendingClientClipboardSyncForce = pendingClientClipboardSyncForce || force
+            return "deferred"
+        }
+        pendingClientClipboardSync = false
+        pendingClientClipboardSyncForce = false
+        return manager.syncClipboard(true, force)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -461,8 +494,17 @@ class MainActivity : FlutterActivity() {
 
                 }
                 "try_sync_clipboard" -> {
-                    rdClipboardManager?.syncClipboard(true)
+                    val force = (call.arguments as? Boolean)
+                        ?: ((call.arguments as? Map<*, *>)?.get("force") as? Boolean)
+                        ?: false
+                    syncClientClipboardOrDefer(force)
                     result.success(true)
+                }
+                "try_sync_clipboard_status" -> {
+                    val force = (call.arguments as? Boolean)
+                        ?: ((call.arguments as? Map<*, *>)?.get("force") as? Boolean)
+                        ?: false
+                    result.success(syncClientClipboardOrDefer(force))
                 }
                 GET_START_ON_BOOT_OPT -> {
                     val prefs = getSharedPreferences(KEY_SHARED_PREFERENCES, MODE_PRIVATE)
