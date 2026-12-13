@@ -204,10 +204,18 @@ class MacShortcutDispatcher {
     return sink.sendMacCombo('VK_TAB', alt: true);
   }
 
+  bool get isMac => _isMac;
+
   Future<void> copy() {
     sink.triggerHaptic(MacHapticType.selection);
     sink.showStatusHint(_isMac ? '复制 ⌘C' : '复制 Ctrl+C');
     return sink.sendMacCombo('VK_C', command: _isMac, ctrl: !_isMac);
+  }
+
+  Future<void> cut() {
+    sink.triggerHaptic(MacHapticType.selection);
+    sink.showStatusHint(_isMac ? '剪切 ⌘X' : '剪切 Ctrl+X');
+    return sink.sendMacCombo('VK_X', command: _isMac, ctrl: !_isMac);
   }
 
   Future<void> paste() {

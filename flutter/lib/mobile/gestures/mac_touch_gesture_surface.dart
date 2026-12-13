@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_magnifier_overlay.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_selection_action_pill.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_controller.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -117,13 +118,43 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface>
           listenable: _bus,
           builder: (context, _) {
             final mag = _bus.magnifier;
+            final selectionMenu = _bus.selectionMenu;
             final showQuickSelect = mag != null &&
                 !mag.isSelecting &&
                 !_bus.virtualLeftButtonHeld;
+            final showSelectionPill = selectionMenu != null && mag == null;
             final showHint = _hintMessage != null && mag == null;
+            Offset resolveSelectionAnchor(MacSelectionActionMenuState menu) {
+              if (menu.anchorLocalPos != null) return menu.anchorLocalPos!;
+              final c = widget.ffi.canvasModel;
+              final cursor = widget.ffi.cursorModel;
+              return computeRemoteCursorScreenPos(
+                cursorX: cursor.x,
+                cursorY: cursor.y,
+                canvasX: c.x,
+                canvasY: c.y,
+                canvasScale: c.scale,
+                adjustY: c.getAdjustY(),
+              );
+            }
             return Stack(
               fit: StackFit.expand,
               children: [
+                if (showSelectionPill)
+                  MacSelectionActionPill(
+                    menu: selectionMenu,
+                    resolvedAnchor: resolveSelectionAnchor(selectionMenu),
+                    onCopy: () => unawaited(_controller.triggerSelectionCopy()),
+                    onPaste: () =>
+                        unawaited(_controller.triggerSelectionPaste()),
+                    onCut: () => unawaited(_controller.triggerSelectionCut()),
+                    onRightClick: () => unawaited(
+                      _controller.triggerSelectionRightClick(
+                        selectionMenu.selectionMidpoint,
+                      ),
+                    ),
+                    onAutoDismiss: _bus.clearSelectionMenu,
+                  ),
                 if (showQuickSelect)
                   Positioned(
                     left: safePad.left + 16,
