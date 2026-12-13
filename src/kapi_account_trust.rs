@@ -29,9 +29,7 @@ pub const OPTION_ALLOW_SHARED_ACCOUNT_CONNECT: &str = "allow-shared-account-conn
 pub const TICKET_ISSUER: &str = "kapidesk-api";
 #[cfg(any(test, not(target_os = "ios")))]
 pub const TICKET_VERSION: u32 = 1;
-#[cfg(any(test, not(target_os = "ios")))]
 pub const TICKET_SCOPE_OWNER: &str = "owner";
-#[cfg(any(test, not(target_os = "ios")))]
 pub const TICKET_SCOPE_SHARED: &str = "shared";
 
 #[cfg(any(test, not(target_os = "ios")))]

@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/animated_rotation_widget.dart';
 import 'package:flutter_hbb/common/widgets/custom_password.dart';
+import 'package:flutter_hbb/common/widgets/kapi_takeover_ui.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
@@ -15,6 +16,7 @@ import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/widgets/update_progress.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
+import 'package:flutter_hbb/models/kapi_active_session_service.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -906,6 +908,36 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         }
       } else if (call.method == kWindowEventSyncPeerHashPassword) {
         return await handleSyncPeerHashPasswordWindowCall(call.arguments);
+      } else if (call.method == kWindowEventKapiTakenOver) {
+        try {
+          final args = call.arguments is String
+              ? jsonDecode(call.arguments)
+              : call.arguments;
+          if (args is Map) {
+            final takenPeerId = (args['peer_id'] ?? '').toString().trim();
+            final rawPayload = (args['payload'] ?? '').toString();
+            final showBanner = args['show_banner'] != false;
+            final info = KapiTakenOverInfo.parse(rawPayload);
+            final isZh = translate('Login') == '登录';
+            unawaited(KapiActiveSessionStore.instance.refresh(force: true));
+            if (showBanner) {
+              showKapiTakenOverBanner(
+                info: info,
+                isZh: isZh,
+                onTakeBack: (!info.byOwner && takenPeerId.isNotEmpty)
+                    ? () {
+                        final ctx = globalKey.currentContext;
+                        if (ctx != null) {
+                          connect(ctx, takenPeerId);
+                        }
+                      }
+                    : null,
+              );
+            }
+          }
+        } catch (e) {
+          debugPrint('[Main] handle kWindowEventKapiTakenOver failed: $e');
+        }
       }
     });
     _uniLinksSubscription = listenUniLinks();

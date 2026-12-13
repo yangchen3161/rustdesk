@@ -3110,6 +3110,10 @@ pub fn session_set_common(session_id: SessionID, key: String, mut value: String)
             s.continue_insecure_connection(value == "Y");
             return;
         }
+        if key == crate::kapi_takeover::SESSION_COMMON_KEY_KAPI_FORCE_TAKEOVER {
+            s.lc.write().unwrap().kapi_force_takeover = value == "Y" || value == "true";
+            return;
+        }
         if key == crate::ui_session_interface::SESSION_COMMON_KEY_SYNC_CLIPBOARD_TEXT {
             let _ = s.send_text_clipboard(value);
             return;

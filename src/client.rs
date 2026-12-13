@@ -4582,6 +4582,7 @@ pub struct LoginConfigHandler {
     password_source: PasswordSource, // where the sent password comes from
     rejected_personal_ab_password: Option<Vec<u8>>, // personal ab password already rejected in this session
     pub(crate) used_account_ticket: bool, // true when current login attempt attached a KapiDesk Ed25519 connect ticket
+    pub(crate) kapi_force_takeover: bool, // one-shot owner confirmation flag for taking over another active session
     shared_password: Option<String>, // Store the shared password
     pub enable_trusted_devices: bool,
     pub record_state: bool,
@@ -6560,6 +6561,14 @@ pub fn handle_login_error(
         }
         interface.msgbox("input-2fa", err, "", "");
         true
+    } else if let Some(payload) = crate::kapi_takeover::strip_occupied_owner_confirm(err) {
+        lc.write().unwrap().kapi_force_takeover = false;
+        interface.msgbox("kapi-owner-takeover-confirm", "Prompt", payload, "");
+        false
+    } else if let Some(payload) = crate::kapi_takeover::strip_occupied_by_other(err) {
+        lc.write().unwrap().kapi_force_takeover = false;
+        interface.msgbox("kapi-occupied-by-other", "Connection Error", payload, "");
+        false
     } else if LOGIN_ERROR_MAP.contains_key(err) {
         if let Some(msgbox_info) = LOGIN_ERROR_MAP.get(err) {
             interface.msgbox(
@@ -6979,6 +6988,12 @@ async fn send_login_with_ticket(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
+    let force_takeover = {
+        let mut guard = lc.write().unwrap();
+        let v = guard.kapi_force_takeover;
+        guard.kapi_force_takeover = false;
+        v
+    };
     let mut msg_out = lc
         .read()
         .unwrap()
@@ -6986,6 +7001,7 @@ async fn send_login_with_ticket(
     if !account_ticket.is_empty() {
         if let Some(message::Union::LoginRequest(lr)) = msg_out.union.as_mut() {
             lr.kapi_account_ticket = account_ticket;
+            lr.kapi_force_takeover = force_takeover;
         }
     }
     let msg_out = trust.login(msg_out).await?;

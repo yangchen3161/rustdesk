@@ -6,6 +6,7 @@ import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
+import 'package:flutter_hbb/models/kapi_active_session_service.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -2046,14 +2047,22 @@ class Ab extends BaseAb {
           if (json.containsKey('data')) {
             final data = json['data'];
             if (data is List) {
+              final activeBatch = <MapEntry<String, Map<String, dynamic>>>[];
               for (final profile in data) {
                 final u = Peer.fromJson(profile);
+                if (profile is Map<String, dynamic>) {
+                  activeBatch.add(MapEntry(u.id, profile));
+                }
                 int index = tmpPeers.indexWhere((e) => e.id == u.id);
                 if (index < 0) {
                   tmpPeers.add(u);
                 } else {
                   tmpPeers[index] = u;
                 }
+              }
+              if (activeBatch.isNotEmpty) {
+                KapiActiveSessionStore.instance
+                    .mergeFromPeerJsonBatch(activeBatch);
               }
             }
           }

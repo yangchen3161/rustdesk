@@ -175,6 +175,8 @@ final RegExp _nonRetryableResumeErrorPattern = RegExp(
   r'\boffline\b|not[ _-]?found|does not exist|peer[ _-]?not[ _-]?exist|'
   r'\bid[ _-]?(?:does[ _-])?not[ _-]?exist\b|'
   r'closed manually by (?:the peer|web console)|'
+  r'kapi-taken-over|kapi-owner-takeover-confirm|kapi-occupied-by-other|'
+  r'__kapi_taken_over__:|__kapi_occupied_owner_confirm__:|__kapi_occupied_by_other__:|'
   r'on-uac|on-foreground-elevated|wait-uac|elevation-error',
   caseSensitive: false,
 );
