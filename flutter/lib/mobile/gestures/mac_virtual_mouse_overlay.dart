@@ -271,13 +271,19 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
       oldStore.removeListener(_onConfigChanged);
       _store.addListener(_onConfigChanged);
     }
+    if (!identical(oldWidget.feedback, widget.feedback)) {
+      (oldWidget.feedback ?? MacTouchFeedbackBus.instance)
+          .virtualMouseAvoidRect = null;
+    }
     if (!_isEnabled) {
+      _feedback.virtualMouseAvoidRect = null;
       _forceReleaseAll();
     }
   }
 
   void _onConfigChanged() {
     if (!_isEnabled) {
+      _feedback.virtualMouseAvoidRect = null;
       _forceReleaseAll();
     }
     if (mounted) {
@@ -297,6 +303,7 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
     _silentResumeWorker?.dispose();
     _store.removeListener(_onConfigChanged);
     WidgetsBinding.instance.removeObserver(this);
+    _feedback.virtualMouseAvoidRect = null;
     _forceReleaseAll(notifyUi: false);
     super.dispose();
   }
@@ -568,6 +575,7 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
   @override
   Widget build(BuildContext context) {
     if (!_isEnabled) {
+      _feedback.virtualMouseAvoidRect = null;
       return const SizedBox.shrink();
     }
 
@@ -590,9 +598,12 @@ class _MacVirtualMouseOverlayState extends State<MacVirtualMouseOverlay>
                 if (mounted) _forceReleaseAll(notifyUi: false);
               });
             }
+            _feedback.virtualMouseAvoidRect = null;
             return const SizedBox.shrink();
           }
           final pos = _clampedPosition(viewport);
+          _feedback.virtualMouseAvoidRect =
+              Rect.fromLTWH(pos.dx, pos.dy, _kPillWidth, _kPillHeight);
           final leftActive = _leftPointerId != null;
           final rightActive = _feedback.virtualRightButtonActive;
           final middleCharging = _middlePointerId != null && !_scrollPadOpen;

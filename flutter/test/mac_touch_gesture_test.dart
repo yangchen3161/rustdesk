@@ -397,13 +397,14 @@ void main() {
         sink.cursorMovesTo.clear();
         sink.cursorDeltas.clear();
 
-        // Long press -> move => left-button hold drag/selection, no right click
+        // Long press -> move => Stage 1 locating, dwell 1.0s => Stage 2 left-button drag/selection
         controller.handlePointerDown(_down(2, const Offset(150, 150), 600));
         await tester.pump(const Duration(milliseconds: 450));
         controller.handlePointerMove(_move(2, const Offset(170, 150), 1060));
+        await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
         await tester.pump();
-        controller.handlePointerMove(_move(2, const Offset(190, 150), 1080));
-        controller.handlePointerUp(_up(2, const Offset(190, 150), 1100));
+        controller.handlePointerMove(_move(2, const Offset(190, 150), 1580));
+        controller.handlePointerUp(_up(2, const Offset(190, 150), 1600));
         await tester.pump();
 
         expect(
@@ -663,8 +664,8 @@ void main() {
         expect(bus.ripples.last.kind, MacTouchRippleKind.leftTap);
         expect(bus.reticleVisible, isFalse);
 
-        // Long press -> move holds left button at press point, shows drag halo,
-        // keeps reticle hidden, and releases once on lift (ignoring legacy flag).
+        // Long press -> move enters Stage 1 white magnifier locating; 1.0s dwell
+        // promotes to Stage 2 blue drag halo, holds left button, and releases once on lift.
         sink.cursorMovesTo.clear();
         sink.mouseEvents.clear();
         controller.handlePointerDown(_down(2, const Offset(200, 300), 600));
@@ -673,8 +674,11 @@ void main() {
 
         controller.handlePointerMove(_move(2, const Offset(215, 300), 1070));
         expect(bus.holdOrigin, isNull);
-        expect(bus.dragPosition, const Offset(215, 300));
+        expect(bus.magnifier?.mode, MacMagnifierMode.locating);
         expect(bus.reticleVisible, isFalse);
+        await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
+        expect(bus.dragPosition, const Offset(215, 300));
+        expect(bus.magnifier?.mode, MacMagnifierMode.selecting);
         await tester.pump();
         expect(
           sink.cursorMovesTo,
@@ -682,9 +686,10 @@ void main() {
         );
         expect(sink.mouseEvents, [('down', MouseButtons.left)]);
 
-        controller.handlePointerUp(_up(2, const Offset(215, 300), 1100));
+        controller.handlePointerUp(_up(2, const Offset(215, 300), 1600));
         await tester.pump(const Duration(milliseconds: 40));
         expect(bus.dragPosition, isNull);
+        expect(bus.magnifier, isNull);
         expect(
           sink.mouseEvents,
           [('down', MouseButtons.left), ('up', MouseButtons.left)],

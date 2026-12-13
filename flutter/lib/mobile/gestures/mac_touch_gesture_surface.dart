@@ -3,22 +3,25 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_magnifier_overlay.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_controller.dart';
 import 'package:flutter_hbb/models/model.dart';
 
 /// Wraps the remote canvas with the zero-latency [MacTouchGestureController]
-/// and renders a non-interactive transient status pill at the top.
+/// and renders touch feedback, the HD two-stage magnifier, and transient status pills.
 class MacTouchGestureSurface extends StatefulWidget {
   final Widget child;
   final FFI ffi;
   final MacGestureConfigStore? configStore;
+  final MacTouchFeedbackBus? feedbackBus;
 
   const MacTouchGestureSurface({
     super.key,
     required this.child,
     required this.ffi,
     this.configStore,
+    this.feedbackBus,
   });
 
   @override
@@ -34,6 +37,8 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface>
 
   MacGestureConfigStore get _store =>
       widget.configStore ?? MacGestureConfigStore.instance;
+  MacTouchFeedbackBus get _bus =>
+      widget.feedbackBus ?? MacTouchFeedbackBus.instance;
 
   @override
   void initState() {
@@ -48,7 +53,7 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface>
       runTapSequence: widget.ffi.inputModel.runRemotePointerSequence,
       configProvider: () => _store.config,
       peerPlatformProvider: () => widget.ffi.ffiModel.pi.platform,
-      feedback: MacTouchFeedbackBus.instance,
+      feedback: _bus,
     );
   }
 
@@ -77,12 +82,13 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface>
     WidgetsBinding.instance.removeObserver(this);
     _hintTimer?.cancel();
     _controller.dispose();
-    MacTouchFeedbackBus.instance.resetAll();
+    _bus.resetAll();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final safePad = MediaQuery.paddingOf(context);
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -97,39 +103,113 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface>
         RepaintBoundary(
           child: MacTouchVisualOverlay(
             ffi: widget.ffi,
+            bus: _bus,
             configStore: _store,
           ),
         ),
-        if (_hintMessage != null)
-          Positioned(
-            top: 14,
-            left: 0,
-            right: 0,
-            child: IgnorePointer(
-              child: Center(
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withOpacity(0.72),
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(
-                      color: Colors.white.withOpacity(0.16),
-                      width: 0.8,
-                    ),
-                  ),
-                  child: Text(
-                    _hintMessage!,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ),
-              ),
-            ),
+        RepaintBoundary(
+          child: MacMagnifierOverlay(
+            ffi: widget.ffi,
+            bus: _bus,
           ),
+        ),
+        ListenableBuilder(
+          listenable: _bus,
+          builder: (context, _) {
+            final mag = _bus.magnifier;
+            final showQuickSelect = mag != null &&
+                !mag.isSelecting &&
+                !_bus.virtualLeftButtonHeld;
+            final showHint = _hintMessage != null && mag == null;
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                if (showQuickSelect)
+                  Positioned(
+                    left: safePad.left + 16,
+                    bottom: safePad.bottom + 18,
+                    child: Listener(
+                      key: const ValueKey('mac-magnifier-quick-select-btn'),
+                      behavior: HitTestBehavior.opaque,
+                      onPointerDown: (_) =>
+                          _controller.promoteMagnifierToSelection(),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 9,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xE6181E2C),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: const Color(0x995CC8FF),
+                            width: 1.3,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withOpacity(0.42),
+                              blurRadius: 16,
+                              offset: const Offset(0, 6),
+                            ),
+                          ],
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: const [
+                            Icon(
+                              Icons.text_fields_rounded,
+                              size: 15,
+                              color: Color(0xFF5CC8FF),
+                            ),
+                            SizedBox(width: 6),
+                            Text(
+                              '开始选字',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                decoration: TextDecoration.none,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                if (showHint)
+                  Positioned(
+                    top: 14,
+                    left: 0,
+                    right: 0,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 14, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withOpacity(0.72),
+                            borderRadius: BorderRadius.circular(18),
+                            border: Border.all(
+                              color: Colors.white.withOpacity(0.16),
+                              width: 0.8,
+                            ),
+                          ),
+                          child: Text(
+                            _hintMessage!,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
       ],
     );
   }

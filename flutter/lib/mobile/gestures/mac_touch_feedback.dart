@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
@@ -13,6 +12,48 @@ enum MacTouchRippleKind {
 }
 
 enum MacLeftHolder { canvasDrag, virtualLeft }
+
+enum MacMagnifierMode {
+  /// Stage 1: white loupe for precision cursor positioning (left button NOT held).
+  locating,
+
+  /// Stage 2: blue loupe with left button held for precise character/region selection.
+  selecting,
+}
+
+class MacMagnifierState {
+  final MacMagnifierMode mode;
+
+  /// Screen-local finger anchor in direct-touch mode; `null` in trackpad /
+  /// virtual-mouse modes where the loupe follows the remote cursor position.
+  final Offset? anchorLocalPos;
+  final bool isDirectTouch;
+
+  /// True after 420ms stationary hold while lifting still emits right-click.
+  final bool rightClickReady;
+
+  const MacMagnifierState({
+    required this.mode,
+    required this.anchorLocalPos,
+    required this.isDirectTouch,
+    this.rightClickReady = false,
+  });
+
+  bool get isSelecting => mode == MacMagnifierMode.selecting;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is MacMagnifierState &&
+          other.mode == mode &&
+          other.anchorLocalPos == anchorLocalPos &&
+          other.isDirectTouch == isDirectTouch &&
+          other.rightClickReady == rightClickReady);
+
+  @override
+  int get hashCode =>
+      Object.hash(mode, anchorLocalPos, isDirectTouch, rightClickReady);
+}
 
 // One native down/up pair. Teardown can interrupt its pulse or wait directly
 // for an in-flight down, even when cursor motion is blocking the input queue.
@@ -118,11 +159,18 @@ class _HeldCursorMove {
   final MacGestureActionSink sink;
   final bool absolute;
   final _LeftHoldToken? token;
-  final bool Function()? isCanceled;
+  final Object? cancelTag;
+  bool Function()? isCanceled;
   Offset offset;
 
   _HeldCursorMove(
-      this.sink, this.offset, this.absolute, this.token, this.isCanceled);
+    this.sink,
+    this.offset,
+    this.absolute,
+    this.token,
+    this.cancelTag,
+    this.isCanceled,
+  );
 }
 
 class MacTouchRipple {
@@ -154,6 +202,8 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   DateTime? _holdStartedAt;
   bool _holdArmed = false;
   Offset? _dragPosition;
+  MacMagnifierState? _magnifier;
+  Rect? virtualMouseAvoidRect;
   bool _reticleVisible = false;
   bool _reticleSticky = false;
   final _input = MacInputQueue();
@@ -179,12 +229,14 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   DateTime? get holdStartedAt => _holdStartedAt;
   bool get holdArmed => _holdArmed;
   Offset? get dragPosition => _dragPosition;
+  MacMagnifierState? get magnifier => _magnifier;
   bool get reticleVisible => _reticleVisible;
   bool get virtualLeftButtonHeld =>
       _activeHoldTokens.containsKey(MacLeftHolder.virtualLeft);
   bool get canvasDragHeld =>
       _activeHoldTokens.containsKey(MacLeftHolder.canvasDrag);
   bool get leftButtonHeld => _activeHoldTokens.isNotEmpty;
+  int get leftPressEpoch => _pressEpoch;
   bool get hasPendingLeftInput => _input.isBusy;
   bool get virtualRightButtonActive =>
       _activeRightToken != null ||
@@ -260,7 +312,12 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     token.minHoldDuration = minHoldDuration;
     if (cancelUnstarted && !token.enteredNative) token.canceled = true;
     final last = _activeHoldTokens.isEmpty;
-    if (last) unawaited(_activeMovingSink?.flushCursorMoves());
+    if (last) {
+      unawaited(_activeMovingSink?.flushCursorMoves());
+      if (_magnifier?.isSelecting == true) {
+        _magnifier = null;
+      }
+    }
     unawaited(_queueForSink(sink, () => _exitLeftToken(token, sink)));
     notifyListeners();
     return last;
@@ -272,6 +329,9 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     _markLeftTeardown(token);
     if (token.pressEpoch == _nativeLeft?.pressEpoch) {
       _maybeFastReleaseNativeLeft(sink);
+    }
+    if (_activeHoldTokens.isEmpty && _magnifier?.isSelecting == true) {
+      _magnifier = null;
     }
     unawaited(_queueForSink(sink, () => _exitLeftToken(token, sink)));
     notifyListeners();
@@ -292,8 +352,15 @@ class MacTouchFeedbackBus extends ChangeNotifier {
               token.pressEpoch == virtualEpoch);
     }
     _maybeFastReleaseNativeLeft(sink, teardownHolder: holder);
+    final clearedMagnifier =
+        _activeHoldTokens.isEmpty && _magnifier?.isSelecting == true;
+    if (clearedMagnifier) {
+      _magnifier = null;
+    }
     if (active != null) {
       unawaited(_queueForSink(sink, () => _exitLeftToken(active, sink)));
+      notifyListeners();
+    } else if (clearedMagnifier) {
       notifyListeners();
     }
   }
@@ -453,17 +520,41 @@ class MacTouchFeedbackBus extends ChangeNotifier {
   }
 
   void moveHeldCursor(MacGestureActionSink sink, Offset delta,
-          {bool bindHold = true, bool Function()? isCanceled}) =>
+          {bool bindHold = true,
+          Object? cancelTag,
+          bool Function()? isCanceled}) =>
       _queueCursorMove(sink, delta,
-          absolute: false, bindHold: bindHold, isCanceled: isCanceled);
+          absolute: false,
+          bindHold: bindHold,
+          cancelTag: cancelTag,
+          isCanceled: isCanceled);
 
   void moveHeldCursorToLocal(MacGestureActionSink sink, Offset position) {
     if (canvasDragHeld) _queueCursorMove(sink, position, absolute: true);
   }
 
+  /// Coalesced absolute cursor move for non-FFI/test sinks when positioning
+  /// without holding a mouse button (FFI sinks route locating moves directly
+  /// on the outer IME queue to avoid `_input -> ime.queue` lock inversion).
+  void moveCursorToLocalCoalesced(
+    MacGestureActionSink sink,
+    Offset position, {
+    Object? cancelTag,
+    bool Function()? isCanceled,
+  }) =>
+      _queueCursorMove(
+        sink,
+        position,
+        absolute: true,
+        bindHold: false,
+        cancelTag: cancelTag,
+        isCanceled: isCanceled,
+      );
+
   void _queueCursorMove(MacGestureActionSink sink, Offset offset,
       {required bool absolute,
       bool bindHold = true,
+      Object? cancelTag,
       bool Function()? isCanceled}) {
     final token = bindHold
         ? (_activeHoldTokens[MacLeftHolder.canvasDrag] ??
@@ -473,20 +564,24 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     if (pending != null &&
         identical(pending.sink, sink) &&
         identical(pending.token, token) &&
-        identical(pending.isCanceled, isCanceled) &&
+        pending.cancelTag == cancelTag &&
         pending.absolute == absolute) {
       pending.offset = absolute ? offset : pending.offset + offset;
+      pending.isCanceled = isCanceled;
       return;
     }
-    final move = _HeldCursorMove(sink, offset, absolute, token, isCanceled);
+    final move =
+        _HeldCursorMove(sink, offset, absolute, token, cancelTag, isCanceled);
     _pendingMove = move;
     unawaited(_input.run<void>(() async {
       if (identical(_pendingMove, move)) _pendingMove = null;
-      if (isCanceled?.call() == true) return;
+      if (move.isCanceled?.call() == true) return;
       if (token != null &&
           (token.canceled || token.released || !token.enteredNative)) return;
       if (absolute) {
-        if (_nativeLeft != null) await sink.moveCursorToLocal(move.offset);
+        if (token == null || _nativeLeft != null) {
+          await sink.moveCursorToLocal(move.offset);
+        }
         return;
       }
       final frameSink = sink is FfiMacGestureActionSink ? sink : null;
@@ -512,8 +607,7 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     }
   }
 
-  bool get needsContinuousAnimation =>
-      _ripples.isNotEmpty || _holdOrigin != null;
+  bool get needsContinuousAnimation => _ripples.isNotEmpty;
 
   void emitRipple(Offset position, {MacTouchRippleKind kind = MacTouchRippleKind.leftTap}) {
     final now = DateTime.now();
@@ -548,6 +642,14 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     _dragPosition = position;
     notifyListeners();
   }
+
+  void updateMagnifier(MacMagnifierState? next) {
+    if (_magnifier == next) return;
+    _magnifier = next;
+    notifyListeners();
+  }
+
+  void clearMagnifier() => updateMagnifier(null);
 
   /// Shows the iPadOS-style dot reticle. If [sticky] is false, it auto-fades
   /// after [kReticleIdleFadeDelay] of inactivity.
@@ -599,6 +701,7 @@ class MacTouchFeedbackBus extends ChangeNotifier {
     _holdStartedAt = null;
     _holdArmed = false;
     _dragPosition = null;
+    _magnifier = null;
     _reticleVisible = false;
     _reticleSticky = false;
     // The canvas resets these visuals on disposal. Its sibling overlay can
@@ -651,10 +754,7 @@ class MacTouchVisualOverlay extends StatefulWidget {
 
 class _MacTouchVisualOverlayState extends State<MacTouchVisualOverlay>
     with SingleTickerProviderStateMixin {
-  static const Duration _kHoldRingDelay = Duration(milliseconds: 110);
-
   late final AnimationController _ticker;
-  Timer? _holdRevealTimer;
 
   MacTouchFeedbackBus get _bus => widget.bus ?? MacTouchFeedbackBus.instance;
   MacGestureConfigStore get _store =>
@@ -673,46 +773,36 @@ class _MacTouchVisualOverlayState extends State<MacTouchVisualOverlay>
     widget.ffi.canvasModel.addListener(_onCursorOrCanvasChanged);
   }
 
+  @override
+  void didUpdateWidget(covariant MacTouchVisualOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.bus, widget.bus)) {
+      (oldWidget.bus ?? MacTouchFeedbackBus.instance)
+          .removeListener(_onBusChanged);
+      _bus.addListener(_onBusChanged);
+      _syncTickerState();
+    }
+    if (!identical(oldWidget.configStore, widget.configStore)) {
+      (oldWidget.configStore ?? MacGestureConfigStore.instance)
+          .removeListener(_onStateChanged);
+      _store.addListener(_onStateChanged);
+    }
+    if (!identical(oldWidget.ffi, widget.ffi)) {
+      oldWidget.ffi.cursorModel.removeListener(_onCursorOrCanvasChanged);
+      oldWidget.ffi.canvasModel.removeListener(_onCursorOrCanvasChanged);
+      widget.ffi.cursorModel.addListener(_onCursorOrCanvasChanged);
+      widget.ffi.canvasModel.addListener(_onCursorOrCanvasChanged);
+    }
+  }
+
   void _syncTickerState() {
     final hasRipples = _bus.ripples.isNotEmpty;
-    final hasPendingHold = _bus.holdOrigin != null && !_bus.holdArmed;
     if (hasRipples) {
-      _holdRevealTimer?.cancel();
-      _holdRevealTimer = null;
       if (!_ticker.isAnimating) {
         _ticker.repeat();
       }
       return;
     }
-    if (hasPendingHold) {
-      final started = _bus.holdStartedAt;
-      final elapsed = started == null
-          ? Duration.zero
-          : DateTime.now().difference(started);
-      if (elapsed >= _kHoldRingDelay) {
-        _holdRevealTimer?.cancel();
-        _holdRevealTimer = null;
-        if (!_ticker.isAnimating) {
-          _ticker.repeat();
-        }
-      } else {
-        // Skip 60/120Hz ticking during the first 110ms so normal quick taps
-        // and drags never trigger continuous overlay rebuilds.
-        _holdRevealTimer ??= Timer(_kHoldRingDelay - elapsed, () {
-          _holdRevealTimer = null;
-          if (!mounted) return;
-          if (_bus.holdOrigin != null && !_bus.holdArmed) {
-            if (!_ticker.isAnimating) {
-              _ticker.repeat();
-            }
-            setState(() {});
-          }
-        });
-      }
-      return;
-    }
-    _holdRevealTimer?.cancel();
-    _holdRevealTimer = null;
     if (_ticker.isAnimating) {
       _ticker.stop();
     }
@@ -743,7 +833,6 @@ class _MacTouchVisualOverlayState extends State<MacTouchVisualOverlay>
 
   @override
   void dispose() {
-    _holdRevealTimer?.cancel();
     _bus.removeListener(_onBusChanged);
     _store.removeListener(_onStateChanged);
     widget.ffi.cursorModel.removeListener(_onCursorOrCanvasChanged);
@@ -779,6 +868,7 @@ class _MacTouchVisualOverlayState extends State<MacTouchVisualOverlay>
               holdStartedAt: _bus.holdStartedAt,
               holdArmed: _bus.holdArmed,
               dragPosition: _bus.dragPosition,
+              magnifier: _bus.magnifier,
               now: DateTime.now(),
             ),
           ),
@@ -802,10 +892,8 @@ class _MacTouchFeedbackPainter extends CustomPainter {
   final DateTime? holdStartedAt;
   final bool holdArmed;
   final Offset? dragPosition;
+  final MacMagnifierState? magnifier;
   final DateTime now;
-
-  static const int _holdDelayShowMs = 110;
-  static const int _holdTotalMs = 420;
 
   _MacTouchFeedbackPainter({
     required this.ripples,
@@ -813,6 +901,7 @@ class _MacTouchFeedbackPainter extends CustomPainter {
     required this.holdStartedAt,
     required this.holdArmed,
     required this.dragPosition,
+    this.magnifier,
     required this.now,
   });
 
@@ -856,41 +945,41 @@ class _MacTouchFeedbackPainter extends CustomPainter {
       }
     }
 
-    // 2. Touch-and-hold charging ring (Chrome RD inspired).
-    if (holdOrigin != null && holdStartedAt != null) {
-      final elapsedMs = now.difference(holdStartedAt!).inMilliseconds;
-      if (holdArmed || elapsedMs >= _holdDelayShowMs) {
-        final progress = holdArmed
-            ? 1.0
-            : ((elapsedMs - _holdDelayShowMs) /
-                    (_holdTotalMs - _holdDelayShowMs))
-                .clamp(0.0, 1.0);
-        final rect = Rect.fromCircle(center: holdOrigin!, radius: 22.0);
-        canvas.drawCircle(
-          holdOrigin!,
-          22.0,
-          Paint()
-            ..color = Colors.white.withOpacity(0.18)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 2.2,
-        );
-        canvas.drawArc(
-          rect,
-          -math.pi / 2,
-          math.pi * 2 * progress,
-          false,
-          Paint()
-            ..color = holdArmed
-                ? Colors.lightBlueAccent.withOpacity(0.92)
-                : Colors.white.withOpacity(0.8)
-            ..style = PaintingStyle.stroke
-            ..strokeCap = StrokeCap.round
-            ..strokeWidth = holdArmed ? 3.0 : 2.4,
-        );
-      }
+    // 2. Subtle touch halo under finger during magnifier cursor-locating
+    // (no progress bar or sweeping ring per UX design).
+    if (magnifier != null &&
+        magnifier!.isDirectTouch &&
+        magnifier!.anchorLocalPos != null &&
+        !magnifier!.isSelecting) {
+      final pos = magnifier!.anchorLocalPos!;
+      canvas.drawCircle(
+        pos,
+        16.0,
+        Paint()
+          ..color = Colors.white.withOpacity(0.14)
+          ..style = PaintingStyle.fill,
+      );
+      canvas.drawCircle(
+        pos,
+        16.0,
+        Paint()
+          ..color = Colors.white.withOpacity(0.72)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6,
+      );
+    } else if (holdOrigin != null && holdArmed && magnifier == null) {
+      // Letterbox / fallback stationary right-click ready halo (no progress arc).
+      canvas.drawCircle(
+        holdOrigin!,
+        20.0,
+        Paint()
+          ..color = Colors.lightBlueAccent.withOpacity(0.82)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.4,
+      );
     }
 
-    // 3. Dragging halo during long-press drag-select and tap-and-drag.
+    // 3. Dragging halo during Stage 2 blue selection and tap-and-drag.
     if (dragPosition != null) {
       canvas.drawCircle(
         dragPosition!,
@@ -915,12 +1004,10 @@ class _MacTouchFeedbackPainter extends CustomPainter {
     if (ripples.isNotEmpty || oldDelegate.ripples.isNotEmpty) {
       return true;
     }
-    if (holdOrigin != null && !holdArmed) {
-      return true;
-    }
     return oldDelegate.holdOrigin != holdOrigin ||
         oldDelegate.holdArmed != holdArmed ||
-        oldDelegate.dragPosition != dragPosition;
+        oldDelegate.dragPosition != dragPosition ||
+        oldDelegate.magnifier != magnifier;
   }
 }
 
