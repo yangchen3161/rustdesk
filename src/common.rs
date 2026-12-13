@@ -2586,6 +2586,83 @@ pub fn load_custom_client() {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const KAPI_DESKTOP_ADAPTIVE_VIEW_MIGRATED_OPT: &str = "kapi-desktop-adaptive-view-migrated-v1";
+
+/// Configure KapiDesk desktop display defaults so high-DPI remote desktops fit the local
+/// window cleanly (`adaptive`) and never pan the whole viewport on mouse move (`scrollbar`).
+///
+/// Uses `DEFAULT_DISPLAY_SETTINGS` via `.entry().or_insert_with(...)` so explicit custom-client
+/// settings and explicit user overrides in `_default.toml` continue to take precedence.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn apply_kapi_desktop_display_defaults() {
+    let mut defaults = config::DEFAULT_DISPLAY_SETTINGS.write().unwrap();
+    defaults
+        .entry(keys::OPTION_VIEW_STYLE.to_owned())
+        .or_insert_with(|| "adaptive".to_owned());
+    defaults
+        .entry(keys::OPTION_SCROLL_STYLE.to_owned())
+        .or_insert_with(|| "scrollbar".to_owned());
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn apply_kapi_desktop_display_defaults() {}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn migrate_peer_display_defaults_fields(
+    cfg: &mut config::PeerConfig,
+    default_view_style: &str,
+    default_scroll_style: &str,
+) -> bool {
+    let mut changed = false;
+    if default_view_style == "adaptive" && cfg.view_style == "original" {
+        cfg.view_style = "adaptive".to_owned();
+        changed = true;
+    }
+    if default_scroll_style == "scrollbar" && cfg.scroll_style == "scrollauto" {
+        cfg.scroll_style = "scrollbar".to_owned();
+        changed = true;
+    }
+    changed
+}
+
+/// One-time migration for upgrading desktop clients whose existing `<peer_id>.toml` files
+/// persisted the legacy upstream defaults (`view_style = "original"`, `scroll_style = "scrollauto"`).
+/// Respects explicit user global defaults and runs strictly once per installation.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn migrate_legacy_desktop_view_defaults_once() {
+    apply_kapi_desktop_display_defaults();
+    if config::LocalConfig::get_option(KAPI_DESKTOP_ADAPTIVE_VIEW_MIGRATED_OPT) == "Y" {
+        return;
+    }
+    let user_defaults = config::UserDefaultConfig::load();
+    let default_view_style = user_defaults.get(keys::OPTION_VIEW_STYLE);
+    let default_scroll_style = user_defaults.get(keys::OPTION_SCROLL_STYLE);
+    if default_view_style == "adaptive" || default_scroll_style == "scrollbar" {
+        let peers = config::PeerConfig::get_vec_id_modified_time_path(&None);
+        for (id, mtime, path) in peers.into_iter().rev() {
+            let mut cfg = config::PeerConfig::load(&id);
+            if migrate_peer_display_defaults_fields(
+                &mut cfg,
+                &default_view_style,
+                &default_scroll_style,
+            ) {
+                cfg.store(&id);
+                if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+                    let _ = file.set_modified(mtime);
+                }
+            }
+        }
+    }
+    config::LocalConfig::set_option(
+        KAPI_DESKTOP_ADAPTIVE_VIEW_MIGRATED_OPT.to_owned(),
+        "Y".to_owned(),
+    );
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn migrate_legacy_desktop_view_defaults_once() {}
+
 fn read_custom_client_advanced_settings(
     settings: serde_json::Value,
     map_display_settings: &HashMap<String, &&str>,
@@ -3929,5 +4006,77 @@ mod tests {
             "https://github.com/rustdesk/rustdesk/releases/tag/1.5.5".to_owned();
         assert!(do_check_software_update().is_ok());
         assert!(SOFTWARE_UPDATE_URL.lock().unwrap().is_empty());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn kapi_desktop_display_defaults_use_adaptive_and_scrollbar() {
+        let mut prev_view = None;
+        let mut prev_scroll = None;
+        {
+            let mut defaults = config::DEFAULT_DISPLAY_SETTINGS.write().unwrap();
+            prev_view = defaults.remove(keys::OPTION_VIEW_STYLE);
+            prev_scroll = defaults.remove(keys::OPTION_SCROLL_STYLE);
+        }
+
+        apply_kapi_desktop_display_defaults();
+
+        let fresh = config::UserDefaultConfig::default();
+        assert_eq!(fresh.get(keys::OPTION_VIEW_STYLE), "adaptive");
+        assert_eq!(fresh.get(keys::OPTION_SCROLL_STYLE), "scrollbar");
+
+        // Explicit peer migration updates legacy upstream defaults while preserving custom modes.
+        let mut legacy_peer = config::PeerConfig::default();
+        legacy_peer.view_style = "original".to_owned();
+        legacy_peer.scroll_style = "scrollauto".to_owned();
+        assert!(migrate_peer_display_defaults_fields(
+            &mut legacy_peer,
+            "adaptive",
+            "scrollbar"
+        ));
+        assert_eq!(legacy_peer.view_style, "adaptive");
+        assert_eq!(legacy_peer.scroll_style, "scrollbar");
+
+        let mut custom_peer = config::PeerConfig::default();
+        custom_peer.view_style = "custom".to_owned();
+        custom_peer.scroll_style = "scrolledge".to_owned();
+        assert!(!migrate_peer_display_defaults_fields(
+            &mut custom_peer,
+            "adaptive",
+            "scrollbar"
+        ));
+        assert_eq!(custom_peer.view_style, "custom");
+        assert_eq!(custom_peer.scroll_style, "scrolledge");
+
+        // Respect explicit user global override to keep original/scrollauto.
+        let mut opted_out_peer = config::PeerConfig::default();
+        opted_out_peer.view_style = "original".to_owned();
+        opted_out_peer.scroll_style = "scrollauto".to_owned();
+        assert!(!migrate_peer_display_defaults_fields(
+            &mut opted_out_peer,
+            "original",
+            "scrollauto"
+        ));
+        assert_eq!(opted_out_peer.view_style, "original");
+        assert_eq!(opted_out_peer.scroll_style, "scrollauto");
+
+        // Restore static DEFAULT_DISPLAY_SETTINGS state for test isolation.
+        let mut defaults = config::DEFAULT_DISPLAY_SETTINGS.write().unwrap();
+        match prev_view {
+            Some(v) => {
+                defaults.insert(keys::OPTION_VIEW_STYLE.to_owned(), v);
+            }
+            None => {
+                defaults.remove(keys::OPTION_VIEW_STYLE);
+            }
+        }
+        match prev_scroll {
+            Some(v) => {
+                defaults.insert(keys::OPTION_SCROLL_STYLE.to_owned(), v);
+            }
+            None => {
+                defaults.remove(keys::OPTION_SCROLL_STYLE);
+            }
+        }
     }
 }

@@ -81,6 +81,13 @@ const String kWindowEventRemoteWindowCoords = "remote_window_coords";
 const String kWindowEventSetFullscreen = "set_fullscreen";
 
 const String kWindowEventMoveTabToNewWindow = "move_tab_to_new_window";
+const String kWindowEventMoveTabToWindow = "move_tab_to_window";
+const String kWindowEventMergeAllRemoteTabs = "merge_all_remote_tabs";
+const String kWindowEventGetRemoteWindowTabBarRects =
+    "get_remote_window_tab_bar_rects";
+const String kWindowEventSetTabDropHighlight = "set_tab_drop_highlight";
+const String kWindowEventRemoteWindowCountChanged =
+    "remote_window_count_changed";
 const String kWindowEventGetCachedSessionData = "get_cached_session_data";
 const String kWindowEventOpenMonitorSession = "open_monitor_session";
 const String kWindowEventSyncPeerHashPassword = "sync_peer_hash_password";

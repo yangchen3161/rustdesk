@@ -6,8 +6,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/desktop/widgets/kapi_remote_tab_drag.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 
 /// must keep the order
 // ignore: constant_identifier_names
@@ -92,6 +94,225 @@ class RustDeskMultiWindowManager {
         _viewCameraWindows,
         jsonEncode(params),
       );
+    }
+  }
+
+  /// Move an existing remote session tab from [sourceWindowId] into an already-open
+  /// [targetWindowId] without disconnecting the underlying Rust session.
+  ///
+  /// Returns `true` if the lossless tab handoff was dispatched, `false` if skipped.
+  Future<bool> moveTabToWindow(
+    int sourceWindowId,
+    int targetWindowId,
+    String peerId,
+    String sessionId,
+    WindowType windowType, {
+    int? insertIndex,
+  }) async {
+    if (sourceWindowId == targetWindowId) return false;
+    if (windowType != WindowType.RemoteDesktop) return false;
+    if (!_remoteDesktopWindows.contains(targetWindowId) ||
+        !_activeWindows.contains(targetWindowId)) {
+      return false;
+    }
+
+    // Avoid duplicating a peer tab that already exists in the target window.
+    try {
+      final rawPeers = await DesktopMultiWindow.invokeMethod(
+        targetWindowId,
+        kWindowEventGetRemoteList,
+        '',
+      );
+      if (rawPeers is String && rawPeers.isNotEmpty) {
+        final existingPeers =
+            rawPeers.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty);
+        if (existingPeers.contains(peerId)) {
+          await DesktopMultiWindow.invokeMethod(
+            targetWindowId,
+            kWindowEventActiveSession,
+            peerId,
+          );
+          return false;
+        }
+      }
+    } catch (e) {
+      debugPrint('moveTabToWindow target peer check failed: $e');
+    }
+
+    final params = <String, dynamic>{
+      'type': windowType.index,
+      'id': peerId,
+      'tab_window_id': sourceWindowId,
+      'session_id': sessionId,
+      'skip_window_resize': true,
+      if (insertIndex != null) 'insert_index': insertIndex,
+    };
+    await DesktopMultiWindow.invokeMethod(
+      targetWindowId,
+      kWindowEventNewRemoteDesktop,
+      jsonEncode(params),
+    );
+    try {
+      await WindowController.fromWindowId(targetWindowId).show();
+    } catch (e) {
+      debugPrint('moveTabToWindow show target window failed: $e');
+    }
+    return true;
+  }
+
+  /// Merge every tab from all other active remote desktop windows into [targetWindowId].
+  /// Transfers tabs sequentially so each `RemotePage` mounts and completes its
+  /// `kWindowEventGetCachedSessionData(close: true)` handoff reliably.
+  Future<int> mergeAllRemoteTabsInto(int targetWindowId) async {
+    if (!_remoteDesktopWindows.contains(targetWindowId) ||
+        !_activeWindows.contains(targetWindowId)) {
+      return 0;
+    }
+    final otherWindows = _remoteDesktopWindows
+        .where((wId) => wId != targetWindowId && _activeWindows.contains(wId))
+        .toList();
+    int movedCount = 0;
+    for (final srcWindowId in otherWindows) {
+      String? rawSessionList;
+      try {
+        final res = await DesktopMultiWindow.invokeMethod(
+          srcWindowId,
+          kWindowEventGetSessionIdList,
+          '',
+        );
+        if (res is String) rawSessionList = res;
+      } catch (e) {
+        debugPrint(
+            'mergeAllRemoteTabsInto failed to query window $srcWindowId: $e');
+        continue;
+      }
+      if (rawSessionList == null || rawSessionList.trim().isEmpty) continue;
+
+      final entries = rawSessionList
+          .split(';')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      for (final entry in entries) {
+        final sep = entry.indexOf(',');
+        if (sep <= 0 || sep >= entry.length - 1) continue;
+        final peerId = entry.substring(0, sep).trim();
+        final sessionId = entry.substring(sep + 1).trim();
+        if (peerId.isEmpty || sessionId.isEmpty) continue;
+
+        final dispatched = await moveTabToWindow(
+          srcWindowId,
+          targetWindowId,
+          peerId,
+          sessionId,
+          WindowType.RemoteDesktop,
+        );
+        if (!dispatched) continue;
+        movedCount++;
+
+        // Wait briefly for the source tab to finish handing off & closing so
+        // PageView in target mounts each RemotePage cleanly in order.
+        for (int attempt = 0; attempt < 15; attempt++) {
+          await Future.delayed(const Duration(milliseconds: 80));
+          if (!_activeWindows.contains(srcWindowId)) break;
+          try {
+            final remaining = await DesktopMultiWindow.invokeMethod(
+              srcWindowId,
+              kWindowEventGetRemoteList,
+              '',
+            );
+            if (remaining is! String ||
+                !remaining
+                    .split(',')
+                    .map((e) => e.trim())
+                    .contains(peerId)) {
+              break;
+            }
+          } catch (_) {
+            break;
+          }
+        }
+      }
+    }
+    await _broadcastRemoteWindowCount();
+    return movedCount;
+  }
+
+  /// Queries all other active remote desktop windows for their screen frames and labels.
+  Future<List<Map<String, dynamic>>> getOtherRemoteWindowTabBarRects(
+      int excludeWindowId) async {
+    final targets = <Map<String, dynamic>>[];
+    for (final wId in List<int>.from(_remoteDesktopWindows)) {
+      if (wId == excludeWindowId || !_activeWindows.contains(wId)) continue;
+      try {
+        final frame = await WindowController.fromWindowId(wId).getFrame();
+        final rawPeers = await DesktopMultiWindow.invokeMethod(
+          wId,
+          kWindowEventGetRemoteList,
+          '',
+        );
+        final peers = rawPeers is String
+            ? rawPeers
+                .split(',')
+                .map((e) => e.trim())
+                .where((e) => e.isNotEmpty)
+                .toList()
+            : <String>[];
+        if (peers.isEmpty) continue;
+        final firstPeer = peers.first;
+        final alias = bind.mainGetPeerOptionSync(id: firstPeer, key: 'alias');
+        final firstLabel = getDesktopTabLabel(firstPeer, alias);
+        final title = peers.length > 1
+            ? '$firstLabel +${peers.length - 1}'
+            : firstLabel;
+        targets.add(
+          RemoteWindowTabBarTarget(
+            windowId: wId,
+            windowFrame: frame,
+            tabBarHeight: kDesktopRemoteTabBarHeight,
+            tabCount: peers.length,
+            title: title,
+          ).toJson(),
+        );
+      } catch (e) {
+        debugPrint(
+            'getOtherRemoteWindowTabBarRects failed for window $wId: $e');
+      }
+    }
+    return targets;
+  }
+
+  Future<void> setRemoteTabDropHighlight(
+      int targetWindowId, bool active) async {
+    if (!_remoteDesktopWindows.contains(targetWindowId) ||
+        !_activeWindows.contains(targetWindowId)) {
+      return;
+    }
+    try {
+      await DesktopMultiWindow.invokeMethod(
+        targetWindowId,
+        kWindowEventSetTabDropHighlight,
+        active ? '1' : '0',
+      );
+    } catch (e) {
+      debugPrint(
+          'setRemoteTabDropHighlight failed for window $targetWindowId: $e');
+    }
+  }
+
+  Future<void> _broadcastRemoteWindowCount() async {
+    final activeRemoteWindows = _remoteDesktopWindows
+        .where((wId) => _activeWindows.contains(wId))
+        .toList();
+    final countStr = activeRemoteWindows.length.toString();
+    for (final wId in activeRemoteWindows) {
+      try {
+        await DesktopMultiWindow.invokeMethod(
+          wId,
+          kWindowEventRemoteWindowCountChanged,
+          countStr,
+        );
+      } catch (_) {}
     }
   }
 
@@ -530,6 +751,7 @@ class RustDeskMultiWindowManager {
     for (final callback in _windowActiveCallbacks) {
       await callback.call();
     }
+    await _broadcastRemoteWindowCount();
   }
 
   Future<void> registerActiveWindow(int windowId) async {

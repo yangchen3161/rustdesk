@@ -2938,7 +2938,8 @@ class InputModel {
 
       if (edgeScroll) {
         canvasModel.edgeScrollMouse(x, y);
-      } else if (moveCanvas) {
+      } else if (moveCanvas &&
+          canvasModel.scrollStyle == ScrollStyle.scrollauto) {
         canvasModel.moveDesktopMouse(x, y);
       }
 

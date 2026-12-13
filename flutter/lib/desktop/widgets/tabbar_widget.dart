@@ -10,6 +10,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
 import 'package:flutter_hbb/desktop/pages/view_camera_page.dart';
+import 'package:flutter_hbb/desktop/widgets/kapi_remote_tab_drag.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -106,18 +107,24 @@ class DesktopTabController {
 
   int get length => state.value.tabs.length;
 
-  void add(TabInfo tab) {
+  void add(TabInfo tab, {int? insertIndex}) {
     if (!isDesktop) return;
     final index = state.value.tabs.indexWhere((e) => e.key == tab.key);
-    int toIndex;
+    int toIndex = 0;
     if (index >= 0) {
       toIndex = index;
     } else {
       state.update((val) {
-        val!.tabs.add(tab);
+        if (insertIndex != null) {
+          final clamped = insertIndex.clamp(0, val!.tabs.length);
+          val.tabs.insert(clamped, tab);
+          toIndex = clamped;
+        } else {
+          val!.tabs.add(tab);
+          toIndex = val.tabs.length - 1;
+        }
       });
       state.value.scrollController.itemCount = state.value.tabs.length;
-      toIndex = state.value.tabs.length - 1;
       assert(toIndex >= 0);
     }
     try {
@@ -127,6 +134,42 @@ class DesktopTabController {
       // call before binding controller will throw
       debugPrint("Failed to jumpTo: $e");
     }
+  }
+
+  /// Reorder a tab from [oldIndex] to [newIndex] while keeping the active tab selected.
+  bool reorder(int oldIndex, int newIndex) {
+    if (!isDesktop) return false;
+    final tabs = state.value.tabs;
+    if (oldIndex < 0 ||
+        oldIndex >= tabs.length ||
+        newIndex < 0 ||
+        newIndex >= tabs.length ||
+        oldIndex == newIndex) {
+      return false;
+    }
+    final selectedKey =
+        (state.value.selected >= 0 && state.value.selected < tabs.length)
+            ? tabs[state.value.selected].key
+            : null;
+    final moved = tabs.removeAt(oldIndex);
+    tabs.insert(newIndex, moved);
+    if (selectedKey != null) {
+      final updatedSelected = tabs.indexWhere((t) => t.key == selectedKey);
+      if (updatedSelected >= 0) {
+        state.value.selected = updatedSelected;
+      }
+    }
+    state.value.scrollController.itemCount = tabs.length;
+    state.refresh();
+    final targetPage = state.value.selected;
+    Future.microtask(() {
+      if (state.value.pageController.hasClients &&
+          targetPage >= 0 &&
+          targetPage < state.value.tabs.length) {
+        state.value.pageController.jumpToPage(targetPage);
+      }
+    });
+    return true;
   }
 
   void remove(int index) {
@@ -252,6 +295,8 @@ class DesktopTab extends StatefulWidget {
   final Color? selectedTabBackgroundColor;
   final Color? unSelectedTabBackgroundColor;
   final Color? selectedBorderColor;
+  final RemoteTabDragHandler? remoteTabDragHandler;
+  final RxBool? dropHighlight;
 
   final DesktopTabController controller;
 
@@ -277,6 +322,8 @@ class DesktopTab extends StatefulWidget {
     this.selectedTabBackgroundColor,
     this.unSelectedTabBackgroundColor,
     this.selectedBorderColor,
+    this.remoteTabDragHandler,
+    this.dropHighlight,
   }) : super(key: key);
 
   static RxString tablabelGetter(String peerId) {
@@ -525,18 +572,60 @@ class _DesktopTabState extends State<DesktopTab>
         if (stateGlobal.showTabBar.isTrue &&
             !(kUseCompatibleUiMode && isHideSingleItem())) {
           final showBottomDivider = _showTabBarBottomDivider(tabType);
-          return SizedBox(
+          final isDropHighlighted = widget.dropHighlight?.value == true;
+          return AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
             height: _kTabBarHeight,
-            child: Column(
+            decoration: isDropHighlighted
+                ? BoxDecoration(
+                    color: const Color(0xFF2563EB).withOpacity(0.14),
+                    border: const Border(
+                      bottom: BorderSide(color: Color(0xFF2563EB), width: 2),
+                    ),
+                  )
+                : null,
+            child: Stack(
               children: [
-                SizedBox(
-                  height:
-                      showBottomDivider ? _kTabBarHeight - 1 : _kTabBarHeight,
-                  child: _buildBar(),
+                Column(
+                  children: [
+                    SizedBox(
+                      height: showBottomDivider
+                          ? _kTabBarHeight - 1
+                          : (isDropHighlighted
+                              ? _kTabBarHeight - 2
+                              : _kTabBarHeight),
+                      child: _buildBar(),
+                    ),
+                    if (showBottomDivider)
+                      const Divider(
+                        height: 1,
+                      ),
+                  ],
                 ),
-                if (showBottomDivider)
-                  const Divider(
-                    height: 1,
+                if (isDropHighlighted)
+                  Positioned(
+                    right: 120,
+                    top: 5,
+                    child: IgnorePointer(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF2563EB),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          translate('Login') == '登录'
+                              ? '松开合并到此标签栏'
+                              : 'Drop to merge tab here',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
               ],
             ),
@@ -568,19 +657,30 @@ class _DesktopTabState extends State<DesktopTab>
 
               /// to-do refactor, separate connection state and UI state for remote session.
               /// [workaround] PageView children need an immutable list, after it has been passed into PageView
-              final tabLen = state.value.tabs.length;
-              if (tabLen == _tabWidgets.length) {
+              final tabs = state.value.tabs;
+              final tabLen = tabs.length;
+              bool prefixMatches(int count) {
+                for (int i = 0; i < count; i++) {
+                  if (!identical(_tabWidgets[i], tabs[i].page)) {
+                    return false;
+                  }
+                }
+                return true;
+              }
+
+              if (tabLen == _tabWidgets.length && prefixMatches(tabLen)) {
                 return _tabWidgets;
               } else if (_tabWidgets.isNotEmpty &&
-                  tabLen == _tabWidgets.length + 1) {
-                /// On add. Use the previous list(pointer) to prevent item's state init twice.
+                  tabLen == _tabWidgets.length + 1 &&
+                  prefixMatches(_tabWidgets.length)) {
+                /// On append. Use the previous list(pointer) to prevent item's state init twice.
                 /// *[_tabWidgets.isNotEmpty] means TabsWindow(remote_tab_page or file_manager_tab_page) opened before, but was hidden. In this case, we have to reload, otherwise the child can't be built.
-                _tabWidgets.add(state.value.tabs.last.page);
+                _tabWidgets.add(tabs.last.page);
                 return _tabWidgets;
               } else {
-                /// On remove or change. Use new list(pointer) to reload list children so that items loading order is normal.
+                /// On remove, reorder, or mid-list insert. Use new list(pointer) to keep PageView aligned with tab order.
                 /// the Widgets in list must enable [AutomaticKeepAliveClientMixin]
-                final newList = state.value.tabs.map((v) => v.page).toList();
+                final newList = tabs.map((v) => v.page).toList();
                 _tabWidgets = newList;
                 return newList;
               }
@@ -688,6 +788,7 @@ class _DesktopTabState extends State<DesktopTab>
                               unSelectedTabBackgroundColor:
                                   unSelectedTabBackgroundColor,
                               selectedBorderColor: selectedBorderColor,
+                              remoteTabDragHandler: widget.remoteTabDragHandler,
                             ))),
                   ],
                 ))),
@@ -938,6 +1039,7 @@ class _ListView extends StatelessWidget {
   final Color? selectedTabBackgroundColor;
   final Color? selectedBorderColor;
   final Color? unSelectedTabBackgroundColor;
+  final RemoteTabDragHandler? remoteTabDragHandler;
 
   Rx<DesktopTabState> get state => controller.state;
 
@@ -951,6 +1053,7 @@ class _ListView extends StatelessWidget {
     this.selectedTabBackgroundColor,
     this.unSelectedTabBackgroundColor,
     this.selectedBorderColor,
+    this.remoteTabDragHandler,
   });
 
   /// Check whether to show ListView
@@ -1024,11 +1127,305 @@ class _ListView extends StatelessWidget {
                     selectedBorderColor: selectedBorderColor,
                   ),
                 );
+                if (remoteTabDragHandler != null &&
+                    controller.tabType == DesktopTabType.remoteScreen) {
+                  return _DraggableRemoteTab(
+                    key: ValueKey('drag_${tab.key}'),
+                    peerId: tab.key,
+                    label: label,
+                    index: index,
+                    tabCount: state.value.tabs.length,
+                    handler: remoteTabDragHandler!,
+                    child: child,
+                  );
+                }
                 return GestureDetector(
                   onPanStart: (e) {},
                   child: child,
                 );
               }).toList()));
+  }
+}
+
+/// Supports dragging a remote desktop tab horizontally to reorder, vertically
+/// outside the tab bar to detach into an independent window, or across to
+/// another active remote window's tab bar to re-dock/merge without disconnecting.
+class _DraggableRemoteTab extends StatefulWidget {
+  final String peerId;
+  final Rx<String> label;
+  final int index;
+  final int tabCount;
+  final RemoteTabDragHandler handler;
+  final Widget child;
+
+  const _DraggableRemoteTab({
+    Key? key,
+    required this.peerId,
+    required this.label,
+    required this.index,
+    required this.tabCount,
+    required this.handler,
+    required this.child,
+  }) : super(key: key);
+
+  @override
+  State<_DraggableRemoteTab> createState() => _DraggableRemoteTabState();
+}
+
+class _DraggableRemoteTabState extends State<_DraggableRemoteTab> {
+  bool _dragging = false;
+  Offset? _dragStartLocal;
+  Offset? _dragCurrentLocal;
+  Rect? _ownWindowFrame;
+  List<RemoteWindowTabBarTarget> _otherTargets = const [];
+  RemoteTabDropAction _pendingAction = const RemoteTabDropAction.none();
+  int? _highlightedWindowId;
+  OverlayEntry? _dragPillEntry;
+
+  @override
+  void dispose() {
+    _clearDragVisuals();
+    super.dispose();
+  }
+
+  void _clearDragVisuals() {
+    _dragPillEntry?.remove();
+    _dragPillEntry = null;
+    final prevTarget = _highlightedWindowId;
+    _highlightedWindowId = null;
+    if (prevTarget != null) {
+      unawaited(widget.handler.setTargetDropHighlight(prevTarget, false));
+    }
+  }
+
+  double _coordinateScale(BuildContext context) {
+    if (isWindows) {
+      return MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
+    }
+    return 1.0;
+  }
+
+  void _onPanStart(DragStartDetails details) {
+    _dragging = true;
+    _dragStartLocal = details.globalPosition;
+    _dragCurrentLocal = details.globalPosition;
+    _pendingAction = const RemoteTabDropAction.none();
+    _ownWindowFrame = null;
+    _otherTargets = const [];
+    _showOrUpdateDragPill(details.globalPosition);
+
+    unawaited(() async {
+      final results = await Future.wait([
+        widget.handler.getOwnWindowFrame(),
+        widget.handler.getOtherTargets(),
+      ]);
+      if (!mounted || !_dragging) return;
+      _ownWindowFrame = results[0] as Rect?;
+      _otherTargets = results[1] as List<RemoteWindowTabBarTarget>;
+      if (_dragCurrentLocal != null) {
+        _evaluateAction(_dragCurrentLocal!);
+      }
+    }());
+  }
+
+  void _onPanUpdate(DragUpdateDetails details) {
+    if (!_dragging) return;
+    _dragCurrentLocal = details.globalPosition;
+    _evaluateAction(details.globalPosition);
+    _showOrUpdateDragPill(details.globalPosition);
+  }
+
+  void _evaluateAction(Offset currentLocal) {
+    final start = _dragStartLocal;
+    if (start == null) return;
+    final action = resolveRemoteTabDropAction(
+      sourceWindowId: widget.handler.getWindowId(),
+      sourceTabCount: widget.tabCount,
+      sourceTabIndex: widget.index,
+      dragStartLocal: start,
+      dragCurrentLocal: currentLocal,
+      sourceWindowFrame: _ownWindowFrame,
+      otherTargets: _otherTargets,
+      coordinateScale: _coordinateScale(context),
+    );
+    _pendingAction = action;
+
+    final nextHighlight =
+        action.type == RemoteTabDropActionType.mergeIntoWindow
+            ? action.targetWindowId
+            : null;
+    if (nextHighlight != _highlightedWindowId) {
+      final prev = _highlightedWindowId;
+      _highlightedWindowId = nextHighlight;
+      if (prev != null) {
+        unawaited(widget.handler.setTargetDropHighlight(prev, false));
+      }
+      if (nextHighlight != null) {
+        unawaited(widget.handler.setTargetDropHighlight(nextHighlight, true));
+      }
+    }
+  }
+
+  void _showOrUpdateDragPill(Offset globalPos) {
+    if (_dragPillEntry == null) {
+      final overlay = Overlay.maybeOf(context);
+      if (overlay == null) return;
+      _dragPillEntry = OverlayEntry(
+        builder: (ctx) => _buildDragPill(ctx),
+      );
+      overlay.insert(_dragPillEntry!);
+    } else {
+      _dragPillEntry!.markNeedsBuild();
+    }
+  }
+
+  Widget _buildDragPill(BuildContext context) {
+    final pos = _dragCurrentLocal ?? Offset.zero;
+    final isZh = translate('Login') == '登录';
+    final label = widget.label.value;
+    IconData icon;
+    String subtitle;
+    Color accent;
+    switch (_pendingAction.type) {
+      case RemoteTabDropActionType.mergeIntoWindow:
+        icon = Icons.call_merge_rounded;
+        final targetName = (_pendingAction.targetWindowTitle ?? '').isNotEmpty
+            ? _pendingAction.targetWindowTitle!
+            : (isZh ? '目标窗口' : 'target window');
+        subtitle = isZh ? '松开合并到「$targetName」' : 'Drop to merge into "$targetName"';
+        accent = const Color(0xFF2563EB);
+        break;
+      case RemoteTabDropActionType.detachToNewWindow:
+        icon = Icons.open_in_new_rounded;
+        subtitle = isZh ? '松开拆分为独立窗口' : 'Drop to open in new window';
+        accent = const Color(0xFF1D4ED8);
+        break;
+      case RemoteTabDropActionType.reorder:
+        icon = Icons.swap_horiz_rounded;
+        subtitle = isZh ? '松开调整标签顺序' : 'Drop to reorder tab';
+        accent = const Color(0xFF475569);
+        break;
+      case RemoteTabDropActionType.none:
+        icon = Icons.drag_indicator_rounded;
+        if (_otherTargets.isNotEmpty && widget.tabCount == 1) {
+          subtitle = isZh
+              ? '拖到其他远控窗口标签栏可合并'
+              : 'Drag onto another remote tab bar to merge';
+        } else if (widget.tabCount > 1) {
+          subtitle = isZh
+              ? '左右拖动排序 · 向下拖出独立窗口'
+              : 'Drag to reorder or pull out';
+        } else {
+          subtitle = isZh ? '移动标签' : 'Dragging tab';
+        }
+        accent = const Color(0xFF64748B);
+        break;
+    }
+
+    final size = MediaQuery.maybeSizeOf(context) ?? const Size(1280, 720);
+    final left = (pos.dx + 12).clamp(8.0, max(8.0, size.width - 250.0)).toDouble();
+    final top = (pos.dy + 14).clamp(8.0, max(8.0, size.height - 56.0)).toDouble();
+
+    return Positioned(
+      left: left,
+      top: top,
+      child: IgnorePointer(
+        child: Material(
+          color: Colors.transparent,
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 260),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: const Color(0xFF111827).withOpacity(0.92),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: accent, width: 1.5),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x33000000),
+                  blurRadius: 12,
+                  offset: Offset(0, 4),
+                ),
+              ],
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 15, color: Colors.white),
+                const SizedBox(width: 7),
+                Flexible(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Color(0xFFCBD5E1),
+                          fontSize: 10.5,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _finishDrag({required bool cancelled}) {
+    if (!_dragging) return;
+    final action = cancelled ? const RemoteTabDropAction.none() : _pendingAction;
+    _dragging = false;
+    _dragStartLocal = null;
+    _dragCurrentLocal = null;
+    _pendingAction = const RemoteTabDropAction.none();
+    _clearDragVisuals();
+
+    switch (action.type) {
+      case RemoteTabDropActionType.reorder:
+        if (action.targetTabIndex != null) {
+          widget.handler.onReorderTab(widget.index, action.targetTabIndex!);
+        }
+        break;
+      case RemoteTabDropActionType.detachToNewWindow:
+        unawaited(widget.handler.onDetachTab(widget.peerId));
+        break;
+      case RemoteTabDropActionType.mergeIntoWindow:
+        if (action.targetWindowId != null) {
+          unawaited(widget.handler
+              .onMergeTabToWindow(widget.peerId, action.targetWindowId!));
+        }
+        break;
+      case RemoteTabDropActionType.none:
+        break;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onPanStart: _onPanStart,
+      onPanUpdate: _onPanUpdate,
+      onPanEnd: (_) => _finishDrag(cancelled: false),
+      onPanCancel: () => _finishDrag(cancelled: true),
+      child: widget.child,
+    );
   }
 }
 

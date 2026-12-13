@@ -10,6 +10,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
+import 'package:flutter_hbb/desktop/widgets/kapi_remote_tab_drag.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
@@ -49,6 +50,9 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
   String? peerId;
   bool _isScreenRectSet = false;
   int? _display;
+  final RxBool _dropHighlight = false.obs;
+  final RxInt _otherRemoteWindowsCount = 0.obs;
+  List<RemoteWindowTabBarTarget> _cachedOtherTargets = const [];
 
   var connectionMap = RxList<Widget>.empty(growable: true);
 
@@ -115,6 +119,8 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
   void initState() {
     super.initState();
 
+    unawaited(_refreshOtherRemoteTargets());
+
     if (!_isScreenRectSet) {
       Future.delayed(Duration.zero, () {
         restoreWindowPosition(
@@ -129,6 +135,107 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     }
   }
 
+  Future<List<RemoteWindowTabBarTarget>> _refreshOtherRemoteTargets() async {
+    try {
+      final raw = await DesktopMultiWindow.invokeMethod(
+        kMainWindowId,
+        kWindowEventGetRemoteWindowTabBarRects,
+        windowId().toString(),
+      );
+      if (raw is String && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          final parsed = decoded
+              .map(RemoteWindowTabBarTarget.fromJson)
+              .whereType<RemoteWindowTabBarTarget>()
+              .toList();
+          _cachedOtherTargets = parsed;
+          _otherRemoteWindowsCount.value = parsed.length;
+          return parsed;
+        }
+      }
+    } catch (e) {
+      debugPrint('Failed to fetch other remote window targets: $e');
+    }
+    _cachedOtherTargets = const [];
+    _otherRemoteWindowsCount.value = 0;
+    return const [];
+  }
+
+  RemotePage? _findRemotePageByKey(String key) {
+    final tab = tabController.state.value.tabs
+        .firstWhereOrNull((element) => element.key == key);
+    if (tab?.page is RemotePage) {
+      return tab!.page as RemotePage;
+    }
+    return null;
+  }
+
+  Future<void> _detachTabByKey(String key) async {
+    if (tabController.state.value.tabs.length <= 1) return;
+    final remotePage = _findRemotePageByKey(key);
+    if (remotePage == null || !remotePage.ffi.ffiModel.pi.isSet.isTrue) return;
+    await DesktopMultiWindow.invokeMethod(
+      kMainWindowId,
+      kWindowEventMoveTabToNewWindow,
+      '${windowId()},$key,${remotePage.ffi.sessionId},RemoteDesktop',
+    );
+  }
+
+  Future<void> _mergeTabToWindow(String key, int targetWindowId) async {
+    final remotePage = _findRemotePageByKey(key);
+    if (remotePage == null || !remotePage.ffi.ffiModel.pi.isSet.isTrue) return;
+    await DesktopMultiWindow.invokeMethod(
+      kMainWindowId,
+      kWindowEventMoveTabToWindow,
+      jsonEncode({
+        'source_window_id': windowId(),
+        'target_window_id': targetWindowId,
+        'peer_id': key,
+        'session_id': remotePage.ffi.sessionId.toString(),
+        'window_type': 'RemoteDesktop',
+      }),
+    );
+  }
+
+  Future<void> _mergeAllRemoteTabsHere() async {
+    await DesktopMultiWindow.invokeMethod(
+      kMainWindowId,
+      kWindowEventMergeAllRemoteTabs,
+      windowId().toString(),
+    );
+    await _refreshOtherRemoteTargets();
+  }
+
+  late final RemoteTabDragHandler _remoteTabDragHandler = RemoteTabDragHandler(
+    getWindowId: windowId,
+    getOwnWindowFrame: () async {
+      try {
+        return await WindowController.fromWindowId(windowId()).getFrame();
+      } catch (_) {
+        return null;
+      }
+    },
+    getOtherTargets: _refreshOtherRemoteTargets,
+    setTargetDropHighlight: (targetWindowId, active) async {
+      try {
+        await DesktopMultiWindow.invokeMethod(
+          kMainWindowId,
+          kWindowEventSetTabDropHighlight,
+          jsonEncode({
+            'target_window_id': targetWindowId,
+            'active': active,
+          }),
+        );
+      } catch (_) {}
+    },
+    onReorderTab: (oldIndex, newIndex) {
+      tabController.reorder(oldIndex, newIndex);
+    },
+    onDetachTab: _detachTabByKey,
+    onMergeTabToWindow: _mergeTabToWindow,
+  );
+
   @override
   Widget build(BuildContext context) {
     final child = Scaffold(
@@ -136,10 +243,27 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       body: DesktopTab(
         controller: tabController,
         onWindowCloseButton: handleWindowCloseButton,
+        remoteTabDragHandler: _remoteTabDragHandler,
+        dropHighlight: _dropHighlight,
         tail: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             _RelativeMouseModeHint(tabController: tabController),
+            Obx(() {
+              if (_otherRemoteWindowsCount.value <= 0) {
+                return const SizedBox.shrink();
+              }
+              final isZh = translate('Login') == '登录';
+              return ActionIcon(
+                message: isZh
+                    ? '合并所有远控标签到此窗口'
+                    : 'Merge all remote tabs into this window',
+                icon: Icons.call_merge_rounded,
+                iconSize: 15,
+                onTap: () => unawaited(_mergeAllRemoteTabsHere()),
+                isClose: false,
+              );
+            }),
             const AddButton(),
           ],
         ),
@@ -269,6 +393,8 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       ),
     ]);
 
+    final isZh = translate('Login') == '登录';
+    int insertAt = 1;
     if (tabController.state.value.tabs.length > 1) {
       final splitAction = MenuEntryButton<String>(
         childBuilder: (TextStyle? style) => Text(
@@ -284,7 +410,43 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         },
         padding: padding,
       );
-      menu.insert(1, splitAction);
+      menu.insert(insertAt++, splitAction);
+    }
+
+    if (_otherRemoteWindowsCount.value > 0) {
+      for (final target in _cachedOtherTargets.take(4)) {
+        final label = target.title.isNotEmpty
+            ? target.title
+            : '#${target.windowId}';
+        menu.insert(
+          insertAt++,
+          MenuEntryButton<String>(
+            childBuilder: (TextStyle? style) => Text(
+              isZh ? '合并到「$label」' : 'Merge into "$label"',
+              style: style,
+            ),
+            proc: () async {
+              await _mergeTabToWindow(key, target.windowId);
+              cancelFunc();
+            },
+            padding: padding,
+          ),
+        );
+      }
+      menu.insert(
+        insertAt++,
+        MenuEntryButton<String>(
+          childBuilder: (TextStyle? style) => Text(
+            isZh ? '合并所有远控标签到此窗口' : 'Merge all remote tabs here',
+            style: style,
+          ),
+          proc: () async {
+            await _mergeAllRemoteTabsHere();
+            cancelFunc();
+          },
+          padding: padding,
+        ),
+      );
     }
 
     if (perms['restart'] != false &&
@@ -419,6 +581,8 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       final tabWindowId = args['tab_window_id'];
       final display = args['display'];
       final displays = args['displays'];
+      final insertIndex = args['insert_index'] as int?;
+      final skipWindowResize = args['skip_window_resize'] == true;
       final screenRect = parseParamScreenRect(args);
       final prePeerCount = tabController.length;
       Future.delayed(Duration.zero, () async {
@@ -426,43 +590,48 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           await WindowController.fromWindowId(windowId()).setFullscreen(false);
           stateGlobal.setFullscreen(false, procWnd: false);
         }
-        await setNewConnectWindowFrame(windowId(), id!, prePeerCount,
-            WindowType.RemoteDesktop, display, screenRect);
+        if (!(skipWindowResize && prePeerCount > 0)) {
+          await setNewConnectWindowFrame(windowId(), id!, prePeerCount,
+              WindowType.RemoteDesktop, display, screenRect);
+        }
         Future.delayed(Duration(milliseconds: isWindows ? 100 : 0), () async {
           await windowOnTop(windowId());
         });
       });
       ConnectionTypeState.init(id);
-      tabController.add(TabInfo(
-        key: id,
-        label: id,
-        selectedIcon: selectedIcon,
-        unselectedIcon: unselectedIcon,
-        onTabCloseButton: () async {
-          if (await desktopTryShowTabAuditDialogCloseCancelled(
+      tabController.add(
+        TabInfo(
+          key: id,
+          label: id,
+          selectedIcon: selectedIcon,
+          unselectedIcon: unselectedIcon,
+          onTabCloseButton: () async {
+            if (await desktopTryShowTabAuditDialogCloseCancelled(
+              id: id,
+              tabController: tabController,
+            )) {
+              return;
+            }
+            tabController.closeBy(id);
+          },
+          page: RemotePage(
+            key: ValueKey(id),
             id: id,
+            sessionId: sessionId == null ? null : SessionID(sessionId),
+            tabWindowId: tabWindowId,
+            display: display,
+            displays: displays?.cast<int>(),
+            password: args['password'],
+            loginMethod: args['loginMethod'] ?? '',
+            toolbarState: ToolbarState(),
             tabController: tabController,
-          )) {
-            return;
-          }
-          tabController.closeBy(id);
-        },
-        page: RemotePage(
-          key: ValueKey(id),
-          id: id,
-          sessionId: sessionId == null ? null : SessionID(sessionId),
-          tabWindowId: tabWindowId,
-          display: display,
-          displays: displays?.cast<int>(),
-          password: args['password'],
-          loginMethod: args['loginMethod'] ?? '',
-          toolbarState: ToolbarState(),
-          tabController: tabController,
-          switchUuid: switchUuid,
-          forceRelay: args['forceRelay'],
-          isSharedPassword: args['isSharedPassword'],
+            switchUuid: switchUuid,
+            forceRelay: args['forceRelay'],
+            isSharedPassword: args['isSharedPassword'],
+          ),
         ),
-      ));
+        insertIndex: insertIndex,
+      );
     } else if (call.method == kWindowDisableGrabKeyboard) {
       // ???
     } else if (call.method == "onDestroy") {
@@ -539,6 +708,16 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       }
     } else if (call.method == kWindowEventSetFullscreen) {
       stateGlobal.setFullscreen(call.arguments == 'true');
+    } else if (call.method == kWindowEventSetTabDropHighlight) {
+      _dropHighlight.value = call.arguments.toString() == '1';
+    } else if (call.method == kWindowEventRemoteWindowCountChanged) {
+      final total = int.tryParse(call.arguments.toString()) ?? 1;
+      _otherRemoteWindowsCount.value = total > 1 ? total - 1 : 0;
+      if (total > 1) {
+        unawaited(_refreshOtherRemoteTargets());
+      } else {
+        _cachedOtherTargets = const [];
+      }
     }
     _update_remote_count();
     return returnValue;

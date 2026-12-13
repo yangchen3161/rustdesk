@@ -278,6 +278,68 @@ class KapiPeerThumbnailStore {
     return _enqueueDiskOp(() => _loadIndexLocked(startGlobalGen));
   }
 
+  /// Re-scans the thumbnail directory to pick up JPEGs written by other
+  /// desktop multi-window engines (e.g. a remote session sub-window).
+  Future<void> refreshFromDisk() {
+    final startGlobalGen = _globalGeneration;
+    return _enqueueDiskOp(() => _refreshIndexLocked(startGlobalGen));
+  }
+
+  Future<void> _refreshIndexLocked(int startGlobalGen) async {
+    if (_globalGeneration != startGlobalGen) return;
+    final dir = await _ensureDir(createIfMissing: false);
+    if (dir == null) return;
+    try {
+      final seenKeys = <String>{};
+      var changed = false;
+      await for (final entity in dir.list(followLinks: false)) {
+        if (_globalGeneration != startGlobalGen) return;
+        if (entity is! File) continue;
+        final name = entity.uri.pathSegments.isNotEmpty
+            ? entity.uri.pathSegments.last
+            : '';
+        if (!name.endsWith('.jpg')) continue;
+        final stem = name.substring(0, name.length - 4);
+        final key = sanitizeKapiPeerThumbnailKey(stem);
+        if (key.isEmpty || key != stem) continue;
+        try {
+          final stat = await entity.stat();
+          if (stat.size <= 0) continue;
+          seenKeys.add(key);
+          final prev = _entries[key];
+          if (prev == null ||
+              prev.filePath != entity.path ||
+              stat.modified.isAfter(prev.updatedAt)) {
+            _evictFileImage(entity.path);
+            _entries[key] = KapiPeerThumbnailMeta(
+              peerKey: key,
+              filePath: entity.path,
+              updatedAt: stat.modified,
+              version: (prev?.version ?? 0) + 1,
+            );
+            changed = true;
+          }
+        } catch (_) {}
+      }
+      if (_globalGeneration != startGlobalGen) return;
+      final removed =
+          _entries.keys.where((k) => !seenKeys.contains(k)).toList();
+      for (final key in removed) {
+        final old = _entries.remove(key);
+        if (old != null) {
+          _evictFileImage(old.filePath);
+          changed = true;
+        }
+      }
+      _initialized = true;
+      if (changed) {
+        revision.value++;
+      }
+    } catch (e) {
+      debugPrint('[kapi_thumb] refresh index failed: $e');
+    }
+  }
+
   Future<void> _loadIndexLocked(int startGlobalGen) async {
     if (_initialized || _globalGeneration != startGlobalGen) return;
     final dir = await _ensureDir(createIfMissing: false);

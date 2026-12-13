@@ -1,11 +1,15 @@
 import 'dart:async';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
+import 'package:flutter_hbb/models/kapi_peer_thumbnail_store.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 
 import '../../consts.dart';
@@ -115,6 +119,12 @@ class _RemotePageState extends State<RemotePage>
   late RxBool _remoteCursorMoved;
   late RxBool _keyboardEnabled;
   final _uniqueKey = UniqueKey();
+  final GlobalKey _thumbnailBoundaryKey = GlobalKey();
+  Timer? _thumbnailInitialTimer;
+  Timer? _thumbnailPeriodicTimer;
+  bool _thumbnailCaptureInFlight = false;
+  late final int _thumbnailSessionStoreGen =
+      KapiPeerThumbnailStore.instance.globalGeneration;
 
   var _blockableOverlayState = BlockableOverlayState();
 
@@ -176,6 +186,7 @@ class _RemotePageState extends State<RemotePage>
             tabController: widget.tabController,
             toolbarState: widget.toolbarState);
         registerToolbarShortcuts(context, widget.id, _ffi);
+        _scheduleDesktopThumbnailCapture();
       }
     });
     _ffi.canvasModel.initializeEdgeScrollFallback(this);
@@ -652,6 +663,8 @@ class _RemotePageState extends State<RemotePage>
 
   @override
   Future<void> dispose() async {
+    _thumbnailInitialTimer?.cancel();
+    _thumbnailPeriodicTimer?.cancel();
     final closeSession = closeSessionOnDispose.remove(widget.id) ?? true;
 
     // https://github.com/flutter/flutter/issues/64935
@@ -958,6 +971,129 @@ class _RemotePageState extends State<RemotePage>
     );
   }
 
+  void _scheduleDesktopThumbnailCapture() {
+    if (isWeb) return;
+    _thumbnailInitialTimer?.cancel();
+    _thumbnailPeriodicTimer?.cancel();
+    _thumbnailInitialTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) unawaited(_captureDesktopThumbnail());
+    });
+    _thumbnailPeriodicTimer = Timer.periodic(
+      const Duration(seconds: 45),
+      (_) {
+        if (mounted && _isSelectedTab) {
+          unawaited(_captureDesktopThumbnail());
+        }
+      },
+    );
+  }
+
+  Future<void> _captureDesktopThumbnail() async {
+    if (_thumbnailCaptureInFlight || isWeb) return;
+    if (_ffi.closed || _ffi.ffiModel.pi.isSet.isFalse) return;
+    if (KapiPeerThumbnailStore.instance.globalGeneration !=
+        _thumbnailSessionStoreGen) {
+      return;
+    }
+    _thumbnailCaptureInFlight = true;
+    try {
+      Uint8List? rgbaBytes;
+      int outWidth = 0;
+      int outHeight = 0;
+
+      final imageModel = _ffi.imageModel;
+      final softImage = imageModel.image;
+      final usingTexture =
+          imageModel.useTextureRender || _ffi.ffiModel.pi.forceTextureRender;
+
+      if (!usingTexture && softImage != null) {
+        final srcW = softImage.width;
+        final srcH = softImage.height;
+        if (srcW > 0 && srcH > 0) {
+          final scale = math.min(
+            1.0,
+            math.min(
+              kKapiThumbnailMaxWidth / srcW,
+              kKapiThumbnailMaxHeight / srcH,
+            ),
+          );
+          final targetW = math.max(1, (srcW * scale).round());
+          final targetH = math.max(1, (srcH * scale).round());
+          final recorder = ui.PictureRecorder();
+          final canvas = Canvas(recorder);
+          canvas.drawImageRect(
+            softImage,
+            Rect.fromLTWH(0, 0, srcW.toDouble(), srcH.toDouble()),
+            Rect.fromLTWH(0, 0, targetW.toDouble(), targetH.toDouble()),
+            Paint()..filterQuality = FilterQuality.medium,
+          );
+          final picture = recorder.endRecording();
+          ui.Image? resized;
+          try {
+            resized = await picture.toImage(targetW, targetH);
+            final byteData =
+                await resized.toByteData(format: ui.ImageByteFormat.rawRgba);
+            if (byteData != null) {
+              rgbaBytes = byteData.buffer.asUint8List();
+              outWidth = resized.width;
+              outHeight = resized.height;
+            }
+          } finally {
+            resized?.dispose();
+            picture.dispose();
+          }
+        }
+      } else {
+        final renderObj =
+            _thumbnailBoundaryKey.currentContext?.findRenderObject();
+        if (renderObj is RenderRepaintBoundary &&
+            renderObj.attached &&
+            renderObj.hasSize &&
+            renderObj.size.width > 0 &&
+            renderObj.size.height > 0) {
+          final ratio = math
+              .min(
+                kKapiThumbnailMaxWidth / renderObj.size.width,
+                kKapiThumbnailMaxHeight / renderObj.size.height,
+              )
+              .clamp(0.05, 1.0)
+              .toDouble();
+          ui.Image? snapshot;
+          try {
+            snapshot = await renderObj.toImage(pixelRatio: ratio);
+            final byteData =
+                await snapshot.toByteData(format: ui.ImageByteFormat.rawRgba);
+            if (byteData != null) {
+              rgbaBytes = byteData.buffer.asUint8List();
+              outWidth = snapshot.width;
+              outHeight = snapshot.height;
+            }
+          } finally {
+            snapshot?.dispose();
+          }
+        }
+      }
+
+      if (rgbaBytes != null &&
+          outWidth > 0 &&
+          outHeight > 0 &&
+          KapiPeerThumbnailStore.instance.globalGeneration ==
+              _thumbnailSessionStoreGen) {
+        await KapiPeerThumbnailStore.instance.saveRgba(
+          peerId: widget.id,
+          rgba: rgbaBytes,
+          width: outWidth,
+          height: outHeight,
+          expectedGlobalGeneration: _thumbnailSessionStoreGen,
+        );
+      }
+    } catch (e) {
+      debugPrint('[kapi_thumb] desktop capture skipped: $e');
+    } finally {
+      _thumbnailCaptureInFlight = false;
+    }
+  }
+
   Widget getBodyForDesktop(BuildContext context) {
     var paints = <Widget>[
       MouseRegion(
@@ -977,16 +1113,19 @@ class _RemotePageState extends State<RemotePage>
                   ? Container(color: Colors.transparent)
                   : Obx(() {
                       _ffi.textureModel.updateCurrentDisplay(peerDisplay.value);
-                      return ImagePaint(
-                        id: widget.id,
-                        zoomCursor: _zoomCursor,
-                        cursorOverImage: _cursorOverImage,
-                        keyboardEnabled: _keyboardEnabled,
-                        remoteCursorMoved: _remoteCursorMoved,
-                        listenerBuilder: (child) =>
-                            _buildRawTouchAndPointerRegion(
-                                child, enterView, leaveView),
-                        ffi: _ffi,
+                      return RepaintBoundary(
+                        key: _thumbnailBoundaryKey,
+                        child: ImagePaint(
+                          id: widget.id,
+                          zoomCursor: _zoomCursor,
+                          cursorOverImage: _cursorOverImage,
+                          keyboardEnabled: _keyboardEnabled,
+                          remoteCursorMoved: _remoteCursorMoved,
+                          listenerBuilder: (child) =>
+                              _buildRawTouchAndPointerRegion(
+                                  child, enterView, leaveView),
+                          ffi: _ffi,
+                        ),
                       );
                     }),
             );
@@ -1476,8 +1615,9 @@ class CursorPaint extends StatelessWidget {
 
     double cx = c.x;
     double cy = c.y;
-    if (c.viewStyle.style == kRemoteViewStyleOriginal &&
-        c.scrollStyle == ScrollStyle.scrollbar) {
+    if ((c.viewStyle.style == kRemoteViewStyleOriginal ||
+            c.viewStyle.style == kRemoteViewStyleCustom) &&
+        c.scrollStyle != ScrollStyle.scrollauto) {
       final rect = c.parent.target!.ffiModel.rect;
       if (rect == null) {
         // unreachable!

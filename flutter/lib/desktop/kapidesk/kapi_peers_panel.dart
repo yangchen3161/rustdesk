@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -12,6 +14,7 @@ import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
 import 'package:flutter_hbb/models/kapi_active_session_service.dart';
+import 'package:flutter_hbb/models/kapi_peer_thumbnail_store.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -26,11 +29,68 @@ enum KapiPeerCardAction {
   fileTransfer,
   shareDevice,
   toggleFavorite,
+  moveUp,
+  moveDown,
   addToMyDevices,
   rename,
   forgetPassword,
   unbindDevice,
   remove,
+}
+
+const String kOptionKapiDesktopPeerOrderPrefix = 'kapi-desktop-peer-order-';
+
+/// Applies a user-saved custom peer ordering within each rank tier (e.g. keeping
+/// self first, favorites pinned at top, then regular peers) while preserving
+/// original relative order for any newly added peer IDs.
+List<T> applyKapiDesktopCustomPeerOrder<T>(
+  List<T> items, {
+  required String Function(T) idOf,
+  required int Function(T) tierOf,
+  required List<String> savedOrder,
+}) {
+  if (items.length <= 1) return List<T>.of(items);
+  final orderIndex = <String, int>{};
+  for (var i = 0; i < savedOrder.length; i++) {
+    final clean = trimID(savedOrder[i]);
+    if (clean.isNotEmpty) {
+      orderIndex.putIfAbsent(clean, () => i);
+    }
+  }
+  final indexed = items.asMap().entries.toList();
+  indexed.sort((a, b) {
+    final tierDiff = tierOf(a.value).compareTo(tierOf(b.value));
+    if (tierDiff != 0) return tierDiff;
+    final idA = trimID(idOf(a.value));
+    final idB = trimID(idOf(b.value));
+    final posA = orderIndex[idA];
+    final posB = orderIndex[idB];
+    if (posA != null && posB != null) return posA.compareTo(posB);
+    if (posA != null) return -1;
+    if (posB != null) return 1;
+    return a.key.compareTo(b.key);
+  });
+  return indexed.map((e) => e.value).toList(growable: false);
+}
+
+/// Computes an updated peer ID ordering list after moving [draggedId] onto
+/// [targetId] within the currently displayed [currentIds].
+List<String> reorderKapiDesktopPeerIds({
+  required List<String> currentIds,
+  required String draggedId,
+  required String targetId,
+}) {
+  final list = currentIds.map(trimID).where((e) => e.isNotEmpty).toList();
+  final cleanDragged = trimID(draggedId);
+  final cleanTarget = trimID(targetId);
+  final fromIdx = list.indexOf(cleanDragged);
+  final toIdx = list.indexOf(cleanTarget);
+  if (fromIdx < 0 || toIdx < 0 || fromIdx == toIdx) {
+    return list;
+  }
+  final item = list.removeAt(fromIdx);
+  list.insert(toIdx, item);
+  return list;
 }
 
 @immutable
@@ -136,13 +196,12 @@ bool resolveKapiPeerOnline({
 }
 
 /// Computes the ordered list of visible segmented tabs for the KapiDesk desktop
-/// device panel.
+/// device panel (Demo 3 — aligned with mobile `mobile_home_peers.dart`).
 ///
-/// - Logged-in users see a compact 3-tab structure (`我的设备`, `共享设备`,
-///   `最近`), where favorites pin to the top of each list and `最近` merges
-///   local favorites, recent sessions, and LAN discovery.
-/// - Unlogged users see `最近` (with favorites pinned first) and `局域网`
-///   (when discovery is enabled).
+/// - Logged-in users see a clean 2-tab structure (`我的设备`, `共享设备`), where
+///   favorites pin to the top of each list (zero extra `最近`/`局域网` clutter).
+/// - Unlogged users (or when address books & groups are disabled) fall back to
+///   `最近` and `局域网` (when discovery is enabled).
 List<KapiPeerTabKind> computeKapiPeerTabs({
   required bool isLoggedIn,
   required bool discoveryEnabled,
@@ -153,8 +212,11 @@ List<KapiPeerTabKind> computeKapiPeerTabs({
   if (isLoggedIn) {
     if (abEnabled) tabs.add(KapiPeerTabKind.myDevices);
     if (abEnabled || groupEnabled) tabs.add(KapiPeerTabKind.shared);
+    if (tabs.isNotEmpty) {
+      return tabs;
+    }
     tabs.add(KapiPeerTabKind.recent);
-    if (tabs.length == 1 && discoveryEnabled) {
+    if (discoveryEnabled) {
       tabs.add(KapiPeerTabKind.lan);
     }
     return tabs;
@@ -301,6 +363,8 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   bool _windowActive = true;
   Set<String> _favoriteIds = const <String>{};
   final Map<String, bool> _onlineOverrides = <String, bool>{};
+  final Map<KapiPeerTabKind, List<String>> _customOrders =
+      <KapiPeerTabKind, List<String>>{};
   Set<String> _lastQueriedIds = const <String>{};
   String _myPeerId = '';
 
@@ -318,6 +382,9 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         .addPeerUpdateListener(_groupListenerKey, _onCloudPeersUpdated);
     KapiActiveSessionStore.instance.addListener(_onActiveSessionsChanged);
     KapiActiveSessionStore.instance.acquirePolling();
+    KapiPeerThumbnailStore.instance.revision.addListener(_onThumbnailsChanged);
+    unawaited(KapiPeerThumbnailStore.instance.ensureInitialized());
+    _loadCustomOrders();
     _myPeerId = trimID(widget.myId.trim());
     unawaited(bind.mainGetMyId().then((id) {
       final clean = trimID(id.trim());
@@ -399,6 +466,8 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     gFFI.groupModel.removePeerUpdateListener(_groupListenerKey);
     KapiActiveSessionStore.instance.removeListener(_onActiveSessionsChanged);
     KapiActiveSessionStore.instance.releasePolling();
+    KapiPeerThumbnailStore.instance.revision
+        .removeListener(_onThumbnailsChanged);
     platformFFI.unregisterEventHandler(
       'callback_query_onlines',
       _onlineHandlerName,
@@ -412,6 +481,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   void onWindowFocus() {
     _windowActive = true;
     KapiActiveSessionStore.instance.setBackgrounded(false);
+    unawaited(KapiPeerThumbnailStore.instance.refreshFromDisk());
     _queryVisibleOnlines(force: true);
   }
 
@@ -424,6 +494,35 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   void _onActiveSessionsChanged() {
     if (!mounted) return;
     setState(() {});
+  }
+
+  void _onThumbnailsChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  void _loadCustomOrders() {
+    for (final tab in KapiPeerTabKind.values) {
+      final raw = bind.getLocalFlutterOption(
+          k: '$kOptionKapiDesktopPeerOrderPrefix${tab.name}');
+      if (raw.isEmpty) continue;
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          _customOrders[tab] =
+              decoded.map((e) => e.toString()).where((e) => e.isNotEmpty).toList();
+        }
+      } catch (_) {}
+    }
+  }
+
+  void _saveCustomOrder(KapiPeerTabKind tab, List<String> ids) {
+    _customOrders[tab] = ids;
+    bind.setLocalFlutterOption(
+      k: '$kOptionKapiDesktopPeerOrderPrefix${tab.name}',
+      v: jsonEncode(ids),
+    );
+    if (mounted) setState(() {});
   }
 
   void _handleOnlineEvent(Map<String, dynamic> evt) {
@@ -595,19 +694,22 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     switch (tab) {
       case KapiPeerTabKind.myDevices:
         if (personalAb == null) return const [];
-        final sortedPeers = stablePinKapiPeers<Peer>(personalAb.peers, (peer) {
-          final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
-          if (isSelf) return 0;
-          final isFav = _favoriteIds.contains(peer.id);
-          if (isFav && peer.ownedByMe) return 1;
-          if (isFav) return 2;
-          if (peer.ownedByMe) return 3;
-          return 4;
-        });
+        final sortedPeers = applyKapiDesktopCustomPeerOrder<Peer>(
+          personalAb.peers.toList(),
+          idOf: (peer) => peer.id,
+          tierOf: (peer) {
+            final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
+            if (isSelf) return 0;
+            final isFav = _favoriteIds.contains(peer.id);
+            if (isFav) return 1;
+            return 2;
+          },
+          savedOrder: _customOrders[KapiPeerTabKind.myDevices] ?? const [],
+        );
         return sortedPeers.map((peer) {
           final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
           final tag = isSelf
-              ? (isZh ? '本机' : 'This Mac')
+              ? (isZh ? '本机' : (isMacOS ? 'This Mac' : 'This Device'))
               : (peer.ownedByMe
                   ? (isZh ? '同账号免密' : 'Passwordless')
                   : (peer.passwordlessScope == 'shared'
@@ -686,9 +788,11 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
                 !personalIds.contains(peer.id),
           ));
         }
-        return stablePinKapiPeers<KapiPeerEntry>(
+        return applyKapiDesktopCustomPeerOrder<KapiPeerEntry>(
           result,
-          (entry) => entry.isFavorite ? 0 : 1,
+          idOf: (entry) => entry.peer.id,
+          tierOf: (entry) => entry.isFavorite ? 0 : 1,
+          savedOrder: _customOrders[KapiPeerTabKind.shared] ?? const [],
         );
 
       case KapiPeerTabKind.recent:
@@ -897,6 +1001,13 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         await bind.mainLoadFavPeers();
         await _loadFavoritesCache();
         break;
+      case KapiPeerCardAction.moveUp:
+      case KapiPeerCardAction.moveDown:
+        _movePeerByStep(
+          entry.peer.id,
+          delta: action == KapiPeerCardAction.moveUp ? -1 : 1,
+        );
+        break;
       case KapiPeerCardAction.addToMyDevices:
         final personalName = gFFI.abModel.personalAddressBookName();
         final err =
@@ -978,8 +1089,56 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     }
   }
 
+  void _movePeerByStep(String peerId, {required int delta}) {
+    final entries =
+        _collectEntries(_activeTab, _isZhUi, stateGlobal.svcStatus.value);
+    final ids = entries.map((e) => trimID(e.peer.id)).toList();
+    final idx = ids.indexOf(trimID(peerId));
+    if (idx < 0) return;
+    final targetIdx = idx + delta;
+    if (targetIdx < 0 || targetIdx >= entries.length) return;
+    if (entries[idx].isSelf || entries[targetIdx].isSelf) return;
+    if (entries[idx].isFavorite != entries[targetIdx].isFavorite) return;
+    final updated = reorderKapiDesktopPeerIds(
+      currentIds: ids,
+      draggedId: ids[idx],
+      targetId: ids[targetIdx],
+    );
+    _saveCustomOrder(_activeTab, updated);
+  }
+
+  void _handleDragReorder(
+    KapiPeerTabKind tab,
+    List<KapiPeerEntry> visibleEntries,
+    String draggedId,
+    String targetId,
+  ) {
+    final cleanDragged = trimID(draggedId);
+    final cleanTarget = trimID(targetId);
+    if (cleanDragged.isEmpty ||
+        cleanTarget.isEmpty ||
+        cleanDragged == cleanTarget) {
+      return;
+    }
+    final draggedEntry = visibleEntries
+        .firstWhereOrNull((e) => trimID(e.peer.id) == cleanDragged);
+    final targetEntry = visibleEntries
+        .firstWhereOrNull((e) => trimID(e.peer.id) == cleanTarget);
+    if (draggedEntry == null || targetEntry == null) return;
+    if (draggedEntry.isSelf || targetEntry.isSelf) return;
+    if (draggedEntry.isFavorite != targetEntry.isFavorite) return;
+    final ids = visibleEntries.map((e) => trimID(e.peer.id)).toList();
+    final updated = reorderKapiDesktopPeerIds(
+      currentIds: ids,
+      draggedId: cleanDragged,
+      targetId: cleanTarget,
+    );
+    _saveCustomOrder(tab, updated);
+  }
+
   Future<void> _removeEntry(KapiPeerEntry entry) async {
     final id = entry.peer.id;
+    unawaited(KapiPeerThumbnailStore.instance.deleteThumbnail(id));
     switch (entry.sourceTab) {
       case PeerTabIndex.recent:
       case PeerTabIndex.fav:
@@ -1070,9 +1229,16 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
 
       final discoveryEnabled =
           bind.mainGetLocalOption(key: 'disable-discovery-panel') != 'Y';
+      final tabCounts = <KapiPeerTabKind, int>{
+        for (final tab in tabs)
+          tab: tab == activeTab
+              ? entries.length
+              : _collectEntries(tab, isZh, svcStatus).length,
+      };
       return KapiDesktopPeersPanelContent(
         tabs: tabs,
         activeTab: activeTab,
+        tabCounts: tabCounts,
         entries: entries,
         isGridView: _isGridView,
         searchExpanded: _searchExpanded,
@@ -1125,10 +1291,14 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         },
         onRefresh: () {
           unawaited(KapiActiveSessionStore.instance.refresh());
+          unawaited(KapiPeerThumbnailStore.instance.refreshFromDisk());
           _loadTabData(activeTab, forceCloud: true);
         },
         activeSessionLookup: KapiActiveSessionStore.instance.sessionFor,
+        thumbnailLookup: KapiPeerThumbnailStore.instance.thumbnailFor,
         myPeerId: _myPeerId,
+        onReorderPeers: (draggedId, targetId) =>
+            _handleDragReorder(activeTab, entries, draggedId, targetId),
         onConnect: (entry) => unawaited(_connectEntry(entry)),
         onAction: (entry, action) => unawaited(_handleAction(entry, action)),
       );
@@ -1136,11 +1306,12 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   }
 }
 
-/// Pure presentation widget for the macOS KapiDesk segmented device list panel.
-/// Matches the approved `compare.html` lower device panel 1:1.
+/// Pure presentation widget for the KapiDesk desktop segmented device list panel
+/// (Demo 3: UU thumbnail grid + mobile-aligned compact horizontal cards).
 class KapiDesktopPeersPanelContent extends StatelessWidget {
   final List<KapiPeerTabKind> tabs;
   final KapiPeerTabKind activeTab;
+  final Map<KapiPeerTabKind, int> tabCounts;
   final List<KapiPeerEntry> entries;
   final bool isGridView;
   final bool searchExpanded;
@@ -1160,7 +1331,10 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
   final VoidCallback onToggleViewMode;
   final VoidCallback? onRefresh;
   final KapiActiveSessionInfo? Function(String peerId)? activeSessionLookup;
+  final KapiPeerThumbnailMeta? Function(String peerId)? thumbnailLookup;
   final String myPeerId;
+  final void Function(String draggedPeerId, String targetPeerId)?
+      onReorderPeers;
   final ValueChanged<KapiPeerEntry> onConnect;
   final void Function(KapiPeerEntry entry, KapiPeerCardAction action) onAction;
 
@@ -1168,6 +1342,7 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     Key? key,
     required this.tabs,
     required this.activeTab,
+    this.tabCounts = const {},
     required this.entries,
     this.isGridView = true,
     this.searchExpanded = false,
@@ -1187,7 +1362,9 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     required this.onToggleViewMode,
     this.onRefresh,
     this.activeSessionLookup,
+    this.thumbnailLookup,
     this.myPeerId = '',
+    this.onReorderPeers,
     required this.onConnect,
     required this.onAction,
   }) : super(key: key);
@@ -1286,8 +1463,10 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
               palette: p,
               icon: isGridView
                   ? Icons.grid_view_rounded
-                  : Icons.view_list_rounded,
-              tooltip: isZh ? '切换视图' : 'Toggle view',
+                  : Icons.view_agenda_outlined,
+              tooltip: isZh
+                  ? (isGridView ? '当前：桌面缩略图网格（点击切换横卡）' : '当前：手机同款横卡（点击切换缩略图）')
+                  : (isGridView ? 'Thumbnail grid view' : 'Compact list view'),
               onPressed: onToggleViewMode,
             ),
           ],
@@ -1368,6 +1547,7 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
 
   Widget _buildPill(KapiDesktopPalette p, KapiPeerTabKind tab, bool isZh) {
     final selected = tab == activeTab;
+    final count = tabCounts[tab];
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -1375,7 +1555,7 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
         borderRadius: BorderRadius.circular(6),
         onTap: () => onSelectTab(tab),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
           decoration: selected
               ? BoxDecoration(
                   color: p.surface,
@@ -1389,13 +1569,38 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                   ],
                 )
               : null,
-          child: Text(
-            kapiPeerTabLabel(tab, isZh: isZh),
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-              color: selected ? p.textPrimary : p.textSecondary,
-            ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                kapiPeerTabLabel(tab, isZh: isZh),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  color: selected ? p.textPrimary : p.textSecondary,
+                ),
+              ),
+              if (count != null && count > 0) ...[
+                const SizedBox(width: 5),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 5.5, vertical: 0.5),
+                  decoration: BoxDecoration(
+                    color: selected ? p.accentSoft : p.border.withOpacity(0.55),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    '$count',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: selected ? p.accentText : p.textSecondary,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+              ],
+            ],
           ),
         ),
       ),
@@ -1489,91 +1694,413 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
       );
     }
 
+    final canReorder = onReorderPeers != null && searchQuery.trim().isEmpty;
+
     if (!isGridView) {
       return ListView.separated(
         key: const Key('kapi_peers_list_view'),
         itemCount: filtered.length,
         separatorBuilder: (_, __) => const SizedBox(height: 8),
-        itemBuilder: (_, idx) =>
-            _buildDeviceCard(p, filtered[idx], isZh, isDark),
+        itemBuilder: (_, idx) => _wrapDraggableCard(
+          p: p,
+          entry: filtered[idx],
+          enabled: canReorder && !filtered[idx].isSelf,
+          filtered: filtered,
+          idx: idx,
+          child: _buildCompactHorizontalCard(
+            p,
+            filtered[idx],
+            isZh,
+            isDark,
+            filtered: filtered,
+            idx: idx,
+            canReorder: canReorder,
+          ),
+        ),
       );
     }
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final crossAxisCount = constraints.maxWidth >= 460 ? 2 : 1;
+        final crossAxisCount = constraints.maxWidth >= 820
+            ? 3
+            : (constraints.maxWidth >= 460 ? 2 : 1);
         return GridView.builder(
           key: const Key('kapi_peers_grid_view'),
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: crossAxisCount,
-            crossAxisSpacing: 10,
-            mainAxisSpacing: 10,
-            mainAxisExtent: 64,
+            crossAxisSpacing: 12,
+            mainAxisSpacing: 12,
+            mainAxisExtent: 176,
           ),
           itemCount: filtered.length,
-          itemBuilder: (_, idx) =>
-              _buildDeviceCard(p, filtered[idx], isZh, isDark),
+          itemBuilder: (_, idx) => _wrapDraggableCard(
+            p: p,
+            entry: filtered[idx],
+            enabled: canReorder && !filtered[idx].isSelf,
+            filtered: filtered,
+            idx: idx,
+            child: _buildThumbnailGridCard(
+              p,
+              filtered[idx],
+              isZh,
+              isDark,
+              filtered: filtered,
+              idx: idx,
+              canReorder: canReorder,
+            ),
+          ),
         );
       },
     );
   }
 
-  Widget _buildDeviceCard(
+  Widget _wrapDraggableCard({
+    required KapiDesktopPalette p,
+    required KapiPeerEntry entry,
+    required bool enabled,
+    required List<KapiPeerEntry> filtered,
+    required int idx,
+    required Widget child,
+  }) {
+    if (!enabled) return child;
+    final peerId = entry.peer.id;
+    return DragTarget<String>(
+      onWillAcceptWithDetails: (details) {
+        final draggedId = details.data;
+        if (draggedId == peerId) return false;
+        final dragged =
+            filtered.firstWhereOrNull((e) => e.peer.id == draggedId);
+        if (dragged == null || dragged.isSelf || entry.isSelf) return false;
+        return dragged.isFavorite == entry.isFavorite;
+      },
+      onAcceptWithDetails: (details) {
+        onReorderPeers?.call(details.data, peerId);
+      },
+      builder: (context, candidateData, _) {
+        final isHoveredTarget = candidateData.isNotEmpty;
+        final highlighted = isHoveredTarget
+            ? DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(13),
+                  border: Border.all(color: p.accent, width: 2),
+                ),
+                child: child,
+              )
+            : child;
+        return LongPressDraggable<String>(
+          data: peerId,
+          delay: const Duration(milliseconds: 220),
+          feedback: Material(
+            color: Colors.transparent,
+            child: Opacity(
+              opacity: 0.9,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: p.surface,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: p.accent, width: 1.5),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x33000000),
+                      blurRadius: 14,
+                      offset: Offset(0, 6),
+                    ),
+                  ],
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.drag_indicator_rounded,
+                        size: 16, color: p.accent),
+                    const SizedBox(width: 6),
+                    Text(
+                      entry.displayTitle,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: p.textPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          childWhenDragging: Opacity(opacity: 0.45, child: highlighted),
+          child: highlighted,
+        );
+      },
+    );
+  }
+
+  bool _canMoveStep(List<KapiPeerEntry> filtered, int idx, int delta) {
+    final targetIdx = idx + delta;
+    if (targetIdx < 0 || targetIdx >= filtered.length) return false;
+    final current = filtered[idx];
+    final target = filtered[targetIdx];
+    if (current.isSelf || target.isSelf) return false;
+    return current.isFavorite == target.isFavorite;
+  }
+
+  /// Demo 3 default desktop view: UU-inspired desktop screen thumbnail preview card
+  /// with hover quick actions, star pinning, takeover highlight, and footer controls.
+  Widget _buildThumbnailGridCard(
     KapiDesktopPalette p,
     KapiPeerEntry entry,
     bool isZh,
-    bool isDark,
-  ) {
+    bool isDark, {
+    required List<KapiPeerEntry> filtered,
+    required int idx,
+    required bool canReorder,
+  }) {
     final peer = entry.peer;
     final activeSession = activeSessionLookup?.call(peer.id);
+    final thumbMeta = thumbnailLookup?.call(peer.id);
     final isLocalControlled =
         activeSession?.isControlledByLocalPeer(myPeerId) ?? false;
     final isSelfOtherDevice =
         activeSession != null && activeSession.isSelfAccount && !isLocalControlled;
     final onlineColor =
         isDark ? const Color(0xFF22C55E) : const Color(0xFF16A34A);
-    return Container(
+
+    final borderColor = isSelfOtherDevice
+        ? const Color(0xFF2563EB)
+        : (isLocalControlled ? const Color(0xFF0F766E) : p.border);
+    final borderWidth = (isSelfOtherDevice || isLocalControlled) ? 1.5 : 1.0;
+
+    return _KapiHoverablePeerCard(
       key: Key('kapi_peer_card_${peer.id}'),
-      decoration: BoxDecoration(
-        color: p.windowBg,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: p.border),
-      ),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-      child: Row(
-        children: [
-          Expanded(
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onDoubleTap: () => onConnect(entry),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
+      palette: p,
+      borderColor: borderColor,
+      borderWidth: borderWidth,
+      highlightGlow: isSelfOtherDevice
+          ? const Color(0xFF2563EB).withOpacity(isDark ? 0.24 : 0.14)
+          : null,
+      builder: (context, hovered) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Top 92px Desktop Screen Thumbnail Stage
+            SizedBox(
+              height: 92,
+              child: Stack(
+                fit: StackFit.expand,
                 children: [
-                  Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          entry.displayTitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            color: p.textPrimary,
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onDoubleTap: () => onConnect(entry),
+                    child: _KapiPeerThumbnailPreview(
+                      key: Key('kapi_peer_thumb_${peer.id}'),
+                      platform: peer.platform,
+                      meta: thumbMeta,
+                      online: entry.online,
+                      isDark: isDark,
+                      compact: false,
+                    ),
+                  ),
+                  // Subtle bottom scrim for legibility
+                  const IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            Color(0x28000000),
+                            Color(0x00000000),
+                            Color(0x40000000),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  // Top-left status pill (keeps exact dot/label test keys)
+                  Positioned(
+                    left: 8,
+                    top: 7,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 7, vertical: 2.5),
+                      decoration: BoxDecoration(
+                        color: const Color(0xCC0F172A),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            key: Key('kapi_peer_status_dot_${peer.id}'),
+                            width: 7,
+                            height: 7,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: entry.online ? onlineColor : p.textMuted,
+                            ),
+                          ),
+                          const SizedBox(width: 4.5),
+                          Text(
+                            entry.online
+                                ? (isZh ? '在线' : 'Online')
+                                : (isZh ? '离线' : 'Offline'),
+                            key: Key('kapi_peer_status_label_${peer.id}'),
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              color: entry.online
+                                  ? Colors.white
+                                  : const Color(0xFFCBD5E1),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  // Top-right favorite star pin button
+                  Positioned(
+                    right: 7,
+                    top: 6,
+                    child: Tooltip(
+                      message: entry.isFavorite
+                          ? (isZh ? '取消星标置顶' : 'Unpin favorite')
+                          : (isZh ? '星标置顶' : 'Pin favorite'),
+                      child: InkWell(
+                        key: Key('kapi_peer_star_${peer.id}'),
+                        borderRadius: BorderRadius.circular(999),
+                        onTap: () =>
+                            onAction(entry, KapiPeerCardAction.toggleFavorite),
+                        child: Container(
+                          width: 24,
+                          height: 24,
+                          decoration: BoxDecoration(
+                            color: entry.isFavorite
+                                ? const Color(0xD91E293B)
+                                : const Color(0x880F172A),
+                            shape: BoxShape.circle,
+                          ),
+                          alignment: Alignment.center,
+                          child: Icon(
+                            entry.isFavorite
+                                ? Icons.star_rounded
+                                : Icons.star_outline_rounded,
+                            size: 14,
+                            color: entry.isFavorite
+                                ? const Color(0xFFFBBF24)
+                                : const Color(0xFFE2E8F0),
                           ),
                         ),
                       ),
-                      if (entry.tag.isNotEmpty) ...[
-                        const SizedBox(width: 5),
-                        Flexible(
-                          flex: 0,
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 112),
+                    ),
+                  ),
+                  // Hover quick action overlay (UU-style instant connect + file transfer)
+                  if (hovered)
+                    Positioned.fill(
+                      child: Container(
+                        color: const Color(0x660F172A),
+                        alignment: Alignment.center,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            ElevatedButton.icon(
+                              onPressed: () => onConnect(entry),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: isSelfOtherDevice
+                                    ? const Color(0xFF2563EB)
+                                    : (isLocalControlled
+                                        ? const Color(0xFF0F766E)
+                                        : p.accent),
+                                foregroundColor: Colors.white,
+                                elevation: 0,
+                                minimumSize: const Size(0, 28),
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 11),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(7),
+                                ),
+                              ),
+                              icon: Icon(
+                                isSelfOtherDevice
+                                    ? Icons.swap_horiz_rounded
+                                    : Icons.play_arrow_rounded,
+                                size: 14,
+                              ),
+                              label: Text(
+                                isLocalControlled
+                                    ? (isZh ? '切回画面' : 'Resume')
+                                    : (isSelfOtherDevice
+                                        ? (isZh ? '一键接管' : 'Take over')
+                                        : (isZh
+                                            ? '远程控制'
+                                            : kapiTranslate('Connect'))),
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Tooltip(
+                              message:
+                                  isZh ? '传输文件' : kapiTranslate('Transfer file'),
+                              child: Material(
+                                color: Colors.white.withOpacity(0.18),
+                                borderRadius: BorderRadius.circular(7),
+                                child: InkWell(
+                                  borderRadius: BorderRadius.circular(7),
+                                  onTap: () => onAction(
+                                      entry, KapiPeerCardAction.fileTransfer),
+                                  child: const SizedBox(
+                                    width: 28,
+                                    height: 28,
+                                    child: Icon(
+                                      Icons.folder_outlined,
+                                      size: 14.5,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            // Bottom Info + Controls Footer
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(11, 8, 10, 8),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            entry.displayTitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: p.textPrimary,
+                            ),
+                          ),
+                        ),
+                        if (entry.tag.isNotEmpty) ...[
+                          const SizedBox(width: 5),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 96),
                             child: Container(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 6,
-                                vertical: 1,
+                                vertical: 1.5,
                               ),
                               decoration: BoxDecoration(
                                 color: p.accentSoft,
@@ -1591,131 +2118,351 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                               ),
                             ),
                           ),
+                        ],
+                      ],
+                    ),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: activeSession != null
+                              ? KapiActiveSessionBadge(
+                                  key: Key('kapi_peer_active_badge_${peer.id}'),
+                                  session: activeSession,
+                                  myPeerId: myPeerId,
+                                  isZh: isZh,
+                                  compact: true,
+                                )
+                              : Text(
+                                  formatID(peer.id),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: p.textMuted,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                        ),
+                        const SizedBox(width: 6),
+                        _buildConnectCta(
+                          p: p,
+                          entry: entry,
+                          isZh: isZh,
+                          isLocalControlled: isLocalControlled,
+                          isSelfOtherDevice: isSelfOtherDevice,
+                        ),
+                        const SizedBox(width: 4),
+                        _buildMoreMenuButton(
+                          p: p,
+                          entry: entry,
+                          isZh: isZh,
+                          canMoveUp: canReorder && _canMoveStep(filtered, idx, -1),
+                          canMoveDown:
+                              canReorder && _canMoveStep(filtered, idx, 1),
                         ),
                       ],
-                    ],
-                  ),
-                  const SizedBox(height: 4),
-                  Row(
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  /// Mobile-aligned compact horizontal device card (`手机同款紧凑横卡`),
+  /// mirroring `mobile_home_peers.dart` with mini thumbnail, status, takeover badge & CTA.
+  Widget _buildCompactHorizontalCard(
+    KapiDesktopPalette p,
+    KapiPeerEntry entry,
+    bool isZh,
+    bool isDark, {
+    required List<KapiPeerEntry> filtered,
+    required int idx,
+    required bool canReorder,
+  }) {
+    final peer = entry.peer;
+    final activeSession = activeSessionLookup?.call(peer.id);
+    final thumbMeta = thumbnailLookup?.call(peer.id);
+    final isLocalControlled =
+        activeSession?.isControlledByLocalPeer(myPeerId) ?? false;
+    final isSelfOtherDevice =
+        activeSession != null && activeSession.isSelfAccount && !isLocalControlled;
+    final onlineColor =
+        isDark ? const Color(0xFF22C55E) : const Color(0xFF16A34A);
+    final borderColor = isSelfOtherDevice
+        ? const Color(0xFF2563EB)
+        : (isLocalControlled ? const Color(0xFF0F766E) : p.border);
+    final borderWidth = (isSelfOtherDevice || isLocalControlled) ? 1.5 : 1.0;
+
+    return _KapiHoverablePeerCard(
+      key: Key('kapi_peer_card_${peer.id}'),
+      palette: p,
+      borderColor: borderColor,
+      borderWidth: borderWidth,
+      highlightGlow: isSelfOtherDevice
+          ? const Color(0xFF2563EB).withOpacity(isDark ? 0.24 : 0.14)
+          : null,
+      builder: (context, _) {
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+          child: Row(
+            children: [
+              // Left 80x50 mini desktop thumbnail + info double-tap area
+              Expanded(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onDoubleTap: () => onConnect(entry),
+                  child: Row(
                     children: [
-                      Container(
-                        key: Key('kapi_peer_status_dot_${peer.id}'),
-                        width: 7,
-                        height: 7,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: entry.online ? onlineColor : p.textMuted,
-                        ),
-                      ),
-                      const SizedBox(width: 5),
-                      Text(
-                        entry.online
-                            ? (isZh ? '在线' : 'Online')
-                            : (isZh ? '离线' : 'Offline'),
-                        key: Key('kapi_peer_status_label_${peer.id}'),
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          fontWeight:
-                              entry.online ? FontWeight.w600 : FontWeight.w500,
-                          color: entry.online ? onlineColor : p.textMuted,
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      if (activeSession != null)
-                        Flexible(
-                          child: KapiActiveSessionBadge(
-                            key: Key('kapi_peer_active_badge_${peer.id}'),
-                            session: activeSession,
-                            myPeerId: myPeerId,
-                            isZh: isZh,
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(7),
+                        child: SizedBox(
+                          width: 80,
+                          height: 50,
+                          child: _KapiPeerThumbnailPreview(
+                            key: Key('kapi_peer_thumb_${peer.id}'),
+                            platform: peer.platform,
+                            meta: thumbMeta,
+                            online: entry.online,
+                            isDark: isDark,
                             compact: true,
                           ),
-                        )
-                      else
-                        Flexible(
-                          child: Text(
-                            formatID(peer.id),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: p.textMuted,
-                              fontFeatures: const [
-                                FontFeature.tabularFigures(),
+                        ),
+                      ),
+                      const SizedBox(width: 11),
+                      Expanded(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                if (entry.isFavorite) ...[
+                                  const Icon(
+                                    Icons.star_rounded,
+                                    size: 13.5,
+                                    color: Color(0xFFF59E0B),
+                                  ),
+                                  const SizedBox(width: 4),
+                                ],
+                                Flexible(
+                                  child: Text(
+                                    entry.displayTitle,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: p.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                                if (entry.tag.isNotEmpty) ...[
+                                  const SizedBox(width: 6),
+                                  Flexible(
+                                    flex: 0,
+                                    child: ConstrainedBox(
+                                      constraints:
+                                          const BoxConstraints(maxWidth: 112),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 1.5,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: p.accentSoft,
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                        ),
+                                        child: Text(
+                                          entry.tag,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.w600,
+                                            color: p.accentText,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ],
                             ),
-                          ),
+                            const SizedBox(height: 5),
+                            Row(
+                              children: [
+                                Container(
+                                  key: Key('kapi_peer_status_dot_${peer.id}'),
+                                  width: 7,
+                                  height: 7,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color:
+                                        entry.online ? onlineColor : p.textMuted,
+                                  ),
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  entry.online
+                                      ? (isZh ? '在线' : 'Online')
+                                      : (isZh ? '离线' : 'Offline'),
+                                  key: Key('kapi_peer_status_label_${peer.id}'),
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: entry.online
+                                        ? FontWeight.w600
+                                        : FontWeight.w500,
+                                    color:
+                                        entry.online ? onlineColor : p.textMuted,
+                                  ),
+                                ),
+                                const SizedBox(width: 7),
+                                if (activeSession != null)
+                                  Flexible(
+                                    child: KapiActiveSessionBadge(
+                                      key: Key(
+                                          'kapi_peer_active_badge_${peer.id}'),
+                                      session: activeSession,
+                                      myPeerId: myPeerId,
+                                      isZh: isZh,
+                                      compact: true,
+                                    ),
+                                  )
+                                else
+                                  Flexible(
+                                    child: Text(
+                                      formatID(peer.id),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: p.textMuted,
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures(),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ],
                         ),
+                      ),
                     ],
                   ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          SizedBox(
-            height: 27,
-            child: ElevatedButton(
-              key: Key('kapi_peer_connect_${peer.id}'),
-              onPressed: () => onConnect(entry),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: isSelfOtherDevice
-                    ? const Color(0xFF2563EB)
-                    : (isLocalControlled
-                        ? const Color(0xFF0F766E)
-                        : p.accent),
-                foregroundColor: Colors.white,
-                elevation: 0,
-                padding: const EdgeInsets.symmetric(horizontal: 11),
-                minimumSize: const Size(0, 27),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(7),
                 ),
               ),
-              child: Text(
-                isLocalControlled
-                    ? (isZh ? '切回画面' : 'Resume')
-                    : (isSelfOtherDevice
-                        ? (isZh ? '一键接管' : 'Take over')
-                        : (isZh ? '连接' : kapiTranslate('Connect'))),
-                style: const TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                ),
+              const SizedBox(width: 8),
+              _buildConnectCta(
+                p: p,
+                entry: entry,
+                isZh: isZh,
+                isLocalControlled: isLocalControlled,
+                isSelfOtherDevice: isSelfOtherDevice,
               ),
-            ),
+              const SizedBox(width: 4),
+              _buildMoreMenuButton(
+                p: p,
+                entry: entry,
+                isZh: isZh,
+                canMoveUp: canReorder && _canMoveStep(filtered, idx, -1),
+                canMoveDown: canReorder && _canMoveStep(filtered, idx, 1),
+              ),
+            ],
           ),
-          const SizedBox(width: 4),
-          PopupMenuButton<KapiPeerCardAction>(
-            key: Key('kapi_peer_menu_${peer.id}'),
-            tooltip: isZh ? '更多操作' : 'More',
-            color: p.surface,
-            surfaceTintColor: Colors.transparent,
-            elevation: 6,
-            padding: EdgeInsets.zero,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(10),
-              side: BorderSide(color: p.border),
-            ),
-            onSelected: (action) => onAction(entry, action),
-            itemBuilder: (_) => _buildPeerMenuItems(p, entry, isZh),
-            child: Container(
-              width: 26,
-              height: 27,
-              decoration: BoxDecoration(
-                color: p.subtle,
-                borderRadius: BorderRadius.circular(7),
-                border: Border.all(color: p.border),
-              ),
-              child: Icon(
-                Icons.more_vert_rounded,
-                size: 14,
-                color: p.textSecondary,
-              ),
-            ),
+        );
+      },
+    );
+  }
+
+  Widget _buildConnectCta({
+    required KapiDesktopPalette p,
+    required KapiPeerEntry entry,
+    required bool isZh,
+    required bool isLocalControlled,
+    required bool isSelfOtherDevice,
+  }) {
+    final peer = entry.peer;
+    return SizedBox(
+      height: 27,
+      child: ElevatedButton(
+        key: Key('kapi_peer_connect_${peer.id}'),
+        onPressed: () => onConnect(entry),
+        style: ElevatedButton.styleFrom(
+          backgroundColor: isSelfOtherDevice
+              ? const Color(0xFF2563EB)
+              : (isLocalControlled ? const Color(0xFF0F766E) : p.accent),
+          foregroundColor: Colors.white,
+          elevation: 0,
+          padding: const EdgeInsets.symmetric(horizontal: 11),
+          minimumSize: const Size(0, 27),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(7),
           ),
-        ],
+        ),
+        child: Text(
+          isLocalControlled
+              ? (isZh ? '切回画面' : 'Resume')
+              : (isSelfOtherDevice
+                  ? (isZh ? '一键接管' : 'Take over')
+                  : (isZh ? '连接' : kapiTranslate('Connect'))),
+          style: const TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMoreMenuButton({
+    required KapiDesktopPalette p,
+    required KapiPeerEntry entry,
+    required bool isZh,
+    required bool canMoveUp,
+    required bool canMoveDown,
+  }) {
+    final peer = entry.peer;
+    return PopupMenuButton<KapiPeerCardAction>(
+      key: Key('kapi_peer_menu_${peer.id}'),
+      tooltip: isZh ? '更多操作' : 'More',
+      color: p.surface,
+      surfaceTintColor: Colors.transparent,
+      elevation: 6,
+      padding: EdgeInsets.zero,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: p.border),
+      ),
+      onSelected: (action) => onAction(entry, action),
+      itemBuilder: (_) => _buildPeerMenuItems(
+        p,
+        entry,
+        isZh,
+        canMoveUp: canMoveUp,
+        canMoveDown: canMoveDown,
+      ),
+      child: Container(
+        width: 26,
+        height: 27,
+        decoration: BoxDecoration(
+          color: p.subtle,
+          borderRadius: BorderRadius.circular(7),
+          border: Border.all(color: p.border),
+        ),
+        child: Icon(
+          Icons.more_vert_rounded,
+          size: 14,
+          color: p.textSecondary,
+        ),
       ),
     );
   }
@@ -1723,8 +2470,10 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
   List<PopupMenuEntry<KapiPeerCardAction>> _buildPeerMenuItems(
     KapiDesktopPalette p,
     KapiPeerEntry entry,
-    bool isZh,
-  ) {
+    bool isZh, {
+    bool canMoveUp = false,
+    bool canMoveDown = false,
+  }) {
     PopupMenuItem<KapiPeerCardAction> item(
       KapiPeerCardAction value,
       String label, {
@@ -1762,6 +2511,16 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
             ? (isZh ? '取消收藏' : 'Remove favorite')
             : (isZh ? '收藏' : 'Favorite'),
       ),
+      if (canMoveUp)
+        item(
+          KapiPeerCardAction.moveUp,
+          isZh ? '上移一位' : 'Move up',
+        ),
+      if (canMoveDown)
+        item(
+          KapiPeerCardAction.moveDown,
+          isZh ? '下移一位' : 'Move down',
+        ),
       if (entry.canRename)
         item(KapiPeerCardAction.rename, isZh ? '重命名' : kapiTranslate('Rename')),
       if (entry.hasSavedPassword)
@@ -1783,6 +2542,202 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
           color: p.danger,
         ),
     ];
+  }
+}
+
+class _KapiHoverablePeerCard extends StatefulWidget {
+  final KapiDesktopPalette palette;
+  final Color borderColor;
+  final double borderWidth;
+  final Color? highlightGlow;
+  final Widget Function(BuildContext context, bool hovered) builder;
+
+  const _KapiHoverablePeerCard({
+    Key? key,
+    required this.palette,
+    required this.borderColor,
+    required this.borderWidth,
+    this.highlightGlow,
+    required this.builder,
+  }) : super(key: key);
+
+  @override
+  State<_KapiHoverablePeerCard> createState() => _KapiHoverablePeerCardState();
+}
+
+class _KapiHoverablePeerCardState extends State<_KapiHoverablePeerCard> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.palette;
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        decoration: BoxDecoration(
+          color: p.surface,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: _hovered && widget.borderWidth == 1.0
+                ? p.accent.withOpacity(0.45)
+                : widget.borderColor,
+            width: widget.borderWidth,
+          ),
+          boxShadow: [
+            if (widget.highlightGlow != null)
+              BoxShadow(
+                color: widget.highlightGlow!,
+                blurRadius: 12,
+                offset: const Offset(0, 3),
+              )
+            else if (_hovered)
+              BoxShadow(
+                color: Colors.black.withOpacity(0.08),
+                blurRadius: 12,
+                offset: const Offset(0, 4),
+              ),
+          ],
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: widget.builder(context, _hovered),
+      ),
+    );
+  }
+}
+
+/// Renders either the cached local remote-desktop JPEG screenshot from
+/// [KapiPeerThumbnailStore] or a clean, OS-tinted desktop mockup placeholder.
+class _KapiPeerThumbnailPreview extends StatelessWidget {
+  final String platform;
+  final KapiPeerThumbnailMeta? meta;
+  final bool online;
+  final bool isDark;
+  final bool compact;
+
+  const _KapiPeerThumbnailPreview({
+    Key? key,
+    required this.platform,
+    required this.meta,
+    required this.online,
+    required this.isDark,
+    required this.compact,
+  }) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    if (meta != null && meta!.filePath.isNotEmpty) {
+      final file = File(meta!.filePath);
+      if (file.existsSync()) {
+        return Image.file(
+          file,
+          key: ValueKey('thumb_${meta!.peerKey}_${meta!.version}'),
+          fit: BoxFit.cover,
+          gaplessPlayback: true,
+          filterQuality: FilterQuality.medium,
+          errorBuilder: (_, __, ___) => _buildOsFallback(),
+        );
+      }
+    }
+    return _buildOsFallback();
+  }
+
+  Widget _buildOsFallback() {
+    final lower = platform.toLowerCase();
+    final List<Color> gradientColors;
+    final IconData osIcon;
+    final String osLabel;
+    if (lower.contains('mac') || lower.contains('darwin')) {
+      gradientColors = online
+          ? (isDark
+              ? const [Color(0xFF1E293B), Color(0xFF312E81)]
+              : const [Color(0xFF334155), Color(0xFF3B82F6)])
+          : const [Color(0xFF334155), Color(0xFF1E293B)];
+      osIcon = Icons.laptop_mac_rounded;
+      osLabel = 'macOS';
+    } else if (lower.contains('win')) {
+      gradientColors = online
+          ? (isDark
+              ? const [Color(0xFF0F2942), Color(0xFF1D4ED8)]
+              : const [Color(0xFF1E3A8A), Color(0xFF0284C7)])
+          : const [Color(0xFF334155), Color(0xFF1E293B)];
+      osIcon = Icons.desktop_windows_rounded;
+      osLabel = 'Windows';
+    } else if (lower.contains('linux') || lower.contains('ubuntu')) {
+      gradientColors = online
+          ? (isDark
+              ? const [Color(0xFF132A2E), Color(0xFF0F766E)]
+              : const [Color(0xFF1E293B), Color(0xFF0D9488)])
+          : const [Color(0xFF334155), Color(0xFF1E293B)];
+      osIcon = Icons.terminal_rounded;
+      osLabel = 'Linux';
+    } else if (lower.contains('android') || lower.contains('ios')) {
+      gradientColors = online
+          ? const [Color(0xFF1E293B), Color(0xFF2563EB)]
+          : const [Color(0xFF334155), Color(0xFF1E293B)];
+      osIcon = Icons.smartphone_rounded;
+      osLabel = lower.contains('ios') ? 'iOS' : 'Android';
+    } else {
+      gradientColors = online
+          ? const [Color(0xFF1E293B), Color(0xFF3B82F6)]
+          : const [Color(0xFF334155), Color(0xFF1E293B)];
+      osIcon = Icons.computer_rounded;
+      osLabel = 'Desktop';
+    }
+
+    return Container(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: gradientColors,
+        ),
+      ),
+      child: Stack(
+        children: [
+          // Subtle desktop wallpaper window accent
+          if (!compact)
+            Positioned(
+              right: -12,
+              bottom: -10,
+              child: Container(
+                width: 82,
+                height: 54,
+                decoration: BoxDecoration(
+                  color: Colors.white.withOpacity(0.08),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.white.withOpacity(0.14)),
+                ),
+              ),
+            ),
+          Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  osIcon,
+                  size: compact ? 20 : 24,
+                  color: Colors.white.withOpacity(online ? 0.9 : 0.5),
+                ),
+                if (!compact) ...[
+                  const SizedBox(height: 3),
+                  Text(
+                    osLabel,
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w500,
+                      letterSpacing: 0.4,
+                      color: Colors.white.withOpacity(online ? 0.72 : 0.45),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 

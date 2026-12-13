@@ -709,17 +709,17 @@ Future<List<TRadioMenu<String>>> toolbarViewStyle(
 
   return _registerRadioMenuShortcuts(ffi, [
     TRadioMenu<String>(
-        child: Text(translate('Scale original')),
-        value: kRemoteViewStyleOriginal,
-        groupValue: groupValue,
-        onChanged: onChanged,
-        actionId: kShortcutActionViewModeOriginal),
-    TRadioMenu<String>(
         child: Text(translate('Scale adaptive')),
         value: kRemoteViewStyleAdaptive,
         groupValue: groupValue,
         onChanged: onChanged,
         actionId: kShortcutActionViewModeAdaptive),
+    TRadioMenu<String>(
+        child: Text(translate('Scale original')),
+        value: kRemoteViewStyleOriginal,
+        groupValue: groupValue,
+        onChanged: onChanged,
+        actionId: kShortcutActionViewModeOriginal),
     TRadioMenu<String>(
         child: Text(translate('Scale custom')),
         value: kRemoteViewStyleCustom,

@@ -890,6 +890,61 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           await rustDeskWinManager.moveTabToNewWindow(
               windowId, args[1], args[2], windowType);
         }
+      } else if (call.method == kWindowEventMoveTabToWindow) {
+        final args = call.arguments is String
+            ? jsonDecode(call.arguments)
+            : call.arguments;
+        if (args is Map) {
+          final sourceWindowId = args['source_window_id'] as int?;
+          final targetWindowId = args['target_window_id'] as int?;
+          final peerId = args['peer_id']?.toString() ?? '';
+          final sessionId = args['session_id']?.toString() ?? '';
+          final typeName = args['window_type']?.toString() ?? 'RemoteDesktop';
+          final insertIndex = args['insert_index'] as int?;
+          WindowType? windowType;
+          try {
+            windowType = WindowType.values.byName(typeName);
+          } catch (e) {
+            debugPrint("Failed to parse window type '$typeName': $e");
+          }
+          if (sourceWindowId != null &&
+              targetWindowId != null &&
+              peerId.isNotEmpty &&
+              sessionId.isNotEmpty &&
+              windowType != null) {
+            return await rustDeskWinManager.moveTabToWindow(
+              sourceWindowId,
+              targetWindowId,
+              peerId,
+              sessionId,
+              windowType,
+              insertIndex: insertIndex,
+            );
+          }
+        }
+        return false;
+      } else if (call.method == kWindowEventMergeAllRemoteTabs) {
+        final targetWindowId = int.tryParse(call.arguments.toString());
+        if (targetWindowId != null) {
+          return await rustDeskWinManager.mergeAllRemoteTabsInto(targetWindowId);
+        }
+        return 0;
+      } else if (call.method == kWindowEventGetRemoteWindowTabBarRects) {
+        final excludeWindowId = int.tryParse(call.arguments.toString()) ?? -1;
+        return jsonEncode(await rustDeskWinManager
+            .getOtherRemoteWindowTabBarRects(excludeWindowId));
+      } else if (call.method == kWindowEventSetTabDropHighlight) {
+        final args = call.arguments is String
+            ? jsonDecode(call.arguments)
+            : call.arguments;
+        if (args is Map) {
+          final targetWindowId = args['target_window_id'] as int?;
+          final active = args['active'] == true;
+          if (targetWindowId != null) {
+            await rustDeskWinManager.setRemoteTabDropHighlight(
+                targetWindowId, active);
+          }
+        }
       } else if (call.method == kWindowEventOpenMonitorSession) {
         final args = jsonDecode(call.arguments);
         final windowId = args['window_id'] as int;

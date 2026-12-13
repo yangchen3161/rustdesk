@@ -261,6 +261,28 @@ void main() {
       expect(staleWrite, isFalse);
       expect(freshStore.thumbnailFor('200002'), isNull);
     });
+
+    test('refreshFromDisk picks up thumbnails written by another window engine',
+        () async {
+      final mainStore = KapiPeerThumbnailStore.forTesting(tempDir);
+      final subWindowStore = KapiPeerThumbnailStore.forTesting(tempDir);
+      await mainStore.ensureInitialized();
+      expect(mainStore.thumbnailFor('300001'), isNull);
+
+      final saved = await subWindowStore.saveRgba(
+        peerId: '300001',
+        rgba: _makeDesktopRgba(160, 90, accentR: 90),
+        width: 160,
+        height: 90,
+        runInIsolate: false,
+      );
+      expect(saved, isTrue);
+
+      final revBefore = mainStore.revision.value;
+      await mainStore.refreshFromDisk();
+      expect(mainStore.thumbnailFor('300001'), isNotNull);
+      expect(mainStore.revision.value, greaterThan(revBefore));
+    });
   });
 
   group('formatKapiThumbnailAge', () {

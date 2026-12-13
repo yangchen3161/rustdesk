@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 
-/// Feature flag gating the KapiDesk macOS desktop shell.
+/// Feature flag gating the KapiDesk UU/mobile-aligned desktop shell on macOS & Windows.
 /// Flip to `false` to fall back to the upstream RustDesk desktop widgets.
 const bool kUseKapiMacDesktopUi = true;
 
@@ -10,7 +10,7 @@ const bool kUseKapiMacDesktopUi = true;
 bool? kapiMacDesktopUiOverride;
 
 bool shouldUseKapiMacDesktopUi() =>
-    kapiMacDesktopUiOverride ?? (isMacOS && kUseKapiMacDesktopUi);
+    kapiMacDesktopUiOverride ?? ((isMacOS || isWindows) && kUseKapiMacDesktopUi);
 
 /// Test-only override for [kapiTranslate] so widget tests can render the shell
 /// without initializing native RustDesk FFI bindings.
@@ -137,45 +137,45 @@ class KapiDesktopPalette {
   });
 
   static const light = KapiDesktopPalette(
-    windowBg: Color(0xFFF6F7FA),
-    sidebarBg: Color(0xFFEDEFF4),
+    windowBg: Color(0xFFF4F6FA),
+    sidebarBg: Color(0xFFFFFFFF),
     surface: Color(0xFFFFFFFF),
-    subtle: Color(0x0B0F172A),
-    inputBg: Color(0xFFF2F4F8),
-    border: Color(0x170F172A),
-    borderStrong: Color(0x290F172A),
+    subtle: Color(0xFFF1F5F9),
+    inputBg: Color(0xFFF8FAFC),
+    border: Color(0xFFE5E8F0),
+    borderStrong: Color(0xFFD5DBE7),
     textPrimary: Color(0xFF0F172A),
     textSecondary: Color(0xFF475569),
     textMuted: Color(0xFF94A3B8),
     accent: Color(0xFF2563EB),
-    accentSoft: Color(0x1A2563EB),
+    accentSoft: Color(0xFFEFF6FF),
     accentText: Color(0xFF1D4ED8),
-    green: Color(0xFF059669),
-    greenSoft: Color(0x1C059669),
+    green: Color(0xFF10B981),
+    greenSoft: Color(0x1A10B981),
     amber: Color(0xFFD97706),
-    amberSoft: Color(0x1CF59E0B),
+    amberSoft: Color(0x1AF59E0B),
     amberBorder: Color(0x4DF59E0B),
-    danger: Color(0xFFDC2626),
-    dangerSoft: Color(0x14DC2626),
-    dangerBorder: Color(0x3DDC2626),
+    danger: Color(0xFFEF4444),
+    dangerSoft: Color(0x14EF4444),
+    dangerBorder: Color(0x3DEF4444),
   );
 
   static const dark = KapiDesktopPalette(
-    windowBg: Color(0xFF161922),
-    sidebarBg: Color(0xFF1B1F2B),
-    surface: Color(0xFF202533),
+    windowBg: Color(0xFF14151A),
+    sidebarBg: Color(0xFF1B1D24),
+    surface: Color(0xFF21232B),
     subtle: Color(0x0DFFFFFF),
-    inputBg: Color(0x3D000000),
-    border: Color(0x17FFFFFF),
-    borderStrong: Color(0x29FFFFFF),
+    inputBg: Color(0xFF171920),
+    border: Color(0x14FFFFFF),
+    borderStrong: Color(0x26FFFFFF),
     textPrimary: Color(0xFFF1F5F9),
     textSecondary: Color(0xFF94A3B8),
     textMuted: Color(0xFF64748B),
     accent: Color(0xFF3B82F6),
-    accentSoft: Color(0x293B82F6),
+    accentSoft: Color(0x263B82F6),
     accentText: Color(0xFF93C5FD),
     green: Color(0xFF34D399),
-    greenSoft: Color(0x2610B981),
+    greenSoft: Color(0x2410B981),
     amber: Color(0xFFFBBF24),
     amberSoft: Color(0x24F59E0B),
     amberBorder: Color(0x52F59E0B),

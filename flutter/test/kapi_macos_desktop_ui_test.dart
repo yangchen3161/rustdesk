@@ -184,9 +184,36 @@ void main() {
 
       await tester.pumpWidget(buildHome(passwordVisible: false));
       expect(find.text('CustomDesk'), findsOneWidget);
+      // Demo 3 starts on Remote Control view with sidebar host mini-card & full device panel.
       expect(find.text('360 934 354'), findsOneWidget);
-      expect(find.text('••••••'), findsOneWidget);
       expect(find.text('EmbeddedPeerTabPage'), findsOneWidget);
+
+      // Quick-copy local device ID directly from the sidebar mini-card.
+      await tester.tap(find.byKey(const Key('kapi_home_sidebar_copy_id_btn')));
+      expect(copiedId, isTrue);
+      copiedId = false;
+
+      // Empty remote ID connect is a no-op.
+      await tester.tap(find.byKey(const Key('kapi_home_connect_btn')));
+      expect(connectedId, isNull);
+
+      await tester.enterText(
+        find.byKey(const Key('kapi_home_remote_id_input')),
+        '1205241953',
+      );
+      await tester.tap(find.byKey(const Key('kapi_home_connect_btn')));
+      expect(connectedId, '1205241953');
+      expect(connectedReq?.mode, KapiConnectMode.remote);
+      expect(connectedReq?.requestApproval, isFalse);
+
+      // Simplified remote control bar has no connect-mode dropdown arrow.
+      expect(find.byKey(const Key('kapi_home_connect_mode_btn')), findsNothing);
+
+      // Switch to Local Host (`本机被控`) view via left sidebar nav.
+      await tester.tap(find.byKey(const Key('kapi_home_nav_host')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('kapi_home_local_host_view')), findsOneWidget);
+      expect(find.text('••••••'), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('kapi_home_copy_id_btn')));
       expect(copiedId, isTrue);
@@ -205,22 +232,6 @@ void main() {
 
       await tester.tap(find.byKey(const Key('kapi_home_sidebar_settings_btn')));
       expect(openedSettings, isTrue);
-
-      // Empty remote ID connect is a no-op.
-      await tester.tap(find.byKey(const Key('kapi_home_connect_btn')));
-      expect(connectedId, isNull);
-
-      await tester.enterText(
-        find.byKey(const Key('kapi_home_remote_id_input')),
-        '1205241953',
-      );
-      await tester.tap(find.byKey(const Key('kapi_home_connect_btn')));
-      expect(connectedId, '1205241953');
-      expect(connectedReq?.mode, KapiConnectMode.remote);
-      expect(connectedReq?.requestApproval, isFalse);
-
-      // Simplified remote control card has no connect-mode dropdown arrow.
-      expect(find.byKey(const Key('kapi_home_connect_mode_btn')), findsNothing);
 
       // Revealed password + Dark theme renders cleanly with zero overflow.
       await tester.pumpWidget(
@@ -257,6 +268,7 @@ void main() {
             serviceStopped: false,
             serviceStatus: SvcStatus.ready,
             systemError: '',
+            initialSection: KapiDesktopNavSection.localHost,
             idController: idController,
             onCopyId: () {},
             onCopyPassword: () {},
@@ -1543,7 +1555,6 @@ void main() {
         const [
           KapiPeerTabKind.myDevices,
           KapiPeerTabKind.shared,
-          KapiPeerTabKind.recent,
         ],
       );
       expect(
@@ -2178,6 +2189,121 @@ void main() {
       ));
       expect(find.byKey(const Key('kapi_home_passwordless_row')),
           findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    test(
+        'Demo 3 custom desktop peer ordering preserves self & pinned favorite tiers',
+        () {
+      final peers = [
+        (id: '100', isSelf: true, isFav: false),
+        (id: '200', isSelf: false, isFav: true),
+        (id: '300', isSelf: false, isFav: true),
+        (id: '400', isSelf: false, isFav: false),
+        (id: '500', isSelf: false, isFav: false),
+      ];
+
+      final ordered = applyKapiDesktopCustomPeerOrder(
+        peers,
+        idOf: (p) => p.id,
+        tierOf: (p) => p.isSelf ? 0 : (p.isFav ? 1 : 2),
+        savedOrder: const ['500', '300', '200', '400'],
+      );
+      expect(
+        ordered.map((e) => e.id).toList(),
+        ['100', '300', '200', '500', '400'],
+      );
+
+      final swapped = reorderKapiDesktopPeerIds(
+        currentIds: const ['100', '300', '200', '500', '400'],
+        draggedId: '400',
+        targetId: '500',
+      );
+      expect(swapped, ['100', '300', '200', '400', '500']);
+    });
+
+    testWidgets(
+        'Demo 3 renders desktop thumbnail grid cards, quick star pin, and mobile-aligned compact horizontal cards',
+        (tester) async {
+      kapiTranslateOverride = (key) => key == 'Login' ? '登录' : key;
+      KapiPeerCardAction? triggeredAction;
+      final entries = [
+        KapiPeerEntry(
+          peer: Peer.fromJson({
+            'id': '529104882',
+            'hostname': 'Mac-Studio',
+            'alias': '办公室 Mac Studio',
+            'platform': 'macOS',
+          })..online = true,
+          sourceTab: PeerTabIndex.ab,
+          tag: '同账号免密',
+          online: true,
+          isFavorite: true,
+        ),
+        KapiPeerEntry(
+          peer: Peer.fromJson({
+            'id': '884210931',
+            'hostname': 'Win-Workstation',
+            'alias': '公司台式机 Win11',
+            'platform': 'Windows',
+          })..online = true,
+          sourceTab: PeerTabIndex.ab,
+          tag: '同账号免密',
+          online: true,
+          isFavorite: false,
+        ),
+      ];
+
+      // Grid mode shows thumbnail preview + quick star button.
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopPeersPanelContent(
+            tabs: const [KapiPeerTabKind.myDevices, KapiPeerTabKind.shared],
+            activeTab: KapiPeerTabKind.myDevices,
+            tabCounts: const {
+              KapiPeerTabKind.myDevices: 2,
+              KapiPeerTabKind.shared: 0,
+            },
+            entries: entries,
+            isGridView: true,
+            onSelectTab: (_) {},
+            onToggleSearch: () {},
+            onSearchChanged: (_) {},
+            onToggleViewMode: () {},
+            onConnect: (_) {},
+            onAction: (_, a) => triggeredAction = a,
+          ),
+          size: const Size(760, 420),
+        ),
+      );
+      expect(find.byKey(const Key('kapi_peer_thumb_529104882')), findsOneWidget);
+      expect(find.byKey(const Key('kapi_peer_star_529104882')), findsOneWidget);
+      expect(find.text('2'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('kapi_peer_star_884210931')));
+      expect(triggeredAction, KapiPeerCardAction.toggleFavorite);
+
+      // Compact horizontal list mode renders mobile-aligned cards with thumbnails & zero overflow.
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopPeersPanelContent(
+            tabs: const [KapiPeerTabKind.myDevices, KapiPeerTabKind.shared],
+            activeTab: KapiPeerTabKind.myDevices,
+            entries: entries,
+            isGridView: false,
+            onSelectTab: (_) {},
+            onToggleSearch: () {},
+            onSearchChanged: (_) {},
+            onToggleViewMode: () {},
+            onConnect: (_) {},
+            onAction: (_, __) {},
+          ),
+          size: const Size(760, 420),
+        ),
+      );
+      expect(find.byKey(const Key('kapi_peers_list_view')), findsOneWidget);
+      expect(find.byKey(const Key('kapi_peer_thumb_529104882')), findsOneWidget);
+      expect(find.byKey(const Key('kapi_peer_thumb_884210931')), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   });
