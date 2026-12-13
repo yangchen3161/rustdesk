@@ -377,7 +377,7 @@ void main() {
       expect(find.textContaining('iPhone 16'), findsOneWidget);
     });
 
-    testWidgets('Mobile card shows active badge and 一键接管 CTA for same-account device',
+    testWidgets('Mobile compact card shows active takeover badge and taps cleanly to take over',
         (tester) async {
       final p1 = Peer.fromJson({
         'id': '200001',
@@ -398,6 +398,7 @@ void main() {
         ),
       };
 
+      MobileHomePeerEntry? tapped;
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
@@ -421,7 +422,7 @@ void main() {
               ),
               myPeerId: '555555',
               activeSessionLookup: (id) => sessions[id],
-              onTapPeer: (_) {},
+              onTapPeer: (entry) => tapped = entry,
               onToggleFavorite: (_) {},
             ),
           ),
@@ -431,7 +432,8 @@ void main() {
       expect(find.byKey(const Key('mobile_peer_active_badge_200001')),
           findsOneWidget);
       expect(find.text('MacBook Pro 控制中 · 接管'), findsOneWidget);
-      expect(find.text('一键接管'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('mobile_peer_card_200001')));
+      expect(tapped?.peer.id, '200001');
     });
   });
 }
