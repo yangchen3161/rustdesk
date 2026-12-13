@@ -262,7 +262,7 @@ void main() {
 
           expect(controller.phase, MacGesturePhase.longPressArmed);
           expect(bus.holdArmed, isTrue);
-          expect(sink.hints.last, '松手右键 · 拖动左键框选');
+          expect(sink.hints.last, '松手右键 · 滑动定位光标');
           expect(sink.mouseEvents, isEmpty);
 
           // 9px jitter stays below kPrecisionMoveSlop (12px).
@@ -307,7 +307,7 @@ void main() {
           await tester.pump(const Duration(milliseconds: 450));
 
           expect(controller.phase, MacGesturePhase.longPressArmed);
-          expect(sink.hints.last, '松手右键 · 拖动左键框选');
+          expect(sink.hints.last, '松手右键 · 滑动定位光标');
           expect(sink.mouseEvents, isEmpty);
 
           // Small steps under 12px remain armed without pressing left button.
@@ -317,48 +317,52 @@ void main() {
           expect(sink.mouseEvents, isEmpty);
           expect(sink.cursorDeltas, isEmpty);
 
-          // Crossing 12px from armedPos (total 16px) enters left-button dragging.
+          // Crossing 12px enters Stage 1 white magnifier locating (0.65x fine gain).
           controller.handlePointerMove(_move(1, const Offset(166, 150), 480));
-          expect(controller.phase, MacGesturePhase.dragging);
-          expect(controller.isLeftButtonHeld, isTrue);
+          expect(controller.phase, MacGesturePhase.magnifierLocating);
+          expect(controller.isLeftButtonHeld, isFalse);
           expect(bus.holdOrigin, isNull);
           expect(bus.holdArmed, isFalse);
-          expect(bus.dragPosition, const Offset(166, 150));
           expect(bus.reticleVisible, isTrue);
-          expect(sink.hints.last, '拖拽中');
+          expect(bus.magnifier?.mode, MacMagnifierMode.locating);
+          await tester.pump();
+          expect(sink.mouseEvents, isEmpty);
+          expect(sink.cursorDeltas, hasLength(1));
+          sink.clear();
+
+          // Holding steady 1.0s promotes silently to Stage 2 blue dragging.
+          await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
+          expect(controller.phase, MacGesturePhase.dragging);
+          expect(controller.isLeftButtonHeld, isTrue);
+          expect(bus.dragPosition, const Offset(166, 150));
+          expect(bus.magnifier?.mode, MacMagnifierMode.selecting);
           expect(sink.mouseEvents, [('down', MouseButtons.left)]);
           await tester.pump();
-          expect(sink.cursorDeltas, hasLength(1));
-          // Accelerated gain (>= 0.75 * 1.2 = 0.9), NOT 0.35x precision damping.
-          expect(
-            sink.cursorDeltas.first.dx,
-            greaterThanOrEqualTo(16.0 * 0.75 * cfg.trackpadSensitivity - 0.01),
-          );
-          expect(sink.cursorDeltas.first.dx, greaterThan(16.0 * 0.35 * 2));
 
           // Subsequent drag moves stay in dragging with accelerated deltas.
-          controller.handlePointerMove(_move(1, const Offset(196, 154), 496));
-          controller.handlePointerMove(_move(1, const Offset(226, 160), 512));
+          controller.handlePointerMove(_move(1, const Offset(196, 154), 1000));
+          controller.handlePointerMove(_move(1, const Offset(226, 160), 1016));
           expect(controller.phase, MacGesturePhase.dragging);
           expect(sink.mouseEvents, [('down', MouseButtons.left)]);
           await tester.pump();
-          expect(sink.cursorDeltas, hasLength(3));
+          expect(sink.cursorDeltas, hasLength(2));
+          expect(
+            sink.cursorDeltas[0].dx,
+            greaterThanOrEqualTo(30.0 * 0.75 * cfg.trackpadSensitivity - 0.01),
+          );
           expect(
             sink.cursorDeltas[1].dx,
             greaterThanOrEqualTo(30.0 * 0.75 * cfg.trackpadSensitivity - 0.01),
           );
-          expect(
-            sink.cursorDeltas[2].dx,
-            greaterThanOrEqualTo(30.0 * 0.75 * cfg.trackpadSensitivity - 0.01),
-          );
 
           // Lifting sends mouseUp(left) ONCE and never fires precision auto-click.
-          controller.handlePointerUp(_up(1, const Offset(226, 160), 530));
+          controller.handlePointerUp(_up(1, const Offset(226, 160), 1030));
           await tester.pump(const Duration(milliseconds: 80));
 
           expect(controller.phase, MacGesturePhase.idle);
           expect(controller.isLeftButtonHeld, isFalse);
           expect(bus.dragPosition, isNull);
+          expect(bus.magnifier, isNull);
           expect(sink.hints.last, isNull);
           expect(
             sink.mouseEvents,
@@ -366,7 +370,7 @@ void main() {
           );
           expect(
             sink.eventLog,
-            ['down:left', 'moveDelta', 'moveDelta', 'moveDelta', 'up:left'],
+            ['down:left', 'moveDelta', 'moveDelta', 'up:left'],
           );
 
           // Reticle auto-fades cleanly after idle delay.
@@ -393,15 +397,18 @@ void main() {
         );
         try {
           // 1. Interrupted by handlePointerCancel
-          final canceledDown = sink.downGate = Completer<void>();
           controller.handlePointerDown(_down(1, const Offset(120, 120), 0));
           await tester.pump(const Duration(milliseconds: 450));
           controller.handlePointerMove(_move(1, const Offset(140, 120), 470));
+          await tester.pump();
+          sink.clear();
+          final canceledDown = sink.downGate = Completer<void>();
+          await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
           expect(controller.phase, MacGesturePhase.dragging);
           expect(controller.isLeftButtonHeld, isTrue);
           expect(sink.mouseEvents, [('down', MouseButtons.left)]);
 
-          controller.handlePointerCancel(_cancel(1, const Offset(140, 120), 490));
+          controller.handlePointerCancel(_cancel(1, const Offset(140, 120), 990));
           expect(controller.phase, MacGesturePhase.idle);
           expect(controller.isLeftButtonHeld, isFalse);
           expect(bus.dragPosition, isNull);
@@ -417,13 +424,16 @@ void main() {
 
           // 2. Interrupted by a second finger landing mid-drag
           sink.clear();
-          controller.handlePointerDown(_down(2, const Offset(120, 120), 600));
+          controller.handlePointerDown(_down(2, const Offset(120, 120), 1100));
           await tester.pump(const Duration(milliseconds: 450));
-          controller.handlePointerMove(_move(2, const Offset(145, 120), 1070));
+          controller.handlePointerMove(_move(2, const Offset(145, 120), 1570));
+          await tester.pump();
+          sink.clear();
+          await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
           expect(controller.phase, MacGesturePhase.dragging);
           expect(controller.isLeftButtonHeld, isTrue);
 
-          controller.handlePointerDown(_down(3, const Offset(200, 120), 1085));
+          controller.handlePointerDown(_down(3, const Offset(200, 120), 2085));
           expect(controller.isLeftButtonHeld, isFalse);
           expect(controller.phase, MacGesturePhase.twoFingerUndecided);
           expect(bus.dragPosition, isNull);
@@ -435,9 +445,9 @@ void main() {
           );
 
           // Lifting both fingers after interruption does not emit stray clicks.
-          controller.handlePointerUp(_up(3, const Offset(200, 120), 1105));
-          controller.handlePointerMove(_move(2, const Offset(148, 120), 1120));
-          controller.handlePointerUp(_up(2, const Offset(148, 120), 1135));
+          controller.handlePointerUp(_up(3, const Offset(200, 120), 2105));
+          controller.handlePointerMove(_move(2, const Offset(148, 120), 2120));
+          controller.handlePointerUp(_up(2, const Offset(148, 120), 2135));
           await tester.pump(const Duration(milliseconds: 50));
           expect(
             sink.mouseEvents,
@@ -446,10 +456,13 @@ void main() {
 
           // 3. Interrupted by dispose() while dragging
           sink.clear();
-          final pendingDown = sink.downGate = Completer<void>();
-          controller.handlePointerDown(_down(4, const Offset(120, 120), 1600));
+          controller.handlePointerDown(_down(4, const Offset(120, 120), 2600));
           await tester.pump(const Duration(milliseconds: 450));
-          controller.handlePointerMove(_move(4, const Offset(145, 120), 2070));
+          controller.handlePointerMove(_move(4, const Offset(145, 120), 3070));
+          await tester.pump();
+          sink.clear();
+          final pendingDown = sink.downGate = Completer<void>();
+          await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
           expect(controller.isLeftButtonHeld, isTrue);
           expect(sink.mouseEvents, [('down', MouseButtons.left)]);
 
@@ -524,32 +537,60 @@ void main() {
           await tester.pump();
           sink.clear();
         }
-        final down = sink.downGate = Completer<void>();
-        final move = sink.moveGate = Completer<void>();
         controller.handlePointerDown(_down(2, start, 100));
-        final ms = tapAndDrag ? 110 : 550;
-        if (!tapAndDrag) await tester.pump(const Duration(milliseconds: 450));
-        controller.handlePointerMove(_move(2, const Offset(120, 100), ms));
-        controller.handlePointerMove(_move(2, const Offset(130, 110), ms + 1));
-        controller.handlePointerUp(_up(2, const Offset(130, 110), ms + 2));
-        await tester.pump();
-        expect(sink.eventLog, ['down:left']);
+        if (!tapAndDrag) {
+          await tester.pump(const Duration(milliseconds: 450));
+          controller.handlePointerMove(_move(2, const Offset(120, 100), 550));
+          await tester.pump();
+          sink.clear();
+          final down = sink.downGate = Completer<void>();
+          final move = sink.moveGate = Completer<void>();
+          await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
+          controller.handlePointerMove(_move(2, const Offset(145, 110), 1060));
+          controller.handlePointerUp(_up(2, const Offset(145, 110), 1061));
+          await tester.pump();
+          expect(sink.eventLog, ['down:left']);
 
-        down.complete();
-        await tester.pump();
-        expect(sink.eventLog, ['down:left', 'downComplete', 'moveDelta']);
-        expect(sink.cursorDeltas.single.dx, greaterThan(20));
-        expect(sink.cursorDeltas.single.dy, greaterThan(0));
+          down.complete();
+          await tester.pump();
+          expect(sink.eventLog, ['down:left', 'downComplete', 'moveDelta']);
+          expect(sink.cursorDeltas.single.dx, greaterThan(20));
+          expect(sink.cursorDeltas.single.dy, greaterThan(0));
 
-        move.complete();
-        await tester.pump();
-        expect(sink.eventLog, [
-          'down:left',
-          'downComplete',
-          'moveDelta',
-          'moveComplete',
-          'up:left'
-        ]);
+          move.complete();
+          await tester.pump();
+          expect(sink.eventLog, [
+            'down:left',
+            'downComplete',
+            'moveDelta',
+            'moveComplete',
+            'up:left'
+          ]);
+        } else {
+          final down = sink.downGate = Completer<void>();
+          final move = sink.moveGate = Completer<void>();
+          controller.handlePointerMove(_move(2, const Offset(120, 100), 110));
+          controller.handlePointerMove(_move(2, const Offset(130, 110), 111));
+          controller.handlePointerUp(_up(2, const Offset(130, 110), 112));
+          await tester.pump();
+          expect(sink.eventLog, ['down:left']);
+
+          down.complete();
+          await tester.pump();
+          expect(sink.eventLog, ['down:left', 'downComplete', 'moveDelta']);
+          expect(sink.cursorDeltas.single.dx, greaterThan(20));
+          expect(sink.cursorDeltas.single.dy, greaterThan(0));
+
+          move.complete();
+          await tester.pump();
+          expect(sink.eventLog, [
+            'down:left',
+            'downComplete',
+            'moveDelta',
+            'moveComplete',
+            'up:left'
+          ]);
+        }
       });
     }
 
@@ -563,15 +604,19 @@ void main() {
           configProvider: () =>
               const MacGestureConfig(preset: MacGesturePreset.enhancedTrackpad),
         );
-        final move = sink.moveGate = Completer<void>();
         controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
         await tester.pump(const Duration(milliseconds: 450));
         controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
         await tester.pump();
+        sink.clear();
+        final move = sink.moveGate = Completer<void>();
+        await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
+        controller.handlePointerMove(_move(1, const Offset(140, 100), 970));
+        await tester.pump();
         expect(sink.eventLog, ['down:left', 'moveDelta']);
-        controller.handlePointerMove(_move(1, const Offset(130, 100), 470));
+        controller.handlePointerMove(_move(1, const Offset(150, 100), 980));
         if (lifted) {
-          controller.handlePointerUp(_up(1, const Offset(130, 100), 471));
+          controller.handlePointerUp(_up(1, const Offset(150, 100), 981));
         }
         controller.dispose();
         sink.closed = true;
@@ -593,16 +638,19 @@ void main() {
         configProvider: () => MacGestureConfig(preset: preset),
       );
       addTearDown(controller.dispose);
-      final down = sink.downGate = Completer<void>();
-      final up = sink.upGate = Completer<void>();
       const next = Offset(300, 100);
       controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
       await tester.pump(const Duration(milliseconds: 450));
       controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
+      await tester.pump();
+      sink.clear();
+      final down = sink.downGate = Completer<void>();
+      final up = sink.upGate = Completer<void>();
+      await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
       preset = MacGesturePreset.directTouchScroll;
-      controller.handlePointerMove(_move(1, const Offset(120, 101), 470));
-      controller.handlePointerUp(_up(1, const Offset(120, 101), 480));
-      controller.handlePointerDown(_down(2, next, 490));
+      controller.handlePointerMove(_move(1, const Offset(120, 101), 970));
+      controller.handlePointerUp(_up(1, const Offset(120, 101), 980));
+      controller.handlePointerDown(_down(2, next, 990));
       expect(sink.eventLog, ['down:left']);
       down.complete();
       await tester.pump();
@@ -632,7 +680,8 @@ void main() {
       controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
       await tester.pump(const Duration(milliseconds: 420));
       controller.handlePointerMove(_move(1, const Offset(120, 100), 430));
-      controller.handlePointerUp(_up(1, const Offset(120, 100), 440));
+      await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
+      controller.handlePointerUp(_up(1, const Offset(120, 100), 940));
       await tester.pump();
       expect(sink.eventLog.last, 'up:left');
       sink.clear();
@@ -668,22 +717,25 @@ void main() {
       addTearDown(controller.dispose);
       controller.handlePointerDown(_down(1, const Offset(100, 50), 0));
       await tester.pump(const Duration(milliseconds: 450));
+      controller.handlePointerMove(_move(1, const Offset(112, 50), 460));
+      await tester.pump();
       sink.clear();
       final originGate = sink.absoluteGate = Completer<void>();
       final downGate = sink.downGate = Completer<void>();
-      controller.handlePointerMove(_move(1, const Offset(120, 50), 460));
-      controller.handlePointerUp(_up(1, const Offset(120, 50), 460));
+      await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
+      controller.handlePointerMove(_move(1, const Offset(120, 50), 970));
+      controller.handlePointerUp(_up(1, const Offset(120, 50), 970));
       await tester.pump();
-      expect(sink.cursorMovesTo, [const Offset(100, 50)]);
+      expect(sink.cursorMovesTo, [const Offset(112, 50)]);
       expect(sink.mouseEvents, isEmpty);
       sink.absoluteGate = null;
       originGate.complete();
       await tester.pump();
       expect(sink.mouseEvents, [('down', MouseButtons.left)]);
-      expect(sink.downPositions.last, const Offset(100, 50));
+      expect(sink.downPositions.last, const Offset(112, 50));
       downGate.complete();
       await tester.pump();
-      expect(sink.cursorMovesTo, [const Offset(100, 50), const Offset(120, 50)]);
+      expect(sink.cursorMovesTo, [const Offset(112, 50), const Offset(120, 50)]);
       expect(sink.cursor, const Offset(120, 50));
       expect(sink.mouseEvents,
           [('down', MouseButtons.left), ('up', MouseButtons.left)]);
@@ -706,17 +758,18 @@ void main() {
       controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
       await tester.pump(const Duration(milliseconds: 450));
       controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
+      await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
       await tester.pump();
       expect(sink.cursor, const Offset(120, 100));
       expect(sink.mouseEvents, [('down', MouseButtons.left)]);
 
       bus.acquireLeftHold(MacLeftHolder.virtualLeft, sink);
-      controller.handlePointerMove(_move(1, const Offset(180, 100), 470));
+      controller.handlePointerMove(_move(1, const Offset(180, 100), 970));
       bus.cancelLeftHold(MacLeftHolder.virtualLeft, sink);
-      controller.handlePointerUp(_up(1, const Offset(180, 100), 470));
+      controller.handlePointerUp(_up(1, const Offset(180, 100), 970));
       await tester.pump(const Duration(milliseconds: 250));
       expect(sink.cursor, const Offset(180, 100));
-      expect(sink.downPositions.last, const Offset(100, 100));
+      expect(sink.downPositions.last, const Offset(120, 100));
       expect(sink.mouseEvents,
           [('down', MouseButtons.left), ('up', MouseButtons.left)]);
     });
@@ -1582,10 +1635,12 @@ void main() {
       );
       controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
       await tester.pump(const Duration(milliseconds: 450));
+      controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
+      await tester.pump();
       sink.clear();
       final anchor = sink.absoluteGate = Completer<void>();
-      controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
-      controller.handlePointerUp(_up(1, const Offset(120, 100), 470));
+      await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
+      controller.handlePointerUp(_up(1, const Offset(120, 100), 970));
       controller.dispose();
       anchor.complete();
       await tester.pump();
@@ -1847,13 +1902,24 @@ void main() {
           )));
           final left = tester
               .getCenter(find.byKey(const ValueKey('virtual-mouse-left-btn')));
-          final down = sink.downGate = overlaySink.downGate = Completer<void>();
           final overlayFirst = order == 'overlay down first';
           TestGesture? overlay;
-          if (overlayFirst) overlay = await tester.startGesture(left);
+          Completer<void>? down;
+          if (overlayFirst) {
+            down = sink.downGate = overlaySink.downGate = Completer<void>();
+            overlay = await tester.startGesture(left);
+          }
           final canvas = await tester.startGesture(const Offset(100, 100));
           await tester.pump(const Duration(milliseconds: 450));
           await canvas.moveBy(const Offset(20, 0));
+          if (!overlayFirst) {
+            await tester.pump();
+            sink.clear();
+            down = sink.downGate = overlaySink.downGate = Completer<void>();
+            await tester.pump(
+                MacTouchGestureController.kMagnifierDwellSelectTimeout);
+            await canvas.moveBy(const Offset(20, 0));
+          }
           overlay ??= await tester.startGesture(left);
           expect(bus.virtualLeftButtonHeld, isTrue);
           expect(sink.eventLog, ['down:left']);
@@ -1868,7 +1934,7 @@ void main() {
           }
           await tester.pump();
           expect(sink.eventLog, ['down:left']);
-          down.complete();
+          down!.complete();
           await tester.pump();
           if (overlayFirst) {
             expect(sink.eventLog,
@@ -1912,34 +1978,39 @@ void main() {
           await tester.pump(const Duration(milliseconds: 450));
 
           expect(controller.phase, MacGesturePhase.longPressArmed);
-          expect(sink.hints.last, '松手右键 · 拖动左键框选');
+          expect(sink.hints.last, '松手右键 · 滑动定位光标');
           sink.clear();
 
           controller.handlePointerMove(_move(1, const Offset(170, 200), 470));
+          expect(controller.phase, MacGesturePhase.magnifierLocating);
+          expect(controller.isLeftButtonHeld, isFalse);
+          expect(bus.holdOrigin, isNull);
+          expect(bus.magnifier?.mode, MacMagnifierMode.locating);
+          await tester.pump();
+          sink.clear();
+
+          await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
           expect(controller.phase, MacGesturePhase.dragging);
           expect(controller.isLeftButtonHeld, isTrue);
-          expect(bus.holdOrigin, isNull);
           expect(bus.dragPosition, const Offset(170, 200));
-          expect(sink.hints.last, '拖拽中');
+          expect(bus.magnifier?.mode, MacMagnifierMode.selecting);
           await tester.pump();
-          expect(
-            sink.cursorMovesTo,
-            [const Offset(150, 200), const Offset(170, 200)],
-          );
-          expect(sink.downPositions.last, const Offset(150, 200));
+          expect(sink.cursorMovesTo, [const Offset(170, 200)]);
+          expect(sink.downPositions.last, const Offset(170, 200));
           expect(sink.mouseEvents, [('down', MouseButtons.left)]);
           expect(sink.cursorDeltas, isEmpty);
 
-          controller.handlePointerMove(_move(1, const Offset(190, 200), 490));
+          controller.handlePointerMove(_move(1, const Offset(190, 200), 990));
           await tester.pump();
           expect(sink.cursorMovesTo.last, const Offset(190, 200));
           expect(sink.mouseEvents, [('down', MouseButtons.left)]);
 
-          controller.handlePointerUp(_up(1, const Offset(190, 200), 510));
+          controller.handlePointerUp(_up(1, const Offset(190, 200), 1010));
           await tester.pump(const Duration(milliseconds: 50));
           expect(controller.phase, MacGesturePhase.idle);
           expect(controller.isLeftButtonHeld, isFalse);
           expect(bus.dragPosition, isNull);
+          expect(bus.magnifier, isNull);
           expect(sink.hints.last, isNull);
           expect(
             sink.mouseEvents,
@@ -1947,7 +2018,7 @@ void main() {
           );
           expect(
             sink.eventLog,
-            ['moveTo', 'down:left', 'moveTo', 'moveTo', 'up:left'],
+            ['moveTo', 'down:left', 'moveTo', 'up:left'],
           );
         } finally {
           controller.dispose();
