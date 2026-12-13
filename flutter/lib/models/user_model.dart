@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
+import 'package:flutter_hbb/models/kapi_active_session_service.dart';
 import 'package:flutter_hbb/models/kapi_client_bootstrap.dart';
 import 'package:flutter_hbb/models/kapi_peer_thumbnail_store.dart';
 import 'package:get/get.dart';
@@ -172,6 +173,7 @@ class UserModel {
     await bind.mainSetLocalOption(key: 'access_token', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
     await clearKapiAccountTrust();
+    KapiActiveSessionStore.instance.clear();
     await KapiPeerThumbnailStore.instance.clearAll();
     userName.value = '';
     displayName.value = '';

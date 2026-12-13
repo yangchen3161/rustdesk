@@ -5,11 +5,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/kapi_device_manage_dialogs.dart';
+import 'package:flutter_hbb/common/widgets/kapi_takeover_ui.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
+import 'package:flutter_hbb/models/kapi_active_session_service.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -300,6 +302,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   Set<String> _favoriteIds = const <String>{};
   final Map<String, bool> _onlineOverrides = <String, bool>{};
   Set<String> _lastQueriedIds = const <String>{};
+  String _myPeerId = '';
 
   @override
   void initState() {
@@ -313,6 +316,15 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     gFFI.abModel.addPeerUpdateListener(_abListenerKey, _onCloudPeersUpdated);
     gFFI.groupModel
         .addPeerUpdateListener(_groupListenerKey, _onCloudPeersUpdated);
+    KapiActiveSessionStore.instance.addListener(_onActiveSessionsChanged);
+    KapiActiveSessionStore.instance.acquirePolling();
+    _myPeerId = trimID(widget.myId.trim());
+    unawaited(bind.mainGetMyId().then((id) {
+      final clean = trimID(id.trim());
+      if (mounted && clean.isNotEmpty && clean != _myPeerId) {
+        setState(() => _myPeerId = clean);
+      }
+    }).catchError((_) {}));
     platformFFI.registerEventHandler(
       'callback_query_onlines',
       _onlineHandlerName,
@@ -365,6 +377,15 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   }
 
   @override
+  void didUpdateWidget(covariant KapiDesktopPeersPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final updatedId = trimID(widget.myId.trim());
+    if (updatedId.isNotEmpty && updatedId != _myPeerId) {
+      _myPeerId = updatedId;
+    }
+  }
+
+  @override
   void dispose() {
     _onlineTimer?.cancel();
     _loginWorker?.dispose();
@@ -376,6 +397,8 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     gFFI.groupModel.peersModel.removeListener(_onPeersModelChanged);
     gFFI.abModel.removePeerUpdateListener(_abListenerKey);
     gFFI.groupModel.removePeerUpdateListener(_groupListenerKey);
+    KapiActiveSessionStore.instance.removeListener(_onActiveSessionsChanged);
+    KapiActiveSessionStore.instance.releasePolling();
     platformFFI.unregisterEventHandler(
       'callback_query_onlines',
       _onlineHandlerName,
@@ -388,12 +411,19 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   @override
   void onWindowFocus() {
     _windowActive = true;
+    KapiActiveSessionStore.instance.setBackgrounded(false);
     _queryVisibleOnlines(force: true);
   }
 
   @override
   void onWindowBlur() {
     _windowActive = false;
+    KapiActiveSessionStore.instance.setBackgrounded(true);
+  }
+
+  void _onActiveSessionsChanged() {
+    if (!mounted) return;
+    setState(() {});
   }
 
   void _handleOnlineEvent(Map<String, dynamic> evt) {
@@ -1093,7 +1123,12 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             v: _isGridView ? '0' : '2',
           );
         },
-        onRefresh: () => _loadTabData(activeTab, forceCloud: true),
+        onRefresh: () {
+          unawaited(KapiActiveSessionStore.instance.refresh());
+          _loadTabData(activeTab, forceCloud: true);
+        },
+        activeSessionLookup: KapiActiveSessionStore.instance.sessionFor,
+        myPeerId: _myPeerId,
         onConnect: (entry) => unawaited(_connectEntry(entry)),
         onAction: (entry, action) => unawaited(_handleAction(entry, action)),
       );
@@ -1124,6 +1159,8 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
   final ValueChanged<String> onSearchChanged;
   final VoidCallback onToggleViewMode;
   final VoidCallback? onRefresh;
+  final KapiActiveSessionInfo? Function(String peerId)? activeSessionLookup;
+  final String myPeerId;
   final ValueChanged<KapiPeerEntry> onConnect;
   final void Function(KapiPeerEntry entry, KapiPeerCardAction action) onAction;
 
@@ -1149,6 +1186,8 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     required this.onSearchChanged,
     required this.onToggleViewMode,
     this.onRefresh,
+    this.activeSessionLookup,
+    this.myPeerId = '',
     required this.onConnect,
     required this.onAction,
   }) : super(key: key);
@@ -1486,6 +1525,11 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     bool isDark,
   ) {
     final peer = entry.peer;
+    final activeSession = activeSessionLookup?.call(peer.id);
+    final isLocalControlled =
+        activeSession?.isControlledByLocalPeer(myPeerId) ?? false;
+    final isSelfOtherDevice =
+        activeSession != null && activeSession.isSelfAccount && !isLocalControlled;
     final onlineColor =
         isDark ? const Color(0xFF22C55E) : const Color(0xFF16A34A);
     return Container(
@@ -1577,20 +1621,31 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(width: 6),
-                      Flexible(
-                        child: Text(
-                          formatID(peer.id),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: p.textMuted,
-                            fontFeatures: const [
-                              FontFeature.tabularFigures(),
-                            ],
+                      if (activeSession != null)
+                        Flexible(
+                          child: KapiActiveSessionBadge(
+                            key: Key('kapi_peer_active_badge_${peer.id}'),
+                            session: activeSession,
+                            myPeerId: myPeerId,
+                            isZh: isZh,
+                            compact: true,
+                          ),
+                        )
+                      else
+                        Flexible(
+                          child: Text(
+                            formatID(peer.id),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: p.textMuted,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
                           ),
                         ),
-                      ),
                     ],
                   ),
                 ],
@@ -1604,7 +1659,11 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
               key: Key('kapi_peer_connect_${peer.id}'),
               onPressed: () => onConnect(entry),
               style: ElevatedButton.styleFrom(
-                backgroundColor: p.accent,
+                backgroundColor: isSelfOtherDevice
+                    ? const Color(0xFF2563EB)
+                    : (isLocalControlled
+                        ? const Color(0xFF0F766E)
+                        : p.accent),
                 foregroundColor: Colors.white,
                 elevation: 0,
                 padding: const EdgeInsets.symmetric(horizontal: 11),
@@ -1615,7 +1674,11 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                 ),
               ),
               child: Text(
-                isZh ? '连接' : kapiTranslate('Connect'),
+                isLocalControlled
+                    ? (isZh ? '切回画面' : 'Resume')
+                    : (isSelfOtherDevice
+                        ? (isZh ? '一键接管' : 'Take over')
+                        : (isZh ? '连接' : kapiTranslate('Connect'))),
                 style: const TextStyle(
                   fontSize: 11.5,
                   fontWeight: FontWeight.w600,

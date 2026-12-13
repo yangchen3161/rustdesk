@@ -46,6 +46,7 @@ use common::*;
 mod auth_2fa;
 pub(crate) mod kapi_account_trust;
 pub(crate) mod kapi_privacy_guard;
+pub(crate) mod kapi_takeover;
 mod trusted_devices;
 #[cfg(not(target_os = "ios"))]
 mod clipboard;

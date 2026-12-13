@@ -501,6 +501,8 @@ lazy_static::lazy_static! {
         Arc::new(Mutex::new(Enigo::new()))
     };
     static ref KEYS_DOWN: Arc<Mutex<HashMap<KeysDown, Instant>>> = Default::default();
+    static ref MOUSE_BUTTONS_DOWN: std::sync::atomic::AtomicU8 =
+        std::sync::atomic::AtomicU8::new(0);
     static ref LATEST_PEER_INPUT_CURSOR: Arc<Mutex<Input>> = Default::default();
     static ref LATEST_SYS_CURSOR_POS: Arc<Mutex<(Option<Instant>, (i32, i32))>> = Arc::new(Mutex::new((None, (INVALID_CURSOR_POS, INVALID_CURSOR_POS))));
     // Track connections that are currently using relative mouse movement.
@@ -1376,36 +1378,46 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
         }
         MOUSE_TYPE_DOWN => match buttons {
             MOUSE_BUTTON_LEFT => {
+                MOUSE_BUTTONS_DOWN.fetch_or(1 << 0, std::sync::atomic::Ordering::Relaxed);
                 allow_err!(en.mouse_down(MouseButton::Left));
             }
             MOUSE_BUTTON_RIGHT => {
+                MOUSE_BUTTONS_DOWN.fetch_or(1 << 1, std::sync::atomic::Ordering::Relaxed);
                 allow_err!(en.mouse_down(MouseButton::Right));
             }
             MOUSE_BUTTON_WHEEL => {
+                MOUSE_BUTTONS_DOWN.fetch_or(1 << 2, std::sync::atomic::Ordering::Relaxed);
                 allow_err!(en.mouse_down(MouseButton::Middle));
             }
             MOUSE_BUTTON_BACK => {
+                MOUSE_BUTTONS_DOWN.fetch_or(1 << 3, std::sync::atomic::Ordering::Relaxed);
                 allow_err!(en.mouse_down(MouseButton::Back));
             }
             MOUSE_BUTTON_FORWARD => {
+                MOUSE_BUTTONS_DOWN.fetch_or(1 << 4, std::sync::atomic::Ordering::Relaxed);
                 allow_err!(en.mouse_down(MouseButton::Forward));
             }
             _ => {}
         },
         MOUSE_TYPE_UP => match buttons {
             MOUSE_BUTTON_LEFT => {
+                MOUSE_BUTTONS_DOWN.fetch_and(!(1 << 0), std::sync::atomic::Ordering::Relaxed);
                 en.mouse_up(MouseButton::Left);
             }
             MOUSE_BUTTON_RIGHT => {
+                MOUSE_BUTTONS_DOWN.fetch_and(!(1 << 1), std::sync::atomic::Ordering::Relaxed);
                 en.mouse_up(MouseButton::Right);
             }
             MOUSE_BUTTON_WHEEL => {
+                MOUSE_BUTTONS_DOWN.fetch_and(!(1 << 2), std::sync::atomic::Ordering::Relaxed);
                 en.mouse_up(MouseButton::Middle);
             }
             MOUSE_BUTTON_BACK => {
+                MOUSE_BUTTONS_DOWN.fetch_and(!(1 << 3), std::sync::atomic::Ordering::Relaxed);
                 en.mouse_up(MouseButton::Back);
             }
             MOUSE_BUTTON_FORWARD => {
+                MOUSE_BUTTONS_DOWN.fetch_and(!(1 << 4), std::sync::atomic::Ordering::Relaxed);
                 en.mouse_up(MouseButton::Forward);
             }
             _ => {}
@@ -1619,6 +1631,40 @@ fn reset_input() {
 #[cfg(target_os = "macos")]
 pub fn reset_input_ondisconn() {
     QUEUE.exec_async(reset_input);
+}
+
+/// Cross-platform desktop input hygiene invoked during KapiDesk remote takeover so
+/// keys, modifiers, or mouse buttons held by the displaced controller never stay stuck.
+pub fn reset_input_on_takeover() {
+    fix_key_down_timeout(true);
+    let held_buttons = MOUSE_BUTTONS_DOWN.swap(0, std::sync::atomic::Ordering::AcqRel);
+    let release_all = move || {
+        #[cfg(target_os = "macos")]
+        reset_input();
+        release_device_modifiers();
+        if held_buttons != 0 {
+            let mut en = ENIGO.lock().unwrap();
+            if (held_buttons & (1 << 0)) != 0 {
+                en.mouse_up(MouseButton::Left);
+            }
+            if (held_buttons & (1 << 1)) != 0 {
+                en.mouse_up(MouseButton::Right);
+            }
+            if (held_buttons & (1 << 2)) != 0 {
+                en.mouse_up(MouseButton::Middle);
+            }
+            if (held_buttons & (1 << 3)) != 0 {
+                en.mouse_up(MouseButton::Back);
+            }
+            if (held_buttons & (1 << 4)) != 0 {
+                en.mouse_up(MouseButton::Forward);
+            }
+        }
+    };
+    #[cfg(target_os = "macos")]
+    QUEUE.exec_async(release_all);
+    #[cfg(not(target_os = "macos"))]
+    release_all();
 }
 
 fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool) {

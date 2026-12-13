@@ -377,6 +377,12 @@ pub enum Data {
     MouseMoveTime(i64),
     Authorize,
     Close,
+    KapiTakeoverClose {
+        by_conn_id: i32,
+        by_name: String,
+        by_platform: String,
+        by_owner: bool,
+    },
     #[cfg(windows)]
     SAS,
     UserSid(Option<u32>),

@@ -3323,7 +3323,18 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(misc::Union::CloseReason(c)) => {
                         log::info!("Received CloseReason from the controlled side: {c:?}");
                         self.sent_close_reason = true; // The controlled end will close, no need to send close reason
-                        self.handler.msgbox("error", "Connection Error", &c, "");
+                        if let Some(payload) =
+                            crate::kapi_takeover::strip_taken_over_close_reason(&c)
+                        {
+                            self.handler.msgbox(
+                                "kapi-taken-over",
+                                "Connection Error",
+                                payload,
+                                "",
+                            );
+                        } else {
+                            self.handler.msgbox("error", "Connection Error", &c, "");
+                        }
                         return false;
                     }
                     Some(misc::Union::BackNotification(notification)) => {

@@ -8,10 +8,12 @@ import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/kapi_device_manage_dialogs.dart';
+import 'package:flutter_hbb/common/widgets/kapi_takeover_ui.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
 import 'package:flutter_hbb/mobile/peer_transfer.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
+import 'package:flutter_hbb/models/kapi_active_session_service.dart';
 import 'package:flutter_hbb/models/kapi_peer_thumbnail_store.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
@@ -871,6 +873,8 @@ class MobileHomeSectionsList extends StatefulWidget {
   final KapiPeerThumbnailMeta? Function(String peerId)? thumbnailLookup;
   final void Function(String peerId)? onThumbnailBroken;
   final DateTime? nowForThumbnailAge;
+  final KapiActiveSessionInfo? Function(String peerId)? activeSessionLookup;
+  final String myPeerId;
 
   const MobileHomeSectionsList({
     super.key,
@@ -896,6 +900,8 @@ class MobileHomeSectionsList extends StatefulWidget {
     this.thumbnailLookup,
     this.onThumbnailBroken,
     this.nowForThumbnailAge,
+    this.activeSessionLookup,
+    this.myPeerId = '',
   });
 
   @override
@@ -1512,6 +1518,10 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
     final showPasswordless =
         peer.ownedByMe || peer.passwordlessScope == 'shared';
     final thumbnail = widget.thumbnailLookup?.call(peer.id);
+    final activeSession = widget.activeSessionLookup?.call(peer.id);
+    final isSelfOtherDevice = activeSession != null &&
+        activeSession.isSelfAccount &&
+        !activeSession.isControlledByLocalPeer(widget.myPeerId);
 
     final cardColor = isDark ? const Color(0xFF21232B) : Colors.white;
     final borderColor = isDark
@@ -1618,7 +1628,18 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                       Expanded(
                         child: Row(
                           children: [
-                            if (showSharedOwner) ...[
+                            if (activeSession != null)
+                              Flexible(
+                                child: KapiActiveSessionBadge(
+                                  key: Key(
+                                      'mobile_peer_active_badge_${peer.id}'),
+                                  session: activeSession,
+                                  myPeerId: widget.myPeerId,
+                                  isZh: isZh,
+                                  compact: true,
+                                ),
+                              ),
+                            if (showSharedOwner && activeSession == null) ...[
                               Flexible(
                                 child: Container(
                                   key: Key(
@@ -1650,7 +1671,7 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                               ),
                               if (showPasswordless) const SizedBox(width: 6),
                             ],
-                            if (showPasswordless)
+                            if (showPasswordless && activeSession == null)
                               Container(
                                 key: Key(
                                     'mobile_peer_passwordless_badge_${peer.id}'),
@@ -1681,32 +1702,38 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                         height: 36,
                         padding: const EdgeInsets.symmetric(horizontal: 15),
                         decoration: BoxDecoration(
-                          color: entry.online
-                              ? accentColor
-                              : theme.colorScheme.onSurface
-                                  .withOpacity(isDark ? 0.11 : 0.08),
+                          color: isSelfOtherDevice
+                              ? const Color(0xFF2563EB)
+                              : (entry.online
+                                  ? accentColor
+                                  : theme.colorScheme.onSurface
+                                      .withOpacity(isDark ? 0.11 : 0.08)),
                           borderRadius: BorderRadius.circular(18),
                         ),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             Icon(
-                              Icons.desktop_windows_rounded,
+                              isSelfOtherDevice
+                                  ? Icons.swap_horiz_rounded
+                                  : Icons.desktop_windows_rounded,
                               size: 15,
-                              color: entry.online
+                              color: (entry.online || isSelfOtherDevice)
                                   ? Colors.white
                                   : theme.colorScheme.onSurface
                                       .withOpacity(0.55),
                             ),
                             const SizedBox(width: 5),
                             Text(
-                              entry.online
-                                  ? (isZh ? '远程控制' : 'Control')
-                                  : (isZh ? '连接' : 'Connect'),
+                              isSelfOtherDevice
+                                  ? (isZh ? '一键接管' : 'Take over')
+                                  : (entry.online
+                                      ? (isZh ? '远程控制' : 'Control')
+                                      : (isZh ? '连接' : 'Connect')),
                               style: TextStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.w600,
-                                color: entry.online
+                                color: (entry.online || isSelfOtherDevice)
                                     ? Colors.white
                                     : theme.colorScheme.onSurface
                                         .withOpacity(0.58),
@@ -3169,6 +3196,14 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     mobileImportedPeersRevision.addListener(_onImportedChanged);
     KapiPeerThumbnailStore.instance.revision.addListener(_onThumbnailsChanged);
     unawaited(KapiPeerThumbnailStore.instance.ensureInitialized());
+    KapiActiveSessionStore.instance.addListener(_onActiveSessionsChanged);
+    KapiActiveSessionStore.instance.acquirePolling();
+    unawaited(bind.mainGetMyId().then((id) {
+      final clean = trimID(id.trim());
+      if (mounted && clean.isNotEmpty && clean != _myPeerId) {
+        setState(() => _myPeerId = clean);
+      }
+    }).catchError((_) {}));
     platformFFI.registerEventHandler(
       'callback_query_onlines',
       _onlineHandlerName,
@@ -3196,6 +3231,13 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     setState(() {});
   }
 
+  String _myPeerId = '';
+
+  void _onActiveSessionsChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
   void _hydrateLocalFavorites() {
     unawaited(bind.mainGetFav().then((favs) {
       if (!mounted || listEquals(favs, _accountFavoriteIds)) return;
@@ -3217,6 +3259,8 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     mobileImportedPeersRevision.removeListener(_onImportedChanged);
     KapiPeerThumbnailStore.instance.revision
         .removeListener(_onThumbnailsChanged);
+    KapiActiveSessionStore.instance.removeListener(_onActiveSessionsChanged);
+    KapiActiveSessionStore.instance.releasePolling();
     platformFFI.unregisterEventHandler(
       'callback_query_onlines',
       _onlineHandlerName,
@@ -3231,17 +3275,24 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     _isResumed = state == AppLifecycleState.resumed;
     if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
       _lastAccountSync = null;
-    } else if (_isResumed && stateGlobal.isInMainPage) {
-      final now = DateTime.now();
-      final lastSync = _lastAccountSync;
-      if (lastSync == null ||
-          now.difference(lastSync) > const Duration(seconds: 5)) {
-        _lastAccountSync = now;
-        _loadAllPeers(force: true);
-        unawaited(maybeRefreshKapiAccountTrust(
-          refreshUser: () =>
-              gFFI.userModel.refreshCurrentUser(refreshOtherModels: false),
-        ));
+      KapiActiveSessionStore.instance.setBackgrounded(true);
+    } else if (_isResumed) {
+      // Always unpause active-session polling on app resume even if the user
+      // resumed while inside RemotePage (where isInMainPage is temporarily false),
+      // so popping back to Home never stays deadlocked in _backgrounded=true.
+      KapiActiveSessionStore.instance.setBackgrounded(false);
+      if (stateGlobal.isInMainPage) {
+        final now = DateTime.now();
+        final lastSync = _lastAccountSync;
+        if (lastSync == null ||
+            now.difference(lastSync) > const Duration(seconds: 5)) {
+          _lastAccountSync = now;
+          _loadAllPeers(force: true);
+          unawaited(maybeRefreshKapiAccountTrust(
+            refreshUser: () =>
+                gFFI.userModel.refreshCurrentUser(refreshOtherModels: false),
+          ));
+        }
       }
     }
   }
@@ -3540,6 +3591,7 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
     }
     await _loadAllPeers(force: true);
     if (!mounted) return;
+    unawaited(KapiActiveSessionStore.instance.refresh(force: true));
     _queryAllOnlines(force: true);
     await Future.delayed(const Duration(milliseconds: 300));
   }
@@ -3929,6 +3981,8 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
         thumbnailLookup: KapiPeerThumbnailStore.instance.thumbnailFor,
         onThumbnailBroken: (id) =>
             unawaited(KapiPeerThumbnailStore.instance.deleteThumbnail(id)),
+        activeSessionLookup: KapiActiveSessionStore.instance.sessionFor,
+        myPeerId: _myPeerId,
         pendingPreLoginCount: pendingCount,
         isSyncingPreLogin: isSyncing,
         onSelectTab: (tab) {

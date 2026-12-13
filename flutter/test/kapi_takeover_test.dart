@@ -1,0 +1,437 @@
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/widgets/kapi_takeover_ui.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_peers_panel.dart';
+import 'package:flutter_hbb/mobile/mobile_network_readiness.dart';
+import 'package:flutter_hbb/mobile/widgets/mobile_home_peers.dart';
+import 'package:flutter_hbb/models/kapi_active_session_service.dart';
+import 'package:flutter_hbb/models/kapi_device_manage_service.dart';
+import 'package:flutter_hbb/models/peer_model.dart';
+import 'package:flutter_hbb/models/peer_tab_model.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  setUp(() {
+    kapiTranslateOverride = (key) => key;
+  });
+
+  tearDown(() {
+    kapiTranslateOverride = null;
+  });
+
+  group('KapiActiveSessionInfo', () {
+    final futureExp =
+        DateTime.now().toUtc().add(const Duration(minutes: 5)).toIso8601String();
+    final pastExp = DateTime.now()
+        .toUtc()
+        .subtract(const Duration(seconds: 5))
+        .toIso8601String();
+
+    test('parses valid active session and drops expired sessions', () {
+      final valid = KapiActiveSessionInfo.tryParse({
+        'is_self_account': true,
+        'is_owner_controlled': true,
+        'actor_username': 'alice',
+        'actor_name': 'Alice',
+        'controller_peer_id': ' 999 888 777 ',
+        'controller_name': 'MacBook Pro',
+        'controller_platform': 'macOS',
+        'privacy_active': true,
+        'expires_at': futureExp,
+      });
+      expect(valid, isNotNull);
+      expect(valid!.isSelfAccount, isTrue);
+      expect(valid.controllerPeerId, '999888777');
+      expect(valid.isControlledByLocalPeer('999 888 777'), isTrue);
+      expect(valid.isControlledByLocalPeer('111222333'), isFalse);
+      expect(
+        valid.cardBadgeLabel(isZh: true, myPeerId: '111222333'),
+        'MacBook Pro 控制中 · 接管',
+      );
+      expect(
+        valid.cardBadgeLabel(isZh: true, myPeerId: '999888777'),
+        '本机控制中',
+      );
+
+      final expired = KapiActiveSessionInfo.tryParse({
+        'is_self_account': true,
+        'expires_at': pastExp,
+      });
+      expect(expired, isNull);
+    });
+
+    test('formats colleague and legacy badges cleanly', () {
+      const colleague = KapiActiveSessionInfo(
+        isSelfAccount: false,
+        isOwnerControlled: false,
+        actorUsername: 'bob',
+        actorName: '张三',
+      );
+      expect(colleague.cardBadgeLabel(isZh: true, myPeerId: '123'), '张三 控制中');
+      expect(
+        colleague.cardBadgeLabel(isZh: false, myPeerId: '123'),
+        '张三 controlling',
+      );
+
+      const ownerSession = KapiActiveSessionInfo(
+        isSelfAccount: false,
+        isOwnerControlled: true,
+      );
+      expect(
+        ownerSession.cardBadgeLabel(isZh: true, myPeerId: '123'),
+        '机主 控制中',
+      );
+    });
+  });
+
+  group('KapiActiveSessionStore', () {
+    final futureExp =
+        DateTime.now().toUtc().add(const Duration(minutes: 5)).toIso8601String();
+
+    test('refreshes from /api/active-sessions, merges inline JSON, and clears on 401',
+        () async {
+      var calls = 0;
+      var statusToReturn = 200;
+      String bodyToReturn = jsonEncode({
+        'sessions': {
+          '123456789': {
+            'is_self_account': true,
+            'is_owner_controlled': true,
+            'controller_peer_id': '987654321',
+            'controller_name': 'Alice iPhone',
+            'controller_platform': 'iOS',
+            'expires_at': futureExp,
+          },
+        },
+      });
+
+      final store = KapiActiveSessionStore(
+        apiBaseUrlProvider: () async => 'https://kapidesk-api.kapi.work',
+        headersProvider: () => {'Authorization': 'Bearer test-token'},
+        requestOverride: (uri, {headers}) async {
+          calls++;
+          expect(uri.path, '/api/active-sessions');
+          return KapiDeviceManageHttpResponse(statusToReturn, bodyToReturn);
+        },
+      );
+
+      await store.refresh();
+      expect(calls, 1);
+      final s = store.sessionFor('123 456 789');
+      expect(s, isNotNull);
+      expect(s!.controllerName, 'Alice iPhone');
+
+      // Inline merge from /api/ab/peers
+      store.mergeFromPeerJson('222333444', {
+        'id': '222333444',
+        'active_session': {
+          'is_self_account': false,
+          'actor_name': '李四',
+          'expires_at': futureExp,
+        },
+      });
+      expect(store.sessionFor('222333444')?.actorName, '李四');
+
+      // 401 clears sessions
+      statusToReturn = 401;
+      bodyToReturn = '{"error":"Unauthorized"}';
+      await store.refresh();
+      expect(store.sessions, isEmpty);
+    });
+
+    test('circuit-breaks cleanly on plain 404 from older servers', () async {
+      var calls = 0;
+      final store = KapiActiveSessionStore(
+        apiBaseUrlProvider: () async => 'https://kapidesk-api.kapi.work',
+        headersProvider: () => {'Authorization': 'Bearer test-token'},
+        requestOverride: (uri, {headers}) async {
+          calls++;
+          return const KapiDeviceManageHttpResponse(404, '404 page not found');
+        },
+      );
+
+      await store.refresh();
+      await store.refresh();
+      expect(calls, 1);
+
+      // clear() resets circuit breaker for next server/session
+      store.clear();
+      await store.refresh();
+      expect(calls, 2);
+    });
+
+    test('refresh(force: true) runs while backgrounded and batch merge notifies once',
+        () async {
+      var calls = 0;
+      var notifyCount = 0;
+      final store = KapiActiveSessionStore(
+        apiBaseUrlProvider: () async => 'https://kapidesk-api.kapi.work',
+        headersProvider: () => {'Authorization': 'Bearer test-token'},
+        requestOverride: (uri, {headers}) async {
+          calls++;
+          return KapiDeviceManageHttpResponse(
+            200,
+            jsonEncode({
+              'sessions': {
+                '123456789': {
+                  'is_self_account': true,
+                  'is_owner_controlled': true,
+                  'controller_peer_id': '987654321',
+                  'controller_name': 'Alice Mac',
+                  'controller_platform': 'macOS',
+                  'expires_at': futureExp,
+                },
+              },
+            }),
+          );
+        },
+      );
+      store.addListener(() => notifyCount++);
+
+      store.setBackgrounded(true);
+      await store.refresh();
+      expect(calls, 0);
+
+      await store.refresh(force: true);
+      expect(calls, 1);
+      expect(store.sessionFor('123456789')?.controllerName, 'Alice Mac');
+
+      notifyCount = 0;
+      store.mergeFromPeerJsonBatch([
+        MapEntry('111222333', {
+          'active_session': {
+            'is_self_account': false,
+            'actor_name': '王五',
+            'expires_at': futureExp,
+          },
+        }),
+        MapEntry('444555666', {
+          'active_session': {
+            'is_self_account': true,
+            'controller_name': 'iPad',
+            'expires_at': futureExp,
+          },
+        }),
+      ]);
+      expect(notifyCount, 1);
+      expect(store.sessionFor('111222333')?.actorName, '王五');
+      expect(store.sessionFor('444555666')?.controllerName, 'iPad');
+
+      store.setBackgrounded(false);
+      store.acquirePolling();
+      await Future<void>.delayed(Duration.zero);
+      store.releasePolling();
+      expect(calls, greaterThanOrEqualTo(2));
+    });
+  });
+
+  group('Takeover wire parsers & anti-reconnect gate', () {
+    test('parses taken-over, owner-confirm, and occupied-by-other payloads', () {
+      final taken = KapiTakenOverInfo.parse(
+        '$kKapiTakenOverPrefix{"by_name":"MacBook Pro","by_platform":"macOS","by_owner":false}',
+      );
+      expect(taken.byName, 'MacBook Pro');
+      expect(taken.byOwner, isFalse);
+      expect(taken.message(isZh: true), '当前远控已被你的 MacBook Pro 接管');
+
+      final byOwner = KapiTakenOverInfo.parse(
+        '{"by_name":"Owner Mac","by_platform":"macOS","by_owner":true}',
+      );
+      expect(byOwner.message(isZh: true), '设备所有者已接管当前远控');
+
+      final confirm = KapiOccupiedOwnerConfirmInfo.parse(
+        '$kKapiOccupiedOwnerConfirmPrefix{"actor_name":"张三","privacy_active":true,"is_legacy":false}',
+      );
+      expect(confirm.message(isZh: true), contains('张三'));
+      expect(confirm.message(isZh: true), contains('隐私远控'));
+
+      final legacyConfirm = KapiOccupiedOwnerConfirmInfo.parse(
+        '{"controller_name":"Win-PC","is_legacy":true}',
+      );
+      expect(legacyConfirm.message(isZh: true), contains('Win-PC'));
+
+      final other = KapiOccupiedByOtherInfo.parse(
+        '$kKapiOccupiedByOtherPrefix{"actor_name":"李四","is_owner_controlled":false}',
+      );
+      expect(other.message(isZh: true), contains('李四'));
+    });
+
+    test('isNonRetryableResumeError blocks silent resume on all takeover events',
+        () {
+      expect(
+        isNonRetryableResumeError(
+          type: 'kapi-taken-over',
+          title: 'Connection Error',
+          text: '{"by_name":"iPhone"}',
+        ),
+        isTrue,
+      );
+      expect(
+        isNonRetryableResumeError(
+          type: 'kapi-owner-takeover-confirm',
+          title: 'Prompt',
+          text: '{}',
+        ),
+        isTrue,
+      );
+      expect(
+        isNonRetryableResumeError(
+          type: 'kapi-occupied-by-other',
+          title: 'Connection Error',
+          text: '{}',
+        ),
+        isTrue,
+      );
+      expect(
+        isNonRetryableResumeError(
+          type: 'error',
+          title: 'Connection Error',
+          text: '$kKapiTakenOverPrefix{"by_name":"iPhone"}',
+        ),
+        isTrue,
+      );
+    });
+  });
+
+  group('Home peer cards render active session badges and takeover CTAs', () {
+    final futureExp =
+        DateTime.now().toUtc().add(const Duration(minutes: 5)).toIso8601String();
+
+    testWidgets('Desktop card shows badge and switches button to 一键接管 / 切回画面',
+        (tester) async {
+      final p1 = Peer.fromJson({
+        'id': '100001',
+        'hostname': 'Office Mac',
+        'platform': 'macOS',
+        'online': true,
+      });
+      final p2 = Peer.fromJson({
+        'id': '100002',
+        'hostname': 'Lab Win',
+        'platform': 'Windows',
+        'online': true,
+      });
+
+      final sessions = <String, KapiActiveSessionInfo>{
+        '100001': KapiActiveSessionInfo(
+          isSelfAccount: true,
+          isOwnerControlled: true,
+          controllerPeerId: '888888',
+          controllerName: 'iPhone 16',
+          controllerPlatform: 'iOS',
+          expiresAt: futureExp,
+        ),
+        '100002': KapiActiveSessionInfo(
+          isSelfAccount: true,
+          isOwnerControlled: true,
+          controllerPeerId: '777777',
+          controllerName: 'My Mac',
+          controllerPlatform: 'macOS',
+          expiresAt: futureExp,
+        ),
+      };
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 1100,
+              height: 700,
+              child: KapiDesktopPeersPanelContent(
+                tabs: const [KapiPeerTabKind.myDevices],
+                activeTab: KapiPeerTabKind.myDevices,
+                entries: [
+                  KapiPeerEntry(
+                    peer: p1,
+                    sourceTab: PeerTabIndex.ab,
+                    tag: '',
+                    online: true,
+                  ),
+                  KapiPeerEntry(
+                    peer: p2,
+                    sourceTab: PeerTabIndex.ab,
+                    tag: '',
+                    online: true,
+                  ),
+                ],
+                myPeerId: '777777',
+                activeSessionLookup: (id) => sessions[id],
+                onSelectTab: (_) {},
+                onToggleSearch: () {},
+                onSearchChanged: (_) {},
+                onToggleViewMode: () {},
+                onConnect: (_) {},
+                onAction: (_, __) {},
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.byKey(const Key('kapi_peer_active_badge_100001')),
+          findsOneWidget);
+      expect(find.byKey(const Key('kapi_peer_active_badge_100002')),
+          findsOneWidget);
+      expect(find.textContaining('iPhone 16'), findsOneWidget);
+    });
+
+    testWidgets('Mobile card shows active badge and 一键接管 CTA for same-account device',
+        (tester) async {
+      final p1 = Peer.fromJson({
+        'id': '200001',
+        'hostname': 'Studio Mac',
+        'platform': 'macOS',
+        'online': true,
+        'owned_by_me': true,
+      });
+
+      final sessions = <String, KapiActiveSessionInfo>{
+        '200001': KapiActiveSessionInfo(
+          isSelfAccount: true,
+          isOwnerControlled: true,
+          controllerPeerId: '999999',
+          controllerName: 'MacBook Pro',
+          controllerPlatform: 'macOS',
+          expiresAt: futureExp,
+        ),
+      };
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: MobileHomeSectionsList(
+              forceZh: true,
+              isSignedIn: true,
+              sections: MobileHomeSections(
+                favorites: const [],
+                lanDiscovered: const [],
+                recent: const [],
+                syncedPersonal: [
+                  MobileHomePeerEntry(
+                    peer: p1,
+                    isFavorite: false,
+                    isLan: false,
+                    online: true,
+                    sourceTab: PeerTabIndex.ab,
+                    isSyncedPersonal: true,
+                  ),
+                ],
+              ),
+              myPeerId: '555555',
+              activeSessionLookup: (id) => sessions[id],
+              onTapPeer: (_) {},
+              onToggleFavorite: (_) {},
+            ),
+          ),
+        ),
+      );
+
+      expect(find.byKey(const Key('mobile_peer_active_badge_200001')),
+          findsOneWidget);
+      expect(find.text('MacBook Pro 控制中 · 接管'), findsOneWidget);
+      expect(find.text('一键接管'), findsOneWidget);
+    });
+  });
+}

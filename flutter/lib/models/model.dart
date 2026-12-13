@@ -11,8 +11,10 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter_hbb/common/widgets/kapi_takeover_ui.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/mobile/mobile_connect_warmup.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/mobile_background_keepalive.dart';
@@ -22,6 +24,7 @@ import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/group_model.dart';
+import 'package:flutter_hbb/models/kapi_active_session_service.dart';
 import 'package:flutter_hbb/models/kapi_privacy_guard.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
@@ -1005,6 +1008,39 @@ class FfiModel with ChangeNotifier {
     final text = evt['text'];
     final link = evt['link'];
 
+    final rawText = text?.toString() ?? '';
+    if (type == 'kapi-taken-over' ||
+        rawText.startsWith(kKapiTakenOverPrefix)) {
+      _handleKapiTakenOver(
+        peerId: peerId,
+        rawPayload: rawText,
+        dialogManager: dialogManager,
+        mobileCloseGeneration: mobileCloseGeneration,
+      );
+      return;
+    }
+
+    if (type == 'kapi-owner-takeover-confirm' ||
+        rawText.startsWith(kKapiOccupiedOwnerConfirmPrefix)) {
+      _handleKapiOwnerTakeoverConfirm(
+        sessionId: sessionId,
+        peerId: peerId,
+        rawPayload: rawText,
+        dialogManager: dialogManager,
+      );
+      return;
+    }
+
+    if (type == 'kapi-occupied-by-other' ||
+        rawText.startsWith(kKapiOccupiedByOtherPrefix)) {
+      _handleKapiOccupiedByOther(
+        peerId: peerId,
+        rawPayload: rawText,
+        dialogManager: dialogManager,
+      );
+      return;
+    }
+
     // The peer-gone detector reconnects under `restarting-show` rather than an error title, so
     // it needs naming here too. By its own title, not the type: an explicitly restarted remote
     // device reaches the same type from a path this change does not touch.
@@ -1460,6 +1496,226 @@ class FfiModel with ChangeNotifier {
       notifyUser: (reason) => showToast(translate(reason)),
     );
     return true;
+  }
+
+  void _cancelTimersForKapiTakeover() {
+    _timer?.cancel();
+    _timer = null;
+    resetRestartReconnectState();
+    clearSilentResumeReconnect(leavingSession: true);
+    _cancelPendingMonitorRestore();
+    waitForImageTimer?.cancel();
+    waitForImageTimer = null;
+    _reconnects = 1;
+    _offlineReconnectStartTime = null;
+    _androidDocumentPickerInterruptedConnection = false;
+    parent.target?.inputModel.setRelativeMouseMode(false);
+  }
+
+  void _handleKapiTakenOver({
+    required String peerId,
+    required String rawPayload,
+    required OverlayDialogManager dialogManager,
+    required int? mobileCloseGeneration,
+  }) {
+    _cancelTimersForKapiTakeover();
+    onDialogOrErrorShown?.call();
+    dialogManager.dismissAll();
+    final info = KapiTakenOverInfo.parse(rawPayload);
+    final isZh = translate('Login') == '登录';
+    if (!isDesktop || desktopType == DesktopType.main) {
+      unawaited(KapiActiveSessionStore.instance.refresh(force: true));
+    }
+
+    void triggerTakeBack() {
+      final ctx = globalKey.currentContext;
+      if (ctx != null) {
+        connect(ctx, peerId);
+      }
+    }
+
+    final onTakeBack =
+        (!info.byOwner && peerId.isNotEmpty) ? triggerTakeBack : null;
+
+    if (isMobile) {
+      final ffi = parent.target;
+      if (ffi == null || ffi.closed) {
+        return;
+      }
+      if (mobileCloseGeneration != null &&
+          !_peerCloseGuard.tryConsume(mobileCloseGeneration)) {
+        return;
+      }
+      final context = globalKey.currentContext;
+      if (context != null) {
+        ffi.chatModel.hideChatOverlay();
+        Navigator.popUntil(context, ModalRoute.withName('/'));
+        stateGlobal.isInMainPage = true;
+        unawaited(SystemChrome.setEnabledSystemUIMode(
+          SystemUiMode.manual,
+          overlays: SystemUiOverlay.values,
+        ));
+      }
+      showKapiTakenOverBanner(
+        info: info,
+        isZh: isZh,
+        onTakeBack: onTakeBack,
+      );
+      return;
+    }
+
+    if (isDesktop) {
+      bool hasOtherTabs = false;
+      if (Get.isRegistered<DesktopTabController>()) {
+        final tabCtrl = Get.find<DesktopTabController>();
+        hasOtherTabs =
+            tabCtrl.state.value.tabs.any((t) => t.key != peerId);
+      }
+      if (hasOtherTabs) {
+        // Other remote tabs stay open in this window: show the banner right here
+        // where the user is looking, and notify Main solely to force-refresh cards.
+        closeConnection(id: peerId);
+        showKapiTakenOverBanner(
+          info: info,
+          isZh: isZh,
+          onTakeBack: onTakeBack,
+        );
+        unawaited(() async {
+          try {
+            await rustDeskWinManager
+                .call(WindowType.Main, kWindowEventKapiTakenOver, {
+              'peer_id': peerId,
+              'payload': rawPayload,
+              'show_banner': false,
+            });
+          } catch (_) {}
+        }());
+      } else {
+        // Last tab in this remote sub-window: await IPC flush to Main BEFORE
+        // closing the sub-window so the banner & card refresh are never dropped.
+        unawaited(() async {
+          try {
+            await rustDeskWinManager
+                .call(WindowType.Main, kWindowEventKapiTakenOver, {
+              'peer_id': peerId,
+              'payload': rawPayload,
+              'show_banner': true,
+            }).timeout(const Duration(milliseconds: 500));
+          } catch (_) {
+          } finally {
+            closeConnection(id: peerId);
+          }
+        }());
+      }
+      return;
+    }
+
+    closeConnection(id: peerId);
+    showKapiTakenOverBanner(
+      info: info,
+      isZh: isZh,
+      onTakeBack: onTakeBack,
+    );
+  }
+
+  void _handleKapiOwnerTakeoverConfirm({
+    required SessionID sessionId,
+    required String peerId,
+    required String rawPayload,
+    required OverlayDialogManager dialogManager,
+  }) {
+    _cancelTimersForKapiTakeover();
+    onDialogOrErrorShown?.call();
+    dialogManager.dismissAll();
+    final info = KapiOccupiedOwnerConfirmInfo.parse(rawPayload);
+    final isZh = translate('Login') == '登录';
+    dialogManager.show((setState, close, context) {
+      void cancelTakeover() {
+        close();
+        closeConnection(id: peerId);
+      }
+
+      return CustomAlertDialog(
+        title: Text(isZh ? '设备正在被使用' : 'Device In Use'),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: Text(info.message(isZh: isZh)),
+        ),
+        onCancel: cancelTakeover,
+        actions: [
+          dialogButton(
+            isZh ? '取消' : 'Cancel',
+            onPressed: cancelTakeover,
+            isOutline: true,
+          ),
+          dialogButton(
+            isZh ? '接管控制' : 'Take Over',
+            onPressed: () async {
+              close();
+              await bind.sessionSetCommon(
+                sessionId: sessionId,
+                key: kSessionCommonKeyKapiForceTakeover,
+                value: 'Y',
+              );
+              final ffi = parent.target;
+              if (ffi == null || ffi.closed) return;
+              clearSilentResumeReconnect();
+              ffi.inputModel.setRelativeMouseMode(false);
+              _cancelPendingMonitorRestore();
+              waitForImageTimer?.cancel();
+              waitForImageTimer = null;
+              waitForFirstImage.value = true;
+              waitForImageDialogShow.value = true;
+              isRefreshing = false;
+              ffi.imageModel.clearImage();
+              clearPermissions();
+              if (isMobile) {
+                _peerCloseGuard.clearEstablished(currentMobileCloseGeneration);
+              }
+              bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
+              dialogManager.dismissAll();
+              dialogManager.showLoading(
+                isZh ? '正在接管控制…' : 'Connecting...',
+                onCancel: () => closeConnection(id: peerId),
+              );
+            },
+          ),
+        ],
+      );
+    }, backDismiss: false, clickMaskDismiss: false);
+  }
+
+  void _handleKapiOccupiedByOther({
+    required String peerId,
+    required String rawPayload,
+    required OverlayDialogManager dialogManager,
+  }) {
+    _cancelTimersForKapiTakeover();
+    onDialogOrErrorShown?.call();
+    dialogManager.dismissAll();
+    final info = KapiOccupiedByOtherInfo.parse(rawPayload);
+    final isZh = translate('Login') == '登录';
+    dialogManager.show((setState, close, context) {
+      void dismissOccupied() {
+        close();
+        closeConnection(id: peerId);
+      }
+
+      return CustomAlertDialog(
+        title: Text(isZh ? '设备正在被控制' : 'Device Occupied'),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: Text(info.message(isZh: isZh)),
+        ),
+        onCancel: dismissOccupied,
+        actions: [
+          dialogButton(
+            isZh ? '知道了' : 'OK',
+            onPressed: dismissOccupied,
+          ),
+        ],
+      );
+    }, backDismiss: false, clickMaskDismiss: false);
   }
 
   handleToast(Map<String, dynamic> evt, SessionID sessionId, String peerId) {
