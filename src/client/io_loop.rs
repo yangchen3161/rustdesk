@@ -1510,6 +1510,16 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn should_sync_initial_clipboard(peer_sync_init: bool) -> bool {
+        let default_opt = hbb_common::config::UserDefaultConfig::load().get("sync-init-clipboard");
+        if default_opt == "N" {
+            false
+        } else {
+            peer_sync_init || default_opt.is_empty() || default_opt == "Y"
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn start_initial_clipboard_sync(&mut self) {
         let peer_info = {
             let lc = self.handler.lc.read().unwrap();
@@ -2709,15 +2719,26 @@ impl<T: InvokeUiSession> Remote<T> {
                                 return false;
                             }
                         }
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        let was_connected = self.is_connected;
+                        self.handler.lc.write().unwrap().peer_info = Some(pi.clone());
+                        self.is_connected = true;
+                        self.handler
+                            .connection_round_state
+                            .lock()
+                            .unwrap()
+                            .set_logged_in(self.current_round);
+                        // Enable native text clipboard (e.g., Android RdClipboardManager) before
+                        // `handle_peer_info` notifies Flutter so `onPeerInfoReceived` cannot race
+                        // ahead and see a stale `disabled` state.
+                        #[cfg(all(feature = "flutter", not(target_os = "ios")))]
+                        if self.handler.is_default() {
+                            crate::flutter::update_text_clipboard_required();
+                        }
                         self.handler.handle_peer_info(pi);
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
                         self.check_clipboard_file_context();
                         if self.handler.is_default() {
-                            // Startup notifications must see the current sessions' clipboard requirements.
-                            #[cfg(feature = "flutter")]
-                            #[cfg(not(target_os = "ios"))]
-                            crate::flutter::update_text_clipboard_required();
-
                             #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
                             crate::flutter::update_file_clipboard_required();
 
@@ -2746,11 +2767,12 @@ impl<T: InvokeUiSession> Remote<T> {
                             // Reconnects create a new Remote. Refreshes after a generation change
                             // use a separate entry point and are not blocked by this guard.
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            if !self.is_connected
-                                && self.handler.is_text_clipboard_required()
-                                && self.handler.lc.read().unwrap().sync_init_clipboard.v
-                            {
-                                self.start_initial_clipboard_sync();
+                            if !was_connected && self.handler.is_text_clipboard_required() {
+                                let peer_sync_init =
+                                    self.handler.lc.read().unwrap().sync_init_clipboard.v;
+                                if Self::should_sync_initial_clipboard(peer_sync_init) {
+                                    self.start_initial_clipboard_sync();
+                                }
                             }
                             // to-do: Android, is `sync_init_clipboard` really needed?
                             // https://github.com/rustdesk/rustdesk/discussions/9010
@@ -2760,7 +2782,6 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handler.load_last_jobs();
                         }
 
-                        self.is_connected = true;
                         if let Some(auth_ms) = self.adaptive_session.on_peer_info(&peer_version) {
                             if let Some(ref telemetry) = self.adaptive_session.telemetry {
                                 log::info!(

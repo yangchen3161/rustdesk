@@ -20,6 +20,7 @@ import Network
     if let controller = window?.rootViewController as? FlutterViewController {
       LumeBackgroundKeepaliveManager.shared.attach(messenger: controller.binaryMessenger)
       LumeNetworkPathMonitor.shared.attach(messenger: controller.binaryMessenger)
+      LumeClipboardBridge.shared.attach(messenger: controller.binaryMessenger)
       if let registry = controller.engine?.textureRegistry {
         LumeVideoTextureManager.shared.attach(
           messenger: controller.binaryMessenger,
@@ -39,10 +40,12 @@ import Network
     if let registrar = self.registrar(forPlugin: "LumeVideoTextureManager") {
       LumeBackgroundKeepaliveManager.shared.attach(messenger: registrar.messenger())
       LumeNetworkPathMonitor.shared.attach(messenger: registrar.messenger())
+      LumeClipboardBridge.shared.attach(messenger: registrar.messenger())
       LumeVideoTextureManager.shared.attach(to: registrar)
     } else if let controller = window?.rootViewController as? FlutterViewController {
       LumeBackgroundKeepaliveManager.shared.attach(messenger: controller.binaryMessenger)
       LumeNetworkPathMonitor.shared.attach(messenger: controller.binaryMessenger)
+      LumeClipboardBridge.shared.attach(messenger: controller.binaryMessenger)
       if let registry = controller.engine?.textureRegistry {
         LumeVideoTextureManager.shared.attach(
           messenger: controller.binaryMessenger,
@@ -238,5 +241,191 @@ final class LumeNetworkPathMonitor {
     if path.usesInterfaceType(.cellular) { return "cellular" }
     if path.usesInterfaceType(.other) { return "other" }
     return "other"
+  }
+}
+
+private final class LumeClipboardStore: @unchecked Sendable {
+  var lastRemoteWriteChangeCount: Int?
+  var lastRemoteWriteSessionId: String?
+}
+
+@MainActor
+final class LumeClipboardBridge {
+  static let shared = LumeClipboardBridge()
+  private nonisolated static let maxTextBytes = 800 * 1024
+
+  private let queue = DispatchQueue(
+    label: "com.orbilume.lumedesk.clipboard",
+    qos: .userInitiated
+  )
+  private let store = LumeClipboardStore()
+  private var channel: FlutterMethodChannel?
+
+  func attach(messenger: FlutterBinaryMessenger) {
+    channel?.setMethodCallHandler(nil)
+    let methodChannel = FlutterMethodChannel(
+      name: "com.orbilume.lumedesk/clipboard",
+      binaryMessenger: messenger
+    )
+    methodChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self else {
+        result(nil)
+        return
+      }
+      let args = call.arguments as? [String: Any]
+      switch call.method {
+      case "getStatus":
+        let sessionId = args?["sessionId"] as? String
+        self.handleGetStatus(sessionId: sessionId, result: result)
+      case "readTextIfChanged":
+        let lastKnown = (args?["lastKnownChangeCount"] as? NSNumber)?.intValue
+        let sessionId = args?["sessionId"] as? String
+        self.handleReadTextIfChanged(
+          lastKnownChangeCount: lastKnown,
+          sessionId: sessionId,
+          result: result
+        )
+      case "writeRemoteText":
+        guard let text = args?["text"] as? String else {
+          result(FlutterError(code: "invalid_args", message: "Expected text", details: nil))
+          return
+        }
+        let sessionId = args?["sessionId"] as? String
+        self.handleWriteRemoteText(text: text, sessionId: sessionId, result: result)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    channel = methodChannel
+  }
+
+  private func handleGetStatus(sessionId: String?, result: @escaping FlutterResult) {
+    queue.async { [store] in
+      let pb = UIPasteboard.general
+      let currentCount = pb.changeCount
+      let hasStrings = pb.hasStrings
+      let isRemoteEcho =
+        store.lastRemoteWriteChangeCount == currentCount
+        && (sessionId == nil || store.lastRemoteWriteSessionId == sessionId)
+      DispatchQueue.main.async {
+        result([
+          "changeCount": currentCount,
+          "hasStrings": hasStrings,
+          "isRemoteEcho": isRemoteEcho,
+        ])
+      }
+    }
+  }
+
+  private func handleReadTextIfChanged(
+    lastKnownChangeCount: Int?,
+    sessionId: String?,
+    result: @escaping FlutterResult
+  ) {
+    queue.async { [store] in
+      let pb = UIPasteboard.general
+      let currentCount = pb.changeCount
+      let hasStrings = pb.hasStrings
+      if store.lastRemoteWriteChangeCount == currentCount
+        && (sessionId == nil || store.lastRemoteWriteSessionId == sessionId)
+      {
+        DispatchQueue.main.async {
+          result([
+            "status": "remote_echo",
+            "changeCount": currentCount,
+            "hasStrings": hasStrings,
+          ])
+        }
+        return
+      }
+      if let known = lastKnownChangeCount, known == currentCount {
+        DispatchQueue.main.async {
+          result([
+            "status": "unchanged",
+            "changeCount": currentCount,
+            "hasStrings": hasStrings,
+          ])
+        }
+        return
+      }
+      guard hasStrings else {
+        DispatchQueue.main.async {
+          result([
+            "status": "empty",
+            "changeCount": currentCount,
+            "hasStrings": false,
+          ])
+        }
+        return
+      }
+      let text = pb.string
+      let afterCount = pb.changeCount
+      if store.lastRemoteWriteChangeCount == afterCount
+        && (sessionId == nil || store.lastRemoteWriteSessionId == sessionId)
+      {
+        DispatchQueue.main.async {
+          result([
+            "status": "remote_echo",
+            "changeCount": afterCount,
+            "hasStrings": pb.hasStrings,
+          ])
+        }
+        return
+      }
+      guard let text, !text.isEmpty else {
+        DispatchQueue.main.async {
+          result([
+            "status": "denied_or_empty",
+            "changeCount": afterCount,
+            "hasStrings": hasStrings,
+          ])
+        }
+        return
+      }
+      if text.utf8.count > Self.maxTextBytes {
+        DispatchQueue.main.async {
+          result([
+            "status": "too_large",
+            "changeCount": afterCount,
+            "hasStrings": true,
+          ])
+        }
+        return
+      }
+      DispatchQueue.main.async {
+        result([
+          "status": "ok",
+          "changeCount": afterCount,
+          "hasStrings": true,
+          "text": text,
+        ])
+      }
+    }
+  }
+
+  private func handleWriteRemoteText(
+    text: String,
+    sessionId: String?,
+    result: @escaping FlutterResult
+  ) {
+    queue.async { [store] in
+      let pb = UIPasteboard.general
+      let beforeCount = pb.changeCount
+      pb.string = text
+      let afterCount = pb.changeCount
+      // On iOS, pasteboardd silently ignores writes from backgrounded apps and
+      // leaves changeCount untouched. Only mark this changeCount as a remote
+      // echo when our write actually took effect.
+      if afterCount != beforeCount {
+        store.lastRemoteWriteChangeCount = afterCount
+        store.lastRemoteWriteSessionId = sessionId
+      }
+      DispatchQueue.main.async {
+        result([
+          "changeCount": afterCount,
+          "applied": afterCount != beforeCount,
+        ])
+      }
+    }
   }
 }

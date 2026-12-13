@@ -16,6 +16,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/mobile_connect_warmup.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/mobile_background_keepalive.dart';
+import 'package:flutter_hbb/mobile/mobile_clipboard_sync.dart';
 import 'package:flutter_hbb/mobile/mobile_network_readiness.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
@@ -274,6 +275,9 @@ class FfiModel with ChangeNotifier {
 
     debugPrint('updatePermission: $_permissions');
     notifyListeners();
+    if (evt.containsKey('clipboard') || evt.containsKey('keyboard')) {
+      onClipboardPermissionChanged?.call();
+    }
   }
 
   bool get keyboard => _permissions['keyboard'] != false;
@@ -429,7 +433,18 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'cursor_position') {
         await parent.target?.cursorModel.updateCursorPosition(evt, peerId);
       } else if (name == 'clipboard') {
-        Clipboard.setData(ClipboardData(text: evt['content']));
+        final content = evt['content']?.toString();
+        if (content != null) {
+          if (isIOS) {
+            unawaited(MobileClipboardBridge.writeRemoteText(
+              text: content,
+              sessionId: parent.target?.mobileClipboardSessionKey ??
+                  sessionId.toString(),
+            ));
+          } else {
+            Clipboard.setData(ClipboardData(text: content));
+          }
+        }
       } else if (name == 'permission') {
         updatePermission(evt, peerId);
       } else if (name == 'chat_client_mode') {
@@ -2061,6 +2076,7 @@ class FfiModel with ChangeNotifier {
 
     if (!isCache) {
       tryUseAllMyDisplaysForTheRemoteSession(peerId);
+      onPeerInfoReceived?.call();
     }
   }
 
@@ -2326,6 +2342,8 @@ class FfiModel with ChangeNotifier {
   void Function(KapiRemoteAutoUnlockEnrollResult result)?
       onKapiRemoteAutoUnlockEnrollResponse;
   VoidCallback? onSessionTransportReset;
+  VoidCallback? onPeerInfoReceived;
+  VoidCallback? onClipboardPermissionChanged;
   void Function(OverlayDialogManager dialogManager, SessionID sessionId)?
       onWaitingForImageShown;
   bool Function()? isFirstFrameDiagnosticActive;
@@ -2420,6 +2438,7 @@ class FfiModel with ChangeNotifier {
     if (_viewOnly != value) {
       _viewOnly = value;
       notifyListeners();
+      onClipboardPermissionChanged?.call();
     }
   }
 
@@ -5099,6 +5118,8 @@ class FFI {
   // Mobile reuses this FFI even after the replacement page has itself closed.
   int _mobileStartEpoch = 0;
   int get mobileStartEpoch => _mobileStartEpoch;
+  String get mobileClipboardSessionKey =>
+      '${sessionId.toString()}:${isMobile ? _mobileStartEpoch : 0}:$id';
 
   /// dialogManager use late to ensure init after main page binding [globalKey]
   late final dialogManager = OverlayDialogManager();
