@@ -1724,7 +1724,7 @@ fn try_send_close_event(event_stream: &Option<StreamSink<EventToUI>>) {
 pub fn update_text_clipboard_required() {
     let is_required = sessions::get_sessions()
         .iter()
-        .filter(|s| s.connection_round_state.lock().unwrap().is_connected())
+        .filter(|s| s.connection_round_state.lock().unwrap().is_logged_in())
         .any(|s| s.is_default() && s.is_text_clipboard_required());
     #[cfg(target_os = "android")]
     let _ = scrap::android::ffi::call_clipboard_manager_enable_client_clipboard(is_required);
@@ -1771,11 +1771,19 @@ fn send_clipboard_msg_impl(msg: Message, _is_file: bool, except_session_id: Opti
             }
             continue;
         }
-        if s.is_text_clipboard_required() {
+        if s.is_text_clipboard_ready() {
             // Check if the client supports multi clipboards
             if let Some(message::Union::MultiClipboards(multi_clipboards)) = &msg.union {
-                let version = s.ui_handler.peer_info.read().unwrap().version.clone();
-                let platform = s.ui_handler.peer_info.read().unwrap().platform.clone();
+                let (version, platform) = {
+                    let lc = s.lc.read().unwrap();
+                    lc.peer_info
+                        .as_ref()
+                        .map(|pi| (pi.version.clone(), pi.platform.clone()))
+                }
+                .unwrap_or_else(|| {
+                    let pi = s.ui_handler.peer_info.read().unwrap();
+                    (pi.version.clone(), pi.platform.clone())
+                });
                 if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(
                     &version,
                     &platform,

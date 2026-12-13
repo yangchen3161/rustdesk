@@ -1023,7 +1023,11 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         onChanged: enabled
             ? (value) {
                 if (value == null) return;
-                bind.sessionToggleOption(sessionId: sessionId, value: option);
+                unawaited(() async {
+                  await bind.sessionToggleOption(
+                      sessionId: sessionId, value: option);
+                  ffiModel.onClipboardPermissionChanged?.call();
+                }());
               }
             : null,
         child: Text(translate('Disable clipboard'))));

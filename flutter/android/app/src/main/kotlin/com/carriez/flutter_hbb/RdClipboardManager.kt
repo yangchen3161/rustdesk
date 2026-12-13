@@ -8,6 +8,7 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.os.Parcel
+import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.Keep
 
@@ -20,6 +21,7 @@ import ffi.FFI
 class RdClipboardManager(private val clipboardManager: ClipboardManager) {
     companion object {
         private const val MAX_CLIPBOARD_PARCEL_BYTES = 800 * 1024
+        private const val RECENT_CLIENT_SEND_WINDOW_MS = 420L
     }
 
     private val logTag = "RdClipboardManager"
@@ -39,47 +41,63 @@ class RdClipboardManager(private val clipboardManager: ClipboardManager) {
     //
     // It's okay to that `rustEnableClientClipboard(false)` is called after `rustUpdateClipboard`,
     // though the `lastUpdatedClipData` will be set to null once.
+    private val stateLock = Any()
     private var lastUpdatedClipData: ClipData? = null
-    private var isClientEnabled = true;
+    private var lastClientSendElapsedRealtimeMs: Long = 0L
+    private var isClientEnabled = false
     private var _isCaptureStarted = false;
 
     val isCaptureStarted: Boolean
         get() = _isCaptureStarted
 
-    fun checkPrimaryClip(isClient: Boolean) {
-        val clipData = clipboardManager.primaryClip
+    fun checkPrimaryClip(isClient: Boolean, force: Boolean = false): String {
+        val clipData = try {
+            clipboardManager.primaryClip
+        } catch (e: Exception) {
+            Log.e(logTag, "Failed to read primary clip", e)
+            return "error"
+        }
         if (clipData != null && clipData.itemCount > 0) {
             // Only handle the first item in the clipboard for now.
             val clip = clipData.getItemAt(0)
-            // Ignore the `isClipboardDataEqual()` check if it's a host operation.
-            // Because it's an action manually triggered by the user.
-            if (isClient) {
-                if (lastUpdatedClipData != null && isClipboardDataEqual(clipData, lastUpdatedClipData!!)) {
+            // Ignore the `isClipboardDataEqual()` check if it's a host operation or an explicit
+            // first-connect/reconnect sync.
+            if (isClient && !force) {
+                val (prevClip, prevSentMs) = synchronized(stateLock) {
+                    Pair(lastUpdatedClipData, lastClientSendElapsedRealtimeMs)
+                }
+                if (prevClip != null && isClipboardDataEqual(clipData, prevClip)) {
+                    val elapsed = SystemClock.elapsedRealtime() - prevSentMs
+                    if (prevSentMs > 0L && elapsed in 0 until RECENT_CLIENT_SEND_WINDOW_MS) {
+                        val remainingMs = RECENT_CLIENT_SEND_WINDOW_MS - elapsed
+                        Log.d(logTag, "Clipboard data was just sent ${elapsed}ms ago")
+                        return "sent_recently:$remainingMs"
+                    }
                     Log.d(logTag, "Clipboard data is the same as last update, ignore")
-                    return
+                    return "unchanged"
                 }
             }
-            val mimeTypeCount = clipData.description.getMimeTypeCount()
-            val mimeTypes = mutableListOf<String>()
-            for (i in 0 until mimeTypeCount) {
-                mimeTypes.add(clipData.description.getMimeType(i))
-            }
-            var text: CharSequence? = null;
-            var html: String? = null;
-            if (isSupportedMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)) {
-                text = clip?.text
-            }
-            if (isSupportedMimeType(ClipDescription.MIMETYPE_TEXT_HTML)) {
-                text = clip?.text
-                html = clip?.htmlText
+            var text: CharSequence? = null
+            var html: String? = null
+            try {
+                if (isSupportedMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)) {
+                    text = clip?.text
+                }
+                if (isSupportedMimeType(ClipDescription.MIMETYPE_TEXT_HTML)) {
+                    text = clip?.text
+                    html = clip?.htmlText
+                }
+            } catch (e: Exception) {
+                Log.e(logTag, "Failed to extract text from clipboard item", e)
+                return "error"
             }
             var count = 0
             val clips = MultiClipboards.newBuilder()
             if (text != null) {
                 val content = com.google.protobuf.ByteString.copyFromUtf8(text.toString())
-                    clips.addClipboards(Clipboard.newBuilder().setFormat(ClipboardFormat.Text).setContent(content).build())
-                    count++
-                }
+                clips.addClipboards(Clipboard.newBuilder().setFormat(ClipboardFormat.Text).setContent(content).build())
+                count++
+            }
             if (html != null) {
                 val content = com.google.protobuf.ByteString.copyFromUtf8(html)
                 clips.addClipboards(Clipboard.newBuilder().setFormat(ClipboardFormat.Html).setContent(content).build())
@@ -87,17 +105,39 @@ class RdClipboardManager(private val clipboardManager: ClipboardManager) {
             }
             if (count > 0) {
                 val clipsBytes = clips.build().toByteArray()
+                if (clipsBytes.size > MAX_CLIPBOARD_PARCEL_BYTES) {
+                    Log.w(logTag, "Local clipboard payload exceeds limit (${clipsBytes.size} bytes), skip")
+                    synchronized(stateLock) {
+                        lastUpdatedClipData = clipData
+                        if (isClient) {
+                            lastClientSendElapsedRealtimeMs = 0L
+                        }
+                    }
+                    return "empty"
+                }
                 val isClientFlag = if (isClient) 1 else 0
                 val clipsBuf = ByteBuffer.allocateDirect(clipsBytes.size + 1).apply {
                     put(isClientFlag.toByte())
                     put(clipsBytes)
                 }
                 clipsBuf.flip()
-                lastUpdatedClipData = clipData
-                Log.d(logTag, "${if (isClient) "client" else "host"}, send clipboard data to the remote")
-                FFI.onClipboardUpdate(clipsBuf)
+                try {
+                    Log.d(logTag, "${if (isClient) "client" else "host"}, send clipboard data to the remote")
+                    FFI.onClipboardUpdate(clipsBuf)
+                } catch (e: Exception) {
+                    Log.e(logTag, "Failed to dispatch clipboard update to Rust", e)
+                    return "error"
+                }
+                synchronized(stateLock) {
+                    lastUpdatedClipData = clipData
+                    if (isClient) {
+                        lastClientSendElapsedRealtimeMs = SystemClock.elapsedRealtime()
+                    }
+                }
+                return "sent"
             }
         }
+        return "empty"
     }
 
     private fun isSupportedMimeType(mimeType: String): Boolean {
@@ -105,33 +145,20 @@ class RdClipboardManager(private val clipboardManager: ClipboardManager) {
     }
 
     private fun isClipboardDataEqual(left: ClipData, right: ClipData): Boolean {
-        if (left.description.getMimeTypeCount() != right.description.getMimeTypeCount()) {
-            return false
-        }
-        val mimeTypeCount = left.description.getMimeTypeCount()
-        for (i in 0 until mimeTypeCount) {
-            if (left.description.getMimeType(i) != right.description.getMimeType(i)) {
-                return false
-            }
-        }
-
         if (left.itemCount != right.itemCount) {
             return false
         }
-        for (i in 0 until left.itemCount) {
-            val mimeType = left.description.getMimeType(i)
-            if (!isSupportedMimeType(mimeType)) {
-                continue
-            }
-            val leftItem = left.getItemAt(i)
-            val rightItem = right.getItemAt(i)
-            if (mimeType == ClipDescription.MIMETYPE_TEXT_PLAIN || mimeType == ClipDescription.MIMETYPE_TEXT_HTML) {
-                if (leftItem.text != rightItem.text || leftItem.htmlText != rightItem.htmlText) {
-                    return false
-                }
-            }
+        if (left.itemCount == 0) {
+            return true
         }
-        return true
+        // Match checkPrimaryClip, which serializes item 0's plain text and HTML text.
+        // Comparing item 0 directly avoids mis-indexing ClipDescription MIME types
+        // (which are a deduplicated set, not 1:1 with ClipData items) and compares
+        // normalized String text rather than CharSequence/Spannable identity.
+        val leftItem = left.getItemAt(0)
+        val rightItem = right.getItemAt(0)
+        return leftItem.text?.toString() == rightItem.text?.toString() &&
+            leftItem.htmlText == rightItem.htmlText
     }
 
     fun setCaptureStarted(started: Boolean) {
@@ -141,16 +168,23 @@ class RdClipboardManager(private val clipboardManager: ClipboardManager) {
     @Keep
     fun rustEnableClientClipboard(enable: Boolean) {
         Log.d(logTag, "rustEnableClientClipboard: enable: $enable")
-        isClientEnabled = enable
-        lastUpdatedClipData = null
+        synchronized(stateLock) {
+            val changed = isClientEnabled != enable
+            isClientEnabled = enable
+            if (changed || !enable) {
+                lastUpdatedClipData = null
+                lastClientSendElapsedRealtimeMs = 0L
+            }
+        }
     }
 
-    fun syncClipboard(isClient: Boolean) {
-        Log.d(logTag, "syncClipboard: isClient: $isClient, isClientEnabled: $isClientEnabled")
-        if (isClient && !isClientEnabled) {
-            return
+    fun syncClipboard(isClient: Boolean, force: Boolean = false): String {
+        val enabled = synchronized(stateLock) { isClientEnabled }
+        Log.d(logTag, "syncClipboard: isClient: $isClient, force: $force, isClientEnabled: $enabled")
+        if (isClient && !enabled) {
+            return "disabled"
         }
-        checkPrimaryClip(isClient)
+        return checkPrimaryClip(isClient, force)
     }
 
     @Keep
@@ -210,7 +244,10 @@ class RdClipboardManager(private val clipboardManager: ClipboardManager) {
 
         try {
             clipboardManager.setPrimaryClip(clipData)
-            lastUpdatedClipData = clipData
+            synchronized(stateLock) {
+                lastUpdatedClipData = clipData
+                lastClientSendElapsedRealtimeMs = 0L
+            }
         } catch (e: Exception) {
             Log.e(logTag, "Failed to set primary clip", e)
         }

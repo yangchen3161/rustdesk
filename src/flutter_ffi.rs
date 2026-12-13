@@ -3114,6 +3114,10 @@ pub fn session_set_common(session_id: SessionID, key: String, mut value: String)
             s.lc.write().unwrap().kapi_force_takeover = value == "Y" || value == "true";
             return;
         }
+        if key == crate::ui_session_interface::SESSION_COMMON_KEY_SYNC_CLIPBOARD_TEXT {
+            let _ = s.send_text_clipboard(value);
+            return;
+        }
     }
 }
 
@@ -3135,6 +3139,12 @@ pub fn session_get_common(
             s.is_screenshot_supported().to_string()
         } else if key == "login_method" {
             s.lc.read().unwrap().get_login_method().to_owned()
+        } else if key == crate::ui_session_interface::SESSION_COMMON_KEY_IS_TEXT_CLIPBOARD_READY {
+            s.is_text_clipboard_ready().to_string()
+        } else if key == crate::ui_session_interface::SESSION_COMMON_KEY_TEXT_CLIPBOARD_SENT_SEQ {
+            s.text_clipboard_sent_seq
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .to_string()
         } else {
             "".to_owned()
         };

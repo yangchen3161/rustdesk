@@ -18,6 +18,7 @@ import '../../models/shortcut_model.dart';
 import '../../models/state_model.dart';
 import '../common/widgets/keyboard_shortcuts/shortcut_utils.dart';
 import '../mobile/gestures/mac_ime_input_bridge.dart';
+import '../mobile/mobile_clipboard_sync.dart';
 import 'input_modifier_utils.dart';
 import 'local_flutter_shortcuts.dart';
 import 'relative_mouse_model.dart';
@@ -381,6 +382,15 @@ class InputModel {
   }
 
   Future<void> runRemotePointerSequence(Future<void> Function() action) {
+    if (_mobileKeyQueuePending > 0) {
+      return _enqueueMobileKeyQueue(
+          () => _runRemotePointerSequenceDirect(action));
+    }
+    return _runRemotePointerSequenceDirect(action);
+  }
+
+  Future<void> _runRemotePointerSequenceDirect(
+      Future<void> Function() action) {
     final ime = mobileIme;
     if (ime == null) return action();
     final slot = (ime: ime, modifiers: imeModifiers);
@@ -1036,6 +1046,77 @@ class InputModel {
 
     final isDesktopAndMapMode =
         isDesktop || (isWebDesktop && keyboardMode == kKeyMapMode);
+    final isMobileHardwarePasteDown = (isIOS || isAndroid) &&
+        onBeforeMobilePaste != null &&
+        (e is KeyDownEvent || e is KeyRepeatEvent) &&
+        isMobileHardwarePasteKey(
+          e.physicalKey,
+          e.logicalKey,
+          ctrl: ctrl,
+          command: command,
+        );
+    if ((isIOS || isAndroid) &&
+        (isMobileHardwarePasteDown || _mobileKeyQueuePending > 0)) {
+      final startEpoch = parent.target?.mobileStartEpoch;
+      final isDownOrRepeat = e is KeyDownEvent || e is KeyRepeatEvent;
+      final isUp = e is KeyUpEvent;
+      final useMapMode = isMobileAndMapMode;
+      final savedCtrl = ctrl;
+      final savedAlt = alt;
+      final savedShift = shift;
+      final savedCommand = command;
+      unawaited(_enqueueMobileKeyQueue(() async {
+        if (isMobileHardwarePasteDown) {
+          try {
+            await onBeforeMobilePaste?.call();
+          } catch (_) {}
+        }
+        if (isUp) {
+          final ffi = parent.target;
+          if (ffi != null &&
+              (ffi.closed ||
+                  (startEpoch != null &&
+                      ffi.mobileStartEpoch != startEpoch))) {
+            return;
+          }
+        } else if (!_canDispatchMobileDeferredInput(startEpoch)) {
+          return;
+        }
+        if (useMapMode) {
+          await _restoreFlutterShortcutModifiers(e);
+          await newKeyboardMode(
+            e.character ?? '',
+            e.physicalKey.usbHidUsage & 0xFFFF,
+            isDownOrRepeat,
+            iosCapsLock,
+          );
+        } else {
+          if (!isWeb && _tryDispatchFlutterShortcut(e)) return;
+          final Future<void> dispatch;
+          final curCtrl = ctrl;
+          final curAlt = alt;
+          final curShift = shift;
+          final curCommand = command;
+          ctrl = savedCtrl;
+          alt = savedAlt;
+          shift = savedShift;
+          command = savedCommand;
+          try {
+            unawaited(_restoreFlutterShortcutModifiers(e, mapMode: false));
+            _trackFlutterShortcutKey(e.physicalKey, e.logicalKey,
+                down: e is KeyDownEvent, up: e is KeyUpEvent);
+            dispatch = legacyKeyboardMode(e);
+          } finally {
+            ctrl = curCtrl;
+            alt = curAlt;
+            shift = curShift;
+            command = curCommand;
+          }
+          await dispatch;
+        }
+      }));
+      return KeyEventResult.handled;
+    }
     if (isMobileAndMapMode || isDesktopAndMapMode) {
       _restoreFlutterShortcutModifiers(e);
       // Native map input is matched and tracked by Rust before forwarding.
@@ -1290,13 +1371,15 @@ class InputModel {
         pressed.contains(PhysicalKeyboardKey.metaRight);
   }
 
-  void _restoreFlutterShortcutModifiers(KeyEvent e, {bool mapMode = true}) {
+  Future<void> _restoreFlutterShortcutModifiers(KeyEvent e,
+      {bool mapMode = true}) {
     final keys = _localFlutterShortcuts.takeModifiersToRestore(
         e, HardwareKeyboard.instance.physicalKeysPressed);
-    if (!mapMode) return;
-    for (final key in keys) {
-      newKeyboardMode('', key.usbHidUsage & 0xFFFF, true, false);
-    }
+    if (!mapMode || keys.isEmpty) return Future<void>.value();
+    return Future.wait([
+      for (final key in keys)
+        newKeyboardMode('', key.usbHidUsage & 0xFFFF, true, false),
+    ]);
   }
 
   void _restoreRawFlutterShortcutModifiers(RawKeyEvent e, {bool mapMode = true}) {
@@ -1343,12 +1426,12 @@ class InputModel {
   }
 
   /// Send Key Event
-  void newKeyboardMode(
+  Future<void> newKeyboardMode(
       String character, int usbHid, bool down, bool iosCapsLock) {
     final lockModes = _buildLockModes(iosCapsLock);
     // The eight USB keyboard modifier usages do not move the remote caret.
     final modifier = usbHid >= 0xe0 && usbHid <= 0xe7;
-    _sendAfterIme(
+    return _sendAfterIme(
         () => bind.sessionHandleFlutterKeyEvent(
             sessionId: sessionId,
             character: character,
@@ -1431,29 +1514,30 @@ class InputModel {
     inputKey(label, down: down, press: press ?? false);
   }
 
-  void legacyKeyboardMode(KeyEvent e) {
+  Future<void> legacyKeyboardMode(KeyEvent e) {
     if (e is KeyDownEvent) {
-      sendKey(e, down: true);
+      return sendKey(e, down: true);
     } else if (e is KeyRepeatEvent) {
-      sendKey(e, press: true);
+      return sendKey(e, press: true);
     } else if (e is KeyUpEvent) {
-      sendKey(e);
+      return sendKey(e);
     }
+    return Future<void>.value();
   }
 
-  void sendKey(KeyEvent e, {bool? down, bool? press}) {
+  Future<void> sendKey(KeyEvent e, {bool? down, bool? press}) {
     // for maximum compatibility
     final label = physicalKeyMap[e.physicalKey.usbHidUsage] ??
         logicalKeyMap[e.logicalKey.keyId] ??
         e.logicalKey.keyLabel;
-    inputKey(label, down: down, press: press ?? false);
+    return inputKey(label, down: down, press: press ?? false);
   }
 
   /// Send key stroke event.
   /// [down] indicates the key's state(down or up).
   /// [press] indicates a click event(down and up).
-  void inputKey(String name, {bool? down, bool? press}) {
-    if (!keyboardPerm || isViewCamera) return;
+  Future<void> inputKey(String name, {bool? down, bool? press}) {
+    if (!keyboardPerm || isViewCamera) return Future<void>.value();
     final keyAlt = alt, keyCtrl = ctrl, keyShift = shift, keyCommand = command;
     final release = down != true && press == false;
     const modifiers = {
@@ -1466,7 +1550,7 @@ class InputModel {
       'RAlt',
       'RWin',
     };
-    _sendAfterIme(
+    return _sendAfterIme(
         () => bind.sessionInputKey(
             sessionId: sessionId,
             name: name,
@@ -1622,6 +1706,48 @@ class InputModel {
         })));
   }
 
+  /// Optional mobile hook invoked right before sending a paste key combo
+  /// (`Cmd+V` / `Ctrl+V` and shifted variants) so local clipboard text reaches
+  /// the controlled host before the paste shortcut fires.
+  Future<void> Function()? onBeforeMobilePaste;
+  Future<void> _mobileKeyQueueTail = Future<void>.value();
+  int _mobileKeyQueuePending = 0;
+
+  Future<void> _enqueueMobileKeyQueue(Future<void> Function() task) {
+    _mobileKeyQueuePending++;
+    final queued = _mobileKeyQueueTail.then((_) async {
+      try {
+        await task();
+      } finally {
+        _mobileKeyQueuePending--;
+      }
+    });
+    _mobileKeyQueueTail = queued.catchError((_) {});
+    return queued;
+  }
+
+  static bool isPasteKeyCombo(
+    String name, {
+    required bool ctrl,
+    required bool command,
+  }) =>
+      isMobilePasteKeyCombo(name, ctrl: ctrl, command: command);
+
+  bool _canDispatchMobileDeferredInput(int? expectedStartEpoch) {
+    final ffi = parent.target;
+    if (ffi != null) {
+      if (ffi.closed) return false;
+      if (expectedStartEpoch != null &&
+          ffi.mobileStartEpoch != expectedStartEpoch) {
+        return false;
+      }
+    }
+    return keyboardPerm &&
+        !isViewCamera &&
+        !isViewOnly &&
+        !adaptiveHandoffInputGuarded;
+  }
+
   /// Send a single key press with explicit modifiers without mutating local modifier state.
   Future<void> sendKeyCombo(
     String name, {
@@ -1630,9 +1756,34 @@ class InputModel {
     bool shift = false,
     bool command = false,
   }) async {
-    if (!keyboardPerm || isViewCamera) return;
-    await _sendAfterIme(() => _sendKeyCombo(name, alt, ctrl, shift, command),
-        resetBaseline: true);
+    if (!keyboardPerm ||
+        isViewCamera ||
+        isViewOnly ||
+        adaptiveHandoffInputGuarded) {
+      return;
+    }
+    if (!(isIOS || isAndroid)) {
+      await _sendAfterIme(() => _sendKeyCombo(name, alt, ctrl, shift, command),
+          resetBaseline: true);
+      return;
+    }
+    final startEpoch = parent.target?.mobileStartEpoch;
+    final needsPasteSync =
+        isPasteKeyCombo(name, ctrl: ctrl, command: command) &&
+            onBeforeMobilePaste != null;
+    await _enqueueMobileKeyQueue(() async {
+      if (needsPasteSync) {
+        try {
+          await onBeforeMobilePaste?.call();
+        } catch (_) {}
+      }
+      if (!_canDispatchMobileDeferredInput(startEpoch)) {
+        return;
+      }
+      await _sendAfterIme(
+          () => _sendKeyCombo(name, alt, ctrl, shift, command),
+          resetBaseline: true);
+    });
   }
 
   Future<void> _sendKeyCombo(

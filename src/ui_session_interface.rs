@@ -58,6 +58,61 @@ mod mobile_wheel;
 
 const CHANGE_RESOLUTION_VALID_TIMEOUT_SECS: u64 = 15;
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+pub const SESSION_COMMON_KEY_SYNC_CLIPBOARD_TEXT: &str = "sync-clipboard-text";
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+pub const SESSION_COMMON_KEY_IS_TEXT_CLIPBOARD_READY: &str = "is_text_clipboard_ready";
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+pub const SESSION_COMMON_KEY_TEXT_CLIPBOARD_SENT_SEQ: &str = "text_clipboard_sent_seq";
+pub const MAX_MOBILE_TEXT_CLIPBOARD_BYTES: usize = 800 * 1024;
+
+pub fn is_peer_support_multi_clipboard(peer_version: &str, peer_platform: &str) -> bool {
+    if get_version_number(peer_version) < get_version_number("1.3.0") {
+        return false;
+    }
+    if ["", &whoami::Platform::Ios.to_string()].contains(&peer_platform) {
+        return false;
+    }
+    if "Android" == peer_platform && get_version_number(peer_version) < get_version_number("1.3.3")
+    {
+        return false;
+    }
+    true
+}
+
+pub fn build_text_clipboard_message(
+    text: String,
+    peer_version: &str,
+    peer_platform: &str,
+) -> Option<Message> {
+    if text.is_empty() || text.len() > MAX_MOBILE_TEXT_CLIPBOARD_BYTES {
+        return None;
+    }
+    let compressed = hbb_common::compress::compress(text.as_bytes());
+    let compress = compressed.len() < text.len();
+    let content = if compress {
+        compressed
+    } else {
+        text.into_bytes()
+    };
+    let cb = Clipboard {
+        compress,
+        content: content.into(),
+        format: ClipboardFormat::Text.into(),
+        ..Default::default()
+    };
+    let mut msg = Message::new();
+    if is_peer_support_multi_clipboard(peer_version, peer_platform) {
+        msg.set_multi_clipboards(MultiClipboards {
+            clipboards: vec![cb],
+            ..Default::default()
+        });
+    } else {
+        msg.set_clipboard(cb);
+    }
+    Some(msg)
+}
+
 #[derive(Clone, Default)]
 pub struct Session<T: InvokeUiSession> {
     pub password: String,
@@ -75,6 +130,7 @@ pub struct Session<T: InvokeUiSession> {
     // Indicate whether the session is reconnected.
     // Used to auto start file transfer after reconnection.
     pub reconnect_count: Arc<AtomicUsize>,
+    pub text_clipboard_sent_seq: Arc<AtomicUsize>,
     pub last_audit_note: Arc<Mutex<String>>,
     pub audit_guid: Arc<Mutex<String>>,
     // Every cursor shape as the peer sent it, compressed, by the id the UI knows it by. The
@@ -108,6 +164,7 @@ enum ConnectionState {
 pub struct ConnectionRoundState {
     round: u32,
     state: ConnectionState,
+    logged_in: bool,
     closed: bool,
 }
 
@@ -115,11 +172,25 @@ impl ConnectionRoundState {
     pub fn new_round(&mut self) -> u32 {
         self.round += 1;
         self.state = ConnectionState::Connecting;
+        self.logged_in = false;
         self.round
     }
 
     pub fn set_connected(&mut self) {
         self.state = ConnectionState::Connected;
+    }
+
+    pub fn set_logged_in(&mut self, round: u32) -> bool {
+        if self.closed || self.is_round_gt(round) || !self.is_connected() {
+            false
+        } else {
+            self.logged_in = true;
+            true
+        }
+    }
+
+    pub fn is_logged_in(&self) -> bool {
+        !self.closed && self.is_connected() && self.logged_in
     }
 
     pub fn is_round_gt(&self, round: u32) -> bool {
@@ -135,6 +206,7 @@ impl ConnectionRoundState {
             false
         } else {
             self.state = ConnectionState::Disconnected;
+            self.logged_in = false;
             true
         }
     }
@@ -149,6 +221,7 @@ impl ConnectionRoundState {
 
     pub fn mark_closed(&mut self) {
         self.closed = true;
+        self.logged_in = false;
     }
 
     pub fn is_closed(&self) -> bool {
@@ -161,6 +234,7 @@ impl Default for ConnectionRoundState {
         Self {
             round: 0,
             state: ConnectionState::Connecting,
+            logged_in: false,
             closed: false,
         }
     }
@@ -436,12 +510,43 @@ impl<T: InvokeUiSession> Session<T> {
         self.lc.read().unwrap().is_privacy_mode_supported()
     }
 
-    #[cfg(not(target_os = "ios"))]
     pub fn is_text_clipboard_required(&self) -> bool {
         *self.server_clipboard_enabled.read().unwrap()
             && *self.server_keyboard_enabled.read().unwrap()
             && !self.lc.read().unwrap().disable_clipboard.v
             && !self.lc.read().unwrap().view_only.v
+    }
+
+    pub fn is_text_clipboard_ready(&self) -> bool {
+        self.is_default()
+            && self.connection_round_state.lock().unwrap().is_logged_in()
+            && self.is_text_clipboard_required()
+    }
+
+    pub fn send_text_clipboard(&self, text: String) -> bool {
+        if !self.is_text_clipboard_ready() {
+            return false;
+        }
+        let (peer_version, peer_platform) = {
+            let lc = self.lc.read().unwrap();
+            lc.peer_info
+                .as_ref()
+                .map(|pi| (pi.version.clone(), pi.platform.clone()))
+                .unwrap_or_default()
+        };
+        let Some(msg) = build_text_clipboard_message(text, &peer_version, &peer_platform) else {
+            return false;
+        };
+        let sent = self
+            .sender
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|tx| tx.send(Data::Message(msg)).is_ok());
+        if sent {
+            self.text_clipboard_sent_seq.fetch_add(1, Ordering::SeqCst);
+        }
+        sent
     }
 
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
@@ -1342,6 +1447,10 @@ impl<T: InvokeUiSession> Session<T> {
         }
         let round = connection_round_state_lock.new_round();
         drop(connection_round_state_lock);
+        #[cfg(all(feature = "flutter", not(target_os = "ios")))]
+        if self.is_default() {
+            crate::flutter::update_text_clipboard_required();
+        }
 
         let cloned = self.clone();
 
@@ -1390,6 +1499,10 @@ impl<T: InvokeUiSession> Session<T> {
         }
         let round = connection_round_state_lock.new_round();
         drop(connection_round_state_lock);
+        #[cfg(all(feature = "flutter", not(target_os = "ios")))]
+        if self.is_default() {
+            crate::flutter::update_text_clipboard_required();
+        }
 
         let cloned = self.clone();
         self.lc
@@ -2235,4 +2348,169 @@ async fn start_one_port_forward<T: InvokeUiSession>(
 async fn send_note(url: String, id: String, sid: u64, note: String) {
     let body = serde_json::json!({ "id": id, "session_id": sid, "note": note });
     allow_err!(crate::post_request(url, body.to_string(), "").await);
+}
+
+#[cfg(test)]
+mod text_clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn connection_round_state_tracks_logged_in_across_rounds_and_disconnect() {
+        let mut state = ConnectionRoundState::default();
+        assert!(!state.is_connected());
+        assert!(!state.is_logged_in());
+
+        let r1 = state.new_round();
+        assert!(!state.set_logged_in(r1));
+        assert!(!state.is_logged_in());
+
+        state.set_connected();
+        assert!(state.is_connected());
+        assert!(!state.is_logged_in());
+
+        assert!(state.set_logged_in(r1));
+        assert!(state.is_logged_in());
+
+        let r2 = state.new_round();
+        assert!(!state.is_logged_in());
+        assert!(!state.set_disconnected(r1));
+        state.set_connected();
+        assert!(!state.set_logged_in(r1));
+        assert!(state.set_logged_in(r2));
+        assert!(state.is_logged_in());
+
+        assert!(state.set_disconnected(r2));
+        assert!(!state.is_logged_in());
+
+        let r3 = state.new_round();
+        state.set_connected();
+        assert!(state.set_logged_in(r3));
+        state.mark_closed();
+        assert!(!state.is_logged_in());
+        assert!(!state.set_logged_in(r3));
+    }
+
+    #[test]
+    fn build_text_clipboard_message_respects_peer_version_platform_and_limits() {
+        assert!(build_text_clipboard_message(String::new(), "1.4.0", "macOS").is_none());
+        let oversized = "a".repeat(MAX_MOBILE_TEXT_CLIPBOARD_BYTES + 1);
+        assert!(build_text_clipboard_message(oversized, "1.4.0", "macOS").is_none());
+
+        let sample = "你好，KapiDesk 复制粘贴测试 🚀".to_owned();
+        let modern = build_text_clipboard_message(sample.clone(), "1.3.8", "macOS").unwrap();
+        match modern.union {
+            Some(message::Union::MultiClipboards(mcb)) => {
+                assert_eq!(mcb.clipboards.len(), 1);
+                let cb = &mcb.clipboards[0];
+                assert_eq!(cb.format.enum_value(), Ok(ClipboardFormat::Text));
+                let raw = if cb.compress {
+                    hbb_common::compress::decompress(&cb.content)
+                } else {
+                    cb.content.to_vec()
+                };
+                assert_eq!(String::from_utf8(raw).unwrap(), sample);
+            }
+            other => panic!("expected MultiClipboards for modern macOS peer, got {:?}", other),
+        }
+
+        let legacy = build_text_clipboard_message(sample.clone(), "1.2.9", "Windows").unwrap();
+        assert!(matches!(legacy.union, Some(message::Union::Clipboard(_))));
+
+        let ios_peer = build_text_clipboard_message(sample.clone(), "1.4.0", "iOS").unwrap();
+        assert!(matches!(ios_peer.union, Some(message::Union::Clipboard(_))));
+
+        let old_android = build_text_clipboard_message(sample.clone(), "1.3.2", "Android").unwrap();
+        assert!(matches!(old_android.union, Some(message::Union::Clipboard(_))));
+
+        let new_android = build_text_clipboard_message(sample, "1.3.3", "Android").unwrap();
+        assert!(matches!(
+            new_android.union,
+            Some(message::Union::MultiClipboards(_))
+        ));
+    }
+
+    #[cfg(any(
+        feature = "flutter",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    #[test]
+    fn session_send_text_clipboard_enforces_login_and_permissions() {
+        #[cfg(feature = "flutter")]
+        type TestHandler = crate::flutter::FlutterHandler;
+        #[cfg(not(feature = "flutter"))]
+        type TestHandler = crate::ui::remote::SciterHandler;
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Data>();
+        let session: Session<TestHandler> = Session {
+            server_keyboard_enabled: Arc::new(RwLock::new(true)),
+            server_file_transfer_enabled: Arc::new(RwLock::new(true)),
+            server_clipboard_enabled: Arc::new(RwLock::new(true)),
+            ..Default::default()
+        };
+        *session.sender.write().unwrap() = Some(tx);
+        session.lc.write().unwrap().peer_info = Some(PeerInfo {
+            version: "1.4.0".to_owned(),
+            platform: "macOS".to_owned(),
+            ..Default::default()
+        });
+
+        // Not logged in yet (even after TCP transport connects).
+        let r1 = session.connection_round_state.lock().unwrap().new_round();
+        session.connection_round_state.lock().unwrap().set_connected();
+        assert!(!session.is_text_clipboard_ready());
+        assert!(!session.send_text_clipboard("pre-login".to_owned()));
+        assert_eq!(session.text_clipboard_sent_seq.load(Ordering::SeqCst), 0);
+        assert!(rx.try_recv().is_err());
+
+        // After PeerInfo login completes.
+        assert!(session.connection_round_state.lock().unwrap().set_logged_in(r1));
+        assert!(session.is_text_clipboard_ready());
+        assert!(session.send_text_clipboard("hello 远程".to_owned()));
+        assert_eq!(session.text_clipboard_sent_seq.load(Ordering::SeqCst), 1);
+        match rx.try_recv().expect("expected outgoing clipboard message") {
+            Data::Message(msg) => {
+                assert!(matches!(msg.union, Some(message::Union::MultiClipboards(_))));
+            }
+            _ => panic!("expected Data::Message"),
+        }
+
+        // Disable clipboard blocks sends.
+        session
+            .lc
+            .write()
+            .unwrap()
+            .set_disable_clipboard_for_test(true);
+        assert!(!session.is_text_clipboard_ready());
+        assert!(!session.send_text_clipboard("blocked".to_owned()));
+        assert_eq!(session.text_clipboard_sent_seq.load(Ordering::SeqCst), 1);
+        session
+            .lc
+            .write()
+            .unwrap()
+            .set_disable_clipboard_for_test(false);
+
+        // View-only blocks sends.
+        session.lc.write().unwrap().set_view_only_for_test(true);
+        assert!(!session.is_text_clipboard_ready());
+        assert!(!session.send_text_clipboard("blocked".to_owned()));
+        session.lc.write().unwrap().set_view_only_for_test(false);
+
+        // Server clipboard permission revoked blocks sends.
+        *session.server_clipboard_enabled.write().unwrap() = false;
+        assert!(!session.is_text_clipboard_ready());
+        assert!(!session.send_text_clipboard("blocked".to_owned()));
+        *session.server_clipboard_enabled.write().unwrap() = true;
+
+        // File transfer sessions are not default remote sessions.
+        session.lc.write().unwrap().conn_type = ConnType::FILE_TRANSFER;
+        assert!(!session.is_text_clipboard_ready());
+        assert!(!session.send_text_clipboard("blocked".to_owned()));
+        session.lc.write().unwrap().conn_type = ConnType::DEFAULT_CONN;
+
+        // New reconnect round resets readiness until logged in again.
+        let _r2 = session.connection_round_state.lock().unwrap().new_round();
+        assert!(!session.is_text_clipboard_ready());
+        assert!(!session.send_text_clipboard("reconnecting".to_owned()));
+        assert_eq!(session.text_clipboard_sent_seq.load(Ordering::SeqCst), 1);
+    }
 }

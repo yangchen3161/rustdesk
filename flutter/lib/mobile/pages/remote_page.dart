@@ -18,6 +18,7 @@ import 'package:flutter_hbb/mobile/gestures/mac_ime_input_bridge.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_keyboard_panel.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_virtual_mouse_overlay.dart';
 import 'package:flutter_hbb/mobile/mobile_background_keepalive.dart';
+import 'package:flutter_hbb/mobile/mobile_clipboard_sync.dart';
 import 'package:flutter_hbb/mobile/mobile_network_readiness.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
@@ -228,6 +229,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _closingSessionWithThumbnail = false;
   late final int _thumbnailSessionStoreGen;
   late final String _thumbnailSessionAuthKey;
+  late final MobileClipboardSyncController _clipboardSync;
+  Future<void> Function()? _beforeMobilePasteHook;
 
   void _completeKeepaliveHandoff(bool completedCleanly) {
     final completer = _keepaliveHandoffCompleter;
@@ -278,6 +281,40 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         sessionId: sessionId.toString()));
     bool isStillActive() =>
         mounted && _ownsStart && keepalive.isCurrentOwner(_keepaliveToken);
+    _clipboardSync = MobileClipboardSyncController(
+      isIOS: isIOS,
+      isAndroid: isAndroid,
+      sessionId: gFFI.mobileClipboardSessionKey,
+      isSessionClipboardReady: () =>
+          isStillActive() &&
+          bind.sessionGetCommonSync(
+                sessionId: sessionId,
+                key: kSessionCommonKeyIsTextClipboardReady,
+                param: '',
+              ) ==
+              'true',
+      readSentSeq: () =>
+          bind.sessionGetCommonSync(
+            sessionId: sessionId,
+            key: kSessionCommonKeyTextClipboardSentSeq,
+            param: '',
+          ) ??
+          '0',
+      sendTextToRemote: (text) => bind.sessionSetCommon(
+        sessionId: sessionId,
+        key: kSessionCommonKeySyncClipboardText,
+        value: text,
+      ),
+      syncAndroidClipboard: ({required bool force}) async {
+        final status = await gFFI.invokeMethodWithResult<String>(
+          'try_sync_clipboard_status',
+          <String, Object>{'force': force},
+        );
+        return status ?? 'unavailable';
+      },
+    );
+    _beforeMobilePasteHook = _clipboardSync.ensureSyncedBeforePaste;
+    inputModel.onBeforeMobilePaste = _beforeMobilePasteHook;
     final model = gFFI.ffiModel;
     bool supportsCapture() =>
         _ownsStart && model.pi.isSet.isTrue && model.pi.isSupportMultiUiSession;
@@ -410,6 +447,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           tag: '$sessionId-waiting-for-image',
         );
         gFFI.imageModel.advanceDecodeEpoch();
+        _clipboardSync.onSessionTransportReset();
         await bind.sessionReconnect(sessionId: sessionId, forceRelay: true);
         if (isStillActive() && !gFFI.closed && model.pi.isSet.isTrue) {
           unawaited(sessionRefreshVideo(sessionId, model.pi));
@@ -495,6 +533,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         if (!isStillActive() || gFFI.closed) return;
         gFFI.imageModel.advanceDecodeEpoch();
         gFFI.inputModel.setRelativeMouseMode(false);
+        _clipboardSync.onSessionTransportReset();
         await bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
       },
       onInputGuardChanged: (guarded) {
@@ -637,12 +676,24 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     model.onSilentReconnectStarted = () {
       if (!isStillActive()) return;
       _abortPendingKapiRemoteUnlockRequests();
+      _clipboardSync.onSessionTransportReset();
       gFFI.imageModel.advanceDecodeEpoch();
       _adaptiveP2pUpgrade?.onReconnectStarted();
     };
     model.onSessionTransportReset = () {
       if (!isStillActive()) return;
       _abortPendingKapiRemoteUnlockRequests();
+      _clipboardSync.onSessionTransportReset();
+    };
+    model.onPeerInfoReceived = () {
+      if (!isStillActive()) return;
+      unawaited(_clipboardSync.sync(
+        trigger: MobileClipboardSyncTrigger.sessionReady,
+      ));
+    };
+    model.onClipboardPermissionChanged = () {
+      if (!isStillActive()) return;
+      _clipboardSync.onClipboardPermissionMaybeChanged();
     };
     model.onDialogOrErrorShown = () {
       if (!isStillActive()) return;
@@ -734,6 +785,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       }
       _maybeShowPendingAutoUnlockPrompt();
       _schedulePeerThumbnailCaptures();
+      unawaited(_clipboardSync.sync(
+        trigger: MobileClipboardSyncTrigger.sessionReady,
+      ));
       final expectedConnId = bind.sessionGetConnSessionId(sessionId: sessionId);
       bool activeForMigration() =>
           mounted &&
@@ -786,6 +840,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
     if (gFFI.ffiModel.pi.isSet.value) {
       _initWaylandKeyboardGateIfNeeded();
+      unawaited(_clipboardSync.sync(
+        trigger: MobileClipboardSyncTrigger.sessionReady,
+      ));
     }
   }
 
@@ -813,6 +870,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _thumbnailPeriodicTimer = null;
     _pendingAutoUnlockPromptState = null;
     _abortPendingKapiRemoteUnlockRequests();
+    _clipboardSync.dispose();
     final keepalive = MobilePowerKeepalive.instance;
     final owner = keepalive.isCurrentOwner(_keepaliveToken);
     if (owner && _ownsStart) {
@@ -823,6 +881,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       gFFI.ffiModel.isFirstFrameDiagnosticActive = null;
       gFFI.ffiModel.onSilentReconnectStarted = null;
       gFFI.ffiModel.onSessionTransportReset = null;
+      gFFI.ffiModel.onPeerInfoReceived = null;
+      gFFI.ffiModel.onClipboardPermissionChanged = null;
       gFFI.ffiModel.onAuditDialogCanceledWhileClosed = null;
       gFFI.ffiModel.onKapiRemoteAutoUnlockState = null;
       gFFI.ffiModel.onKapiRemoteAutoUnlockEnrollResponse = null;
@@ -869,6 +929,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         inputModel.virtualKeyboardModifiers = null;
         inputModel.consumeVirtualKeyboardModifiers = null;
       }
+      if (inputModel.onBeforeMobilePaste == _beforeMobilePasteHook) {
+        inputModel.onBeforeMobilePaste = null;
+      }
       _macKeyboardController.dispose();
       _mobileFocusNode.dispose();
       _physicalFocusNode.dispose();
@@ -884,6 +947,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       inputModel.mobileIme = null;
       inputModel.virtualKeyboardModifiers = null;
       inputModel.consumeVirtualKeyboardModifiers = null;
+    }
+    if (inputModel.onBeforeMobilePaste == _beforeMobilePasteHook) {
+      inputModel.onBeforeMobilePaste = null;
     }
     _macKeyboardController.clearModifiers(notify: false);
     _macKeyboardController.dispose();
@@ -999,9 +1065,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   // For client side
-  // When swithing from other app to this app, try to sync clipboard.
+  // When switching from another app to this app, sync local clipboard text.
   void trySyncClipboard() {
-    gFFI.invokeMethod("try_sync_clipboard");
+    unawaited(_clipboardSync.sync(
+      trigger: MobileClipboardSyncTrigger.foregroundResume,
+    ));
   }
 
   bool _shouldGateKeyboardForWayland() {
@@ -2088,8 +2156,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         showRestartRemoteDevice(pi, widget.id, sessionId, gFFI.dialogManager);
       },
       onToggleDisableClipboard: () {
-        unawaited(bind.sessionToggleOption(
-            sessionId: sessionId, value: 'disable-clipboard'));
+        unawaited(() async {
+          await bind.sessionToggleOption(
+              sessionId: sessionId, value: 'disable-clipboard');
+          _clipboardSync.onClipboardPermissionMaybeChanged();
+        }());
       },
       onDisconnect: () => unawaited(_closeRemoteSessionWithThumbnail()),
     );
@@ -2981,13 +3052,13 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
         inputModel.inputKey('VK_RIGHT');
       }, icon: Icons.keyboard_arrow_right),
       wrap(isMac ? 'Cmd+C' : 'Ctrl+C', () {
-        sendPrompt(isMac, 'VK_C');
+        unawaited(sendPrompt(isMac, 'VK_C'));
       }),
       wrap(isMac ? 'Cmd+V' : 'Ctrl+V', () {
-        sendPrompt(isMac, 'VK_V');
+        unawaited(sendPrompt(isMac, 'VK_V'));
       }),
       wrap(isMac ? 'Cmd+S' : 'Ctrl+S', () {
-        sendPrompt(isMac, 'VK_S');
+        unawaited(sendPrompt(isMac, 'VK_S'));
       }),
     ];
     final space = size.width > 320 ? 4.0 : 2.0;
@@ -3513,19 +3584,12 @@ TTextMenu? getResolutionMenu(FFI ffi, String id) {
   );
 }
 
-void sendPrompt(bool isMac, String key) {
-  final old = isMac ? gFFI.inputModel.command : gFFI.inputModel.ctrl;
-  if (isMac) {
-    gFFI.inputModel.command = true;
-  } else {
-    gFFI.inputModel.ctrl = true;
-  }
-  gFFI.inputModel.inputKey(key);
-  if (isMac) {
-    gFFI.inputModel.command = old;
-  } else {
-    gFFI.inputModel.ctrl = old;
-  }
+Future<void> sendPrompt(bool isMac, String key) {
+  return gFFI.inputModel.sendKeyCombo(
+    key,
+    command: isMac,
+    ctrl: !isMac,
+  );
 }
 
 class FABLocation extends FloatingActionButtonLocation {
