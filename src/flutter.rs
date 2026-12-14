@@ -698,6 +698,7 @@ impl VideoRenderer {
         read_lock
             .iter()
             .filter_map(|(&display, info)| match info.notify_render_type {
+                #[cfg(feature = "vram")]
                 Some(RenderType::Texture) => Some((display, true)),
                 Some(RenderType::PixelBuffer) => Some((display, false)),
                 _ => None,
