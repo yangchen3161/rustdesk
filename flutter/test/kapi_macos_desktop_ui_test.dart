@@ -2155,19 +2155,21 @@ void main() {
       }
 
       // 1. When sameAccountPasswordless is ON (even with autoUnlockEnabled=false, e.g. Windows):
-      // main screen hides redundant passwordless banner AND clears the stuck amber dot on `免密与安全`.
+      // redundant sidebar `免密与安全` item is removed, main screen hides passwordless banner,
+      // and sidebar `设置` item has zero amber dot.
       await tester.pumpWidget(buildHome(
         sameAccountPasswordless: true,
         autoUnlockEnabled: false,
         autoUnlockPasswordSet: false,
       ));
-      final pwdSidebarBtn =
-          find.byKey(const Key('kapi_home_sidebar_passwordless_btn'));
-      expect(pwdSidebarBtn, findsOneWidget);
+      expect(find.byKey(const Key('kapi_home_sidebar_passwordless_btn')),
+          findsNothing);
+      final settingsSidebarBtn =
+          find.byKey(const Key('kapi_home_sidebar_settings_btn'));
+      expect(settingsSidebarBtn, findsOneWidget);
       expect(find.byKey(const Key('kapi_home_passwordless_row')), findsNothing);
-      // Verify no amber trailing dot inside the sidebar passwordless nav item.
-      final pwdBtnDot = find.descendant(
-        of: pwdSidebarBtn,
+      final settingsBtnDot = find.descendant(
+        of: settingsSidebarBtn,
         matching: find.byWidgetPredicate(
           (w) =>
               w is Container &&
@@ -2175,12 +2177,9 @@ void main() {
               (w.decoration as BoxDecoration).shape == BoxShape.circle,
         ),
       );
-      expect(pwdBtnDot, findsNothing);
+      expect(settingsBtnDot, findsNothing);
 
-      await tester.tap(pwdSidebarBtn);
-      expect(safetyOpened, 1);
-
-      // 2. When sameAccountPasswordless is OFF -> shows compact setup banner & sidebar amber dot.
+      // 2. When sameAccountPasswordless is OFF -> shows compact setup banner & amber dot on Settings.
       await tester.pumpWidget(buildHome(
         sameAccountPasswordless: false,
         autoUnlockEnabled: false,
@@ -2188,9 +2187,10 @@ void main() {
       ));
       expect(find.byKey(const Key('kapi_home_passwordless_row')),
           findsOneWidget);
-      expect(pwdBtnDot, findsOneWidget);
+      expect(settingsBtnDot, findsOneWidget);
       await tester.tap(find.byKey(const Key('kapi_home_auto_unlock_btn')));
       expect(autoUnlockTapped, 1);
+      expect(safetyOpened, 0);
       expect(tester.takeException(), isNull);
 
       // 3. Incoming-only narrow (280px) card renders cleanly with zero overflow.
@@ -2814,6 +2814,123 @@ void main() {
       await tester.tap(find.text('Move up'));
       await tester.pumpAndSettle();
       expect(actions, [('999888777', KapiPeerCardAction.moveUp)]);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'Sidebar shows 本机 badge on pinned self row, full minor version bar, and switches right pane seamlessly to embedded 3-tab Settings',
+        (tester) async {
+      kapiTranslateOverride = (key) => key == 'Login' ? '登录' : key;
+      addTearDown(() => kapiTranslateOverride = null);
+      final idController = IDTextEditingController();
+      addTearDown(idController.dispose);
+      var aboutOpened = 0;
+      var legacySettingsCalled = 0;
+
+      final selfEntry = KapiPeerEntry(
+        peer: Peer.fromJson({
+          'id': '360934354',
+          'hostname': '60282073m',
+          'alias': "Yomi's Mac",
+          'platform': 'Mac OS',
+        })..online = true,
+        sourceTab: PeerTabIndex.ab,
+        tag: '本机',
+        online: true,
+        isSelf: true,
+      );
+      final remoteEntry = KapiPeerEntry(
+        peer: Peer.fromJson({
+          'id': '20108820',
+          'hostname': '60237314m',
+          'alias': "Yomi's iMac",
+          'platform': 'Mac OS',
+        })..online = true,
+        sourceTab: PeerTabIndex.ab,
+        tag: '同账号免密',
+        online: true,
+        isSelf: false,
+      );
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopHomeContent(
+            serverId: '360 934 354',
+            password: '',
+            showOneTimePassword: false,
+            approveMode: 'password',
+            verificationMethod: kUsePermanentPassword,
+            permanentPasswordSet: true,
+            passwordVisible: false,
+            isIncomingOnly: false,
+            isOutgoingOnly: false,
+            disableSettings: false,
+            serviceStopped: false,
+            serviceStatus: SvcStatus.ready,
+            systemError: '',
+            isLoggedIn: true,
+            accountDisplayName: 'miyongpeng',
+            myDevices: [selfEntry, remoteEntry],
+            sharedDevices: const [],
+            idController: idController,
+            currentVersion: '1.5.3-kapi.25',
+            hasAppUpdate: false,
+            onOpenAboutUpdate: () => aboutOpened++,
+            embeddedSettingsBuilder: (ctx, tab) => Center(
+              child: Text('EMBEDDED_${tab.name}'),
+            ),
+            onCopyId: () {},
+            onCopyPassword: () {},
+            onTogglePasswordVisible: () {},
+            onRefreshPassword: () {},
+            onOpenSettings: () => legacySettingsCalled++,
+            onOpenSafetySettings: () {},
+            onStartService: () {},
+            onConnect: (_, __) {},
+          ),
+          size: const Size(960, 640),
+        ),
+      );
+
+      // 1. Self badge shown ONLY on self row in sidebar; zero duplicate Passwordless sidebar item.
+      expect(find.byKey(const Key('kapi_sidebar_peer_self_360934354')),
+          findsOneWidget);
+      expect(find.byKey(const Key('kapi_sidebar_peer_self_20108820')),
+          findsNothing);
+      expect(find.byKey(const Key('kapi_home_sidebar_passwordless_btn')),
+          findsNothing);
+      expect(find.text('关于与更新'), findsNothing);
+
+      // 2. Bottom-left version bar displays FULL minor version and invokes About/Update modal.
+      expect(find.byKey(const Key('kapi_sidebar_version_bar')), findsOneWidget);
+      expect(find.text('v1.5.3-kapi.25'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('kapi_sidebar_version_bar')));
+      expect(aboutOpened, 1);
+
+      // 3. Tapping Settings switches right pane in-place (never calls legacy tab onOpenSettings).
+      await tester.tap(find.byKey(const Key('kapi_home_sidebar_settings_btn')));
+      await tester.pumpAndSettle();
+      expect(legacySettingsCalled, 0);
+      expect(find.byKey(const Key('kapi_embedded_settings_body')), findsOneWidget);
+      expect(find.text('EMBEDDED_safety'), findsOneWidget);
+      expect(find.byKey(const Key('kapi_settings_tab_safety')), findsOneWidget);
+      expect(find.byKey(const Key('kapi_settings_tab_general')), findsOneWidget);
+      expect(find.byKey(const Key('kapi_settings_tab_display')), findsOneWidget);
+
+      // Switch tabs cleanly inside the same right pane while sidebar stays visible.
+      await tester.tap(find.byKey(const Key('kapi_settings_tab_general')));
+      await tester.pumpAndSettle();
+      expect(find.text('EMBEDDED_general'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('kapi_settings_tab_display')));
+      await tester.pumpAndSettle();
+      expect(find.text('EMBEDDED_display'), findsOneWidget);
+
+      // 4. Tapping any sidebar device returns directly to that device view.
+      await tester.tap(find.byKey(const Key('kapi_sidebar_peer_20108820')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('kapi_embedded_settings_body')), findsNothing);
+      expect(find.text("Yomi's iMac"), findsWidgets);
       expect(tester.takeException(), isNull);
     });
   });

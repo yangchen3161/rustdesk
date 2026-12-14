@@ -17,6 +17,7 @@ import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_macos_service_health.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_peers_panel.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_sso_login.dart';
+import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
 import 'package:flutter_hbb/models/kapi_active_session_service.dart';
 import 'package:flutter_hbb/models/kapi_peer_thumbnail_store.dart';
@@ -50,7 +51,7 @@ List<Peer> filterKapiAutocompletePeers(Iterable<Peer> peers, String rawQuery) {
 
 enum KapiConnectMode { remote, fileTransfer, terminal, tcpTunneling, camera }
 
-enum KapiDesktopNavSection { remoteControl, localHost }
+enum KapiDesktopNavSection { remoteControl, localHost, settings }
 
 enum KapiAccessModeKind {
   manualApproval,
@@ -399,6 +400,8 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
       ValueNotifier<List<KapiSystemPermissionItem>>(const []);
   final GlobalKey<KapiForceUpdateGateState> _updateGateKey =
       GlobalKey<KapiForceUpdateGateState>();
+  final GlobalKey<KapiDesktopHomeContentState> _homeContentKey =
+      GlobalKey<KapiDesktopHomeContentState>();
   final KapiMacServerKickstartController _macServerKickstartController =
       KapiMacServerKickstartController();
 
@@ -419,7 +422,63 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   bool _permissionsDialogOpen = false;
   BuildContext? _permissionsDialogContext;
   String _lastAppliedMacTitle = '';
+  String _resolvedFullVersion = '';
+  String _resolvedBuildDate = '';
   final DateTime _viewStartedAt = DateTime.now();
+
+  String get _effectiveFullVersion {
+    final fromController = KapiAppUpdateController.instance.currentVersion.trim();
+    if (fromController.isNotEmpty) return fromController;
+    if (_resolvedFullVersion.isNotEmpty) return _resolvedFullVersion;
+    return version.trim();
+  }
+
+  bool _handleEmbeddedSettingsRequest(SettingsTabKey tab) {
+    if (!mounted || bind.isIncomingOnly() || bind.isDisableSettings()) {
+      return false;
+    }
+    if (tab == SettingsTabKey.about) {
+      unawaited(_openAboutUpdateDialog());
+      return true;
+    }
+    final state = _homeContentKey.currentState;
+    if (state == null) return false;
+    state.openEmbeddedSettings(tab);
+    return true;
+  }
+
+  Future<void> _openAboutUpdateDialog() async {
+    if (!mounted) return;
+    final platformLabel = isMacOS
+        ? 'macOS arm64'
+        : (isWindows ? 'Windows x64' : null);
+    await showKapiAboutUpdateDialog(
+      context,
+      controller: KapiAppUpdateController.instance,
+      currentVersion: _effectiveFullVersion,
+      buildDate: _resolvedBuildDate,
+      platformLabel: platformLabel,
+      forceZh: _isZhUi,
+    );
+  }
+
+  Future<void> _loadVersionMetadata() async {
+    try {
+      final kapiVer = (await resolveCurrentKapiVersion()).trim();
+      final rawVer = (await bind.mainGetVersion()).trim();
+      final buildDate = (await bind.mainGetBuildDate()).trim();
+      final resolved = kapiVer.isNotEmpty ? kapiVer : rawVer;
+      if (!mounted) return;
+      if (resolved != _resolvedFullVersion || buildDate != _resolvedBuildDate) {
+        setState(() {
+          _resolvedFullVersion = resolved;
+          _resolvedBuildDate = buildDate;
+        });
+      }
+    } catch (_) {
+      // Ignore transient bridge errors in tests or startup.
+    }
+  }
 
   @override
   void initState() {
@@ -435,10 +494,13 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
       _registeredIdController = true;
     }
     windowManager.addListener(this);
-    if (isMacOS) {
+    KapiDesktopEmbeddedSettingsRouter.onOpenEmbedded =
+        _handleEmbeddedSettingsRequest;
+    if (isMacOS || isWindows) {
       KapiAppUpdateController.instance.addListener(_onKapiUpdateChanged);
       KapiAppUpdateController.instance.ensureStarted();
     }
+    unawaited(_loadVersionMetadata());
     _refreshPermissions(forceAll: true, notify: false);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await _applyMacWindowTitle();
@@ -510,7 +572,11 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   void dispose() {
     _statusTimer?.cancel();
     windowManager.removeListener(this);
-    if (isMacOS) {
+    if (identical(KapiDesktopEmbeddedSettingsRouter.onOpenEmbedded,
+        _handleEmbeddedSettingsRequest)) {
+      KapiDesktopEmbeddedSettingsRouter.onOpenEmbedded = null;
+    }
+    if (isMacOS || isWindows) {
       KapiAppUpdateController.instance.removeListener(_onKapiUpdateChanged);
     }
     _allPeersLoader.clear();
@@ -548,7 +614,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     unawaited(_refreshPermanentPasswordState());
     _refreshPermissions(forceAll: true, notify: true);
     _maybeRefreshAccountTrustOnFocus();
-    if (isMacOS) {
+    if (isMacOS || isWindows) {
       KapiAppUpdateController.instance.checkOnResume();
     }
   }
@@ -925,7 +991,9 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
             }
 
             Widget buildHomeContent(KapiDesktopPeersWorkspaceData? workspace) {
+              final updater = KapiAppUpdateController.instance;
               return KapiDesktopHomeContent(
+                key: _homeContentKey,
                 contentKey: widget.childKey,
                 brandName: brandName,
                 serverId: serverModel.serverId.text,
@@ -1007,6 +1075,13 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
                 },
                 onOpenSettings: widget.onOpenSettings,
                 onOpenSafetySettings: widget.onOpenSafetySettings,
+                embeddedSettingsBuilder: (ctx, tab) =>
+                    KapiEmbeddedSettingsBody(activeTab: tab),
+                currentVersion: _effectiveFullVersion,
+                hasAppUpdate:
+                    updater.evaluation.hasUpdate && updater.remote != null,
+                latestAppVersion: updater.remote?.version,
+                onOpenAboutUpdate: () => unawaited(_openAboutUpdateDialog()),
                 showPasswordlessQuickEntry: showPasswordlessQuickEntry,
                 sameAccountPasswordless: sameAccountPasswordless,
                 autoUnlockEnabled: autoUnlockEnabled,
@@ -1107,6 +1182,13 @@ class KapiDesktopHomeContent extends StatefulWidget {
   final VoidCallback onRefreshPassword;
   final VoidCallback onOpenSettings;
   final VoidCallback onOpenSafetySettings;
+  final Widget Function(BuildContext context, SettingsTabKey tab)?
+      embeddedSettingsBuilder;
+  final SettingsTabKey initialSettingsTab;
+  final String currentVersion;
+  final bool hasAppUpdate;
+  final String? latestAppVersion;
+  final VoidCallback? onOpenAboutUpdate;
   final bool showPasswordlessQuickEntry;
   final bool sameAccountPasswordless;
   final bool autoUnlockEnabled;
@@ -1172,6 +1254,12 @@ class KapiDesktopHomeContent extends StatefulWidget {
     required this.onRefreshPassword,
     required this.onOpenSettings,
     required this.onOpenSafetySettings,
+    this.embeddedSettingsBuilder,
+    this.initialSettingsTab = SettingsTabKey.safety,
+    this.currentVersion = '',
+    this.hasAppUpdate = false,
+    this.latestAppVersion,
+    this.onOpenAboutUpdate,
     this.showPasswordlessQuickEntry = false,
     this.sameAccountPasswordless = true,
     this.autoUnlockEnabled = false,
@@ -1184,23 +1272,49 @@ class KapiDesktopHomeContent extends StatefulWidget {
   }) : super(key: key);
 
   @override
-  State<KapiDesktopHomeContent> createState() => _KapiDesktopHomeContentState();
+  State<KapiDesktopHomeContent> createState() => KapiDesktopHomeContentState();
 }
 
-class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
+class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
   late KapiDesktopNavSection _activeSection;
+  late SettingsTabKey _activeSettingsTab;
   String? _selectedPeerId;
   bool _userPickedAllDevices = false;
   bool _myDevicesExpanded = true;
   bool _sharedDevicesExpanded = true;
   bool _sessionsBannerExpanded = true;
 
+  List<SettingsTabKey> get _embeddedSettingsTabs => <SettingsTabKey>[
+        if (!widget.isOutgoingOnly) SettingsTabKey.safety,
+        SettingsTabKey.general,
+        if (!widget.isIncomingOnly) SettingsTabKey.display,
+      ];
+
+  SettingsTabKey _coerceSettingsTab(SettingsTabKey requested) {
+    final available = _embeddedSettingsTabs;
+    if (available.contains(requested)) return requested;
+    return available.isNotEmpty ? available.first : SettingsTabKey.general;
+  }
+
+  /// Switches the right workspace directly to the embedded Settings panel on
+  /// [tab] while keeping the KapiDesk sidebar shell intact.
+  void openEmbeddedSettings([SettingsTabKey tab = SettingsTabKey.safety]) {
+    if (widget.disableSettings) return;
+    final resolved = _coerceSettingsTab(tab);
+    setState(() {
+      _activeSettingsTab = resolved;
+      _activeSection = KapiDesktopNavSection.settings;
+    });
+  }
+
   @override
   void initState() {
     super.initState();
-    _activeSection = widget.isOutgoingOnly
+    _activeSection = (widget.isOutgoingOnly &&
+            widget.initialSection == KapiDesktopNavSection.localHost)
         ? KapiDesktopNavSection.remoteControl
         : widget.initialSection;
+    _activeSettingsTab = _coerceSettingsTab(widget.initialSettingsTab);
     _syncSelectedPeer();
   }
 
@@ -1208,12 +1322,14 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
   void didUpdateWidget(covariant KapiDesktopHomeContent oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.isOutgoingOnly &&
-        _activeSection != KapiDesktopNavSection.remoteControl) {
+        _activeSection == KapiDesktopNavSection.localHost) {
       _activeSection = KapiDesktopNavSection.remoteControl;
     } else if (oldWidget.initialSection != widget.initialSection &&
-        !widget.isOutgoingOnly) {
+        !(widget.isOutgoingOnly &&
+            widget.initialSection == KapiDesktopNavSection.localHost)) {
       _activeSection = widget.initialSection;
     }
+    _activeSettingsTab = _coerceSettingsTab(_activeSettingsTab);
     _syncSelectedPeer();
   }
 
@@ -1531,33 +1647,46 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
               children: [
                 _buildHeader(p),
                 Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        if (presetPasswordWarning != null)
-                          presetPasswordWarning!,
-                        if (updateNotice != null)
-                          _buildUpdateStrip(p, updateNotice!),
-                        if (needsInstallInApplications)
-                          _buildInstallToApplicationsStrip(p),
-                        if (showLegacyDaemonStrip)
-                          _buildLegacyDaemonMigrationStrip(p),
-                        if (systemError.isNotEmpty)
-                          _buildAlertStrip(
-                            p: p,
-                            color: p.danger,
-                            bg: p.dangerSoft,
-                            border: p.dangerBorder,
-                            label: systemError,
+                  child: (_activeSection == KapiDesktopNavSection.settings &&
+                          !disableSettings &&
+                          widget.embeddedSettingsBuilder != null)
+                      ? KeyedSubtree(
+                          key: const Key('kapi_embedded_settings_body'),
+                          child: widget.embeddedSettingsBuilder!(
+                            context,
+                            _activeSettingsTab,
                           ),
-                        if (missingStrip.isNotEmpty)
-                          _buildCompactPermissionsStrip(context, p),
-                        if (_activeSection == KapiDesktopNavSection.localHost &&
-                            !isOutgoingOnly)
-                          Expanded(child: _buildLocalHostSectionView(context, p))
-                        else ...[
+                        )
+                      : Padding(
+                          padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              if (presetPasswordWarning != null)
+                                presetPasswordWarning!,
+                              if (updateNotice != null)
+                                _buildUpdateStrip(p, updateNotice!),
+                              if (needsInstallInApplications)
+                                _buildInstallToApplicationsStrip(p),
+                              if (showLegacyDaemonStrip)
+                                _buildLegacyDaemonMigrationStrip(p),
+                              if (systemError.isNotEmpty)
+                                _buildAlertStrip(
+                                  p: p,
+                                  color: p.danger,
+                                  bg: p.dangerSoft,
+                                  border: p.dangerBorder,
+                                  label: systemError,
+                                ),
+                              if (missingStrip.isNotEmpty)
+                                _buildCompactPermissionsStrip(context, p),
+                              if (_activeSection ==
+                                      KapiDesktopNavSection.localHost &&
+                                  !isOutgoingOnly)
+                                Expanded(
+                                    child: _buildLocalHostSectionView(
+                                        context, p))
+                              else ...[
                           if (isOutgoingOnly) ...[
                             _buildQuickConnectBar(p),
                             const SizedBox(height: 10),
@@ -1601,7 +1730,7 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
             (_userPickedAllDevices || _focusedDeviceEntry == null);
 
     return Container(
-      width: 218,
+      width: 224,
       decoration: BoxDecoration(
         color: p.sidebarBg,
         border: Border(right: BorderSide(color: p.border)),
@@ -1763,23 +1892,21 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                   ],
                   if (!disableSettings) ...[
                     _SidebarNavItem(
-                      key: const Key('kapi_home_sidebar_passwordless_btn'),
-                      palette: p,
-                      icon: Icons.vpn_key_outlined,
-                      label: isZh ? '免密与安全' : 'Passwordless',
-                      selected: false,
-                      trailingDotColor:
-                          _showPasswordlessAmberDot ? p.amber : null,
-                      onTap: onOpenSafetySettings,
-                    ),
-                    const SizedBox(height: 2),
-                    _SidebarNavItem(
                       key: const Key('kapi_home_sidebar_settings_btn'),
                       palette: p,
                       icon: Icons.settings_outlined,
                       label: isZh ? '设置' : kapiTranslate('Settings'),
-                      selected: false,
-                      onTap: onOpenSettings,
+                      selected:
+                          _activeSection == KapiDesktopNavSection.settings,
+                      trailingDotColor:
+                          _showPasswordlessAmberDot ? p.amber : null,
+                      onTap: () {
+                        if (widget.embeddedSettingsBuilder != null) {
+                          openEmbeddedSettings(_activeSettingsTab);
+                        } else {
+                          onOpenSettings();
+                        }
+                      },
                     ),
                   ],
                 ],
@@ -1790,7 +1917,74 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
             const SizedBox(height: 8),
             _buildSidebarAccountSlot(p, isZh),
           ],
+          if (widget.currentVersion.trim().isNotEmpty) ...[
+            const SizedBox(height: 6),
+            _buildSidebarVersionBar(p, isZh),
+          ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildSidebarVersionBar(KapiDesktopPalette p, bool isZh) {
+    final fullVer = widget.currentVersion.trim();
+    final hasUpdate = widget.hasAppUpdate;
+    return Material(
+      color: hasUpdate ? p.accentSoft : Colors.transparent,
+      borderRadius: BorderRadius.circular(7),
+      child: InkWell(
+        key: const Key('kapi_sidebar_version_bar'),
+        borderRadius: BorderRadius.circular(7),
+        onTap: widget.onOpenAboutUpdate,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'v$fullVer',
+                  key: const Key('kapi_sidebar_version_text'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: hasUpdate ? FontWeight.w600 : FontWeight.w500,
+                    color: hasUpdate ? p.accentText : p.textMuted,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              if (hasUpdate)
+                Container(
+                  key: const Key('kapi_sidebar_version_update_pill'),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6.5, vertical: 1.5),
+                  decoration: BoxDecoration(
+                    color: p.accent,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    isZh ? '有新版本' : 'Update',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white,
+                    ),
+                  ),
+                )
+              else
+                Text(
+                  isZh ? '检查更新' : 'Updates',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: p.textSecondary,
+                  ),
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -1808,11 +2002,17 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
       borderRadius: BorderRadius.circular(7),
       onTap: onToggle,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
         child: Row(
           children: [
-            Icon(icon, size: 14, color: p.textSecondary),
-            const SizedBox(width: 6),
+            SizedBox(
+              width: 18,
+              height: 18,
+              child: Center(
+                child: Icon(icon, size: 15.5, color: p.textSecondary),
+              ),
+            ),
+            const SizedBox(width: 8),
             Expanded(
               child: Text(
                 title,
@@ -1923,12 +2123,18 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                     ),
                   ),
                   const SizedBox(width: 6),
-                  Icon(
-                    kapiPlatformIcon(entry.peer.platform),
-                    size: 15,
-                    color: entry.online
-                        ? (selected ? p.accentText : p.accent)
-                        : p.textMuted,
+                  SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: Center(
+                      child: Icon(
+                        kapiPlatformIcon(entry.peer.platform),
+                        size: 15,
+                        color: entry.online
+                            ? (selected ? p.accentText : p.accent)
+                            : p.textMuted,
+                      ),
+                    ),
                   ),
                   const SizedBox(width: 7),
                   Expanded(
@@ -1946,6 +2152,29 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                       ),
                     ),
                   ),
+                  if (entry.isSelf) ...[
+                    const SizedBox(width: 5),
+                    Container(
+                      key: Key('kapi_sidebar_peer_self_${entry.peer.id}'),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 5.5, vertical: 1.5),
+                      decoration: BoxDecoration(
+                        color: selected ? p.surface : p.accentSoft,
+                        borderRadius: BorderRadius.circular(5),
+                        border: Border.all(
+                          color: p.accent.withOpacity(selected ? 0.35 : 0.22),
+                        ),
+                      ),
+                      child: Text(
+                        isZh ? '本机' : 'This',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                          color: p.accentText,
+                        ),
+                      ),
+                    ),
+                  ],
                   if (count > 0) ...[
                     const SizedBox(width: 5),
                     Container(
@@ -2227,18 +2456,150 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
     );
   }
 
+  Widget _buildEmbeddedSettingsTabBar(KapiDesktopPalette p, bool isZh) {
+    final tabs = _embeddedSettingsTabs;
+    String labelFor(SettingsTabKey tab) {
+      switch (tab) {
+        case SettingsTabKey.safety:
+          return isZh ? '安全与免密' : 'Security';
+        case SettingsTabKey.general:
+          return isZh ? '通用' : 'General';
+        case SettingsTabKey.display:
+          return isZh ? '显示与画质' : 'Display';
+        default:
+          return tab.name;
+      }
+    }
+
+    IconData iconFor(SettingsTabKey tab) {
+      switch (tab) {
+        case SettingsTabKey.safety:
+          return Icons.shield_outlined;
+        case SettingsTabKey.general:
+          return Icons.tune_rounded;
+        case SettingsTabKey.display:
+          return Icons.desktop_windows_outlined;
+        default:
+          return Icons.settings_outlined;
+      }
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: p.subtle,
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: p.border),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final tab in tabs)
+            Material(
+              color: _activeSettingsTab == tab ? p.surface : Colors.transparent,
+              borderRadius: BorderRadius.circular(7),
+              child: InkWell(
+                key: Key('kapi_settings_tab_${tab.name}'),
+                borderRadius: BorderRadius.circular(7),
+                onTap: () {
+                  if (_activeSettingsTab != tab) {
+                    setState(() => _activeSettingsTab = tab);
+                  }
+                },
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 15,
+                        height: 15,
+                        child: Center(
+                          child: Icon(
+                            iconFor(tab),
+                            size: 14,
+                            color: _activeSettingsTab == tab
+                                ? p.accentText
+                                : p.textSecondary,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        labelFor(tab),
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: _activeSettingsTab == tab
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                          color: _activeSettingsTab == tab
+                              ? p.accentText
+                              : p.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildHeader(KapiDesktopPalette p) {
     final isZh = _isZhUi;
     final badgeColor = _headerBadgeColor(p);
     final badgeSoft = _headerBadgeSoftColor(p);
-    final focused = _focusedDeviceEntry;
-    final headerTitle = isIncomingOnly
-        ? (isZh ? '本机' : kapiTranslate('Your Desktop'))
-        : (_activeSection == KapiDesktopNavSection.localHost && !isOutgoingOnly
-            ? (isZh ? '临时协助与本机被控' : 'Assist & This Device')
-            : (focused != null
-                ? focused.displayTitle
-                : (isZh ? '全部设备' : 'All Devices')));
+    final isSettings = _activeSection == KapiDesktopNavSection.settings &&
+        !disableSettings &&
+        widget.embeddedSettingsBuilder != null;
+    final focused = isSettings ? null : _focusedDeviceEntry;
+    final headerTitle = isSettings
+        ? (isZh ? '设置' : kapiTranslate('Settings'))
+        : (isIncomingOnly
+            ? (isZh ? '本机' : kapiTranslate('Your Desktop'))
+            : (_activeSection == KapiDesktopNavSection.localHost &&
+                    !isOutgoingOnly
+                ? (isZh ? '临时协助与本机被控' : 'Assist & This Device')
+                : (focused != null
+                    ? focused.displayTitle
+                    : (isZh ? '全部设备' : 'All Devices'))));
+
+    if (isSettings) {
+      return Container(
+        height: 48,
+        padding: const EdgeInsets.symmetric(horizontal: 18),
+        decoration: BoxDecoration(
+          color: p.sidebarBg,
+          border: Border(bottom: BorderSide(color: p.border)),
+        ),
+        child: Row(
+          children: [
+            Text(
+              headerTitle,
+              key: const Key('kapi_home_header_title'),
+              style: TextStyle(
+                fontSize: 15.5,
+                fontWeight: FontWeight.w700,
+                color: p.textPrimary,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: _buildEmbeddedSettingsTabBar(p, isZh),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
 
     return Container(
       height: 46,
@@ -4364,13 +4725,19 @@ class _SidebarNavItem extends StatelessWidget {
         onTap: onTap,
         child: Container(
           height: 34,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 8),
           child: Row(
             children: [
-              Icon(
-                icon,
-                size: 16,
-                color: selected ? palette.accentText : palette.textSecondary,
+              SizedBox(
+                width: 18,
+                height: 18,
+                child: Center(
+                  child: Icon(
+                    icon,
+                    size: 15.5,
+                    color: selected ? palette.accentText : palette.textSecondary,
+                  ),
+                ),
               ),
               const SizedBox(width: 8),
               Expanded(

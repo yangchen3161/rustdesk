@@ -67,6 +67,160 @@ enum SettingsTabKey {
   about,
 }
 
+/// Routes desktop settings requests directly into [KapiDesktopHomeContent]'s
+/// embedded right-pane settings workspace instead of spawning a separate legacy
+/// RustDesk tab that replaces the KapiDesk sidebar shell.
+class KapiDesktopEmbeddedSettingsRouter {
+  static bool Function(SettingsTabKey tab)? onOpenEmbedded;
+
+  static bool tryOpen(SettingsTabKey tab) {
+    final handler = onOpenEmbedded;
+    if (!shouldUseKapiMacDesktopUi() || handler == null) {
+      return false;
+    }
+    return handler(tab);
+  }
+}
+
+/// Inherited marker indicating that settings cards are rendered inside
+/// KapiDesk's embedded right-pane workspace (using KapiDesktopPalette cards
+/// and responsive width without legacy RustDesk left gutters).
+class KapiEmbeddedSettingsScope extends InheritedWidget {
+  final bool embedded;
+
+  const KapiEmbeddedSettingsScope({
+    super.key,
+    required this.embedded,
+    required super.child,
+  });
+
+  static bool isEmbedded(BuildContext context) {
+    return context
+            .dependOnInheritedWidgetOfExactType<KapiEmbeddedSettingsScope>()
+            ?.embedded ??
+        false;
+  }
+
+  @override
+  bool updateShouldNotify(KapiEmbeddedSettingsScope oldWidget) =>
+      embedded != oldWidget.embedded;
+}
+
+/// Embedded settings body hosted inside KapiDesk's desktop right pane so users
+/// never leave the main sidebar shell when configuring Security, General, or
+/// Display preferences.
+class KapiEmbeddedSettingsBody extends StatefulWidget {
+  final SettingsTabKey activeTab;
+
+  const KapiEmbeddedSettingsBody({
+    super.key,
+    required this.activeTab,
+  });
+
+  @override
+  State<KapiEmbeddedSettingsBody> createState() =>
+      _KapiEmbeddedSettingsBodyState();
+}
+
+class _KapiEmbeddedSettingsBodyState extends State<KapiEmbeddedSettingsBody>
+    with WidgetsBindingObserver {
+  final RxBool _block = false.obs;
+  final RxBool _canBeBlocked = false.obs;
+  final Set<SettingsTabKey> _visitedTabs = <SettingsTabKey>{};
+  Timer? _videoConnTimer;
+
+  static const List<SettingsTabKey> _supportedTabs = [
+    SettingsTabKey.safety,
+    SettingsTabKey.general,
+    SettingsTabKey.display,
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _visitedTabs.add(widget.activeTab);
+    WidgetsBinding.instance.addObserver(this);
+    _videoConnTimer =
+        periodic_immediate(const Duration(milliseconds: 1000), () async {
+      if (!mounted) return;
+      final blocked = await canBeBlocked();
+      if (!mounted) return;
+      _canBeBlocked.value = blocked;
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant KapiEmbeddedSettingsBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _visitedTabs.add(widget.activeTab);
+  }
+
+  @override
+  void dispose() {
+    _videoConnTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.resumed) {
+      shouldBeBlocked(_block, canBeBlocked);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = KapiDesktopPalette.of(context);
+    final idx = _supportedTabs.indexOf(widget.activeTab);
+    final safeIdx = idx >= 0 ? idx : 0;
+    final activeKey = _supportedTabs[safeIdx];
+    _visitedTabs.add(activeKey);
+
+    return KapiEmbeddedSettingsScope(
+      embedded: true,
+      child: Obx(() {
+        final videoConnBlock =
+            _canBeBlocked.value && stateGlobal.videoConnCount > 0;
+        return Stack(
+          children: [
+            buildRemoteBlock(
+              block: _block,
+              mask: false,
+              use: canBeBlocked,
+              child: preventMouseKeyBuilder(
+                block: videoConnBlock,
+                child: Container(
+                  color: p.windowBg,
+                  child: IndexedStack(
+                    index: safeIdx,
+                    children: [
+                      _visitedTabs.contains(SettingsTabKey.safety)
+                          ? const _Safety()
+                          : const SizedBox.shrink(),
+                      _visitedTabs.contains(SettingsTabKey.general)
+                          ? const _General()
+                          : const SizedBox.shrink(),
+                      _visitedTabs.contains(SettingsTabKey.display)
+                          ? const _Display()
+                          : const SizedBox.shrink(),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            if (videoConnBlock)
+              Container(
+                color: Colors.black.withOpacity(0.5),
+              ),
+          ],
+        );
+      }),
+    );
+  }
+}
+
 class DesktopSettingPage extends StatefulWidget {
   final SettingsTabKey initialTabkey;
   static final List<SettingsTabKey> tabKeys = [
@@ -89,6 +243,9 @@ class DesktopSettingPage extends StatefulWidget {
       _DesktopSettingPageState(initialTabkey);
 
   static void switch2page(SettingsTabKey page) {
+    if (KapiDesktopEmbeddedSettingsRouter.tryOpen(page)) {
+      return;
+    }
     try {
       int index = tabKeys.indexOf(page);
       if (index == -1) {
@@ -411,8 +568,12 @@ class _GeneralState extends State<_General> {
   @override
   Widget build(BuildContext context) {
     final scrollController = ScrollController();
+    final embedded = KapiEmbeddedSettingsScope.isEmbedded(context);
     return ListView(
       controller: scrollController,
+      padding: embedded
+          ? const EdgeInsets.fromLTRB(22, 6, 22, 24)
+          : EdgeInsets.zero,
       children: [
         if (!isWeb) service(),
         theme(),
@@ -994,6 +1155,8 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
   Widget build(BuildContext context) {
     super.build(context);
     final isZh = translate('Login') == '登录';
+    final embedded = KapiEmbeddedSettingsScope.isEmbedded(context);
+    final kapiPalette = embedded ? KapiDesktopPalette.of(context) : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1001,16 +1164,22 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
           Container(
             width: double.infinity,
             decoration: BoxDecoration(
-              color: Theme.of(context).scaffoldBackgroundColor,
+              color: embedded
+                  ? kapiPalette!.windowBg
+                  : Theme.of(context).scaffoldBackgroundColor,
               border: Border(
                 bottom: BorderSide(
-                  color: Theme.of(context)
-                      .dividerColor
-                      .withOpacity(locked ? 0.35 : 0.2),
+                  color: embedded
+                      ? kapiPalette!.border
+                      : Theme.of(context)
+                          .dividerColor
+                          .withOpacity(locked ? 0.35 : 0.2),
                 ),
               ),
             ),
-            padding: const EdgeInsets.only(top: 12, bottom: 10),
+            padding: embedded
+                ? const EdgeInsets.fromLTRB(22, 12, 22, 10)
+                : const EdgeInsets.only(top: 12, bottom: 10),
             child: KapiSecurityLockBanner(
               locked: locked,
               showUnlockedBar: true,
@@ -1033,6 +1202,9 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
         Expanded(
           child: SingleChildScrollView(
             controller: scrollController,
+            padding: embedded
+                ? const EdgeInsets.fromLTRB(22, 4, 22, 0)
+                : EdgeInsets.zero,
             child: KapiSafetyLayout(
               locked: locked,
               lockBanner: const SizedBox.shrink(),
@@ -2064,7 +2236,13 @@ class _DisplayState extends State<_Display> {
   @override
   Widget build(BuildContext context) {
     final scrollController = ScrollController();
-    return ListView(controller: scrollController, children: [
+    final embedded = KapiEmbeddedSettingsScope.isEmbedded(context);
+    return ListView(
+        controller: scrollController,
+        padding: embedded
+            ? const EdgeInsets.fromLTRB(22, 6, 22, 24)
+            : EdgeInsets.zero,
+        children: [
       viewStyle(context),
       scrollStyle(context),
       imageQuality(context),
@@ -2342,8 +2520,12 @@ class _AccountState extends State<_Account> {
   @override
   Widget build(BuildContext context) {
     final scrollController = ScrollController();
+    final embedded = KapiEmbeddedSettingsScope.isEmbedded(context);
     return ListView(
       controller: scrollController,
+      padding: embedded
+          ? const EdgeInsets.fromLTRB(22, 6, 22, 24)
+          : EdgeInsets.zero,
       children: [
         _Card(title: 'Account', children: [accountAction(), useInfo()]),
       ],
@@ -2486,7 +2668,13 @@ class __PrinterState extends State<_Printer> {
   @override
   Widget build(BuildContext context) {
     final scrollController = ScrollController();
-    return ListView(controller: scrollController, children: [
+    final embedded = KapiEmbeddedSettingsScope.isEmbedded(context);
+    return ListView(
+        controller: scrollController,
+        padding: embedded
+            ? const EdgeInsets.fromLTRB(22, 6, 22, 24)
+            : EdgeInsets.zero,
+        children: [
       outgoing(context),
       incoming(context),
     ]).marginOnly(bottom: _kListViewBottomMargin);
@@ -2766,36 +2954,84 @@ Widget _Card(
     required List<Widget> children,
     List<Widget>? title_suffix,
     bool translateTitle = true}) {
-  return Row(
-    children: [
-      Flexible(
-        child: SizedBox(
-          width: _kCardFixedWidth,
-          child: Card(
+  return Builder(builder: (context) {
+    final embedded = KapiEmbeddedSettingsScope.isEmbedded(context);
+    if (embedded) {
+      final p = KapiDesktopPalette.of(context);
+      return Align(
+        alignment: Alignment.centerLeft,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 720),
+          child: Container(
+            width: double.infinity,
+            margin: const EdgeInsets.only(top: 12),
+            decoration: BoxDecoration(
+              color: p.surface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: p.border),
+            ),
             child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Row(
                   children: [
                     Expanded(
-                        child: Text(
-                      translateTitle ? translate(title) : title,
-                      textAlign: TextAlign.start,
-                      style: const TextStyle(
-                        fontSize: _kTitleFontSize,
+                      child: Text(
+                        translateTitle ? translate(title) : title,
+                        textAlign: TextAlign.start,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                          color: p.textPrimary,
+                        ),
                       ),
-                    )),
-                    ...?title_suffix
+                    ),
+                    ...?title_suffix,
                   ],
-                ).marginOnly(left: _kContentHMargin, top: 10, bottom: 10),
+                ).marginOnly(
+                    left: _kContentHMargin,
+                    right: _kContentHMargin,
+                    top: 12,
+                    bottom: 8),
                 ...children
                     .map((e) => e.marginOnly(top: 4, right: _kContentHMargin)),
               ],
-            ).marginOnly(bottom: 10),
-          ).marginOnly(left: _kCardLeftMargin, top: 15),
+            ).marginOnly(bottom: 12),
+          ),
         ),
-      ),
-    ],
-  );
+      );
+    }
+    return Row(
+      children: [
+        Flexible(
+          child: SizedBox(
+            width: _kCardFixedWidth,
+            child: Card(
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                          child: Text(
+                        translateTitle ? translate(title) : title,
+                        textAlign: TextAlign.start,
+                        style: const TextStyle(
+                          fontSize: _kTitleFontSize,
+                        ),
+                      )),
+                      ...?title_suffix
+                    ],
+                  ).marginOnly(left: _kContentHMargin, top: 10, bottom: 10),
+                  ...children
+                      .map((e) => e.marginOnly(top: 4, right: _kContentHMargin)),
+                ],
+              ).marginOnly(bottom: 10),
+            ).marginOnly(left: _kCardLeftMargin, top: 15),
+          ),
+        ),
+      ],
+    );
+  });
 }
 
 /// Host-side Privacy Guard & macOS Keychain auto-unlock settings card.
@@ -3890,34 +4126,46 @@ class KapiCollapsibleSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final embedded = KapiEmbeddedSettingsScope.isEmbedded(context);
+    final p = embedded ? KapiDesktopPalette.of(context) : null;
     final resolvedChildren =
         expanded ? (childrenBuilder?.call() ?? children) : const <Widget>[];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          children: [
-            Flexible(
-              child: SizedBox(
-                width: _kCardFixedWidth,
-                child: Card(
+        if (embedded)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(top: 12),
+                decoration: BoxDecoration(
+                  color: p!.surface,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: p.border),
+                ),
+                child: Material(
+                  color: Colors.transparent,
                   child: InkWell(
                     key: toggleKey,
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: BorderRadius.circular(12),
                     onTap: onToggle,
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
                         horizontal: _kContentHMargin,
-                        vertical: 12,
+                        vertical: 11,
                       ),
                       child: Row(
                         children: [
                           Expanded(
                             child: Text(
                               title,
-                              style: const TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w500,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                color: p.textSecondary,
                               ),
                             ),
                           ),
@@ -3925,17 +4173,59 @@ class KapiCollapsibleSection extends StatelessWidget {
                             expanded
                                 ? Icons.keyboard_arrow_up_rounded
                                 : Icons.keyboard_arrow_down_rounded,
-                            size: 20,
+                            size: 18,
+                            color: p.textMuted,
                           ),
                         ],
                       ),
                     ),
                   ),
-                ).marginOnly(left: _kCardLeftMargin, top: 15),
+                ),
               ),
             ),
-          ],
-        ),
+          )
+        else
+          Row(
+            children: [
+              Flexible(
+                child: SizedBox(
+                  width: _kCardFixedWidth,
+                  child: Card(
+                    child: InkWell(
+                      key: toggleKey,
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: onToggle,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: _kContentHMargin,
+                          vertical: 12,
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                title,
+                                style: const TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                            Icon(
+                              expanded
+                                  ? Icons.keyboard_arrow_up_rounded
+                                  : Icons.keyboard_arrow_down_rounded,
+                              size: 20,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ).marginOnly(left: _kCardLeftMargin, top: 15),
+                ),
+              ),
+            ],
+          ),
         if (expanded)
           Column(
             key: contentKey,
@@ -4357,13 +4647,17 @@ class _KapiSecurityLockBannerState extends State<KapiSecurityLockBanner> {
       final fg = isDark ? const Color(0xFFA7F3D0) : const Color(0xFF065F46);
       final iconColor =
           isDark ? const Color(0xFF34D399) : const Color(0xFF059669);
+      final embedded = KapiEmbeddedSettingsScope.isEmbedded(context);
       return Align(
         alignment: Alignment.centerLeft,
         widthFactor: 1.0,
         child: Padding(
-          padding: const EdgeInsets.only(left: _kCardLeftMargin, right: 15),
+          padding: embedded
+              ? EdgeInsets.zero
+              : const EdgeInsets.only(left: _kCardLeftMargin, right: 15),
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: _kCardFixedWidth),
+            constraints: BoxConstraints(
+                maxWidth: embedded ? 720 : _kCardFixedWidth),
             child: Container(
               key: Key('${widget.keyPrefix}_unlocked_bar'),
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
@@ -4448,13 +4742,17 @@ class _KapiSecurityLockBannerState extends State<KapiSecurityLockBanner> {
         ? const Color(0xFFFDE68A).withOpacity(0.84)
         : const Color(0xFF92400E).withOpacity(0.88);
 
+    final embedded = KapiEmbeddedSettingsScope.isEmbedded(context);
     return Align(
       alignment: Alignment.centerLeft,
       widthFactor: 1.0,
       child: Padding(
-        padding: const EdgeInsets.only(left: _kCardLeftMargin, right: 15),
+        padding: embedded
+            ? EdgeInsets.zero
+            : const EdgeInsets.only(left: _kCardLeftMargin, right: 15),
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: _kCardFixedWidth),
+          constraints: BoxConstraints(
+              maxWidth: embedded ? 720 : _kCardFixedWidth),
           child: AnimatedContainer(
             key: Key('${widget.keyPrefix}_lock_banner'),
             duration: animDuration,

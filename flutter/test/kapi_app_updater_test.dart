@@ -1964,5 +1964,40 @@ void main() {
       controller.cancelActiveInstall();
       await tester.pump();
     });
+
+    testWidgets(
+        'KapiAboutUpdateDialog shows full minor version and handles check-for-updates cleanly',
+        (tester) async {
+      final controller = KapiAppUpdateController(
+        fetchManifest: (_) async => _sampleManifest(
+          version: '1.5.3-kapi.25',
+        ),
+        resolveCurrentVersion: () async => '1.5.3-kapi.25',
+        platformProvider: () => KapiUpdatePlatform.macos,
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: KapiAboutUpdateDialog(
+              controller: controller,
+              currentVersion: '1.5.3-kapi.25',
+              platformLabel: 'macOS arm64',
+              forceZh: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.byKey(const Key('kapi_about_update_dialog')), findsOneWidget);
+      expect(find.textContaining('v1.5.3-kapi.25'), findsWidgets);
+      await tester.tap(find.byKey(const Key('kapi_about_check_now_btn')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('检查完成：当前已是最新版本 v1.5.3-kapi.25'),
+          findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
   });
 }

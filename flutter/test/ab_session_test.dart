@@ -425,7 +425,7 @@ void main() {
           ['/api/device-group/accessible']);
     });
 
-    testWidgets('Home picks up a favorite changed during a group pull',
+    testWidgets('Home loads shared peer during a group pull without favorite pinning',
         (tester) async {
       binding.token = 'home-session';
       final peers = Completer<String?>();
@@ -450,7 +450,7 @@ void main() {
           find.byType(MobileHomeSectionsList));
       expect(list.sections.favorites, isEmpty);
       expect(list.sections.shared.map((entry) => entry.peer.id), ['starred']);
-      expect(list.sections.shared.single.isFavorite, isTrue);
+      expect(list.sections.shared.single.isFavorite, isFalse);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
