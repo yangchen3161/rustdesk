@@ -915,23 +915,73 @@ fi
 launch_app
 ''';
 
-  /// Relaunch helper spawned after a privileged `osascript` swap commits.
+  /// Detached relaunch watchdog spawned (`setsid()`) right before a privileged
+  /// `osascript` swap starts.
+  ///
+  /// Running in its own session as the logged-in user (outside the LaunchAgent
+  /// process group) guarantees auto-relaunch works on both the happy path and
+  /// the defensive survival path where `launchctl bootout` terminates an old
+  /// GUI process mid-swap. If the user cancels or the swap fails, Dart removes
+  /// `$PENDING_FILE` (`$WORKDIR`) and the watchdog exits cleanly within 0.2s.
   static const String _kRelaunchScript = r'''
 set -u
 PID="$1"
 TARGET="$2"
+EXPECTED_VER="${3:-}"
+PENDING_FILE="${4:-}"
+WORKDIR="${5:-}"
 UID_NUM="$(/usr/bin/id -u)"
-i=0
-while [ "$i" -lt 150 ]; do
-  if ! /bin/kill -0 "$PID" 2>/dev/null; then
-    break
+
+if [ -z "$PID" ] || [ -z "$TARGET" ]; then
+  exit 1
+fi
+
+while /bin/kill -0 "$PID" 2>/dev/null; do
+  if [ -n "$PENDING_FILE" ] && [ ! -f "$PENDING_FILE" ]; then
+    exit 0
   fi
-  /bin/sleep 0.1
-  i=$((i + 1))
+  /bin/sleep 0.2
 done
-if /bin/launchctl print "gui/${UID_NUM}/com.carriez.RustDesk_server" >/dev/null 2>&1; then
+
+if [ -n "$PENDING_FILE" ] && [ ! -f "$PENDING_FILE" ]; then
+  exit 0
+fi
+
+read_bundle_ver() {
+  /usr/bin/plutil -extract KapiReleaseVersion raw -o - "$TARGET/Contents/Info.plist" 2>/dev/null \
+    || /usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$TARGET/Contents/Info.plist" 2>/dev/null \
+    || true
+}
+
+if [ -n "$EXPECTED_VER" ]; then
+  MATCHED=0
+  v=0
+  while [ "$v" -lt 150 ]; do
+    if [ -n "$PENDING_FILE" ] && [ ! -f "$PENDING_FILE" ]; then
+      exit 0
+    fi
+    if [ "$(read_bundle_ver)" = "$EXPECTED_VER" ]; then
+      MATCHED=1
+      break
+    fi
+    /bin/sleep 0.2
+    v=$((v + 1))
+  done
+  if [ "$MATCHED" -ne 1 ]; then
+    exit 0
+  fi
+fi
+
+AGENT_PLIST=""
+if [ -f "/Library/LaunchAgents/com.carriez.RustDesk_server.plist" ]; then
+  AGENT_PLIST="/Library/LaunchAgents/com.carriez.RustDesk_server.plist"
+elif [ -n "${HOME:-}" ] && [ -f "${HOME}/Library/LaunchAgents/com.carriez.RustDesk_server.plist" ]; then
+  AGENT_PLIST="${HOME}/Library/LaunchAgents/com.carriez.RustDesk_server.plist"
+fi
+
+if [ -n "$AGENT_PLIST" ] || /bin/launchctl print "gui/${UID_NUM}/com.carriez.RustDesk_server" >/dev/null 2>&1; then
   k=0
-  while [ "$k" -lt 80 ]; do
+  while [ "$k" -lt 100 ]; do
     INFO="$(/bin/launchctl print "gui/${UID_NUM}/com.carriez.RustDesk_server" 2>/dev/null || true)"
     AGENT_PID="$(printf '%s\n' "$INFO" | /usr/bin/awk '/^[[:space:]]*pid = / { print $3; exit }')"
     if printf '%s\n' "$INFO" | /usr/bin/grep -Eq '^[[:space:]]*state = running' \
@@ -946,7 +996,19 @@ if /bin/launchctl print "gui/${UID_NUM}/com.carriez.RustDesk_server" >/dev/null 
     k=$((k + 1))
   done
   /bin/sleep 0.5
+else
+  /bin/sleep 0.5
 fi
+
+# Re-verify target version after LaunchAgent settles in case root swap rolled back.
+if [ -n "$EXPECTED_VER" ] && [ "$(read_bundle_ver)" != "$EXPECTED_VER" ]; then
+  exit 0
+fi
+
+if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ] && [ ! -L "$WORKDIR" ]; then
+  /bin/rm -rf "$WORKDIR" >/dev/null 2>&1 || true
+fi
+
 GUI_PID="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$TARGET/Contents/MacOS/" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if (substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == "service" || index(rest, "service ") == 1) next; if (rest ~ /(^|[[:space:]])--(server|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next; print pid; exit}' || true)"
 if [ -n "$GUI_PID" ]; then
   /usr/bin/open -a "$TARGET" >/dev/null 2>&1 || true
@@ -1195,6 +1257,7 @@ end run
     final mountDir = Directory(p.join(workDir.path, 'mnt'));
     var mounted = false;
     var keepWorkDirForManualInstall = false;
+    var keepWorkDirForRelaunch = false;
     String? stagedAppPath;
 
     try {
@@ -1314,6 +1377,23 @@ end run
             throw StateError('Unable to determine current UID for update');
           }
 
+          // Arm detached (`setsid()`) relaunch watchdog BEFORE invoking osascript
+          // so relaunch succeeds even if `launchctl bootout` terminates this GUI.
+          // If the user cancels or osascript fails, `finally` deletes workDir
+          // (including pendingFile), causing the watchdog to exit within 0.2s.
+          final pendingFile = File(p.join(workDir.path, 'swap.pending'));
+          await pendingFile.writeAsString('${entry.version}\n', flush: true);
+          await _startDetached('/bin/sh', [
+            '-c',
+            _kRelaunchScript,
+            '_',
+            _currentPid().toString(),
+            currentBundle,
+            entry.version,
+            pendingFile.path,
+            workDir.path,
+          ]);
+
           final osaRes = await _runProcess('/usr/bin/osascript', [
             '-e',
             _kPrivilegedSwapAppleScript,
@@ -1340,17 +1420,12 @@ end run
             phase: KapiUpdateInstallPhase.restarting,
           ));
 
-          await _startDetached('/bin/sh', [
-            '-c',
-            _kRelaunchScript,
-            '_',
-            _currentPid().toString(),
-            currentBundle,
-          ]);
-
+          // Free the downloaded DMG right away, but preserve pendingFile until
+          // the detached relaunch watchdog confirms the swap and removes workDir.
+          keepWorkDirForRelaunch = true;
           try {
-            if (workDir.existsSync()) {
-              await workDir.delete(recursive: true);
+            if (dmgFile.existsSync()) {
+              await dmgFile.delete();
             }
           } catch (_) {}
 
@@ -1469,7 +1544,7 @@ end run
           }
         } catch (_) {}
       }
-      if (!keepWorkDirForManualInstall) {
+      if (!keepWorkDirForManualInstall && !keepWorkDirForRelaunch) {
         try {
           if (workDir.existsSync()) {
             await workDir.delete(recursive: true);

@@ -2933,5 +2933,126 @@ void main() {
       expect(find.text("Yomi's iMac"), findsWidgets);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets(
+        'Desktop detail More menu and All Devices card menu both expose persistent device ID copy row for renamed peers',
+        (tester) async {
+      final actions = <(String, KapiPeerCardAction)>[];
+      final idController = IDTextEditingController(text: '');
+      final renamedMac = KapiPeerEntry(
+        peer: Peer.fromJson({
+          'id': '20108820',
+          'alias': 'Office Mac Studio',
+          'hostname': 'Mac-Studio',
+          'platform': 'macOS',
+        }),
+        sourceTab: PeerTabIndex.ab,
+        tag: '',
+        online: true,
+        canShare: true,
+        canRename: true,
+      );
+      final readOnlyShared = KapiPeerEntry(
+        peer: Peer.fromJson({
+          'id': '484637620',
+          'alias': 'QA Windows Box',
+          'hostname': 'WIN-QA',
+          'platform': 'Windows',
+        }),
+        sourceTab: PeerTabIndex.group,
+        tag: '',
+        online: true,
+        canRename: false,
+        canRemove: false,
+      );
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopHomeContent(
+            serverId: '360 934 354',
+            password: '',
+            showOneTimePassword: false,
+            approveMode: 'password',
+            verificationMethod: kUsePermanentPassword,
+            permanentPasswordSet: true,
+            passwordVisible: false,
+            isOutgoingOnly: false,
+            isIncomingOnly: false,
+            disableSettings: false,
+            serviceStopped: false,
+            serviceStatus: SvcStatus.ready,
+            systemError: '',
+            isLoggedIn: true,
+            accountDisplayName: 'miyongpeng',
+            idController: idController,
+            myDevices: [renamedMac],
+            sharedDevices: [readOnlyShared],
+            onPeerEntryAction: (entry, action) async {
+              actions.add((entry.peer.id, action));
+            },
+            onCopyId: () {},
+            onCopyPassword: () {},
+            onTogglePasswordVisible: () {},
+            onRefreshPassword: () {},
+            onOpenSettings: () {},
+            onOpenSafetySettings: () {},
+            onStartService: () {},
+            onConnect: (_, __) {},
+          ),
+          size: const Size(960, 640),
+        ),
+      );
+
+      // 1. Detail view of renamed peer: More menu shows persistent formatted ID row at top.
+      await tester.tap(find.byKey(const Key('kapi_detail_action_more')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('kapi_detail_menu_item_copyId')), findsOneWidget);
+      expect(find.text('20 108 820'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('kapi_detail_menu_item_copyId')));
+      await tester.pumpAndSettle();
+      expect(actions, [('20108820', KapiPeerCardAction.copyId)]);
+
+      // 2. Even a read-only shared peer with no other actions still exposes More -> ID copy.
+      await tester.tap(find.byKey(const Key('kapi_sidebar_peer_484637620')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('kapi_detail_action_more')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('kapi_detail_menu_item_copyId')), findsOneWidget);
+      expect(find.text('484 637 620'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('kapi_detail_menu_item_copyId')));
+      await tester.pumpAndSettle();
+      expect(actions.last, ('484637620', KapiPeerCardAction.copyId));
+
+      // 3. All Devices card overflow menu also shows persistent ID row at top.
+      final cardActions = <(String, KapiPeerCardAction)>[];
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopPeersPanelContent(
+            tabs: const [KapiPeerTabKind.myDevices],
+            activeTab: KapiPeerTabKind.myDevices,
+            entries: [renamedMac],
+            isGridView: true,
+            searchExpanded: false,
+            searchQuery: '',
+            onToggleSearch: () {},
+            onSearchChanged: (_) {},
+            onSelectTab: (_) {},
+            onToggleViewMode: () {},
+            onRefresh: () {},
+            onConnect: (_) {},
+            onAction: (entry, action) => cardActions.add((entry.peer.id, action)),
+          ),
+          size: const Size(860, 560),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('kapi_peer_menu_20108820')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('kapi_peer_menu_item_copyId')), findsOneWidget);
+      expect(find.text('20 108 820'), findsWidgets);
+      await tester.tap(find.byKey(const Key('kapi_peer_menu_item_copyId')));
+      await tester.pumpAndSettle();
+      expect(cardActions, [('20108820', KapiPeerCardAction.copyId)]);
+      expect(tester.takeException(), isNull);
+    });
   });
 }

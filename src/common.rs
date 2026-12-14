@@ -930,6 +930,20 @@ pub fn run_me<T: AsRef<std::ffi::OsStr>>(args: Vec<T>) -> std::io::Result<std::p
     }
     let cmd = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(cmd);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::process::CommandExt;
+        let is_bg_helper = args.iter().any(|x| {
+            let s = x.as_ref().to_string_lossy();
+            crate::platform::macos::is_macos_background_helper_arg(&s)
+        });
+        if !is_bg_helper {
+            // Isolate GUI/window processes spawned by `--server` / `--tray` into
+            // their own process group so `launchctl bootout` on the LaunchAgent
+            // during self-update or service restart never terminates the GUI.
+            cmd.process_group(0);
+        }
+    }
     #[cfg(windows)]
     let mut force_foreground = false;
     #[cfg(windows)]

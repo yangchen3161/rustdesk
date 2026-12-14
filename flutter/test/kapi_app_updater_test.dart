@@ -755,6 +755,8 @@ void main() {
 
       List<String>? osascriptArgs;
       List<String>? relaunchArgs;
+      final callOrder = <String>[];
+      var pendingExistedDuringOsascript = false;
       var dittoCalled = false;
       int? exitedCode;
 
@@ -804,12 +806,17 @@ void main() {
             );
           }
           if (exe == '/usr/bin/osascript') {
+            callOrder.add('osascript');
             osascriptArgs = List<String>.from(args);
+            if (relaunchArgs != null && relaunchArgs!.length > 6) {
+              pendingExistedDuringOsascript = File(relaunchArgs![6]).existsSync();
+            }
             return ProcessResult(0, 0, '', '');
           }
           return ProcessResult(0, 0, '', '');
         },
         startDetached: (exe, args) async {
+          callOrder.add('startDetached');
           relaunchArgs = List<String>.from(args);
           return Process.start('/usr/bin/true', const []);
         },
@@ -888,9 +895,15 @@ void main() {
       expect(osascriptArgs![6], kKapiMacCodesignRequirement);
       expect(osascriptArgs![7], '1.5.3-kapi.8');
       expect(osascriptArgs![8], '501');
+      expect(callOrder, ['startDetached', 'osascript']);
+      expect(pendingExistedDuringOsascript, isTrue);
       expect(relaunchArgs, isNotNull);
       expect(relaunchArgs![3], '4242');
       expect(relaunchArgs![4], installedApp.path);
+      expect(relaunchArgs![5], '1.5.3-kapi.8');
+      expect(relaunchArgs![6], endsWith('swap.pending'));
+      expect(File(relaunchArgs![6]).existsSync(), isTrue);
+      expect(File(osascriptArgs![3]).existsSync(), isFalse); // DMG freed immediately
       expect(exitedCode, 0);
     });
 
@@ -1813,7 +1826,7 @@ void main() {
       expect(find.byKey(const Key('kapi_home_update_action_btn')), findsOneWidget);
     });
 
-    test('privileged relaunch script checks GUI_PID before open -n -a and passes /bin/sh -n',
+    test('privileged relaunch watchdog arms before osascript, verifies version & IPC, exits on cancel, and passes /bin/sh -n',
         () async {
       final sandbox = Directory.systemTemp.createTempSync('kapi-relaunch-sh-');
       addTearDown(() {
@@ -1833,55 +1846,59 @@ void main() {
         platform: KapiUpdatePlatform.macos,
       )!;
       List<String>? relaunchArgs;
-      final updater = KapiMacSelfUpdater(
-        tempParent: () => sandbox,
-        homeDir: () => fakeHome.path,
-        currentPid: () => 5151,
-        launchDaemonPlistPath: daemonPlist.path,
-        resolvedExecutable: () =>
-            p.join(installedApp.path, 'Contents', 'MacOS', 'RustDesk'),
-        exitApp: (_) {},
-        customDownloader: ({
-          required uri,
-          required destination,
-          required expectedBytes,
-          required onProgress,
-          required onCancelHook,
-        }) async {
-          await destination.writeAsBytes(const [1, 2, 3, 4]);
-        },
-        runProcess: (exe, args) async {
-          if (exe == '/usr/bin/shasum') {
-            return ProcessResult(0, 0, '$_kValidSha  file.dmg\n', '');
-          }
-          if (exe == '/usr/bin/id') return ProcessResult(0, 0, '501\n', '');
-          if (exe == '/usr/bin/stat') return ProcessResult(0, 0, '0\n', '');
-          if (exe == '/usr/bin/hdiutil' && args.first == 'attach') {
-            final mountIdx = args.indexOf('-mountpoint') + 1;
-            _writeInfoPlist(
-              p.join(args[mountIdx], 'KapiDesk.app'),
-              '1.5.3-kapi.8',
-            );
-            return ProcessResult(0, 0, '', '');
-          }
-          if (exe == '/usr/bin/codesign' && args.contains('-dv')) {
-            return ProcessResult(
-              0,
-              0,
-              '',
-              'Identifier=work.kapi.kapidesk\nTeamIdentifier=Q269N74457\n',
-            );
-          }
-          return ProcessResult(0, 0, '', '');
-        },
-        startDetached: (exe, args) async {
-          expect(exe, '/bin/sh');
-          relaunchArgs = List<String>.from(args);
-          return Process.start('/usr/bin/true', const []);
-        },
-      );
+      var cancelOsascript = false;
+      KapiMacSelfUpdater makeUpdater() => KapiMacSelfUpdater(
+            tempParent: () => sandbox,
+            homeDir: () => fakeHome.path,
+            currentPid: () => 5151,
+            launchDaemonPlistPath: daemonPlist.path,
+            resolvedExecutable: () =>
+                p.join(installedApp.path, 'Contents', 'MacOS', 'RustDesk'),
+            exitApp: (_) {},
+            customDownloader: ({
+              required uri,
+              required destination,
+              required expectedBytes,
+              required onProgress,
+              required onCancelHook,
+            }) async {
+              await destination.writeAsBytes(const [1, 2, 3, 4]);
+            },
+            runProcess: (exe, args) async {
+              if (exe == '/usr/bin/shasum') {
+                return ProcessResult(0, 0, '$_kValidSha  file.dmg\n', '');
+              }
+              if (exe == '/usr/bin/id') return ProcessResult(0, 0, '501\n', '');
+              if (exe == '/usr/bin/stat') return ProcessResult(0, 0, '0\n', '');
+              if (exe == '/usr/bin/hdiutil' && args.first == 'attach') {
+                final mountIdx = args.indexOf('-mountpoint') + 1;
+                _writeInfoPlist(
+                  p.join(args[mountIdx], 'KapiDesk.app'),
+                  '1.5.3-kapi.8',
+                );
+                return ProcessResult(0, 0, '', '');
+              }
+              if (exe == '/usr/bin/codesign' && args.contains('-dv')) {
+                return ProcessResult(
+                  0,
+                  0,
+                  '',
+                  'Identifier=work.kapi.kapidesk\nTeamIdentifier=Q269N74457\n',
+                );
+              }
+              if (exe == '/usr/bin/osascript' && cancelOsascript) {
+                return ProcessResult(0, 1, '', 'User canceled. (-128)');
+              }
+              return ProcessResult(0, 0, '', '');
+            },
+            startDetached: (exe, args) async {
+              expect(exe, '/bin/sh');
+              relaunchArgs = List<String>.from(args);
+              return Process.start('/usr/bin/true', const []);
+            },
+          );
 
-      final outcome = await updater.downloadVerifyAndInstall(
+      final outcome = await makeUpdater().downloadVerifyAndInstall(
         entry: entry,
         currentVersion: '1.5.3-kapi.7',
         onProgress: (_) {},
@@ -1890,6 +1907,8 @@ void main() {
       expect(outcome, KapiMacInstallOutcome.restartingIntoUpdatedApp);
       expect(relaunchArgs, isNotNull);
       final script = relaunchArgs![1];
+      expect(script, contains('read_bundle_ver'));
+      expect(script, contains('AGENT_PLIST='));
       expect(script, contains('GUI_PID='));
       expect(script, contains('/usr/bin/open -a'));
       expect(script, contains('/usr/bin/open -n -a'));
@@ -1899,7 +1918,41 @@ void main() {
       if (Platform.isMacOS) {
         final syntaxCheck = await Process.run('/bin/sh', ['-n', '-c', script]);
         expect(syntaxCheck.exitCode, 0, reason: syntaxCheck.stderr.toString());
+
+        // Live watchdog cancel test: remove pending file while watched PID is
+        // alive and confirm watchdog exits 0 promptly without launching.
+        final liveWorkDir = Directory(p.join(sandbox.path, 'live-cancel'))
+          ..createSync();
+        final livePending = File(p.join(liveWorkDir.path, 'swap.pending'))
+          ..writeAsStringSync('1.5.3-kapi.8\n');
+        final proc = await Process.start('/bin/sh', [
+          '-c',
+          script,
+          '_',
+          pid.toString(),
+          installedApp.path,
+          '1.5.3-kapi.8',
+          livePending.path,
+          liveWorkDir.path,
+        ]);
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        livePending.deleteSync();
+        final exitCode =
+            await proc.exitCode.timeout(const Duration(seconds: 3));
+        expect(exitCode, 0);
       }
+
+      // User cancel during osascript deletes pendingFile + workDir immediately.
+      cancelOsascript = true;
+      final cancelOutcome = await makeUpdater().downloadVerifyAndInstall(
+        entry: entry,
+        currentVersion: '1.5.3-kapi.7',
+        onProgress: (_) {},
+        onCancelHook: (_) {},
+      );
+      expect(cancelOutcome, KapiMacInstallOutcome.cancelled);
+      expect(File(relaunchArgs![6]).existsSync(), isFalse);
+      expect(Directory(relaunchArgs![7]).existsSync(), isFalse);
     });
 
     testWidgets(

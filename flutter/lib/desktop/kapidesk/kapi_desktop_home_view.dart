@@ -4479,7 +4479,7 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
     }
 
     final selfDisabledTip = isZh ? '当前为本机设备' : 'Unavailable for this device';
-    final moreItems = <PopupMenuEntry<KapiPeerCardAction>>[
+    final detailActionItems = <PopupMenuEntry<KapiPeerCardAction>>[
       if (_canMoveSidebarEntry(entry, -1))
         PopupMenuItem(
           value: KapiPeerCardAction.moveUp,
@@ -4534,6 +4534,15 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
             style: TextStyle(fontSize: 12.5, color: p.danger),
           ),
         ),
+    ];
+    final moreItems = <PopupMenuEntry<KapiPeerCardAction>>[
+      ...buildKapiDesktopPeerIdMenuHeaderEntries(
+        p,
+        entry.peer.id,
+        hasFollowingItems: detailActionItems.isNotEmpty,
+        key: const Key('kapi_detail_menu_item_copyId'),
+      ),
+      ...detailActionItems,
     ];
 
     return Container(
@@ -4608,6 +4617,14 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                 onSelected: (action) {
                   if (widget.onPeerEntryAction != null) {
                     unawaited(widget.onPeerEntryAction!(entry, action));
+                  } else if (action == KapiPeerCardAction.copyId) {
+                    final cleaned = trimID(entry.peer.id);
+                    final toCopy =
+                        cleaned.isNotEmpty ? cleaned : entry.peer.id.trim();
+                    if (toCopy.isNotEmpty) {
+                      unawaited(Clipboard.setData(ClipboardData(text: toCopy)));
+                      showToast(isZh ? '已复制设备 ID' : 'Device ID copied');
+                    }
                   }
                 },
                 itemBuilder: (_) => moreItems,

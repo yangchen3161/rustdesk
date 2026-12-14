@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/kapi_device_manage_dialogs.dart';
@@ -25,6 +26,7 @@ import 'package:window_manager/window_manager.dart';
 enum KapiPeerTabKind { myDevices, shared, recent, lan }
 
 enum KapiPeerCardAction {
+  copyId,
   connect,
   fileTransfer,
   shareDevice,
@@ -1120,6 +1122,14 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   ) async {
     final peer = entry.peer;
     switch (action) {
+      case KapiPeerCardAction.copyId:
+        final cleaned = trimID(peer.id);
+        final toCopy = cleaned.isNotEmpty ? cleaned : peer.id.trim();
+        if (toCopy.isNotEmpty) {
+          await Clipboard.setData(ClipboardData(text: toCopy));
+          showToast(_isZhUi ? '已复制设备 ID' : 'Device ID copied');
+        }
+        break;
       case KapiPeerCardAction.connect:
         await _connectEntry(entry);
         break;
@@ -2693,7 +2703,7 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
       );
     }
 
-    return [
+    final actionItems = <PopupMenuEntry<KapiPeerCardAction>>[
       if (!entry.isSelf)
         item(
           KapiPeerCardAction.fileTransfer,
@@ -2740,7 +2750,74 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
           color: p.danger,
         ),
     ];
+
+    return [
+      ...buildKapiDesktopPeerIdMenuHeaderEntries(
+        p,
+        entry.peer.id,
+        hasFollowingItems: actionItems.isNotEmpty,
+        key: const Key('kapi_peer_menu_item_copyId'),
+      ),
+      ...actionItems,
+    ];
   }
+}
+
+/// Builds the persistent top `ID  xxx xxx xxx  [copy]` header entry (plus
+/// trailing divider when other actions follow) for desktop peer overflow menus,
+/// matching mobile `buildMobilePeerPopupMenuEntries` 1:1.
+List<PopupMenuEntry<KapiPeerCardAction>> buildKapiDesktopPeerIdMenuHeaderEntries(
+  KapiDesktopPalette p,
+  String peerId, {
+  required bool hasFollowingItems,
+  Key? key,
+}) {
+  final peerIdDisplay = formatID(peerId).trim();
+  if (peerIdDisplay.isEmpty) {
+    return const <PopupMenuEntry<KapiPeerCardAction>>[];
+  }
+  return <PopupMenuEntry<KapiPeerCardAction>>[
+    PopupMenuItem<KapiPeerCardAction>(
+      key: key ?? const Key('kapi_peer_menu_item_copyId'),
+      value: KapiPeerCardAction.copyId,
+      height: 34,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            'ID',
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: p.textMuted,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              peerIdDisplay,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
+                color: p.textPrimary,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Icon(
+            Icons.copy_rounded,
+            size: 14,
+            color: p.textMuted,
+          ),
+        ],
+      ),
+    ),
+    if (hasFollowingItems) const PopupMenuDivider(height: 8),
+  ];
 }
 
 class _KapiHoverablePeerCard extends StatefulWidget {

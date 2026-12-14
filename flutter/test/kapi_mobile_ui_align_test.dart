@@ -478,6 +478,9 @@ void main() {
       expect(find.text('保持屏幕常亮'), findsOneWidget);
       expect(find.text('语言'), findsOneWidget);
       expect(find.text('主题外观'), findsOneWidget);
+      // Even under a default SettingsList() without explicit iOS platform,
+      // _mobileNavigationTile must render trailing values once (never duplicated).
+      expect(find.text('浅色'), findsOneWidget);
       expect(find.text('高级设置'), findsOneWidget);
       expect(find.text('关于'), findsOneWidget);
       expect(find.text('KapiDesk 版本'), findsOneWidget);
@@ -698,6 +701,19 @@ void main() {
 
         expect(find.byType(CupertinoSwitch), findsOneWidget,
             reason: '$targetPlatform must render unified CupertinoSwitch');
+        // Navigation rows must render bundled Material chevrons rather than
+        // settings_ui's unbundled CupertinoIcons.chevron_forward (which shows '?').
+        final mainIcons = tester.widgetList<Icon>(find.byType(Icon)).toList();
+        expect(
+          mainIcons.where((i) => i.icon?.fontFamily == 'CupertinoIcons'),
+          isEmpty,
+          reason:
+              '$targetPlatform mobile Settings must not render unbundled CupertinoIcons glyphs',
+        );
+        expect(
+          find.byIcon(Icons.chevron_right_rounded),
+          findsNWidgets(6),
+        );
         expect(find.text('直觉触屏（单指移屏 · 双指滚动）'), findsOneWidget);
         expect(find.text('浅色'), findsOneWidget);
         expect(find.text('v1.5.3+230'), findsOneWidget);
@@ -729,6 +745,14 @@ void main() {
 
         expect(find.byType(CupertinoSwitch), findsOneWidget,
             reason: '$targetPlatform Advanced Settings must match iOS switches');
+        final advIcons = tester.widgetList<Icon>(find.byType(Icon)).toList();
+        expect(
+          advIcons.where((i) => i.icon?.fontFamily == 'CupertinoIcons'),
+          isEmpty,
+          reason:
+              '$targetPlatform Advanced Settings must not render unbundled CupertinoIcons glyphs',
+        );
+        expect(find.byIcon(Icons.chevron_right_rounded), findsNWidgets(2));
         expect(find.text('已开启'), findsOneWidget,
             reason:
                 '$targetPlatform must display keyboard shortcuts enabled value');
