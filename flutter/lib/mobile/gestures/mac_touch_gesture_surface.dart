@@ -16,6 +16,7 @@ class MacTouchGestureSurface extends StatefulWidget {
   final FFI ffi;
   final MacGestureConfigStore? configStore;
   final MacTouchFeedbackBus? feedbackBus;
+  final VoidCallback? onSingleTap;
 
   const MacTouchGestureSurface({
     super.key,
@@ -23,6 +24,7 @@ class MacTouchGestureSurface extends StatefulWidget {
     required this.ffi,
     this.configStore,
     this.feedbackBus,
+    this.onSingleTap,
   });
 
   @override
@@ -55,6 +57,7 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface>
       configProvider: () => _store.config,
       peerPlatformProvider: () => widget.ffi.ffiModel.pi.platform,
       feedback: _bus,
+      onSingleTap: widget.onSingleTap,
     );
   }
 

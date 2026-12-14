@@ -487,6 +487,43 @@ KapiUpdateManifestEntry? parseKapiUpdateManifest(
   return null;
 }
 
+/// Compares two [KapiReleaseVersion] values for [platform].
+///
+/// On Android, KapiDesk release builds use `--target-platform android-arm64
+/// --split-per-abi`, where Flutter's Gradle plugin offsets `versionCode` by
+/// `+2000` (e.g. logical build `233` becomes `versionCode 2233`). When both
+/// versions share the same bucket (e.g. `2230` vs `2233`, or `230` vs `233`),
+/// raw ordering applies. When one side uses the arm64 split bucket (`2001..2999`)
+/// and the other uses the logical build bucket (`1..999`) for the same
+/// `major.minor.patch` and `kapiRevision`, compare by logical build
+/// (`buildNumber % 1000`) so universal/debug APKs never loop on their own build
+/// and split APKs still detect updates if a manifest specifies a logical build.
+int compareKapiVersionsForPlatform(
+  KapiReleaseVersion a,
+  KapiReleaseVersion b, {
+  required KapiUpdatePlatform platform,
+}) {
+  if (platform == KapiUpdatePlatform.android &&
+      a.major == b.major &&
+      a.minor == b.minor &&
+      a.patch == b.patch &&
+      a.kapiRevision == b.kapiRevision) {
+    final bucketA = a.buildNumber ~/ 1000;
+    final bucketB = b.buildNumber ~/ 1000;
+    final remA = a.buildNumber % 1000;
+    final remB = b.buildNumber % 1000;
+    final crossArm64Split = bucketA != bucketB &&
+        (bucketA == 0 || bucketA == 2) &&
+        (bucketB == 0 || bucketB == 2) &&
+        remA > 0 &&
+        remB > 0;
+    if (crossArm64Split) {
+      return remA.compareTo(remB);
+    }
+  }
+  return a.compareTo(b);
+}
+
 /// Evaluates whether [currentVersion] is up-to-date, eligible for an optional
 /// update, or blocked by a `minVersion` force-update gate.
 ///
@@ -516,8 +553,11 @@ KapiUpdateEvaluation evaluateKapiUpdatePolicy({
     );
   }
 
+  final platform = remote.platform;
   final minVer = KapiReleaseVersion.tryParse(remote.minVersion);
-  if (minVer != null && current < minVer && latest >= minVer) {
+  if (minVer != null &&
+      compareKapiVersionsForPlatform(current, minVer, platform: platform) < 0 &&
+      compareKapiVersionsForPlatform(latest, minVer, platform: platform) >= 0) {
     return KapiUpdateEvaluation(
       action: KapiUpdateAction.forceUpdate,
       currentVersion: current.raw,
@@ -525,7 +565,7 @@ KapiUpdateEvaluation evaluateKapiUpdatePolicy({
     );
   }
 
-  if (current < latest) {
+  if (compareKapiVersionsForPlatform(current, latest, platform: platform) < 0) {
     return KapiUpdateEvaluation(
       action: KapiUpdateAction.optionalUpdate,
       currentVersion: current.raw,

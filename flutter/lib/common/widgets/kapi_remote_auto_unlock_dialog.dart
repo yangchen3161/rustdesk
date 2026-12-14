@@ -617,3 +617,239 @@ class _KapiRemoteAutoUnlockDialogState
     );
   }
 }
+
+/// Decision returned by [KapiMobileLockTapAdvisor.onTap] when the mobile user
+/// taps the remote canvas while the host is known to be on its lock screen.
+@immutable
+class KapiMobileLockTapDecision {
+  final bool shouldRestoreBanner;
+  final String? toastMessage;
+  final bool shouldRefreshLockState;
+
+  const KapiMobileLockTapDecision({
+    required this.shouldRestoreBanner,
+    required this.toastMessage,
+    required this.shouldRefreshLockState,
+  });
+
+  static const noop = KapiMobileLockTapDecision(
+    shouldRestoreBanner: false,
+    toastMessage: null,
+    shouldRefreshLockState: false,
+  );
+}
+
+/// Rate-limits toast hints and lock-state refresh probes when the user taps a
+/// locked remote macOS desktop from mobile (where taps alone neither wake
+/// macOS authentication nor open Android's soft keyboard).
+class KapiMobileLockTapAdvisor {
+  final Duration toastCooldown;
+  final Duration queryCooldown;
+  DateTime? _lastToastAt;
+  DateTime? _lastQueryAt;
+
+  KapiMobileLockTapAdvisor({
+    this.toastCooldown = const Duration(seconds: 3),
+    this.queryCooldown = const Duration(milliseconds: 1500),
+  });
+
+  void reset() {
+    _lastToastAt = null;
+    _lastQueryAt = null;
+  }
+
+  KapiMobileLockTapDecision onTap({
+    required KapiRemoteAutoUnlockState? state,
+    required bool isZh,
+    required bool bannerDismissed,
+    required DateTime now,
+  }) {
+    if (state == null || !state.supported || !state.screenLocked) {
+      return KapiMobileLockTapDecision.noop;
+    }
+
+    final shouldQuery = _lastQueryAt == null ||
+        now.difference(_lastQueryAt!) >= queryCooldown;
+    if (shouldQuery) {
+      _lastQueryAt = now;
+    }
+
+    String? toast;
+    final canToast = _lastToastAt == null ||
+        now.difference(_lastToastAt!) >= toastCooldown;
+    if (canToast) {
+      _lastToastAt = now;
+      if (state.isPrelogin) {
+        toast = isZh
+            ? '被控端重启后待登录，请点击上方「打开键盘」输入系统密码'
+            : 'Host is at the login screen. Tap "Keyboard" above to enter the password.';
+      } else {
+        toast = isZh
+            ? '被控端已锁屏，请点击上方「解锁电脑」或「键盘」输入密码'
+            : 'Remote screen is locked. Tap "Unlock" or "Keyboard" above.';
+      }
+    }
+
+    return KapiMobileLockTapDecision(
+      shouldRestoreBanner: bannerDismissed,
+      toastMessage: toast,
+      shouldRefreshLockState: shouldQuery,
+    );
+  }
+}
+
+/// Non-blocking top floating pill shown on mobile while the remote macOS host
+/// is locked, giving one-tap access to remote auto-unlock and the soft keyboard
+/// even after dismissing the initial unlock modal or locking mid-session.
+class KapiMobileLockScreenBanner extends StatelessWidget {
+  final KapiRemoteAutoUnlockState state;
+  final bool isZh;
+  final VoidCallback? onUnlock;
+  final VoidCallback onOpenKeyboard;
+  final VoidCallback onDismiss;
+
+  const KapiMobileLockScreenBanner({
+    super.key,
+    required this.state,
+    required this.isZh,
+    required this.onOpenKeyboard,
+    required this.onDismiss,
+    this.onUnlock,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final isPrelogin = state.isPrelogin;
+    final showUnlockAction = !isPrelogin && onUnlock != null;
+    final titleText = isPrelogin
+        ? (isZh ? '重启后待登录' : 'Pre-login screen')
+        : (isZh ? '被控端已锁屏' : 'Screen locked');
+    final keyboardLabel = isPrelogin
+        ? (isZh ? '打开键盘' : 'Keyboard')
+        : (isZh ? '键盘' : 'Keyboard');
+    final unlockLabel = isZh ? '解锁电脑' : 'Unlock';
+
+    return Positioned(
+      top: 8,
+      left: 12,
+      right: 12,
+      child: SafeArea(
+        bottom: false,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: Material(
+              key: const Key('kapi_mobile_lock_screen_banner'),
+              color: const Color(0xE6181E2C),
+              elevation: 4,
+              shadowColor: Colors.black.withOpacity(0.45),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(22),
+                side: BorderSide(
+                  color: Colors.white.withOpacity(0.16),
+                  width: 0.9,
+                ),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.lock_outline_rounded,
+                      size: 16,
+                      color: Color(0xFFFBBF24),
+                    ),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        titleText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    if (showUnlockAction) ...[
+                      _LockBannerPillButton(
+                        key: const Key('kapi_mobile_lock_banner_unlock_btn'),
+                        label: unlockLabel,
+                        primary: true,
+                        onTap: onUnlock!,
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    _LockBannerPillButton(
+                      key: const Key('kapi_mobile_lock_banner_keyboard_btn'),
+                      label: keyboardLabel,
+                      primary: !showUnlockAction,
+                      onTap: onOpenKeyboard,
+                    ),
+                    const SizedBox(width: 2),
+                    InkWell(
+                      key: const Key('kapi_mobile_lock_banner_dismiss_btn'),
+                      borderRadius: BorderRadius.circular(14),
+                      onTap: onDismiss,
+                      child: const Padding(
+                        padding: EdgeInsets.all(5),
+                        child: Icon(
+                          Icons.close_rounded,
+                          size: 15,
+                          color: Colors.white70,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LockBannerPillButton extends StatelessWidget {
+  final String label;
+  final bool primary;
+  final VoidCallback onTap;
+
+  const _LockBannerPillButton({
+    super.key,
+    required this.label,
+    required this.primary,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: primary
+          ? const Color(0xFF2563EB)
+          : Colors.white.withOpacity(0.14),
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          child: Text(
+            label,
+            maxLines: 1,
+            softWrap: false,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
