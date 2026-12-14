@@ -196,15 +196,15 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         if (!flutter_controller_) {
           KillTimer(hwnd, kForceRedrawTimerId);
         } else if (first_frame_rendered_) {
-          // A frame was generated, which does not mean it was presented: if a
-          // resize was pending, the gate rejected it (see the comment on
-          // kForceRedrawTimerId). One child refresh guarantees a present at the
-          // current size. Unconditional because gating it bought nothing: the
-          // WM_SIZE that CreateWindow() sends already arrives before the first
-          // frame, so the flag this used to check was always set by the time we
-          // got here. Doing it unconditionally is safe either way - at worst it
-          // is one extra nudge, and it is cheap once the engine is running.
-          ForceChildRefresh(flutter_controller_->view()->GetNativeWindow());
+          // First frame is already rendered: avoid calling ForceChildRefresh()
+          // (which collapses the Flutter child HWND to width=0 and back and
+          // causes visible startup window jitter) unless earlier ticks never
+          // succeeded in presenting a frame.
+          if (force_redraw_tries_ > kForceRedrawCheapTries) {
+            ForceChildRefresh(flutter_controller_->view()->GetNativeWindow());
+          } else {
+            flutter_controller_->ForceRedraw();
+          }
           KillTimer(hwnd, kForceRedrawTimerId);
         } else if (++force_redraw_tries_ > kForceRedrawMaxTries) {
           // Not std::cerr: the runner only attaches a console when started from

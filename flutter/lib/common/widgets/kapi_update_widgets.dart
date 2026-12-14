@@ -298,6 +298,8 @@ class KapiUpdateDialog extends StatelessWidget {
         final viewport = MediaQuery.sizeOf(context);
         final compact = viewport.width < 420 || viewport.height < 420;
         final inset = compact ? 12.0 : 20.0;
+        final maxDialogWidth =
+            (viewport.width - inset * 2).clamp(240.0, 440.0);
         final maxDialogHeight =
             (viewport.height - inset * 2).clamp(180.0, 680.0);
 
@@ -312,12 +314,14 @@ class KapiUpdateDialog extends StatelessWidget {
             backgroundColor: Colors.transparent,
             elevation: 0,
             insetPadding: EdgeInsets.all(inset),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: 440,
-                maxHeight: maxDialogHeight,
-              ),
-              child: Container(
+            child: RepaintBoundary(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: maxDialogWidth,
+                  maxWidth: maxDialogWidth,
+                  maxHeight: maxDialogHeight,
+                ),
+                child: Container(
                 key: Key(
                   isForce
                       ? 'kapi_force_update_dialog'
@@ -514,6 +518,9 @@ class KapiUpdateDialog extends StatelessWidget {
                             style: TextStyle(
                               fontSize: 12,
                               height: 1.4,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
                               color:
                                   progress.phase == KapiUpdateInstallPhase.error
                                       ? p.danger
@@ -595,7 +602,8 @@ class KapiUpdateDialog extends StatelessWidget {
                           ),
                         ],
                       ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),

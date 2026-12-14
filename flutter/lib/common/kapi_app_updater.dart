@@ -879,7 +879,12 @@ launch_app() {
     done
     /bin/sleep 0.5
   fi
-  /usr/bin/open -a "$TARGET" >/dev/null 2>&1 || /usr/bin/open "$TARGET" >/dev/null 2>&1 || true
+  GUI_PID="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$TARGET/Contents/MacOS/" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if (substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == "service" || index(rest, "service ") == 1) next; if (rest ~ /(^|[[:space:]])--(server|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next; print pid; exit}' || true)"
+  if [ -n "$GUI_PID" ]; then
+    /usr/bin/open -a "$TARGET" >/dev/null 2>&1 || true
+  else
+    /usr/bin/open -n -a "$TARGET" >/dev/null 2>&1 || /usr/bin/open -a "$TARGET" >/dev/null 2>&1 || /usr/bin/open "$TARGET" >/dev/null 2>&1 || true
+  fi
 }
 
 /bin/rm -rf "$BACKUP"
@@ -942,7 +947,12 @@ if /bin/launchctl print "gui/${UID_NUM}/com.carriez.RustDesk_server" >/dev/null 
   done
   /bin/sleep 0.5
 fi
-/usr/bin/open -a "$TARGET" >/dev/null 2>&1 || /usr/bin/open "$TARGET" >/dev/null 2>&1 || true
+GUI_PID="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$TARGET/Contents/MacOS/" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if (substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == "service" || index(rest, "service ") == 1) next; if (rest ~ /(^|[[:space:]])--(server|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next; print pid; exit}' || true)"
+if [ -n "$GUI_PID" ]; then
+  /usr/bin/open -a "$TARGET" >/dev/null 2>&1 || true
+else
+  /usr/bin/open -n -a "$TARGET" >/dev/null 2>&1 || /usr/bin/open -a "$TARGET" >/dev/null 2>&1 || /usr/bin/open "$TARGET" >/dev/null 2>&1 || true
+fi
 ''';
 
   /// Privileged AppleScript invoking a root-owned re-verified swap when the
@@ -1728,13 +1738,13 @@ end run
             final elapsed = now.difference(lastReportedAt);
             if (lastReportedFraction == null ||
                 frac >= 1.0 ||
-                (frac - lastReportedFraction).abs() >= 0.01 ||
-                elapsed.inMilliseconds >= 100) {
+                (frac - lastReportedFraction).abs() >= 0.02 ||
+                elapsed.inMilliseconds >= 250) {
               lastReportedFraction = frac;
               lastReportedAt = now;
               onProgress(frac);
             }
-          } else if (now.difference(lastReportedAt).inMilliseconds >= 100) {
+          } else if (now.difference(lastReportedAt).inMilliseconds >= 250) {
             lastReportedAt = now;
             onProgress(null);
           }

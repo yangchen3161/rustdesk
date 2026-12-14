@@ -1996,7 +1996,7 @@ void main() {
     });
 
     testWidgets(
-        'logged-in shared peer menu keeps both Add to My Devices and Favorite toggle',
+        'logged-in shared peer menu keeps Add to My Devices and omits removed Favorite toggle',
         (tester) async {
       kapiTranslateOverride = (key) => key == 'Login' ? '登录' : key;
       addTearDown(() => kapiTranslateOverride = null);
@@ -2009,7 +2009,6 @@ void main() {
         sourceTab: PeerTabIndex.ab,
         tag: '来自 bob',
         online: true,
-        isFavorite: true,
         canAddToMyDevices: true,
       );
       await tester.pumpWidget(
@@ -2036,11 +2035,12 @@ void main() {
       await tester.tap(find.byKey(const Key('kapi_peer_menu_777111222')));
       await tester.pumpAndSettle();
       expect(find.text('保存到我的设备'), findsOneWidget);
-      expect(find.text('取消收藏'), findsOneWidget);
+      expect(find.text('收藏'), findsNothing);
+      expect(find.text('取消收藏'), findsNothing);
 
-      await tester.tap(find.text('取消收藏'));
+      await tester.tap(find.text('保存到我的设备'));
       await tester.pumpAndSettle();
-      expect(actions, [KapiPeerCardAction.toggleFavorite]);
+      expect(actions, [KapiPeerCardAction.addToMyDevices]);
     });
 
     test(
@@ -2396,10 +2396,9 @@ void main() {
     });
 
     testWidgets(
-        'Demo 3 renders desktop thumbnail grid cards, quick star pin, and mobile-aligned compact horizontal cards',
+        'Demo 3 renders desktop thumbnail grid cards without star pin and mobile-aligned compact horizontal cards',
         (tester) async {
       kapiTranslateOverride = (key) => key == 'Login' ? '登录' : key;
-      KapiPeerCardAction? triggeredAction;
       final entries = [
         KapiPeerEntry(
           peer: Peer.fromJson({
@@ -2411,7 +2410,6 @@ void main() {
           sourceTab: PeerTabIndex.ab,
           tag: '同账号免密',
           online: true,
-          isFavorite: true,
         ),
         KapiPeerEntry(
           peer: Peer.fromJson({
@@ -2423,11 +2421,10 @@ void main() {
           sourceTab: PeerTabIndex.ab,
           tag: '同账号免密',
           online: true,
-          isFavorite: false,
         ),
       ];
 
-      // Grid mode shows thumbnail preview + quick star button.
+      // Grid mode shows thumbnail preview and omits removed star button.
       await tester.pumpWidget(
         _wrapTheme(
           KapiDesktopPeersPanelContent(
@@ -2444,17 +2441,15 @@ void main() {
             onSearchChanged: (_) {},
             onToggleViewMode: () {},
             onConnect: (_) {},
-            onAction: (_, a) => triggeredAction = a,
+            onAction: (_, __) {},
           ),
           size: const Size(760, 420),
         ),
       );
       expect(find.byKey(const Key('kapi_peer_thumb_529104882')), findsOneWidget);
-      expect(find.byKey(const Key('kapi_peer_star_529104882')), findsOneWidget);
+      expect(find.byKey(const Key('kapi_peer_star_529104882')), findsNothing);
+      expect(find.byKey(const Key('kapi_peer_star_884210931')), findsNothing);
       expect(find.text('2'), findsOneWidget);
-
-      await tester.tap(find.byKey(const Key('kapi_peer_star_884210931')));
-      expect(triggeredAction, KapiPeerCardAction.toggleFavorite);
 
       // Compact horizontal list mode renders mobile-aligned cards with thumbnails & zero overflow.
       await tester.pumpWidget(
@@ -2589,10 +2584,9 @@ void main() {
         tag: '本机',
         online: true,
         isSelf: true,
-        isFavorite: true,
         canRename: true,
       );
-      final favEntry = KapiPeerEntry(
+      final remoteEntryA = KapiPeerEntry(
         peer: Peer.fromJson({
           'id': '20108820',
           'hostname': '60237314m',
@@ -2603,7 +2597,6 @@ void main() {
         tag: '同账号免密',
         online: true,
         isSelf: false,
-        isFavorite: true,
       );
       final regularEntry = KapiPeerEntry(
         peer: Peer.fromJson({
@@ -2616,7 +2609,6 @@ void main() {
         tag: '同账号免密',
         online: true,
         isSelf: false,
-        isFavorite: false,
       );
 
       await tester.pumpWidget(
@@ -2637,7 +2629,7 @@ void main() {
             systemError: '',
             isLoggedIn: true,
             accountDisplayName: 'miyongpeng',
-            myDevices: [selfEntry, favEntry, regularEntry],
+            myDevices: [selfEntry, remoteEntryA, regularEntry],
             sharedDevices: const [],
             idController: idController,
             onCopyId: () {},
@@ -2657,16 +2649,15 @@ void main() {
         ),
       );
 
-      // Sidebar shows star ONLY on favorited non-self device row (even if self has isFavorite=true).
+      // Favorites UI is completely removed from sidebar, header, action strip, and More menu.
       expect(find.byKey(const Key('kapi_sidebar_peer_fav_20108820')),
-          findsOneWidget);
+          findsNothing);
       expect(find.byKey(const Key('kapi_sidebar_peer_fav_360934354')),
           findsNothing);
       expect(find.byKey(const Key('kapi_sidebar_peer_fav_484637620')),
           findsNothing);
 
-      // Tap self -> header hides favorite toggle, action strip omits favorite button,
-      // file/view buttons are disabled, and More menu omits toggleFavorite.
+      // Tap self -> file/view buttons are disabled, and More menu omits favorites.
       await tester.tap(find.byKey(const Key('kapi_sidebar_peer_360934354')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('kapi_header_fav_toggle_360934354')),
@@ -2687,20 +2678,19 @@ void main() {
       await tester.tapAt(const Offset(10, 10));
       await tester.pumpAndSettle();
 
-      // Tap favorited remote peer -> header shows active star toggle and invokes toggleFavorite.
+      // Tap remote peer -> header also has no star toggle and More menu omits favorites.
       await tester.tap(find.byKey(const Key('kapi_sidebar_peer_20108820')));
       await tester.pumpAndSettle();
-      final favToggle =
-          find.byKey(const Key('kapi_header_fav_toggle_20108820'));
-      expect(favToggle, findsOneWidget);
-      await tester.tap(favToggle);
-      expect(actionEntry?.peer.id, '20108820');
-      expect(actionKind, KapiPeerCardAction.toggleFavorite);
+      expect(find.byKey(const Key('kapi_header_fav_toggle_20108820')),
+          findsNothing);
+      expect(find.byKey(const Key('kapi_detail_action_favorite')), findsNothing);
+      expect(actionEntry, isNull);
+      expect(actionKind, isNull);
       expect(tester.takeException(), isNull);
     });
 
     testWidgets(
-        'UU sidebar supports direct vertical drag-reorder within same tier and moveUp/moveDown in More menu',
+        'UU sidebar supports unrestricted vertical drag-reorder across all non-self peers and moveUp/moveDown in More menu',
         (tester) async {
       kapiTranslateOverride = (key) => key;
       final idController = IDTextEditingController();
@@ -2713,7 +2703,6 @@ void main() {
         String id,
         String alias, {
         bool isSelf = false,
-        bool isFavorite = false,
       }) =>
           KapiPeerEntry(
             peer: Peer.fromJson({
@@ -2726,11 +2715,10 @@ void main() {
             tag: isSelf ? '本机' : '同账号免密',
             online: true,
             isSelf: isSelf,
-            isFavorite: isFavorite,
           );
 
       final selfEntry = makePeer('360934354', "Yomi's Mac", isSelf: true);
-      final favEntry = makePeer('20108820', "Yomi's iMac", isFavorite: true);
+      final peerA = makePeer('20108820', "Yomi's iMac");
       final regA = makePeer('484637620', 'MBP M1');
       final regB = makePeer('999888777', 'powerpc');
       final sharedA = makePeer('555111222', 'Colleague A');
@@ -2754,7 +2742,7 @@ void main() {
             systemError: '',
             isLoggedIn: true,
             accountDisplayName: 'miyongpeng',
-            myDevices: [selfEntry, favEntry, regA, regB],
+            myDevices: [selfEntry, peerA, regA, regB],
             sharedDevices: [sharedA, sharedB],
             idController: idController,
             onCopyId: () {},
@@ -2787,19 +2775,26 @@ void main() {
       expect(myReorders, [('999888777', '484637620')]);
       expect(sharedReorders, isEmpty);
 
-      // 2. Dragging regular peer onto favorited peer or self is rejected (tier boundary).
-      final favPos =
+      // 2. Dragging regB onto first non-self peer (peerA) succeeds with no favorite barrier.
+      final peerAPos =
           tester.getCenter(find.byKey(const Key('kapi_sidebar_peer_20108820')));
-      await tester.dragFrom(regBPos, favPos - regBPos);
+      await tester.dragFrom(regBPos, peerAPos - regBPos);
       await tester.pumpAndSettle();
-      expect(myReorders.length, 1);
+      expect(myReorders, [('999888777', '484637620'), ('999888777', '20108820')]);
+
+      // 2b. Dragging onto self is still rejected (self stays pinned at top).
+      final selfPos =
+          tester.getCenter(find.byKey(const Key('kapi_sidebar_peer_360934354')));
+      await tester.dragFrom(regBPos, selfPos - regBPos);
+      await tester.pumpAndSettle();
+      expect(myReorders.length, 2);
 
       // 3. Dragging myDevices peer onto sharedDevices peer is rejected (cross-section).
       final sharedAPos =
           tester.getCenter(find.byKey(const Key('kapi_sidebar_peer_555111222')));
       await tester.dragFrom(regBPos, sharedAPos - regBPos);
       await tester.pumpAndSettle();
-      expect(myReorders.length, 1);
+      expect(myReorders.length, 2);
       expect(sharedReorders, isEmpty);
 
       // 4. Dragging within sharedDevices works independently.

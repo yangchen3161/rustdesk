@@ -1,16 +1,29 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart' show isTest;
 import 'package:flutter_hbb/common/widgets/kapi_takeover_ui.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_peers_panel.dart';
+import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/mobile/mobile_network_readiness.dart';
 import 'package:flutter_hbb/mobile/widgets/mobile_home_peers.dart';
 import 'package:flutter_hbb/models/kapi_active_session_service.dart';
 import 'package:flutter_hbb/models/kapi_device_manage_service.dart';
+import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+class _FakeFFI extends Fake implements FFI {}
+
+class _CmTestBinding extends Fake implements RustdeskImpl {
+  @override
+  String translate({required String name, required String locale, dynamic hint}) =>
+      name;
+}
 
 void main() {
   setUp(() {
@@ -557,6 +570,19 @@ void main() {
       await tester.tap(find.byKey(const Key('kapi_join_mode_takeover_btn')));
       await tester.pumpAndSettle();
       expect(chosen, KapiJoinMode.takeover);
+    });
+  });
+
+  group('CM empty-close takeover safety', () {
+    test('ServerModel defaults closingDueToEmpty to false and cancelEmptyClose resets it',
+        () {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      platformFFI.setBindingForTesting(_CmTestBinding());
+      isTest = true;
+      final model = ServerModel(WeakReference(_FakeFFI()));
+      expect(model.closingDueToEmpty, isFalse);
+      model.cancelEmptyClose();
+      expect(model.closingDueToEmpty, isFalse);
     });
   });
 }

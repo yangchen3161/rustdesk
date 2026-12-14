@@ -207,7 +207,7 @@ void main() {
   });
 
   test(
-      'buildMobileHomeSections pins starred owned devices first inside My Devices and keeps badges',
+      'buildMobileHomeSections pins owned devices first inside My Devices without favorites pinning and keeps badges',
       () {
     final localMac = Peer.fromJson({'id': '100', 'hostname': 'My Mac'});
     final cloudMacOwned = Peer.fromJson({
@@ -238,7 +238,7 @@ void main() {
     expect(sections.favorites, isEmpty);
     expect(sections.syncedPersonal.map((e) => e.peer.id).toList(),
         ['100', '300', '200']);
-    expect(sections.syncedPersonal.first.isFavorite, isTrue);
+    expect(sections.syncedPersonal.first.isFavorite, isFalse);
     expect(sections.syncedPersonal.first.peer.ownedByMe, isTrue);
     expect(sections.syncedPersonal.first.peer.passwordlessScope, 'owner');
     expect(sections.syncedPersonal[1].peer.ownedByMe, isTrue);

@@ -37,7 +37,7 @@ Peer _peer(
 
 void main() {
   group('Unified Mobile Peer Card Menu (aligned with macOS)', () {
-    test('builds exact 4-item minimal menu across local, fav, LAN, personal, shared, imported peers',
+    test('builds exact 3-item minimal menu without removed Favorite toggle across local, fav, LAN, personal, shared, imported peers',
         () {
       final entries = <MobileHomePeerEntry>[
         MobileHomePeerEntry(
@@ -99,17 +99,15 @@ void main() {
           specs.map((s) => s.action).toList(),
           const [
             MobilePeerMenuAction.fileTransfer,
-            MobilePeerMenuAction.toggleFavorite,
             MobilePeerMenuAction.rename,
             MobilePeerMenuAction.remove,
           ],
         );
         expect(specs[0].label, '传输文件');
-        expect(specs[1].label, entry.isFavorite ? '取消收藏' : '收藏');
-        expect(specs[2].label, '重命名');
-        expect(specs[3].label, '移除');
-        expect(specs[3].isDestructive, isTrue);
-        expect(specs[3].dividerBefore, isTrue);
+        expect(specs[1].label, '重命名');
+        expect(specs[2].label, '移除');
+        expect(specs[2].isDestructive, isTrue);
+        expect(specs[2].dividerBefore, isTrue);
       }
     });
 
@@ -212,15 +210,17 @@ void main() {
       await tester.tap(find.byKey(const Key('mobile_peer_menu_btn_153913802')));
       await tester.pumpAndSettle();
 
-      // Top ID copy row + unified 4 items present.
+      // Top ID copy row + unified 3 items present (favorites removed).
       expect(find.byKey(const Key('mobile_peer_menu_item_copyId')),
           findsOneWidget);
       expect(find.text('153 913 802'), findsOneWidget);
       expect(find.text('传输文件'), findsOneWidget);
-      expect(find.text('收藏'), findsOneWidget);
+      expect(find.text('收藏'), findsNothing);
+      expect(find.text('取消收藏'), findsNothing);
       expect(find.text('重命名'), findsOneWidget);
       expect(find.text('移除'), findsOneWidget);
       expect(find.text('忘记密码'), findsNothing);
+      expect(find.byKey(const Key('mobile_peer_star_153913802')), findsNothing);
 
       // Zero leaked upstream RustDesk menu entries.
       for (final forbidden in const [

@@ -995,10 +995,13 @@ void main() {
         contains('/Library/LaunchAgents/com.carriez.RustDesk_server.plist'),
       );
       expect(swapArgs![1], contains(r'${HOME:-}'));
-      // Never use `open -n` (which forces a racing duplicate GUI instance and
-      // SIGABRTs against LaunchAgent --server); wait for server IPC then open -a.
-      expect(swapArgs![1], isNot(contains('open -n')));
+      // Checks for an already-running non-helper GUI process before deciding
+      // whether to activate existing GUI (`open -a`) or spawn a fresh GUI
+      // instance (`open -n -a`) when only LaunchAgent `--server` occupies the
+      // bundle identifier. Always waits for server IPC first.
+      expect(swapArgs![1], contains('GUI_PID='));
       expect(swapArgs![1], contains('/usr/bin/open -a'));
+      expect(swapArgs![1], contains('/usr/bin/open -n -a'));
       expect(swapArgs![1], contains('/tmp/RustDesk-\${UID_NUM}/ipc'));
       expect(swapArgs![1], contains('/tmp/RustDesk-\${UID_NUM}/ipc.pid'));
       expect(swapArgs![1], contains(r'"$AGENT_PID"'));
@@ -1810,7 +1813,7 @@ void main() {
       expect(find.byKey(const Key('kapi_home_update_action_btn')), findsOneWidget);
     });
 
-    test('privileged relaunch script never uses open -n and passes /bin/sh -n',
+    test('privileged relaunch script checks GUI_PID before open -n -a and passes /bin/sh -n',
         () async {
       final sandbox = Directory.systemTemp.createTempSync('kapi-relaunch-sh-');
       addTearDown(() {
@@ -1887,8 +1890,9 @@ void main() {
       expect(outcome, KapiMacInstallOutcome.restartingIntoUpdatedApp);
       expect(relaunchArgs, isNotNull);
       final script = relaunchArgs![1];
-      expect(script, isNot(contains('open -n')));
+      expect(script, contains('GUI_PID='));
       expect(script, contains('/usr/bin/open -a'));
+      expect(script, contains('/usr/bin/open -n -a'));
       expect(script, contains('/tmp/RustDesk-\${UID_NUM}/ipc'));
       expect(script, contains('/tmp/RustDesk-\${UID_NUM}/ipc.pid'));
       expect(script, contains(r'"$AGENT_PID"'));
@@ -1896,6 +1900,69 @@ void main() {
         final syntaxCheck = await Process.run('/bin/sh', ['-n', '-c', script]);
         expect(syntaxCheck.exitCode, 0, reason: syntaxCheck.stderr.toString());
       }
+    });
+
+    testWidgets(
+        'KapiUpdateDialog locks horizontal width across download progress ticks (anti-jitter)',
+        (tester) async {
+      final controller = KapiAppUpdateController(
+        fetchManifest: (_) async => _sampleManifest(
+          version: '1.5.3-kapi.25',
+          releaseNotes: '修复接管断连与升级窗口抖动',
+        ),
+        resolveCurrentVersion: () async => '1.5.3-kapi.24',
+        platformProvider: () => KapiUpdatePlatform.macos,
+        macUpdater: KapiMacSelfUpdater(
+          customDownloader: ({
+            required uri,
+            required destination,
+            required expectedBytes,
+            required onProgress,
+            required onCancelHook,
+          }) async {
+            final completer = Completer<void>();
+            onCancelHook(() {
+              if (!completer.isCompleted) completer.complete();
+            });
+            onProgress(0.01);
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+            onProgress(0.88);
+            await completer.future;
+          },
+          exitApp: (_) {},
+        ),
+      );
+      addTearDown(controller.dispose);
+      await controller.checkNow(userInitiated: true);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: KapiUpdateDialog(
+              controller: controller,
+              forceZh: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final idleWidth =
+          tester.getSize(find.byKey(const Key('kapi_optional_update_dialog'))).width;
+
+      unawaited(controller.performUpdate());
+      await tester.pump();
+      final dl1Width =
+          tester.getSize(find.byKey(const Key('kapi_optional_update_dialog'))).width;
+
+      await tester.pump(const Duration(milliseconds: 30));
+      final dl88Width =
+          tester.getSize(find.byKey(const Key('kapi_optional_update_dialog'))).width;
+
+      expect(dl1Width, equals(idleWidth));
+      expect(dl88Width, equals(idleWidth));
+      expect(find.byKey(const Key('kapi_update_status_text')), findsOneWidget);
+      controller.cancelActiveInstall();
+      await tester.pump();
     });
   });
 }

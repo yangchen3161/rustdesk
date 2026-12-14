@@ -418,6 +418,8 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   bool _connectStatusPolled = false;
   bool _permissionsDialogOpen = false;
   BuildContext? _permissionsDialogContext;
+  String _lastAppliedMacTitle = '';
+  final DateTime _viewStartedAt = DateTime.now();
 
   @override
   void initState() {
@@ -440,12 +442,6 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     _refreshPermissions(forceAll: true, notify: false);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await _applyMacWindowTitle();
-      Future.delayed(const Duration(milliseconds: 500), () {
-        if (mounted) unawaited(_applyMacWindowTitle());
-      });
-      Future.delayed(const Duration(milliseconds: 1500), () {
-        if (mounted) unawaited(_applyMacWindowTitle());
-      });
 
       final bootstrappedApi = await ensureKapiMacApiServerDefault();
       if (bootstrappedApi &&
@@ -466,6 +462,9 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
       }
     });
     _statusTimer = periodic_immediate(const Duration(seconds: 1), () async {
+      if (KapiAppUpdateController.instance.isInstalling) {
+        return;
+      }
       await _pollConnectStatus();
       await _refreshPermanentPasswordState();
       _refreshPermissions(forceAll: false, notify: true);
@@ -487,8 +486,10 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   Future<void> _applyMacWindowTitle() async {
     if (!isMacOS) return;
     try {
-      await windowManager
-          .setTitle(resolveKapiMacBrandName(bind.mainGetAppNameSync()));
+      final title = resolveKapiMacBrandName(bind.mainGetAppNameSync());
+      if (title == _lastAppliedMacTitle) return;
+      _lastAppliedMacTitle = title;
+      await windowManager.setTitle(title);
     } catch (_) {
       // Ignore if window title API is unavailable in tests or teardown.
     }
@@ -898,8 +899,10 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
             final userDisplayName = gFFI.userModel.displayNameOrUserName;
             final showPasswordlessQuickEntry =
                 !isOutgoingOnly && !disableSettings;
+            final inStartupGrace = DateTime.now().difference(_viewStartedAt) <
+                const Duration(milliseconds: 2500);
             final sameAccountPasswordless = showPasswordlessQuickEntry &&
-                isKapiSameAccountConnectEnabled();
+                (inStartupGrace || isKapiSameAccountConnectEnabled());
             final privacyGuardEnabled = showPasswordlessQuickEntry &&
                 isMacOS &&
                 isKapiPrivacyGuardEnabled();
@@ -1849,7 +1852,7 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
       final targetIdx = idx + delta;
       if (targetIdx < 0 || targetIdx >= list.length) return false;
       final target = list[targetIdx];
-      return !target.isSelf && target.isFavorite == entry.isFavorite;
+      return !target.isSelf;
     }
 
     return checkList(widget.myDevices, widget.onReorderMyDevices) ||
@@ -1876,10 +1879,7 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
         isDark ? const Color(0xFF22C55E) : const Color(0xFF16A34A);
     final canDrag = onReorder != null &&
         !entry.isSelf &&
-        siblingEntries
-                .where((e) => !e.isSelf && e.isFavorite == entry.isFavorite)
-                .length >
-            1;
+        siblingEntries.where((e) => !e.isSelf).length > 1;
 
     Widget buildRowContent({bool isDropTarget = false}) {
       return Padding(
@@ -1946,18 +1946,6 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                       ),
                     ),
                   ),
-                  if (entry.isFavorite && !entry.isSelf) ...[
-                    const SizedBox(width: 4),
-                    Tooltip(
-                      message: isZh ? '已收藏置顶' : 'Pinned favorite',
-                      child: Icon(
-                        Icons.star_rounded,
-                        key: Key('kapi_sidebar_peer_fav_${entry.peer.id}'),
-                        size: 13,
-                        color: p.amber,
-                      ),
-                    ),
-                  ],
                   if (count > 0) ...[
                     const SizedBox(width: 5),
                     Container(
@@ -2014,14 +2002,11 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
     final dragData = _KapiSidebarPeerDragData(
       tab: tab,
       peerId: cleanId,
-      isFavorite: entry.isFavorite,
     );
     return DragTarget<_KapiSidebarPeerDragData>(
       onWillAcceptWithDetails: (details) {
         final d = details.data;
-        return d.tab == tab &&
-            d.peerId != cleanId &&
-            d.isFavorite == entry.isFavorite;
+        return d.tab == tab && d.peerId != cleanId;
       },
       onAcceptWithDetails: (details) {
         onReorder(details.data.peerId, entry.peer.id);
@@ -2336,34 +2321,6 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                         fontSize: 10.5,
                         fontWeight: FontWeight.w600,
                         color: p.accentText,
-                      ),
-                    ),
-                  ),
-                ],
-                if (focused != null &&
-                    !focused.isSelf &&
-                    widget.onPeerEntryAction != null) ...[
-                  const SizedBox(width: 6),
-                  Tooltip(
-                    message: focused.isFavorite
-                        ? (isZh ? '取消收藏置顶' : 'Unpin favorite')
-                        : (isZh ? '收藏置顶' : 'Pin favorite'),
-                    child: InkWell(
-                      key: Key('kapi_header_fav_toggle_${focused.peer.id}'),
-                      borderRadius: BorderRadius.circular(6),
-                      onTap: () => widget.onPeerEntryAction!(
-                        focused,
-                        KapiPeerCardAction.toggleFavorite,
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.all(4),
-                        child: Icon(
-                          focused.isFavorite
-                              ? Icons.star_rounded
-                              : Icons.star_outline_rounded,
-                          size: 17,
-                          color: focused.isFavorite ? p.amber : p.textMuted,
-                        ),
                       ),
                     ),
                   ),
@@ -4162,17 +4119,6 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
 
     final selfDisabledTip = isZh ? '当前为本机设备' : 'Unavailable for this device';
     final moreItems = <PopupMenuEntry<KapiPeerCardAction>>[
-      if (!entry.isSelf)
-        PopupMenuItem(
-          value: KapiPeerCardAction.toggleFavorite,
-          height: 32,
-          child: Text(
-            entry.isFavorite
-                ? (isZh ? '取消收藏' : 'Unfavorite')
-                : (isZh ? '收藏置顶' : 'Favorite'),
-            style: TextStyle(fontSize: 12.5, color: p.textPrimary),
-          ),
-        ),
       if (_canMoveSidebarEntry(entry, -1))
         PopupMenuItem(
           value: KapiPeerCardAction.moveUp,
@@ -4269,40 +4215,21 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                     )
                 : null,
           ),
-          if (entry.canShare || !entry.isSelf) ...[
+          if (entry.canShare) ...[
             Container(width: 1, height: 22, color: p.border),
-            if (entry.canShare)
-              actionBtn(
-                key: const Key('kapi_detail_action_share'),
-                icon: Icons.share_outlined,
-                label: isZh ? '共享管理' : 'Share',
-                onTap: widget.onPeerEntryAction != null
-                    ? () => unawaited(
-                          widget.onPeerEntryAction!(
-                            entry,
-                            KapiPeerCardAction.shareDevice,
-                          ),
-                        )
-                    : null,
-              )
-            else
-              actionBtn(
-                key: const Key('kapi_detail_action_favorite'),
-                icon: entry.isFavorite
-                    ? Icons.star_rounded
-                    : Icons.star_outline_rounded,
-                label: entry.isFavorite
-                    ? (isZh ? '已收藏' : 'Starred')
-                    : (isZh ? '收藏设备' : 'Favorite'),
-                onTap: widget.onPeerEntryAction != null
-                    ? () => unawaited(
-                          widget.onPeerEntryAction!(
-                            entry,
-                            KapiPeerCardAction.toggleFavorite,
-                          ),
-                        )
-                    : null,
-              ),
+            actionBtn(
+              key: const Key('kapi_detail_action_share'),
+              icon: Icons.share_outlined,
+              label: isZh ? '共享管理' : 'Share',
+              onTap: widget.onPeerEntryAction != null
+                  ? () => unawaited(
+                        widget.onPeerEntryAction!(
+                          entry,
+                          KapiPeerCardAction.shareDevice,
+                        ),
+                      )
+                  : null,
+            ),
           ],
           if (moreItems.isNotEmpty) ...[
             Container(width: 1, height: 22, color: p.border),
@@ -4402,12 +4329,10 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
 class _KapiSidebarPeerDragData {
   final KapiPeerTabKind tab;
   final String peerId;
-  final bool isFavorite;
 
   const _KapiSidebarPeerDragData({
     required this.tab,
     required this.peerId,
-    required this.isFavorite,
   });
 }
 

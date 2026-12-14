@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_server_card.dart';
@@ -65,10 +66,37 @@ class _DesktopServerPageState extends State<DesktopServerPage>
 
   @override
   void onWindowClose() {
+    final autoEmptyClose =
+        gFFI.serverModel.closingDueToEmpty && !_cmClosedByOperator;
+    if (autoEmptyClose) {
+      if (gFFI.serverModel.clients.isNotEmpty ||
+          tabController.state.value.tabs.isNotEmpty) {
+        // A newly admitted connection (e.g. takeover successor) arrived right
+        // as the empty grace timer fired. Keep CM alive instead of closing and
+        // killing the incoming controller.
+        gFFI.serverModel.cancelEmptyClose();
+        if (!gFFI.serverModel.hideCm) {
+          showCmWindow();
+        }
+        return;
+      }
+      gFFI.close().then((_) {
+        if (isMacOS) {
+          RdPlatformChannel.instance.terminate();
+        } else {
+          windowManager.setPreventClose(false);
+          windowManager.close();
+        }
+      });
+      super.onWindowClose();
+      return;
+    }
     // Other platforms keep the old behaviour exactly: the ambiguity this guards against is a
     // Linux session logout, which closes every window in the session.
     final byOperator = _cmClosedByOperator || !isLinux;
-    Future.wait([gFFI.serverModel.closeAll(byOperator: byOperator), gFFI.close()]).then((_) {
+    Future.wait(
+            [gFFI.serverModel.closeAll(byOperator: byOperator), gFFI.close()])
+        .then((_) {
       if (isMacOS) {
         RdPlatformChannel.instance.terminate();
       } else {
@@ -81,7 +109,11 @@ class _DesktopServerPageState extends State<DesktopServerPage>
 
   void onRemoveId(String id) {
     if (tabController.state.value.tabs.isEmpty) {
-      windowManager.close();
+      // Do not immediately close `--cm` when the last tab disappears: during
+      // KapiDesk takeover, the displaced session's Close can reach CM just
+      // before the taking-over session's Login. Hide immediately and let
+      // ServerModel's empty grace timer shut down CM only if it stays empty.
+      hideCmWindow();
     }
   }
 

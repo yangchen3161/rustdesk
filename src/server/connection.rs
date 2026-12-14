@@ -420,6 +420,7 @@ pub struct Connection<'a> {
     kapi_join_mode: crate::kapi_takeover::JoinMode,
     kapi_takeover_occurred: bool,
     kapi_superseded_by_takeover: bool,
+    cm_login_sent_authorized: bool,
     kapi_active_session_tx: Option<mpsc::UnboundedSender<ActiveSessionCmd>>,
     kapi_privacy_guard_active: bool,
     kapi_auto_unlock_failed_on_connect: bool,
@@ -683,6 +684,7 @@ impl Connection<'_> {
             kapi_join_mode: crate::kapi_takeover::JoinMode::Takeover,
             kapi_takeover_occurred: false,
             kapi_superseded_by_takeover: false,
+            cm_login_sent_authorized: false,
             kapi_active_session_tx: None,
             kapi_privacy_guard_active: false,
             kapi_auto_unlock_failed_on_connect: false,
@@ -2592,6 +2594,14 @@ impl Connection<'_> {
                             privacy_transferred,
                             displaced_conn_ids
                         );
+                        // Register the taking-over connection with CM BEFORE displacing the old
+                        // session so `--cm` never observes an empty client list during handover
+                        // and closes / sends manual close to this newly admitted controller.
+                        self.try_start_cm(
+                            self.lr.my_id.clone(),
+                            self.kapi_cm_peer_name(),
+                            true,
+                        );
                         let by_conn_id = self.inner.id();
                         let by_name = self.lr.my_name.clone();
                         let by_platform = self.lr.my_platform.clone();
@@ -2672,6 +2682,13 @@ impl Connection<'_> {
                     self.kapi_takeover_occurred = true;
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     input_service::reset_input_on_takeover();
+                    // Register the taking-over connection with CM BEFORE displacing the old
+                    // session so `--cm` never closes mid-takeover and kills this connection.
+                    self.try_start_cm(
+                        self.lr.my_id.clone(),
+                        self.kapi_cm_peer_name(),
+                        true,
+                    );
                     let by_conn_id = self.inner.id();
                     let by_name = self.lr.my_name.clone();
                     let by_platform = self.lr.my_platform.clone();
@@ -4238,7 +4255,17 @@ impl Connection<'_> {
             && crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) != "Y"
     }
 
+    fn kapi_cm_peer_name(&self) -> String {
+        format_kapi_cm_peer_name(&self.lr.my_name, &self.kapi_actor_name)
+    }
+
     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
+        if authorized && self.cm_login_sent_authorized {
+            return;
+        }
+        if authorized {
+            self.cm_login_sent_authorized = true;
+        }
         self.send_to_cm(ipc::Data::Login {
             id: self.inner.id(),
             is_file_transfer: self.file_transfer.is_some(),
@@ -9883,6 +9910,14 @@ fn ip_whitelist_entries(option: &str) -> Vec<String> {
         .collect()
 }
 
+fn format_kapi_cm_peer_name(my_name: &str, actor_name: &str) -> String {
+    if !actor_name.is_empty() && !my_name.contains(actor_name) {
+        format!("{} ({})", my_name, actor_name)
+    } else {
+        my_name.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod test {
     #[allow(unused)]
@@ -10989,5 +11024,21 @@ mod test {
             privacy_mode::remove_privacy_co_owner(id);
             crate::kapi_privacy_guard::clear_session_auto_unlocked(id);
         }
+    }
+
+    #[test]
+    fn kapi_takeover_cm_peer_name_formats_actor_without_duplication() {
+        assert_eq!(
+            super::format_kapi_cm_peer_name("MacBook Pro", "alice"),
+            "MacBook Pro (alice)"
+        );
+        assert_eq!(
+            super::format_kapi_cm_peer_name("alice-mac", "alice"),
+            "alice-mac"
+        );
+        assert_eq!(
+            super::format_kapi_cm_peer_name("MacBook Pro", ""),
+            "MacBook Pro"
+        );
     }
 }
