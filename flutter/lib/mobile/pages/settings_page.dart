@@ -90,7 +90,6 @@ SettingsTile _mobileNavigationTile({
     key: key,
     title: title,
     leading: leading,
-    value: value,
     enabled: enabled,
     onPressed: onPressed,
     trailing: Builder(

@@ -478,6 +478,9 @@ void main() {
       expect(find.text('保持屏幕常亮'), findsOneWidget);
       expect(find.text('语言'), findsOneWidget);
       expect(find.text('主题外观'), findsOneWidget);
+      // Even under a default SettingsList() without explicit iOS platform,
+      // _mobileNavigationTile must render trailing values once (never duplicated).
+      expect(find.text('浅色'), findsOneWidget);
       expect(find.text('高级设置'), findsOneWidget);
       expect(find.text('关于'), findsOneWidget);
       expect(find.text('KapiDesk 版本'), findsOneWidget);
