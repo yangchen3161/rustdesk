@@ -71,6 +71,24 @@ const SUPPORTED_FORMATS: &[ClipboardFormat] = &[
     ClipboardFormat::Special(RUSTDESK_CLIPBOARD_OWNER_FORMAT),
 ];
 
+/// Formats queried by connect-time initial clipboard sync (`get_current_clipboard_msg`).
+/// Keep initial sync text-only so a large screenshot/TIFF/PNG sitting on the local
+/// pasteboard never stalls or TCP-deadlocks `io_loop` against the server's initial
+/// video keyframe burst.
+#[cfg(not(target_os = "android"))]
+const INITIAL_SYNC_FORMATS: &[ClipboardFormat] = &[
+    ClipboardFormat::Text,
+    #[cfg(feature = "unix-file-copy-paste")]
+    ClipboardFormat::FileUrl,
+    ClipboardFormat::Special(RUSTDESK_CLIPBOARD_OWNER_FORMAT),
+];
+
+/// Upper bound (raw UTF-8 bytes) for connect-time initial text clipboard sync so the
+/// framed message always fits comfortably inside kernel TCP send buffers without
+/// blocking `io_loop` from draining incoming frames.
+#[cfg(not(target_os = "android"))]
+pub const MAX_INITIAL_CLIPBOARD_TEXT_BYTES: usize = 256 * 1024;
+
 #[cfg(not(target_os = "android"))]
 pub fn check_clipboard(
     ctx: &mut Option<ClipboardContext>,
@@ -402,6 +420,15 @@ impl ClipboardContext {
         Ok(data)
     }
 
+    pub fn get_initial_text(
+        &mut self,
+        side: ClipboardSide,
+        force: bool,
+    ) -> ResultType<Vec<ClipboardData>> {
+        let data = self.get_formats_filter(INITIAL_SYNC_FORMATS, side, force)?;
+        Ok(filter_initial_clipboard_data(data))
+    }
+
     fn get_formats_filter(
         &mut self,
         formats: &[ClipboardFormat],
@@ -551,6 +578,22 @@ pub fn is_support_multi_clipboard(peer_version: &str, peer_platform: &str) -> bo
 }
 
 #[cfg(not(target_os = "android"))]
+fn filter_initial_clipboard_data(data: Vec<ClipboardData>) -> Vec<ClipboardData> {
+    #[cfg(feature = "unix-file-copy-paste")]
+    if data.iter().any(|c| matches!(c, ClipboardData::FileUrl(_))) {
+        return Vec::new();
+    }
+    data.into_iter()
+        .filter(|c| match c {
+            ClipboardData::Text(text) => {
+                !text.is_empty() && text.len() <= MAX_INITIAL_CLIPBOARD_TEXT_BYTES
+            }
+            _ => false,
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn get_current_clipboard_msg(
     peer_version: &str,
     peer_platform: &str,
@@ -562,19 +605,31 @@ pub fn get_current_clipboard_msg(
         log::error!("Cannot read initial clipboard before the listener is ready");
         return None;
     }
-    let ctx = match ClipboardContext::new() {
+    let mut ctx = match ClipboardContext::new() {
         Ok(ctx) => ctx,
         Err(err) => {
             log::error!("Failed to create clipboard context for initial sync: {}", err);
             return None;
         }
     };
-    let (msg, multi_clipboards) = read_clipboard_message(&mut Some(ctx), side, true)?;
+    let content = match ctx.get_initial_text(side, true) {
+        Ok(content) => content,
+        Err(err) => {
+            log::error!("Failed to get initial clipboard content. {}", err);
+            return None;
+        }
+    };
+    if content.is_empty() {
+        return None;
+    }
+    let multi_clipboards = proto::create_multi_clipboards(content);
     if multi_clipboards.clipboards.is_empty() {
         return None;
     }
 
     if is_support_multi_clipboard(peer_version, peer_platform) {
+        let mut msg = Message::new();
+        msg.set_multi_clipboards(multi_clipboards);
         Some(msg)
     } else {
         // Find the first text clipboard and send it.
@@ -815,6 +870,37 @@ mod proto {
                 Some(ClipboardData::Special((restored_name, restored_data)))
                     if restored_name == name && restored_data == data
             ));
+        }
+
+        #[test]
+        fn initial_clipboard_filter_allows_bounded_text_and_drops_images_or_oversized() {
+            let png = ClipboardData::Image(arboard::ImageData::png(vec![0u8; 1024].into()));
+            let rgba = ClipboardData::Image(arboard::ImageData::rgba(2, 2, vec![0u8; 16].into()));
+            let ok_text = ClipboardData::Text("hello kapidesk".to_owned());
+            let oversized = ClipboardData::Text(
+                "a".repeat(super::super::MAX_INITIAL_CLIPBOARD_TEXT_BYTES + 1),
+            );
+
+            let kept = super::super::filter_initial_clipboard_data(vec![
+                png.clone(),
+                rgba,
+                ok_text,
+                oversized,
+            ]);
+            assert_eq!(kept.len(), 1);
+            assert!(matches!(&kept[0], ClipboardData::Text(s) if s == "hello kapidesk"));
+
+            let only_img = super::super::filter_initial_clipboard_data(vec![png]);
+            assert!(only_img.is_empty());
+
+            #[cfg(feature = "unix-file-copy-paste")]
+            {
+                let with_file = super::super::filter_initial_clipboard_data(vec![
+                    ClipboardData::FileUrl(vec!["file:///tmp/demo.png".to_owned()]),
+                    ClipboardData::Text("demo.png".to_owned()),
+                ]);
+                assert!(with_file.is_empty());
+            }
         }
     }
 }

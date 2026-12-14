@@ -2479,5 +2479,174 @@ void main() {
       expect(find.byKey(const Key('kapi_peer_thumb_884210931')), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
+
+    test(
+        'shared tab excludes personal AB peers, self peer, and ownedByMe team peers',
+        () {
+      const personal = {'20108820', '360934354', '484637620'};
+      const myCleanId = '360934354';
+
+      // Personal device with or without spaces must be excluded from Shared Devices.
+      expect(
+        shouldExcludeFromKapiSharedTab(
+          peerId: '20 108 820',
+          ownedByMe: false,
+          personalCleanIds: personal,
+          myCleanId: myCleanId,
+        ),
+        isTrue,
+      );
+      // Self device must be excluded even if personal list is empty.
+      expect(
+        shouldExcludeFromKapiSharedTab(
+          peerId: '360 934 354',
+          ownedByMe: false,
+          personalCleanIds: const {},
+          myCleanId: myCleanId,
+        ),
+        isTrue,
+      );
+      // Team/group peer owned by current user must be excluded.
+      expect(
+        shouldExcludeFromKapiSharedTab(
+          peerId: '999888777',
+          ownedByMe: true,
+          personalCleanIds: personal,
+          myCleanId: myCleanId,
+        ),
+        isTrue,
+      );
+      // Empty ID excluded.
+      expect(
+        shouldExcludeFromKapiSharedTab(
+          peerId: '   ',
+          ownedByMe: false,
+          personalCleanIds: personal,
+          myCleanId: myCleanId,
+        ),
+        isTrue,
+      );
+      // Colleague's shared device must be kept.
+      expect(
+        shouldExcludeFromKapiSharedTab(
+          peerId: '555666777',
+          ownedByMe: false,
+          personalCleanIds: personal,
+          myCleanId: myCleanId,
+        ),
+        isFalse,
+      );
+    });
+
+    testWidgets(
+        'UU sidebar shows favorite star badge only on favorited peers and header toggles favorite',
+        (tester) async {
+      kapiTranslateOverride = (key) => key;
+      final idController = IDTextEditingController();
+      addTearDown(idController.dispose);
+      KapiPeerEntry? actionEntry;
+      KapiPeerCardAction? actionKind;
+
+      final selfEntry = KapiPeerEntry(
+        peer: Peer.fromJson({
+          'id': '360934354',
+          'hostname': '60282073m',
+          'alias': "Yomi's Mac",
+          'platform': 'Mac OS',
+        })..online = true,
+        sourceTab: PeerTabIndex.ab,
+        tag: '本机',
+        online: true,
+        isSelf: true,
+        isFavorite: false,
+      );
+      final favEntry = KapiPeerEntry(
+        peer: Peer.fromJson({
+          'id': '20108820',
+          'hostname': '60237314m',
+          'alias': "Yomi's iMac",
+          'platform': 'Mac OS',
+        })..online = true,
+        sourceTab: PeerTabIndex.ab,
+        tag: '同账号免密',
+        online: true,
+        isSelf: false,
+        isFavorite: true,
+      );
+      final regularEntry = KapiPeerEntry(
+        peer: Peer.fromJson({
+          'id': '484637620',
+          'hostname': 'powerpc',
+          'alias': 'powerpc',
+          'platform': 'Windows',
+        })..online = true,
+        sourceTab: PeerTabIndex.ab,
+        tag: '同账号免密',
+        online: true,
+        isSelf: false,
+        isFavorite: false,
+      );
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopHomeContent(
+            serverId: '360 934 354',
+            password: '',
+            showOneTimePassword: false,
+            approveMode: 'password',
+            verificationMethod: kUsePermanentPassword,
+            permanentPasswordSet: true,
+            passwordVisible: false,
+            isIncomingOnly: false,
+            isOutgoingOnly: false,
+            disableSettings: false,
+            serviceStopped: false,
+            serviceStatus: SvcStatus.ready,
+            systemError: '',
+            isLoggedIn: true,
+            accountDisplayName: 'miyongpeng',
+            myDevices: [selfEntry, favEntry, regularEntry],
+            sharedDevices: const [],
+            idController: idController,
+            onCopyId: () {},
+            onCopyPassword: () {},
+            onTogglePasswordVisible: () {},
+            onRefreshPassword: () {},
+            onOpenSettings: () {},
+            onOpenSafetySettings: () {},
+            onStartService: () {},
+            onConnect: (_, __) {},
+            onPeerEntryAction: (entry, action) async {
+              actionEntry = entry;
+              actionKind = action;
+            },
+          ),
+          size: const Size(900, 620),
+        ),
+      );
+
+      // Sidebar shows star ONLY on the favorited device row.
+      expect(find.byKey(const Key('kapi_sidebar_peer_fav_20108820')),
+          findsOneWidget);
+      expect(find.byKey(const Key('kapi_sidebar_peer_fav_360934354')),
+          findsNothing);
+      expect(find.byKey(const Key('kapi_sidebar_peer_fav_484637620')),
+          findsNothing);
+
+      // Self is selected initially -> header hides favorite toggle for self.
+      expect(find.byKey(const Key('kapi_header_fav_toggle_360934354')),
+          findsNothing);
+
+      // Tap favorited remote peer -> header shows active star toggle and invokes toggleFavorite.
+      await tester.tap(find.byKey(const Key('kapi_sidebar_peer_20108820')));
+      await tester.pumpAndSettle();
+      final favToggle =
+          find.byKey(const Key('kapi_header_fav_toggle_20108820'));
+      expect(favToggle, findsOneWidget);
+      await tester.tap(favToggle);
+      expect(actionEntry?.peer.id, '20108820');
+      expect(actionKind, KapiPeerCardAction.toggleFavorite);
+      expect(tester.takeException(), isNull);
+    });
   });
 }

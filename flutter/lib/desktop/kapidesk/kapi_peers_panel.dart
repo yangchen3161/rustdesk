@@ -40,6 +40,24 @@ enum KapiPeerCardAction {
 
 const String kOptionKapiDesktopPeerOrderPrefix = 'kapi-desktop-peer-order-';
 
+/// Returns `true` when a peer from a shared addressbook or team group should be
+/// excluded from the desktop "Shared Devices" (`共享设备`) list because it already
+/// belongs to the current user (`我的设备`, local self device, or `ownedByMe`),
+/// preventing duplicate rows across `我的设备` and `共享设备` (matching mobile).
+bool shouldExcludeFromKapiSharedTab({
+  required String peerId,
+  required bool ownedByMe,
+  required Set<String> personalCleanIds,
+  required String myCleanId,
+}) {
+  final cleanId = trimID(peerId);
+  if (cleanId.isEmpty) return true;
+  if (ownedByMe) return true;
+  if (myCleanId.isNotEmpty && cleanId == myCleanId) return true;
+  if (personalCleanIds.contains(cleanId)) return true;
+  return false;
+}
+
 /// Applies a user-saved custom peer ordering within each rank tier (e.g. keeping
 /// self first, favorites pinned at top, then regular peers) while preserving
 /// original relative order for any newly added peer IDs.
@@ -623,8 +641,14 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     try {
       final favs = await bind.mainGetFav();
       if (!mounted) return;
-      setState(() => _favoriteIds = favs.toSet());
+      setState(() => _favoriteIds =
+          favs.map(trimID).where((id) => id.isNotEmpty).toSet());
     } catch (_) {}
+  }
+
+  bool _isFavoriteId(String peerId) {
+    final clean = trimID(peerId);
+    return clean.isNotEmpty && _favoriteIds.contains(clean);
   }
 
   List<KapiPeerTabKind> _visibleTabs(bool isLoggedIn) {
@@ -754,8 +778,11 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     final myCleanId = trimID(widget.myId);
     final isLoggedIn = gFFI.userModel.isLogin;
     final personalAb = _findPersonalAb();
-    final personalIds =
-        personalAb?.peers.map((p) => p.id).toSet() ?? const <String>{};
+    final personalCleanIds = personalAb?.peers
+            .map((p) => trimID(p.id))
+            .where((id) => id.isNotEmpty)
+            .toSet() ??
+        const <String>{};
 
     bool isOnlineFor(Peer peer, bool isSelf) => resolveKapiPeerOnline(
           peer: peer,
@@ -773,7 +800,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
           tierOf: (peer) {
             final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
             if (isSelf) return 0;
-            final isFav = _favoriteIds.contains(peer.id);
+            final isFav = _isFavoriteId(peer.id);
             if (isFav) return 1;
             return 2;
           },
@@ -796,7 +823,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             tag: tag,
             online: isOnlineFor(peer, isSelf),
             isSelf: isSelf,
-            isFavorite: _favoriteIds.contains(peer.id),
+            isFavorite: _isFavoriteId(peer.id),
             canAddToMyDevices: false,
             canShare: isLoggedIn && peer.ownedByMe,
             canUnbind: isLoggedIn && peer.ownedByMe,
@@ -817,8 +844,16 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
               : ab.name();
           final defaultPw = _extractSharedPassword(ab);
           for (final peer in ab.peers) {
-            if (!seen.add(peer.id)) continue;
-            final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
+            final cleanId = trimID(peer.id);
+            if (shouldExcludeFromKapiSharedTab(
+              peerId: cleanId,
+              ownedByMe: peer.ownedByMe,
+              personalCleanIds: personalCleanIds,
+              myCleanId: myCleanId,
+            )) {
+              continue;
+            }
+            if (!seen.add(cleanId)) continue;
             final tag = peer.passwordlessScope == 'shared'
                 ? (isZh ? '$baseTag · 免密' : '$baseTag · Direct')
                 : baseTag;
@@ -826,13 +861,13 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
               peer: peer,
               sourceTab: PeerTabIndex.ab,
               tag: tag,
-              online: isOnlineFor(peer, isSelf),
-              isSelf: isSelf,
-              isFavorite: _favoriteIds.contains(peer.id),
+              online: isOnlineFor(peer, false),
+              isSelf: false,
+              isFavorite: _isFavoriteId(peer.id),
               canAddToMyDevices: isLoggedIn &&
                   personalAb != null &&
                   personalAb.canWrite() &&
-                  !personalIds.contains(peer.id),
+                  !personalCleanIds.contains(cleanId),
               canRename: ab.canWrite(),
               canRemove: ab.canWrite(),
               sharedAbName: ab.name(),
@@ -841,8 +876,16 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
           }
         }
         for (final peer in gFFI.groupModel.peers) {
-          if (!seen.add(peer.id)) continue;
-          final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
+          final cleanId = trimID(peer.id);
+          if (shouldExcludeFromKapiSharedTab(
+            peerId: cleanId,
+            ownedByMe: peer.ownedByMe,
+            personalCleanIds: personalCleanIds,
+            myCleanId: myCleanId,
+          )) {
+            continue;
+          }
+          if (!seen.add(cleanId)) continue;
           final tag = peer.device_group_name.trim().isNotEmpty
               ? peer.device_group_name.trim()
               : (peer.loginName.trim().isNotEmpty
@@ -852,13 +895,13 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             peer: peer,
             sourceTab: PeerTabIndex.group,
             tag: tag,
-            online: isOnlineFor(peer, isSelf),
-            isSelf: isSelf,
-            isFavorite: _favoriteIds.contains(peer.id),
+            online: isOnlineFor(peer, false),
+            isSelf: false,
+            isFavorite: _isFavoriteId(peer.id),
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
                 personalAb.canWrite() &&
-                !personalIds.contains(peer.id),
+                !personalCleanIds.contains(cleanId),
           ));
         }
         return applyKapiDesktopCustomPeerOrder<KapiPeerEntry>(
@@ -880,8 +923,9 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         final merged = <KapiPeerEntry>[];
         final seen = <String>{};
         for (final peer in gFFI.favoritePeersModel.peers) {
-          if (!seen.add(peer.id)) continue;
-          final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
+          final cleanId = trimID(peer.id);
+          if (cleanId.isEmpty || !seen.add(cleanId)) continue;
+          final isSelf = myCleanId.isNotEmpty && cleanId == myCleanId;
           merged.add(KapiPeerEntry(
             peer: peer,
             sourceTab: PeerTabIndex.fav,
@@ -892,15 +936,16 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
                 personalAb.canWrite() &&
-                !personalIds.contains(peer.id),
+                !personalCleanIds.contains(cleanId),
             canRename: true,
             canRemove: true,
           ));
         }
         for (final peer in gFFI.recentPeersModel.peers) {
-          if (!seen.add(peer.id)) continue;
-          final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
-          final isFav = _favoriteIds.contains(peer.id);
+          final cleanId = trimID(peer.id);
+          if (cleanId.isEmpty || !seen.add(cleanId)) continue;
+          final isSelf = myCleanId.isNotEmpty && cleanId == myCleanId;
+          final isFav = _isFavoriteId(peer.id);
           merged.add(KapiPeerEntry(
             peer: peer,
             sourceTab: PeerTabIndex.recent,
@@ -911,25 +956,26 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
                 personalAb.canWrite() &&
-                !personalIds.contains(peer.id),
+                !personalCleanIds.contains(cleanId),
             canRename: true,
             canRemove: true,
           ));
         }
         if (mergeLan) {
           for (final peer in gFFI.lanPeersModel.peers) {
-            if (!seen.add(peer.id)) continue;
-            final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
+            final cleanId = trimID(peer.id);
+            if (cleanId.isEmpty || !seen.add(cleanId)) continue;
+            final isSelf = myCleanId.isNotEmpty && cleanId == myCleanId;
             merged.add(KapiPeerEntry(
               peer: peer,
               sourceTab: PeerTabIndex.lan,
               tag: isZh ? '局域网' : 'LAN',
               online: isOnlineFor(peer, isSelf),
               isSelf: isSelf,
-              isFavorite: _favoriteIds.contains(peer.id),
+              isFavorite: _isFavoriteId(peer.id),
               canAddToMyDevices: personalAb != null &&
                   personalAb.canWrite() &&
-                  !personalIds.contains(peer.id),
+                  !personalCleanIds.contains(cleanId),
               canRemove: true,
             ));
           }
@@ -938,7 +984,8 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
 
       case KapiPeerTabKind.favorites:
         return gFFI.favoritePeersModel.peers.map((peer) {
-          final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
+          final cleanId = trimID(peer.id);
+          final isSelf = myCleanId.isNotEmpty && cleanId == myCleanId;
           return KapiPeerEntry(
             peer: peer,
             sourceTab: PeerTabIndex.fav,
@@ -949,7 +996,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
                 personalAb.canWrite() &&
-                !personalIds.contains(peer.id),
+                !personalCleanIds.contains(cleanId),
             canRename: true,
             canRemove: true,
           );
@@ -957,18 +1004,19 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
 
       case KapiPeerTabKind.lan:
         return gFFI.lanPeersModel.peers.map((peer) {
-          final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
+          final cleanId = trimID(peer.id);
+          final isSelf = myCleanId.isNotEmpty && cleanId == myCleanId;
           return KapiPeerEntry(
             peer: peer,
             sourceTab: PeerTabIndex.lan,
             tag: isZh ? '局域网' : 'LAN',
             online: isOnlineFor(peer, isSelf),
             isSelf: isSelf,
-            isFavorite: _favoriteIds.contains(peer.id),
+            isFavorite: _isFavoriteId(peer.id),
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
                 personalAb.canWrite() &&
-                !personalIds.contains(peer.id),
+                !personalCleanIds.contains(cleanId),
             canRemove: true,
           );
         }).toList(growable: false);
@@ -1116,10 +1164,12 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         break;
       case KapiPeerCardAction.toggleFavorite:
         final favs = (await bind.mainGetFav()).toList();
-        if (favs.contains(peer.id)) {
-          favs.remove(peer.id);
-        } else {
-          favs.add(peer.id);
+        final cleanId = trimID(peer.id);
+        final existed = favs.any((id) => trimID(id) == cleanId);
+        if (existed) {
+          favs.removeWhere((id) => trimID(id) == cleanId);
+        } else if (cleanId.isNotEmpty) {
+          favs.add(cleanId);
         }
         await bind.mainStoreFav(favs: favs);
         await bind.mainLoadFavPeers();

@@ -1885,6 +1885,18 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                     ),
                   ),
                 ),
+                if (entry.isFavorite) ...[
+                  const SizedBox(width: 4),
+                  Tooltip(
+                    message: isZh ? '已收藏置顶' : 'Pinned favorite',
+                    child: Icon(
+                      Icons.star_rounded,
+                      key: Key('kapi_sidebar_peer_fav_${entry.peer.id}'),
+                      size: 13,
+                      color: p.amber,
+                    ),
+                  ),
+                ],
                 if (count > 0) ...[
                   const SizedBox(width: 5),
                   Container(
@@ -2186,6 +2198,34 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                         fontSize: 10.5,
                         fontWeight: FontWeight.w600,
                         color: p.accentText,
+                      ),
+                    ),
+                  ),
+                ],
+                if (focused != null &&
+                    !focused.isSelf &&
+                    widget.onPeerEntryAction != null) ...[
+                  const SizedBox(width: 6),
+                  Tooltip(
+                    message: focused.isFavorite
+                        ? (isZh ? '取消收藏置顶' : 'Unpin favorite')
+                        : (isZh ? '收藏置顶' : 'Pin favorite'),
+                    child: InkWell(
+                      key: Key('kapi_header_fav_toggle_${focused.peer.id}'),
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: () => widget.onPeerEntryAction!(
+                        focused,
+                        KapiPeerCardAction.toggleFavorite,
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(4),
+                        child: Icon(
+                          focused.isFavorite
+                              ? Icons.star_rounded
+                              : Icons.star_outline_rounded,
+                          size: 17,
+                          color: focused.isFavorite ? p.amber : p.textMuted,
+                        ),
                       ),
                     ),
                   ),
