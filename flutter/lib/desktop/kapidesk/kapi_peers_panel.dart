@@ -430,6 +430,10 @@ class KapiDesktopPeersWorkspaceData {
   final Future<void> Function(KapiPeerEntry entry, KapiPeerCardAction action)
       onAction;
   final KapiDisconnectSessionCallback onDisconnectSession;
+  final void Function(String draggedPeerId, String targetPeerId)?
+      onReorderMyDevices;
+  final void Function(String draggedPeerId, String targetPeerId)?
+      onReorderSharedDevices;
   final Widget allDevicesPanel;
 
   const KapiDesktopPeersWorkspaceData({
@@ -442,6 +446,8 @@ class KapiDesktopPeersWorkspaceData {
     required this.onConnectEntry,
     required this.onAction,
     required this.onDisconnectSession,
+    this.onReorderMyDevices,
+    this.onReorderSharedDevices,
     required this.allDevicesPanel,
   });
 }
@@ -1341,21 +1347,32 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   }
 
   void _movePeerByStep(String peerId, {required int delta}) {
-    final entries =
-        _collectEntries(_activeTab, _isZhUi, stateGlobal.svcStatus.value);
-    final ids = entries.map((e) => trimID(e.peer.id)).toList();
-    final idx = ids.indexOf(trimID(peerId));
-    if (idx < 0) return;
-    final targetIdx = idx + delta;
-    if (targetIdx < 0 || targetIdx >= entries.length) return;
-    if (entries[idx].isSelf || entries[targetIdx].isSelf) return;
-    if (entries[idx].isFavorite != entries[targetIdx].isFavorite) return;
-    final updated = reorderKapiDesktopPeerIds(
-      currentIds: ids,
-      draggedId: ids[idx],
-      targetId: ids[targetIdx],
-    );
-    _saveCustomOrder(_activeTab, updated);
+    final cleanId = trimID(peerId);
+    if (cleanId.isEmpty) return;
+    final candidateTabs = <KapiPeerTabKind>[
+      _activeTab,
+      if (widget.builder != null) ...[
+        if (_activeTab != KapiPeerTabKind.myDevices) KapiPeerTabKind.myDevices,
+        if (_activeTab != KapiPeerTabKind.shared) KapiPeerTabKind.shared,
+      ],
+    ];
+    for (final tab in candidateTabs) {
+      final entries = _collectEntries(tab, _isZhUi, stateGlobal.svcStatus.value);
+      final ids = entries.map((e) => trimID(e.peer.id)).toList();
+      final idx = ids.indexOf(cleanId);
+      if (idx < 0) continue;
+      final targetIdx = idx + delta;
+      if (targetIdx < 0 || targetIdx >= entries.length) return;
+      if (entries[idx].isSelf || entries[targetIdx].isSelf) return;
+      if (entries[idx].isFavorite != entries[targetIdx].isFavorite) return;
+      final updated = reorderKapiDesktopPeerIds(
+        currentIds: ids,
+        draggedId: ids[idx],
+        targetId: ids[targetIdx],
+      );
+      _saveCustomOrder(tab, updated);
+      return;
+    }
   }
 
   void _handleDragReorder(
@@ -1599,6 +1616,18 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
           onConnectEntry: _connectEntry,
           onAction: _handleAction,
           onDisconnectSession: _disconnectSession,
+          onReorderMyDevices: (draggedId, targetId) => _handleDragReorder(
+            KapiPeerTabKind.myDevices,
+            myDevices,
+            draggedId,
+            targetId,
+          ),
+          onReorderSharedDevices: (draggedId, targetId) => _handleDragReorder(
+            KapiPeerTabKind.shared,
+            sharedDevices,
+            draggedId,
+            targetId,
+          ),
           allDevicesPanel: allDevicesPanel,
         ),
       );
@@ -2070,10 +2099,11 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     final peerId = entry.peer.id;
     return DragTarget<String>(
       onWillAcceptWithDetails: (details) {
-        final draggedId = details.data;
-        if (draggedId == peerId) return false;
+        final cleanDragged = trimID(details.data);
+        final cleanTarget = trimID(peerId);
+        if (cleanDragged.isEmpty || cleanDragged == cleanTarget) return false;
         final dragged =
-            filtered.firstWhereOrNull((e) => e.peer.id == draggedId);
+            filtered.firstWhereOrNull((e) => trimID(e.peer.id) == cleanDragged);
         if (dragged == null || dragged.isSelf || entry.isSelf) return false;
         return dragged.isFavorite == entry.isFavorite;
       },
