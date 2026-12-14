@@ -71,6 +71,34 @@ const SUPPORTED_FORMATS: &[ClipboardFormat] = &[
     ClipboardFormat::Special(RUSTDESK_CLIPBOARD_OWNER_FORMAT),
 ];
 
+/// Formats queried by connect-time initial clipboard sync (`get_current_clipboard_msg`).
+/// Keep initial sync text-only so a large screenshot/TIFF/PNG sitting on the local
+/// pasteboard never stalls or TCP-deadlocks `io_loop` against the server's initial
+/// video keyframe burst.
+#[cfg(not(target_os = "android"))]
+const INITIAL_SYNC_FORMATS: &[ClipboardFormat] = &[
+    ClipboardFormat::Text,
+    #[cfg(feature = "unix-file-copy-paste")]
+    ClipboardFormat::FileUrl,
+    ClipboardFormat::Special(RUSTDESK_CLIPBOARD_OWNER_FORMAT),
+];
+
+/// Upper bound (raw UTF-8 bytes) for connect-time initial text clipboard sync so the
+/// framed message always fits comfortably inside kernel TCP send buffers without
+/// blocking `io_loop` from draining incoming frames.
+#[cfg(not(target_os = "android"))]
+pub const MAX_INITIAL_CLIPBOARD_TEXT_BYTES: usize = 256 * 1024;
+
+/// Upper bound (wire bytes after compression/encoding) for a single live clipboard
+/// image entry so a runaway multi-tens-of-MB screenshot cannot stall `io_loop`.
+#[cfg(not(target_os = "android"))]
+pub const MAX_LIVE_CLIPBOARD_IMAGE_WIRE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Upper bound (pixels) when expanding a received PNG into RGBA on Windows so
+/// legacy `CF_DIBV5` consumers work without risking decompression-bomb OOMs.
+#[cfg(any(target_os = "windows", all(test, any(target_os = "macos", target_os = "linux"))))]
+const MAX_WINDOWS_PNG_EXPAND_PIXELS: u64 = 16 * 1024 * 1024;
+
 #[cfg(not(target_os = "android"))]
 pub fn check_clipboard(
     ctx: &mut Option<ClipboardContext>,
@@ -104,10 +132,12 @@ fn read_clipboard_message(
     match ctx2.get(side, force) {
         Ok(content) => {
             if !content.is_empty() {
-                let mut msg = Message::new();
                 let clipboards = proto::create_multi_clipboards(content);
-                msg.set_multi_clipboards(clipboards.clone());
-                return Some((msg, clipboards));
+                if !clipboards.clipboards.is_empty() {
+                    let mut msg = Message::new();
+                    msg.set_multi_clipboards(clipboards.clone());
+                    return Some((msg, clipboards));
+                }
             }
         }
         Err(e) => {
@@ -252,7 +282,51 @@ fn update_clipboard_(multi_clipboards: Vec<Clipboard>, side: ClipboardSide) {
     if to_update_data.is_empty() {
         return;
     }
+    #[cfg(target_os = "windows")]
+    let to_update_data = expand_png_to_rgba_for_windows(to_update_data);
     do_update_clipboard_(to_update_data, side);
+}
+
+#[cfg(any(target_os = "windows", all(test, any(target_os = "macos", target_os = "linux"))))]
+fn expand_png_to_rgba_for_windows(data: Vec<ClipboardData>) -> Vec<ClipboardData> {
+    let has_rgba = data
+        .iter()
+        .any(|c| matches!(c, ClipboardData::Image(arboard::ImageData::Rgba(_))));
+    if has_rgba {
+        return data;
+    }
+    data.into_iter()
+        .map(|item| match item {
+            ClipboardData::Image(arboard::ImageData::Png(png))
+                if !png.is_empty() && png.len() <= MAX_LIVE_CLIPBOARD_IMAGE_WIRE_BYTES =>
+            {
+                let decoded = image::io::Reader::with_format(
+                    std::io::Cursor::new(png.as_ref()),
+                    image::ImageFormat::Png,
+                )
+                .into_dimensions()
+                .ok()
+                .filter(|(w, h)| {
+                    *w > 0
+                        && *h > 0
+                        && (*w as u64).saturating_mul(*h as u64) <= MAX_WINDOWS_PNG_EXPAND_PIXELS
+                })
+                .and_then(|_| {
+                    image::load_from_memory_with_format(png.as_ref(), image::ImageFormat::Png).ok()
+                })
+                .map(|img| {
+                    let rgba = img.into_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    arboard::ImageData::rgba(w as usize, h as usize, rgba.into_raw().into())
+                });
+                match decoded {
+                    Some(rgba) => ClipboardData::Image(rgba),
+                    None => ClipboardData::Image(arboard::ImageData::Png(png)),
+                }
+            }
+            other => other,
+        })
+        .collect()
 }
 
 #[cfg(not(target_os = "android"))]
@@ -399,7 +473,16 @@ impl ClipboardContext {
                 return Ok(vec![]);
             }
         }
-        Ok(data)
+        Ok(dedupe_live_clipboard_data(data))
+    }
+
+    pub fn get_initial_text(
+        &mut self,
+        side: ClipboardSide,
+        force: bool,
+    ) -> ResultType<Vec<ClipboardData>> {
+        let data = self.get_formats_filter(INITIAL_SYNC_FORMATS, side, force)?;
+        Ok(filter_initial_clipboard_data(data))
     }
 
     fn get_formats_filter(
@@ -550,6 +633,38 @@ pub fn is_support_multi_clipboard(peer_version: &str, peer_platform: &str) -> bo
     crate::ui_session_interface::is_peer_support_multi_clipboard(peer_version, peer_platform)
 }
 
+/// Drop redundant raw RGBA image payloads when a lossless PNG representation is
+/// already present on the clipboard, avoiding 8x wire bloat (e.g. macOS Retina
+/// screenshots exposing both 8.5 MB TIFF and 1.1 MB PNG).
+#[cfg(not(target_os = "android"))]
+fn dedupe_live_clipboard_data(data: Vec<ClipboardData>) -> Vec<ClipboardData> {
+    let has_png = data.iter().any(|c| {
+        matches!(c, ClipboardData::Image(arboard::ImageData::Png(bytes)) if !bytes.is_empty())
+    });
+    if !has_png {
+        return data;
+    }
+    data.into_iter()
+        .filter(|c| !matches!(c, ClipboardData::Image(arboard::ImageData::Rgba(_))))
+        .collect()
+}
+
+#[cfg(not(target_os = "android"))]
+fn filter_initial_clipboard_data(data: Vec<ClipboardData>) -> Vec<ClipboardData> {
+    #[cfg(feature = "unix-file-copy-paste")]
+    if data.iter().any(|c| matches!(c, ClipboardData::FileUrl(_))) {
+        return Vec::new();
+    }
+    data.into_iter()
+        .filter(|c| match c {
+            ClipboardData::Text(text) => {
+                !text.is_empty() && text.len() <= MAX_INITIAL_CLIPBOARD_TEXT_BYTES
+            }
+            _ => false,
+        })
+        .collect()
+}
+
 #[cfg(not(target_os = "android"))]
 pub fn get_current_clipboard_msg(
     peer_version: &str,
@@ -562,19 +677,31 @@ pub fn get_current_clipboard_msg(
         log::error!("Cannot read initial clipboard before the listener is ready");
         return None;
     }
-    let ctx = match ClipboardContext::new() {
+    let mut ctx = match ClipboardContext::new() {
         Ok(ctx) => ctx,
         Err(err) => {
             log::error!("Failed to create clipboard context for initial sync: {}", err);
             return None;
         }
     };
-    let (msg, multi_clipboards) = read_clipboard_message(&mut Some(ctx), side, true)?;
+    let content = match ctx.get_initial_text(side, true) {
+        Ok(content) => content,
+        Err(err) => {
+            log::error!("Failed to get initial clipboard content. {}", err);
+            return None;
+        }
+    };
+    if content.is_empty() {
+        return None;
+    }
+    let multi_clipboards = proto::create_multi_clipboards(content);
     if multi_clipboards.clipboards.is_empty() {
         return None;
     }
 
     if is_support_multi_clipboard(peer_version, peer_platform) {
+        let mut msg = Message::new();
+        msg.set_multi_clipboards(multi_clipboards);
         Some(msg)
     } else {
         // Find the first text clipboard and send it.
@@ -728,6 +855,23 @@ mod proto {
             clipboards: vec_data
                 .into_iter()
                 .filter_map(clipboard_data_to_proto)
+                .filter(|clip| {
+                    let is_image = matches!(
+                        clip.format.enum_value(),
+                        Ok(ClipboardFormat::ImageRgba)
+                            | Ok(ClipboardFormat::ImagePng)
+                            | Ok(ClipboardFormat::ImageSvg)
+                    );
+                    if is_image && clip.content.len() > super::MAX_LIVE_CLIPBOARD_IMAGE_WIRE_BYTES {
+                        hbb_common::log::warn!(
+                            "Skipping oversized live clipboard image ({} bytes > {} limit)",
+                            clip.content.len(),
+                            super::MAX_LIVE_CLIPBOARD_IMAGE_WIRE_BYTES
+                        );
+                        return false;
+                    }
+                    true
+                })
                 .collect(),
             ..Default::default()
         }
@@ -814,6 +958,108 @@ mod proto {
                 from_clipboard(clipboard),
                 Some(ClipboardData::Special((restored_name, restored_data)))
                     if restored_name == name && restored_data == data
+            ));
+        }
+
+        #[test]
+        fn initial_clipboard_filter_allows_bounded_text_and_drops_images_or_oversized() {
+            let png = ClipboardData::Image(arboard::ImageData::png(vec![0u8; 1024].into()));
+            let rgba = ClipboardData::Image(arboard::ImageData::rgba(2, 2, vec![0u8; 16].into()));
+            let ok_text = ClipboardData::Text("hello kapidesk".to_owned());
+            let oversized = ClipboardData::Text(
+                "a".repeat(super::super::MAX_INITIAL_CLIPBOARD_TEXT_BYTES + 1),
+            );
+
+            let kept = super::super::filter_initial_clipboard_data(vec![
+                png.clone(),
+                rgba,
+                ok_text,
+                oversized,
+            ]);
+            assert_eq!(kept.len(), 1);
+            assert!(matches!(&kept[0], ClipboardData::Text(s) if s == "hello kapidesk"));
+
+            let only_img = super::super::filter_initial_clipboard_data(vec![png]);
+            assert!(only_img.is_empty());
+
+            #[cfg(feature = "unix-file-copy-paste")]
+            {
+                let with_file = super::super::filter_initial_clipboard_data(vec![
+                    ClipboardData::FileUrl(vec!["file:///tmp/demo.png".to_owned()]),
+                    ClipboardData::Text("demo.png".to_owned()),
+                ]);
+                assert!(with_file.is_empty());
+            }
+        }
+
+        #[test]
+        fn live_clipboard_dedupe_drops_rgba_when_png_present_and_keeps_rgba_alone() {
+            let png = ClipboardData::Image(arboard::ImageData::png(vec![1u8, 2, 3, 4].into()));
+            let rgba = ClipboardData::Image(arboard::ImageData::rgba(2, 2, vec![0u8; 16].into()));
+            let text = ClipboardData::Text("caption".to_owned());
+
+            let deduped = super::super::dedupe_live_clipboard_data(vec![
+                rgba.clone(),
+                png.clone(),
+                text.clone(),
+            ]);
+            assert_eq!(deduped.len(), 2);
+            assert!(deduped
+                .iter()
+                .any(|c| matches!(c, ClipboardData::Image(arboard::ImageData::Png(_)))));
+            assert!(!deduped
+                .iter()
+                .any(|c| matches!(c, ClipboardData::Image(arboard::ImageData::Rgba(_)))));
+
+            let rgba_only = super::super::dedupe_live_clipboard_data(vec![rgba, text]);
+            assert_eq!(rgba_only.len(), 2);
+            assert!(rgba_only
+                .iter()
+                .any(|c| matches!(c, ClipboardData::Image(arboard::ImageData::Rgba(_)))));
+        }
+
+        #[test]
+        fn create_multi_clipboards_drops_oversized_wire_images() {
+            let huge_png = ClipboardData::Image(arboard::ImageData::png(
+                vec![0xABu8; super::super::MAX_LIVE_CLIPBOARD_IMAGE_WIRE_BYTES + 1].into(),
+            ));
+            let small_text = ClipboardData::Text("ok".to_owned());
+            let multi = super::create_multi_clipboards(vec![huge_png, small_text]);
+            assert_eq!(multi.clipboards.len(), 1);
+            assert_eq!(
+                multi.clipboards[0].format.enum_value(),
+                Ok(base::message_proto::ClipboardFormat::Text)
+            );
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        #[test]
+        fn windows_png_expansion_decodes_valid_png_to_rgba_and_preserves_invalid() {
+            let img = image::RgbaImage::from_pixel(2, 3, image::Rgba([10, 20, 30, 255]));
+            let mut png_bytes = Vec::new();
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut png_bytes),
+                    image::ImageOutputFormat::Png,
+                )
+                .unwrap();
+
+            let expanded = super::super::expand_png_to_rgba_for_windows(vec![
+                ClipboardData::Image(arboard::ImageData::png(png_bytes.into())),
+            ]);
+            assert_eq!(expanded.len(), 1);
+            assert!(matches!(
+                &expanded[0],
+                ClipboardData::Image(arboard::ImageData::Rgba(rgba))
+                    if rgba.width == 2 && rgba.height == 3 && rgba.bytes.len() == 24
+            ));
+
+            let invalid = super::super::expand_png_to_rgba_for_windows(vec![
+                ClipboardData::Image(arboard::ImageData::png(vec![0u8, 1, 2, 3].into())),
+            ]);
+            assert!(matches!(
+                &invalid[0],
+                ClipboardData::Image(arboard::ImageData::Png(_))
             ));
         }
     }
