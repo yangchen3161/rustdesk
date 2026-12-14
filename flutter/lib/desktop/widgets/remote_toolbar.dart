@@ -3,6 +3,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common/kapi_resolution_matcher.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/display.dart';
@@ -1861,7 +1862,8 @@ class _DisplayMenuState extends State<_DisplayMenu> {
       final viewStyle =
           await bind.sessionGetViewStyle(sessionId: ffi.sessionId) ?? '';
       final visible = viewStyle == kRemoteViewStyleOriginal ||
-          viewStyle == kRemoteViewStyleCustom;
+          viewStyle == kRemoteViewStyleCustom ||
+          viewStyle == kRemoteViewStyleFill;
       final scrollStyle =
           await bind.sessionGetScrollStyle(sessionId: ffi.sessionId) ?? '';
       final edgeScrollEdgeThickness = await bind
@@ -2210,7 +2212,8 @@ const _kCustomResolutionValue = 'custom';
 
 class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   String _groupValue = '';
-  Resolution? _localResolution;
+  KapiLocalDisplayMetrics? _localDisplay;
+  bool _autoFitLocalResolution = false;
 
   late final TextEditingController _customWidth =
       TextEditingController(text: rect?.width.toInt().toString() ?? '');
@@ -2229,7 +2232,20 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _getLocalResolutionWayland();
+      _loadAutoFitLocalOption();
     });
+  }
+
+  Future<void> _loadAutoFitLocalOption() async {
+    final saved = await bind.mainGetPeerOption(
+        id: widget.id, key: kOptionKapiAutoFitResolution);
+    if (!mounted) return;
+    final enabled = saved.trim().toUpperCase() == 'Y';
+    if (_autoFitLocalResolution != enabled) {
+      setState(() {
+        _autoFitLocalResolution = enabled;
+      });
+    }
   }
 
   Rect? scaledRect() {
@@ -2255,15 +2271,18 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     if (!visible) return Offstage();
     final showOriginalBtn =
         ffiModel.isOriginalResolutionSet && !ffiModel.isOriginalResolution;
-    final showFitLocalBtn = !_isRemoteResolutionFitLocal();
+    final bestFit = _getBestFitResolution();
+    final showFitLocalBtn =
+        bestFit != null && !_isRemoteResolutionAtTarget(bestFit);
     _setGroupValue();
     return _SubmenuButton(
       ffi: widget.ffi,
       menuChildren: <Widget>[
+            _AutoFitLocalResolutionMenuButton(context),
             _OriginalResolutionMenuButton(context, showOriginalBtn),
-            _FitLocalResolutionMenuButton(context, showFitLocalBtn),
+            _FitLocalResolutionMenuButton(context, showFitLocalBtn, bestFit),
             _customResolutionMenuButton(context, isVirtualDisplay),
-            _menuDivider(showOriginalBtn, showFitLocalBtn, isVirtualDisplay),
+            Divider(),
           ] +
           _supportedResolutionMenuButtons(),
       child: Text(translate("Resolution")),
@@ -2280,28 +2299,25 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
       _groupValue = _kCustomResolutionValue;
     } else {
       _groupValue =
-          '${(rect?.width ?? 0).toInt()}x${(rect?.height ?? 0).toInt()}';
+          '${(rect?.width ?? 0).round()}x${(rect?.height ?? 0).round()}';
     }
   }
 
-  _menuDivider(
-      bool showOriginalBtn, bool showFitLocalBtn, bool isVirtualDisplay) {
-    return Offstage(
-      offstage: !(showOriginalBtn || showFitLocalBtn || isVirtualDisplay),
-      child: Divider(),
-    );
-  }
-
   Future<void> _getLocalResolutionWayland() async {
-    if (!isWayland) return _getLocalResolution();
+    if (!isWayland) {
+      _getLocalResolution();
+      return;
+    }
     try {
       final window = await window_size.getWindowInfo();
       final screen = window.screen;
-      if (screen != null) {
+      if (screen != null && mounted) {
+        final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
         setState(() {
-          _localResolution = Resolution(
-            screen.frame.width.toInt(),
-            screen.frame.height.toInt(),
+          _localDisplay = KapiLocalDisplayMetrics(
+            physicalWidth: screen.frame.width.round(),
+            physicalHeight: screen.frame.height.round(),
+            devicePixelRatio: dpr,
           );
         });
       }
@@ -2311,25 +2327,32 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   }
 
   _getLocalResolution() {
-    _localResolution = null;
-    final String mainDisplay = bind.mainGetMainDisplay();
-    if (mainDisplay.isNotEmpty) {
-      try {
-        final display = json.decode(mainDisplay);
-        if (display['w'] != null && display['h'] != null) {
-          _localResolution = Resolution(display['w'], display['h']);
-          if (isWeb) {
-            if (display['scaleFactor'] != null) {
-              _localResolution = Resolution(
-                (display['w'] / display['scaleFactor']).toInt(),
-                (display['h'] / display['scaleFactor']).toInt(),
-              );
-            }
-          }
-        }
-      } catch (e) {
-        debugPrint('Failed to decode $mainDisplay, $e');
-      }
+    final detected = KapiResolutionMatcher.detectLocalDisplay(
+      mounted ? context : null,
+      mainDisplayJson: bind.mainGetMainDisplay(),
+      isWeb: isWeb,
+    );
+    if (mounted) {
+      setState(() {
+        _localDisplay = detected;
+      });
+    } else {
+      _localDisplay = detected;
+    }
+  }
+
+  Future<void> _setAutoFitOption(bool enabled) async {
+    await bind.mainSetPeerOption(
+      id: widget.id,
+      key: kOptionKapiAutoFitResolution,
+      value: enabled ? 'Y' : '',
+    );
+    if (mounted) {
+      setState(() {
+        _autoFitLocalResolution = enabled;
+      });
+    } else {
+      _autoFitLocalResolution = enabled;
     }
   }
 
@@ -2356,7 +2379,10 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     }
 
     if (w != null && h != null) {
-      if (w != rect?.width.toInt() || h != rect?.height.toInt()) {
+      if (_autoFitLocalResolution) {
+        await _setAutoFitOption(false);
+      }
+      if (w != rect?.width.round() || h != rect?.height.round()) {
         await _changeResolution(w, h);
       }
     }
@@ -2393,6 +2419,40 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     });
   }
 
+  Widget _AutoFitLocalResolutionMenuButton(BuildContext context) {
+    return CkbMenuButton(
+      value: _autoFitLocalResolution,
+      onChanged: (value) async {
+        final enabled = value == true;
+        await _setAutoFitOption(enabled);
+        if (enabled) {
+          if (_localDisplay == null) {
+            await _getLocalResolutionWayland();
+          }
+          final best = _getBestFitResolution();
+          if (best != null) {
+            if (!_isRemoteResolutionAtTarget(best)) {
+              await _changeResolution(best.width, best.height);
+            }
+          } else {
+            showToast(translate('resolution_fit_no_match_tip'));
+          }
+        } else if (ffiModel.isOriginalResolutionSet &&
+            !ffiModel.isOriginalResolution) {
+          final display = pi.tryGetDisplayIfNotAllDisplay();
+          if (display != null &&
+              display.originalWidth > 0 &&
+              display.originalHeight > 0) {
+            await _changeResolution(
+                display.originalWidth, display.originalHeight);
+          }
+        }
+      },
+      ffi: widget.ffi,
+      child: Text(translate('resolution_auto_fit_local_tip')),
+    );
+  }
+
   Widget _OriginalResolutionMenuButton(
       BuildContext context, bool showOriginalBtn) {
     final display = pi.tryGetDisplayIfNotAllDisplay();
@@ -2407,8 +2467,13 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     return Offstage(
       offstage: !showOriginalBtn,
       child: MenuButton(
-        onPressed: () =>
-            _changeResolution(display.originalWidth, display.originalHeight),
+        onPressed: () async {
+          if (_autoFitLocalResolution) {
+            await _setAutoFitOption(false);
+          }
+          await _changeResolution(
+              display.originalWidth, display.originalHeight);
+        },
         ffi: widget.ffi,
         child: Text(
             '${translate('resolution_original_tip')} ${display.originalWidth}x${display.originalHeight}'),
@@ -2417,19 +2482,18 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   }
 
   Widget _FitLocalResolutionMenuButton(
-      BuildContext context, bool showFitLocalBtn) {
+      BuildContext context, bool showFitLocalBtn, Resolution? bestFit) {
     return Offstage(
-      offstage: !showFitLocalBtn,
+      offstage: !showFitLocalBtn || bestFit == null,
       child: MenuButton(
         onPressed: () {
-          final resolution = _getBestFitResolution();
-          if (resolution != null) {
-            _changeResolution(resolution.width, resolution.height);
+          if (bestFit != null) {
+            _changeResolution(bestFit.width, bestFit.height);
           }
         },
         ffi: widget.ffi,
         child: Text(
-            '${translate('resolution_fit_local_tip')} ${_localResolution?.width ?? 0}x${_localResolution?.height ?? 0}'),
+            '${translate('resolution_fit_local_tip')} ${bestFit?.width ?? 0}x${bestFit?.height ?? 0}'),
       ),
     );
   }
@@ -2487,34 +2551,37 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
       .toList();
 
   Resolution? _getBestFitResolution() {
-    if (_localResolution == null) {
+    final local = !isWayland
+        ? (KapiResolutionMatcher.detectLocalDisplay(
+              mounted ? context : null,
+              mainDisplayJson: bind.mainGetMainDisplay(),
+              isWeb: isWeb,
+            ) ??
+            _localDisplay)
+        : _localDisplay;
+    if (local == null) {
       return null;
     }
-
-    if (ffiModel.isVirtualDisplayResolution) {
-      return _localResolution!;
-    }
-
-    for (final r in resolutions) {
-      if (r.width == _localResolution!.width &&
-          r.height == _localResolution!.height) {
-        return r;
-      }
-    }
-
-    return null;
+    return KapiResolutionMatcher.pickBestFit(
+      local: local,
+      candidates: resolutions,
+      isVirtualDisplay: ffiModel.isVirtualDisplayResolution,
+      peerIsMacOS: pi.platform == kPeerPlatformMacOS,
+      hostScale: pi.scaleOfDisplay(pi.currentDisplay),
+    );
   }
 
-  bool _isRemoteResolutionFitLocal() {
-    if (_localResolution == null) {
-      return true;
+  bool _isRemoteResolutionAtTarget(Resolution target) {
+    final rawRect = ffiModel.rect;
+    if (rawRect == null) {
+      return false;
     }
-    final bestFitResolution = _getBestFitResolution();
-    if (bestFitResolution == null) {
-      return true;
-    }
-    return bestFitResolution.width == rect?.width.toInt() &&
-        bestFitResolution.height == rect?.height.toInt();
+    return KapiResolutionMatcher.isDisplayAlreadyAtResolution(
+      displayWidth: rawRect.width.round(),
+      displayHeight: rawRect.height.round(),
+      hostScale: pi.scaleOfDisplay(pi.currentDisplay),
+      target: target,
+    );
   }
 }
 

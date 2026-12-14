@@ -417,8 +417,15 @@ const kRemoteViewStyleOriginal = 'original';
 /// [kRemoteViewStyleAdaptive] Show remote image scaling by ratio factor.
 const kRemoteViewStyleAdaptive = 'adaptive';
 
+/// [kRemoteViewStyleFill] Scale remote image proportionally to cover the full viewport without black bars.
+const kRemoteViewStyleFill = 'fill';
+
 /// [kRemoteViewStyleCustom] Show remote image at a user-defined scale percent.
 const kRemoteViewStyleCustom = 'custom';
+
+/// Per-peer option: automatically match the host resolution to the local display on connect
+/// (restored automatically by host when the last remote session disconnects).
+const kOptionKapiAutoFitResolution = 'kapi-auto-fit-local-resolution';
 
 /// [kRemoteScrollStyleAuto] Scroll image auto by position.
 const kRemoteScrollStyleAuto = 'scrollauto';

@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
+import 'package:flutter_hbb/common/kapi_resolution_matcher.dart';
 import 'package:flutter_hbb/models/kapi_peer_thumbnail_store.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 
@@ -138,6 +139,9 @@ class _RemotePageState extends State<RemotePage>
   // Debounce timer for pointer lock center updates during window events.
   // Uses kDefaultPointerLockCenterThrottleMs from consts.dart for the duration.
   Timer? _pointerLockCenterDebounceTimer;
+  Timer? _autoFitResolutionDebounceTimer;
+  String? _lastAutoFitAppliedKey;
+  bool _autoFitListenerAttached = false;
 
   // We need `_instanceIdOnEnterOrLeaveImage4Toolbar` together with `_onEnterOrLeaveImage4Toolbar`
   // to identify the toolbar instance and its callback function.
@@ -192,8 +196,11 @@ class _RemotePageState extends State<RemotePage>
             toolbarState: widget.toolbarState);
         registerToolbarShortcuts(context, widget.id, _ffi);
         _scheduleDesktopThumbnailCapture();
+        _scheduleAutoFitLocalResolution(const Duration(milliseconds: 250));
       }
     });
+    _ffi.ffiModel.addListener(_onFfiModelChangedForAutoFit);
+    _autoFitListenerAttached = true;
     _ffi.canvasModel.initializeEdgeScrollFallback(this);
     _ffi.start(
       widget.id,
@@ -616,6 +623,82 @@ class _RemotePageState extends State<RemotePage>
     super.onWindowMove();
     // Update pointer lock center when window is moved
     _updatePointerLockCenterIfNeeded();
+    _scheduleAutoFitLocalResolution(const Duration(milliseconds: 450));
+  }
+
+  void _onFfiModelChangedForAutoFit() {
+    _scheduleAutoFitLocalResolution(const Duration(milliseconds: 250));
+  }
+
+  void _scheduleAutoFitLocalResolution(Duration delay) {
+    if (!mounted) return;
+    _autoFitResolutionDebounceTimer?.cancel();
+    _autoFitResolutionDebounceTimer = Timer(delay, () {
+      unawaited(_maybeAutoFitLocalResolution());
+    });
+  }
+
+  Future<void> _maybeAutoFitLocalResolution() async {
+    if (!mounted || _ffi.connType != ConnType.defaultConn) return;
+    if (widget.kapiJoinMode == 'view_only' ||
+        widget.kapiJoinMode == 'co_connect') {
+      return;
+    }
+    if (!_ffi.ffiModel.keyboard || _ffi.ffiModel.viewOnly) return;
+    final pi = _ffi.ffiModel.pi;
+    if (!pi.isSet.value || pi.currentDisplay == kAllDisplayValue) return;
+    final display = pi.tryGetDisplayIfNotAllDisplay();
+    if (display == null) return;
+    final isVirtualDisplay = _ffi.ffiModel.isVirtualDisplayResolution;
+    if (!isVirtualDisplay && pi.resolutions.length <= 1) return;
+
+    final saved = await bind.mainGetPeerOption(
+        id: widget.id, key: kOptionKapiAutoFitResolution);
+    if (!mounted) return;
+    if (saved.trim().toUpperCase() != 'Y') {
+      _lastAutoFitAppliedKey = null;
+      return;
+    }
+
+    final local = KapiResolutionMatcher.detectLocalDisplay(
+      context,
+      mainDisplayJson: isWeb ? null : bind.mainGetMainDisplay(),
+      isWeb: isWeb,
+    );
+    if (local == null) return;
+
+    final hostScale = pi.scaleOfDisplay(pi.currentDisplay);
+    final best = KapiResolutionMatcher.pickBestFit(
+      local: local,
+      candidates: pi.resolutions,
+      isVirtualDisplay: isVirtualDisplay,
+      peerIsMacOS: pi.platform == kPeerPlatformMacOS,
+      hostScale: hostScale,
+    );
+    if (best == null) return;
+
+    final key =
+        '${pi.currentDisplay}:${local.cacheKey}:${best.width}x${best.height}';
+    final rawRect = _ffi.ffiModel.rect;
+    if (rawRect != null &&
+        KapiResolutionMatcher.isDisplayAlreadyAtResolution(
+          displayWidth: rawRect.width.round(),
+          displayHeight: rawRect.height.round(),
+          hostScale: hostScale,
+          target: best,
+        )) {
+      _lastAutoFitAppliedKey = key;
+      return;
+    }
+    if (_lastAutoFitAppliedKey == key) return;
+    _lastAutoFitAppliedKey = key;
+
+    await bind.sessionChangeResolution(
+      sessionId: _ffi.sessionId,
+      display: pi.currentDisplay,
+      width: best.width,
+      height: best.height,
+    );
   }
 
   /// Update pointer lock center with debouncing to avoid excessive updates
@@ -660,6 +743,7 @@ class _RemotePageState extends State<RemotePage>
       stateGlobal.setFullscreen(true);
       _queueMacOSKeyboardAfterFullScreen();
     }
+    _scheduleAutoFitLocalResolution(const Duration(milliseconds: 450));
   }
 
   @override
@@ -669,12 +753,18 @@ class _RemotePageState extends State<RemotePage>
       stateGlobal.setFullscreen(false);
       _queueMacOSKeyboardAfterFullScreen();
     }
+    _scheduleAutoFitLocalResolution(const Duration(milliseconds: 450));
   }
 
   @override
   Future<void> dispose() async {
     _thumbnailInitialTimer?.cancel();
     _thumbnailPeriodicTimer?.cancel();
+    _autoFitResolutionDebounceTimer?.cancel();
+    if (_autoFitListenerAttached) {
+      _ffi.ffiModel.removeListener(_onFfiModelChangedForAutoFit);
+      _autoFitListenerAttached = false;
+    }
     final closeSession = closeSessionOnDispose.remove(widget.id) ?? true;
 
     // https://github.com/flutter/flutter/issues/64935
@@ -1395,6 +1485,7 @@ class _ImagePaintState extends State<ImagePaint> {
     if (!zoomCursor.value &&
         peer.pi.platform == kPeerPlatformMacOS &&
         (c.viewStyle.style == kRemoteViewStyleAdaptive ||
+            c.viewStyle.style == kRemoteViewStyleFill ||
             c.viewStyle.style == kRemoteViewStyleCustom)) {
       return isWindows ? dpr : 1.0;
     }
@@ -1656,6 +1747,7 @@ class CursorPaint extends StatelessWidget {
     double cx = c.x;
     double cy = c.y;
     if ((c.viewStyle.style == kRemoteViewStyleOriginal ||
+            c.viewStyle.style == kRemoteViewStyleFill ||
             c.viewStyle.style == kRemoteViewStyleCustom) &&
         c.scrollStyle != ScrollStyle.scrollauto) {
       final rect = c.parent.target!.ffiModel.rect;

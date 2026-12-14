@@ -3213,6 +3213,15 @@ class ViewStyle {
         final s2 = height / displayHeight;
         s = s1 < s2 ? s1 : s2;
       }
+    } else if (style == kRemoteViewStyleFill) {
+      if (width != 0 &&
+          height != 0 &&
+          displayWidth != 0 &&
+          displayHeight != 0) {
+        final s1 = width / displayWidth;
+        final s2 = height / displayHeight;
+        s = s1 > s2 ? s1 : s2;
+      }
     } else if (style == kRemoteViewStyleCustom) {
       // Custom scale is session-scoped and applied in CanvasModel.updateViewStyle()
     }
@@ -3484,7 +3493,9 @@ class CanvasModel with ChangeNotifier {
       }
     }
     _resetCanvasOffset(displayWidth, displayHeight);
-    final overflow = _x < 0 || y < 0;
+    // Use a 0.5px tolerance so exact aspect-ratio matches in `adaptive` / `fill`
+    // never show phantom scrollbars from floating-point rounding.
+    final overflow = _x < -0.5 || _y < -0.5;
     if (_imageOverflow.value != overflow) {
       _imageOverflow.value = overflow;
     }
@@ -3508,7 +3519,9 @@ class CanvasModel with ChangeNotifier {
   tryUpdateScrollStyle(Duration duration, String? style) async {
     if (_scrollStyle == ScrollStyle.scrollauto) return;
     style ??= await bind.sessionGetViewStyle(sessionId: sessionId);
-    if (style != kRemoteViewStyleOriginal && style != kRemoteViewStyleCustom) {
+    if (style != kRemoteViewStyleOriginal &&
+        style != kRemoteViewStyleCustom &&
+        style != kRemoteViewStyleFill) {
       return;
     }
 
@@ -3517,6 +3530,14 @@ class CanvasModel with ChangeNotifier {
     Future.delayed(duration, () async {
       // Layout updates scroll extents and detaches scrollbars no longer needed.
       await SchedulerBinding.instance.endOfFrame;
+      if (style == kRemoteViewStyleFill) {
+        if (_horizontal.hasClients && _horizontal.position.maxScrollExtent > 0) {
+          _horizontal.jumpTo(_horizontal.position.maxScrollExtent / 2.0);
+        }
+        if (_vertical.hasClients && _vertical.position.maxScrollExtent > 0) {
+          _vertical.jumpTo(_vertical.position.maxScrollExtent / 2.0);
+        }
+      }
       updateScrollPercent();
     });
   }
