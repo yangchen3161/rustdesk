@@ -2698,5 +2698,128 @@ void main() {
       expect(actionKind, KapiPeerCardAction.toggleFavorite);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets(
+        'UU sidebar supports direct vertical drag-reorder within same tier and moveUp/moveDown in More menu',
+        (tester) async {
+      kapiTranslateOverride = (key) => key;
+      final idController = IDTextEditingController();
+      addTearDown(idController.dispose);
+      final myReorders = <(String, String)>[];
+      final sharedReorders = <(String, String)>[];
+      final actions = <(String, KapiPeerCardAction)>[];
+
+      KapiPeerEntry makePeer(
+        String id,
+        String alias, {
+        bool isSelf = false,
+        bool isFavorite = false,
+      }) =>
+          KapiPeerEntry(
+            peer: Peer.fromJson({
+              'id': id,
+              'hostname': alias,
+              'alias': alias,
+              'platform': 'Mac OS',
+            })..online = true,
+            sourceTab: PeerTabIndex.ab,
+            tag: isSelf ? '本机' : '同账号免密',
+            online: true,
+            isSelf: isSelf,
+            isFavorite: isFavorite,
+          );
+
+      final selfEntry = makePeer('360934354', "Yomi's Mac", isSelf: true);
+      final favEntry = makePeer('20108820', "Yomi's iMac", isFavorite: true);
+      final regA = makePeer('484637620', 'MBP M1');
+      final regB = makePeer('999888777', 'powerpc');
+      final sharedA = makePeer('555111222', 'Colleague A');
+      final sharedB = makePeer('555333444', 'Colleague B');
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopHomeContent(
+            serverId: '360 934 354',
+            password: '',
+            showOneTimePassword: false,
+            approveMode: 'password',
+            verificationMethod: kUsePermanentPassword,
+            permanentPasswordSet: true,
+            passwordVisible: false,
+            isIncomingOnly: false,
+            isOutgoingOnly: false,
+            disableSettings: false,
+            serviceStopped: false,
+            serviceStatus: SvcStatus.ready,
+            systemError: '',
+            isLoggedIn: true,
+            accountDisplayName: 'miyongpeng',
+            myDevices: [selfEntry, favEntry, regA, regB],
+            sharedDevices: [sharedA, sharedB],
+            idController: idController,
+            onCopyId: () {},
+            onCopyPassword: () {},
+            onTogglePasswordVisible: () {},
+            onRefreshPassword: () {},
+            onOpenSettings: () {},
+            onOpenSafetySettings: () {},
+            onStartService: () {},
+            onConnect: (_, __) {},
+            onReorderMyDevices: (dragged, target) =>
+                myReorders.add((dragged, target)),
+            onReorderSharedDevices: (dragged, target) =>
+                sharedReorders.add((dragged, target)),
+            onPeerEntryAction: (entry, action) async {
+              actions.add((entry.peer.id, action));
+            },
+          ),
+          size: const Size(960, 640),
+        ),
+      );
+
+      // 1. Direct vertical drag of regB onto regA triggers myDevices reorder.
+      final regBPos =
+          tester.getCenter(find.byKey(const Key('kapi_sidebar_peer_999888777')));
+      final regAPos =
+          tester.getCenter(find.byKey(const Key('kapi_sidebar_peer_484637620')));
+      await tester.dragFrom(regBPos, regAPos - regBPos);
+      await tester.pumpAndSettle();
+      expect(myReorders, [('999888777', '484637620')]);
+      expect(sharedReorders, isEmpty);
+
+      // 2. Dragging regular peer onto favorited peer or self is rejected (tier boundary).
+      final favPos =
+          tester.getCenter(find.byKey(const Key('kapi_sidebar_peer_20108820')));
+      await tester.dragFrom(regBPos, favPos - regBPos);
+      await tester.pumpAndSettle();
+      expect(myReorders.length, 1);
+
+      // 3. Dragging myDevices peer onto sharedDevices peer is rejected (cross-section).
+      final sharedAPos =
+          tester.getCenter(find.byKey(const Key('kapi_sidebar_peer_555111222')));
+      await tester.dragFrom(regBPos, sharedAPos - regBPos);
+      await tester.pumpAndSettle();
+      expect(myReorders.length, 1);
+      expect(sharedReorders, isEmpty);
+
+      // 4. Dragging within sharedDevices works independently.
+      final sharedBPos =
+          tester.getCenter(find.byKey(const Key('kapi_sidebar_peer_555333444')));
+      await tester.dragFrom(sharedBPos, sharedAPos - sharedBPos);
+      await tester.pumpAndSettle();
+      expect(sharedReorders, [('555333444', '555111222')]);
+
+      // 5. Single tap on draggable sidebar row selects it cleanly and More menu exposes Move up.
+      await tester.tap(find.byKey(const Key('kapi_sidebar_peer_999888777')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('kapi_detail_action_more')));
+      await tester.pumpAndSettle();
+      expect(find.text('Move up'), findsOneWidget);
+      expect(find.text('Move down'), findsNothing);
+      await tester.tap(find.text('Move up'));
+      await tester.pumpAndSettle();
+      expect(actions, [('999888777', KapiPeerCardAction.moveUp)]);
+      expect(tester.takeException(), isNull);
+    });
   });
 }
