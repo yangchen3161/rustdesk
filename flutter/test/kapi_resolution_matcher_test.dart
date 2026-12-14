@@ -1,3 +1,4 @@
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/common/kapi_resolution_matcher.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -217,6 +218,49 @@ void main() {
       expect(metrics.physicalHeight, 1600);
       expect(metrics.logicalWidth, 1280);
       expect(metrics.logicalHeight, 800);
+    });
+
+    test('detectLocalDisplay invokes lazy mainDisplayJsonProvider when context is null',
+        () {
+      int calls = 0;
+      final metrics = KapiResolutionMatcher.detectLocalDisplay(
+        null,
+        mainDisplayJsonProvider: () {
+          calls++;
+          return '{"w":1920,"h":1080,"scaleFactor":1.0}';
+        },
+      );
+      expect(calls, 1);
+      expect(metrics, isNotNull);
+      expect(metrics!.physicalWidth, 1920);
+      expect(metrics.physicalHeight, 1080);
+    });
+
+    testWidgets(
+        'detectLocalDisplay skips mainDisplayJsonProvider when FlutterView display is available',
+        (tester) async {
+      int providerCalls = 0;
+      KapiLocalDisplayMetrics? detected;
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Builder(
+            builder: (context) {
+              detected = KapiResolutionMatcher.detectLocalDisplay(
+                context,
+                mainDisplayJsonProvider: () {
+                  providerCalls++;
+                  return '{"w":1920,"h":1080}';
+                },
+              );
+              return const SizedBox.shrink();
+            },
+          ),
+        ),
+      );
+      expect(detected, isNotNull);
+      expect(detected!.isValid, isTrue);
+      expect(providerCalls, 0);
     });
   });
 }

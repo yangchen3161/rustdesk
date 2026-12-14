@@ -2230,22 +2230,15 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   @override
   void initState() {
     super.initState();
+    _autoFitLocalResolution = bind
+            .mainGetPeerOptionSync(
+                id: widget.id, key: kOptionKapiAutoFitResolution)
+            .trim()
+            .toUpperCase() ==
+        'Y';
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _getLocalResolutionWayland();
-      _loadAutoFitLocalOption();
     });
-  }
-
-  Future<void> _loadAutoFitLocalOption() async {
-    final saved = await bind.mainGetPeerOption(
-        id: widget.id, key: kOptionKapiAutoFitResolution);
-    if (!mounted) return;
-    final enabled = saved.trim().toUpperCase() == 'Y';
-    if (_autoFitLocalResolution != enabled) {
-      setState(() {
-        _autoFitLocalResolution = enabled;
-      });
-    }
   }
 
   Rect? scaledRect() {
@@ -2329,7 +2322,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   _getLocalResolution() {
     final detected = KapiResolutionMatcher.detectLocalDisplay(
       mounted ? context : null,
-      mainDisplayJson: bind.mainGetMainDisplay(),
+      mainDisplayJsonProvider: () => bind.mainGetMainDisplay(),
       isWeb: isWeb,
     );
     if (mounted) {
@@ -2554,7 +2547,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     final local = !isWayland
         ? (KapiResolutionMatcher.detectLocalDisplay(
               mounted ? context : null,
-              mainDisplayJson: bind.mainGetMainDisplay(),
+              mainDisplayJsonProvider: () => bind.mainGetMainDisplay(),
               isWeb: isWeb,
             ) ??
             _localDisplay)

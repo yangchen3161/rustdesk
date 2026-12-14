@@ -662,7 +662,7 @@ class _RemotePageState extends State<RemotePage>
 
     final local = KapiResolutionMatcher.detectLocalDisplay(
       context,
-      mainDisplayJson: isWeb ? null : bind.mainGetMainDisplay(),
+      mainDisplayJsonProvider: isWeb ? null : () => bind.mainGetMainDisplay(),
       isWeb: isWeb,
     );
     if (local == null) return;
@@ -1637,8 +1637,13 @@ class _ImagePaintState extends State<ImagePaint> {
     ScrollController horizontal,
     ScrollController vertical,
   ) {
+    // Match CanvasModel's 0.5px overflow epsilon so exact-fit axes in `fill` /
+    // `adaptive` never attach a phantom sub-pixel SingleChildScrollView/Scrollbar.
+    const double overflowEpsilon = 0.5;
+    final bool overflowX = size.width - layoutSize.width > overflowEpsilon;
+    final bool overflowY = size.height - layoutSize.height > overflowEpsilon;
     var widget = child;
-    if (layoutSize.width < size.width) {
+    if (overflowX) {
       widget = ScrollConfiguration(
         behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
         child: SingleChildScrollView(
@@ -1654,13 +1659,13 @@ class _ImagePaintState extends State<ImagePaint> {
       widget = Row(
         children: [
           Container(
-            width: ((layoutSize.width - size.width) ~/ 2).toDouble(),
+            width: (math.max(0.0, layoutSize.width - size.width) ~/ 2).toDouble(),
           ),
           widget,
         ],
       );
     }
-    if (layoutSize.height < size.height) {
+    if (overflowY) {
       widget = ScrollConfiguration(
         behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
         child: SingleChildScrollView(
@@ -1675,26 +1680,27 @@ class _ImagePaintState extends State<ImagePaint> {
       widget = Column(
         children: [
           Container(
-            height: ((layoutSize.height - size.height) ~/ 2).toDouble(),
+            height:
+                (math.max(0.0, layoutSize.height - size.height) ~/ 2).toDouble(),
           ),
           widget,
         ],
       );
     }
-    if (layoutSize.width < size.width) {
+    if (overflowX) {
       widget = RawScrollbar(
         thickness: kScrollbarThickness,
         thumbColor: Colors.grey,
         controller: horizontal,
         thumbVisibility: false,
         trackVisibility: false,
-        notificationPredicate: layoutSize.height < size.height
+        notificationPredicate: overflowY
             ? (notification) => notification.depth == 1
             : defaultScrollNotificationPredicate,
         child: widget,
       );
     }
-    if (layoutSize.height < size.height) {
+    if (overflowY) {
       widget = RawScrollbar(
         thickness: kScrollbarThickness,
         thumbColor: Colors.grey,

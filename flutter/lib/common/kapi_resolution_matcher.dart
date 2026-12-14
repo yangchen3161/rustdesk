@@ -77,10 +77,11 @@ class KapiResolutionMatcher {
   }
 
   /// Detects the local monitor currently hosting [context]'s window (multi-monitor aware),
-  /// falling back to [mainDisplayJson] (`bind.mainGetMainDisplay()`).
+  /// lazily falling back to [mainDisplayJson] / [mainDisplayJsonProvider] (`bind.mainGetMainDisplay()`).
   static KapiLocalDisplayMetrics? detectLocalDisplay(
     BuildContext? context, {
     String? mainDisplayJson,
+    String? Function()? mainDisplayJsonProvider,
     bool isWeb = false,
   }) {
     if (context != null) {
@@ -98,9 +99,10 @@ class KapiResolutionMatcher {
         }
       }
     }
-    if (mainDisplayJson != null && mainDisplayJson.isNotEmpty) {
+    final resolvedJson = mainDisplayJson ?? mainDisplayJsonProvider?.call();
+    if (resolvedJson != null && resolvedJson.isNotEmpty) {
       try {
-        final decoded = json.decode(mainDisplayJson);
+        final decoded = json.decode(resolvedJson);
         if (decoded is Map) {
           final rawW = decoded['w'];
           final rawH = decoded['h'];

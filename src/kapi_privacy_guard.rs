@@ -897,13 +897,13 @@ fn exit_macos_privacy_mode_safely(
     epoch: u64,
     reason: &str,
     notify_state: crate::privacy_mode::PrivacyModeState,
-) {
+) -> bool {
     if epoch == 0 || current_privacy_mode_epoch() != epoch {
-        return;
+        return false;
     }
     let prev = LAST_LOCAL_EXIT_EPOCH.swap(epoch, Ordering::AcqRel);
     if prev == epoch {
-        return;
+        return false;
     }
     // Serialize with any in-flight Keychain auto-unlock (lock order: AUTO_UNLOCK_EXEC_LOCK ->
     // PRIVACY_MODE -> main queue -> g_privacyModeMutex, always invoked from GCD global queue)
@@ -912,7 +912,7 @@ fn exit_macos_privacy_mode_safely(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if current_privacy_mode_epoch() != epoch {
-        return;
+        return false;
     }
     log::info!(
         "macOS host privacy exit triggered ({}, epoch={})",
@@ -926,7 +926,7 @@ fn exit_macos_privacy_mode_safely(
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        return;
+        return false;
     };
     if initial_conn_id == crate::privacy_mode::INVALID_PRIVACY_MODE_CONN_ID {
         let _ = LAST_LOCAL_EXIT_EPOCH.compare_exchange(
@@ -935,7 +935,7 @@ fn exit_macos_privacy_mode_safely(
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        return;
+        return false;
     }
     // Security invariant (fail closed): if this privacy epoch or connection auto-unlocked the Mac
     // from Lock Screen, exiting privacy mode (whether via local hotkey or native error shutdown)
@@ -958,12 +958,12 @@ fn exit_macos_privacy_mode_safely(
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
-            return;
+            return true;
         }
         let mut locked_confirmed = false;
         for _ in 0..50 {
             if current_privacy_mode_epoch() != epoch {
-                return;
+                return false;
             }
             if is_screen_locked_fast() {
                 locked_confirmed = true;
@@ -984,11 +984,11 @@ fn exit_macos_privacy_mode_safely(
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
-            return;
+            return true;
         }
     }
     if current_privacy_mode_epoch() != epoch {
-        return;
+        return false;
     }
     // Re-fetch active privacy owner after lock confirmation in case a same-session reconnect
     // transferred ownership (old_conn_id -> new_conn_id) on the same epoch during the wait.
@@ -1001,7 +1001,7 @@ fn exit_macos_privacy_mode_safely(
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        return;
+        return false;
     };
     if (is_epoch_auto_unlocked(epoch)
         || epoch_has_submitted_auto_unlock(epoch)
@@ -1019,7 +1019,7 @@ fn exit_macos_privacy_mode_safely(
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        return;
+        return true;
     }
     let impl_key = crate::privacy_mode::get_cur_impl_key().unwrap_or_default();
     let participant_ids = crate::privacy_mode::active_privacy_participant_conn_ids();
@@ -1031,7 +1031,7 @@ fn exit_macos_privacy_mode_safely(
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        return;
+        return true;
     }
     drop(_auto_unlock_guard);
     if participant_ids.is_empty() {
@@ -1045,12 +1045,13 @@ fn exit_macos_privacy_mode_safely(
             );
         }
     }
+    true
 }
 
 #[cfg(target_os = "macos")]
 #[no_mangle]
 pub extern "C" fn KapiOnLocalPrivacyExitHotkey(epoch: u64) {
-    exit_macos_privacy_mode_safely(
+    let _ = exit_macos_privacy_mode_safely(
         epoch,
         "local hotkey",
         crate::privacy_mode::PrivacyModeState::OffByPeer,
@@ -1060,11 +1061,17 @@ pub extern "C" fn KapiOnLocalPrivacyExitHotkey(epoch: u64) {
 #[cfg(target_os = "macos")]
 #[no_mangle]
 pub extern "C" fn KapiOnLocalPrivacyExitAndDisconnect(epoch: u64) {
-    exit_macos_privacy_mode_safely(
+    if !exit_macos_privacy_mode_safely(
         epoch,
         "local exit and disconnect",
         crate::privacy_mode::PrivacyModeState::OffByPeer,
-    );
+    ) {
+        log::info!(
+            "Skipped local privacy exit+disconnect for stale/inactive epoch={}",
+            epoch
+        );
+        return;
+    }
     let disconnected = crate::privacy_mode::close_remote_connections_by_host_command(true, &[]);
     log::info!(
         "Local privacy exit+disconnect completed (epoch={}, disconnected_remotes={})",
@@ -1076,7 +1083,7 @@ pub extern "C" fn KapiOnLocalPrivacyExitAndDisconnect(epoch: u64) {
 #[cfg(target_os = "macos")]
 #[no_mangle]
 pub extern "C" fn KapiOnNativePrivacyModeErrorShutdown(epoch: u64) {
-    exit_macos_privacy_mode_safely(
+    let _ = exit_macos_privacy_mode_safely(
         epoch,
         "native error shutdown",
         crate::privacy_mode::PrivacyModeState::OffUnknown,
