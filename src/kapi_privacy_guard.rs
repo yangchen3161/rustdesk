@@ -1059,6 +1059,22 @@ pub extern "C" fn KapiOnLocalPrivacyExitHotkey(epoch: u64) {
 
 #[cfg(target_os = "macos")]
 #[no_mangle]
+pub extern "C" fn KapiOnLocalPrivacyExitAndDisconnect(epoch: u64) {
+    exit_macos_privacy_mode_safely(
+        epoch,
+        "local exit and disconnect",
+        crate::privacy_mode::PrivacyModeState::OffByPeer,
+    );
+    let disconnected = crate::privacy_mode::close_remote_connections_by_host_command(true, &[]);
+    log::info!(
+        "Local privacy exit+disconnect completed (epoch={}, disconnected_remotes={})",
+        epoch,
+        disconnected
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
 pub extern "C" fn KapiOnNativePrivacyModeErrorShutdown(epoch: u64) {
     exit_macos_privacy_mode_safely(
         epoch,

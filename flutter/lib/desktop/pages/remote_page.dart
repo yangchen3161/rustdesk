@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' as io;
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -208,9 +209,12 @@ class _RemotePageState extends State<RemotePage>
       kapiForceTakeover: widget.kapiForceTakeover,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
-      _ffi.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      if (_ffi.ffiModel.waitForFirstImage.isTrue && !_ffi.imageModel.hasFrame) {
+        _ffi.dialogManager
+            .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      }
     });
     WakelockManager.enable(_uniqueKey);
 
@@ -750,6 +754,29 @@ class _RemotePageState extends State<RemotePage>
           setRemoteState: setState,
         );
 
+    Widget cachedThumbnailBackdrop() {
+      if (isWeb) return const SizedBox.shrink();
+      final meta = KapiPeerThumbnailStore.instance.thumbnailFor(widget.id);
+      if (meta == null || meta.filePath.isEmpty) {
+        return const SizedBox.shrink();
+      }
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          ImageFiltered(
+            imageFilter: ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+            child: Image.file(
+              io.File(meta.filePath),
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+              errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+            ),
+          ),
+          Container(color: Colors.black.withOpacity(0.32)),
+        ],
+      );
+    }
+
     bodyWidget() {
       return Stack(
         children: [
@@ -779,6 +806,13 @@ class _RemotePageState extends State<RemotePage>
                   },
                   inputModel: _ffi.inputModel,
                   child: getBodyForDesktop(context))),
+          Positioned.fill(
+            child: IgnorePointer(
+              child: Obx(() => _ffi.ffiModel.waitForFirstImage.isTrue
+                  ? cachedThumbnailBackdrop()
+                  : const SizedBox.shrink()),
+            ),
+          ),
           Stack(
             children: [
               _ffi.ffiModel.pi.isSet.isTrue &&

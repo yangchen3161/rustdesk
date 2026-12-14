@@ -368,6 +368,7 @@ enum KapiWallpaperPreset {
     kKapiPresetClock = 4,
     kKapiPresetAurora = 5,
     kKapiPresetCustom = 6,
+    kKapiPresetBlack = 7,
 };
 
 static KapiWallpaperPreset ParseKapiWallpaperPreset(const char *presetUtf8) {
@@ -381,8 +382,15 @@ static KapiWallpaperPreset ParseKapiWallpaperPreset(const char *presetUtf8) {
     if (p == "clock") return kKapiPresetClock;
     if (p == "aurora") return kKapiPresetAurora;
     if (p == "custom") return kKapiPresetCustom;
+    if (p == "black") return kKapiPresetBlack;
     return kKapiPresetDefault;
 }
+
+enum KapiExitPillAction : int {
+    kKapiExitActionNone = 0,
+    kKapiExitActionExitOnly = 1,
+    kKapiExitActionExitAndDisconnect = 2,
+};
 
 static CFMachPortRef g_eventTap = NULL;
 static CFRunLoopSourceRef g_runLoopSource = NULL;
@@ -441,6 +449,7 @@ extern "C" bool KapiScrapIsSckSupported(void);
 extern "C" void KapiScrapRequestCgUpgradeToSck(void);
 extern "C" bool KapiScrapSetExcludedWindowIDs(const uint32_t *window_ids, uint32_t count);
 extern "C" void KapiOnLocalPrivacyExitHotkey(uint64_t epoch);
+extern "C" void KapiOnLocalPrivacyExitAndDisconnect(uint64_t epoch);
 extern "C" void KapiOnNativePrivacyModeErrorShutdown(uint64_t epoch);
 extern "C" bool KapiIsWithinLockOnCloseSettleWindow(void);
 
@@ -681,8 +690,8 @@ static void DrawKapiPixelCapybara(NSRect box) {
     NSImage *_image;
     NSString *_hotkeyHint;
     int64_t _lastClockMinuteKey;
-    BOOL _exitPillHovered;
-    BOOL _exitPillArmed;
+    KapiExitPillAction _hoveredAction;
+    KapiExitPillAction _armedAction;
     BOOL _hasLocalCursor;
     NSPoint _localCursorPoint;
 }
@@ -695,9 +704,9 @@ static void DrawKapiPixelCapybara(NSRect box) {
           hotkeyHint:(NSString *)hotkeyHint;
 - (void)setLocalCursorPoint:(NSPoint)point
                     visible:(BOOL)visible
-                    hovered:(BOOL)hovered
-                      armed:(BOOL)armed;
-- (NSRect)exitPillHitRect;
+              hoveredAction:(KapiExitPillAction)hoveredAction
+                armedAction:(KapiExitPillAction)armedAction;
+- (KapiExitPillAction)hitActionAtLocalPoint:(NSPoint)point;
 - (BOOL)needsClockRedrawForMinuteKey:(int64_t)minuteKey;
 @end
 
@@ -713,8 +722,8 @@ static void DrawKapiPixelCapybara(NSRect box) {
         _image = [image retain];
         _hotkeyHint = [hotkeyHint copy];
         _lastClockMinuteKey = -1;
-        _exitPillHovered = NO;
-        _exitPillArmed = NO;
+        _hoveredAction = kKapiExitActionNone;
+        _armedAction = kKapiExitActionNone;
         _hasLocalCursor = NO;
         _localCursorPoint = NSZeroPoint;
     }
@@ -738,56 +747,91 @@ static void DrawKapiPixelCapybara(NSRect box) {
 
 - (void)setLocalCursorPoint:(NSPoint)point
                     visible:(BOOL)visible
-                    hovered:(BOOL)hovered
-                      armed:(BOOL)armed {
+              hoveredAction:(KapiExitPillAction)hoveredAction
+                armedAction:(KapiExitPillAction)armedAction {
     _localCursorPoint = point;
     _hasLocalCursor = visible;
-    _exitPillHovered = hovered;
-    _exitPillArmed = armed;
+    _hoveredAction = hoveredAction;
+    _armedAction = armedAction;
     [self setNeedsDisplay:YES];
 }
 
-- (NSString *)currentExitPillText {
-    if (_exitPillArmed) {
-        return @"再点一次确认退出隐私模式";
-    }
+- (NSString *)exitOnlyIdleText {
     if (_hotkeyHint != nil && _hotkeyHint.length > 0) {
-        return [NSString stringWithFormat:@"点击此处或按 %@ 退出隐私模式", _hotkeyHint];
+        return [NSString stringWithFormat:@"退出隐私模式 · %@", _hotkeyHint];
     }
-    return @"点击此处退出隐私模式";
+    return @"退出隐私模式";
 }
 
-- (NSRect)computeExitPillRectForText:(NSString *)text fontSize:(CGFloat)pillFontSize padX:(CGFloat *)outPadX padY:(CGFloat *)outPadY {
+- (NSString *)exitOnlyTextForArmed:(BOOL)armed {
+    return armed ? @"再点一次确认退出隐私" : [self exitOnlyIdleText];
+}
+
+- (NSString *)exitAndDisconnectTextForArmed:(BOOL)armed {
+    return armed ? @"再点一次确认退出并断开" : @"退出并断开远控";
+}
+
+- (void)computeDualPillRectsOutExitOnly:(NSRect *)outExitOnly
+                      outExitDisconnect:(NSRect *)outExitDisconnect
+                            outFontSize:(CGFloat *)outFontSize {
     NSRect bounds = self.bounds;
     CGFloat w = bounds.size.width;
     CGFloat h = bounds.size.height;
     CGFloat shortSide = KapiClampFloat(fmin(w, h), 320.0, 1800.0);
-    NSDictionary *hintAttrs = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:pillFontSize
-                                               weight:_exitPillArmed ? NSFontWeightSemibold : NSFontWeightMedium],
+    CGFloat pillFontSize = KapiClampFloat(shortSide * 0.0165, 12.0, 14.5);
+    NSDictionary *measureAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:pillFontSize weight:NSFontWeightSemibold],
     };
-    NSSize textSize = [text sizeWithAttributes:hintAttrs];
-    CGFloat padX = KapiClampFloat(pillFontSize * 1.35, 14.0, 24.0);
-    CGFloat padY = KapiClampFloat(pillFontSize * 0.62, 7.0, 11.0);
+    CGFloat padX = KapiClampFloat(pillFontSize * 1.25, 13.0, 22.0);
+    CGFloat padY = KapiClampFloat(pillFontSize * 0.60, 7.0, 11.0);
+    CGFloat gap = KapiClampFloat(shortSide * 0.014, 10.0, 16.0);
     CGFloat pillBottom = KapiClampFloat(shortSide * 0.05, 28.0, 58.0);
-    if (outPadX) *outPadX = padX;
-    if (outPadY) *outPadY = padY;
-    return NSMakeRect(
-        (w - textSize.width) * 0.5 - padX,
-        pillBottom,
-        textSize.width + padX * 2.0,
-        textSize.height + padY * 2.0);
+
+    // Keep each pill's geometry constant across unarmed & armed labels so a double-click on
+    // the exact same pixel always hits the armed button on click #2.
+    NSSize exitIdleSz = [[self exitOnlyTextForArmed:NO] sizeWithAttributes:measureAttrs];
+    NSSize exitArmedSz = [[self exitOnlyTextForArmed:YES] sizeWithAttributes:measureAttrs];
+    CGFloat leftW = fmax(exitIdleSz.width, exitArmedSz.width) + padX * 2.0;
+
+    NSSize discIdleSz = [[self exitAndDisconnectTextForArmed:NO] sizeWithAttributes:measureAttrs];
+    NSSize discArmedSz = [[self exitAndDisconnectTextForArmed:YES] sizeWithAttributes:measureAttrs];
+    CGFloat rightW = fmax(discIdleSz.width, discArmedSz.width) + padX * 2.0;
+
+    CGFloat pillH = fmax(fmax(exitIdleSz.height, exitArmedSz.height),
+                         fmax(discIdleSz.height, discArmedSz.height)) + padY * 2.0;
+    CGFloat totalW = leftW + gap + rightW;
+    CGFloat maxTotalW = fmax(260.0, w - 32.0);
+    if (totalW > maxTotalW) {
+        CGFloat scale = (maxTotalW - gap) / fmax(1.0, leftW + rightW);
+        leftW *= scale;
+        rightW *= scale;
+        totalW = leftW + gap + rightW;
+    }
+    CGFloat startX = (w - totalW) * 0.5;
+    if (outExitOnly) {
+        *outExitOnly = NSMakeRect(startX, pillBottom, leftW, pillH);
+    }
+    if (outExitDisconnect) {
+        *outExitDisconnect = NSMakeRect(startX + leftW + gap, pillBottom, rightW, pillH);
+    }
+    if (outFontSize) {
+        *outFontSize = pillFontSize;
+    }
 }
 
-- (NSRect)exitPillHitRect {
-    NSRect bounds = self.bounds;
-    CGFloat shortSide = KapiClampFloat(fmin(bounds.size.width, bounds.size.height), 320.0, 1800.0);
-    CGFloat pillFontSize = KapiClampFloat(shortSide * 0.017, 12.0, 15.0);
-    NSRect pillRect = [self computeExitPillRectForText:[self currentExitPillText]
-                                              fontSize:pillFontSize
-                                                  padX:NULL
-                                                  padY:NULL];
-    return NSInsetRect(pillRect, -8.0, -8.0);
+- (KapiExitPillAction)hitActionAtLocalPoint:(NSPoint)point {
+    NSRect leftRect = NSZeroRect;
+    NSRect rightRect = NSZeroRect;
+    [self computeDualPillRectsOutExitOnly:&leftRect
+                        outExitDisconnect:&rightRect
+                              outFontSize:NULL];
+    if (NSPointInRect(point, NSInsetRect(leftRect, -4.0, -8.0))) {
+        return kKapiExitActionExitOnly;
+    }
+    if (NSPointInRect(point, NSInsetRect(rightRect, -4.0, -8.0))) {
+        return kKapiExitActionExitAndDisconnect;
+    }
+    return kKapiExitActionNone;
 }
 
 - (BOOL)needsClockRedrawForMinuteKey:(int64_t)minuteKey {
@@ -1083,6 +1127,9 @@ static void DrawKapiPixelCapybara(NSRect box) {
                       endingColor:[NSColor colorWithCalibratedRed:0.388 green:0.400 blue:0.945 alpha:0.0]];
         [indigoGlow drawInRect:bounds relativeCenterPosition:NSMakePoint(0.0, -0.65)];
         [indigoGlow release];
+    } else if (_preset == kKapiPresetBlack) {
+        // Pure black anti-peep backdrop (already filled with blackColor above); bottom dual
+        // exit/disconnect pills still render cleanly so desktop users always have a mouse exit.
     } else {
         // Default: Sleek built-in KapiDesk privacy shield gradient + vector shield emblem.
         NSGradient *gradient = [[NSGradient alloc]
@@ -1138,46 +1185,79 @@ static void DrawKapiPixelCapybara(NSRect box) {
     }
 
     {
-        NSString *hintText = [self currentExitPillText];
-        CGFloat pillFontSize = KapiClampFloat(shortSide * 0.017, 12.0, 15.0);
-        CGFloat padX = 0.0;
-        CGFloat padY = 0.0;
-        NSRect pillRect = [self computeExitPillRectForText:hintText
-                                                  fontSize:pillFontSize
-                                                      padX:&padX
-                                                      padY:&padY];
-        NSBezierPath *pillPath = [NSBezierPath bezierPathWithRoundedRect:pillRect
-                                                                 xRadius:pillRect.size.height * 0.5
-                                                                 yRadius:pillRect.size.height * 0.5];
-        NSColor *fillColor = nil;
-        NSColor *strokeColor = nil;
-        NSColor *textColor = nil;
-        if (_exitPillArmed) {
-            fillColor = [NSColor colorWithCalibratedRed:0.85 green:0.47 blue:0.02 alpha:0.92];
-            strokeColor = [NSColor colorWithCalibratedRed:1.0 green:0.95 blue:0.78 alpha:0.92];
-            textColor = [NSColor whiteColor];
-        } else if (_exitPillHovered) {
-            fillColor = [NSColor colorWithCalibratedRed:0.15 green:0.39 blue:0.92 alpha:0.68];
-            strokeColor = [NSColor colorWithCalibratedRed:0.58 green:0.77 blue:0.99 alpha:0.88];
-            textColor = [NSColor whiteColor];
-        } else {
-            fillColor = [NSColor colorWithCalibratedWhite:0.0 alpha:0.48];
-            strokeColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.22];
-            textColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.86];
-        }
-        [fillColor setFill];
-        [pillPath fill];
-        [strokeColor setStroke];
-        [pillPath setLineWidth:1.2];
-        [pillPath stroke];
+        NSRect leftRect = NSZeroRect;
+        NSRect rightRect = NSZeroRect;
+        CGFloat pillFontSize = 13.0;
+        [self computeDualPillRectsOutExitOnly:&leftRect
+                            outExitDisconnect:&rightRect
+                                  outFontSize:&pillFontSize];
 
-        NSDictionary *hintAttrs = @{
-            NSFontAttributeName: [NSFont systemFontOfSize:pillFontSize
-                                                   weight:_exitPillArmed ? NSFontWeightSemibold : NSFontWeightMedium],
-            NSForegroundColorAttributeName: textColor,
+        auto drawPill = [&](NSRect rect, NSString *label, BOOL isDanger, BOOL hovered, BOOL armed) {
+            NSBezierPath *pillPath = [NSBezierPath bezierPathWithRoundedRect:rect
+                                                                     xRadius:rect.size.height * 0.5
+                                                                     yRadius:rect.size.height * 0.5];
+            NSColor *fillColor = nil;
+            NSColor *strokeColor = nil;
+            NSColor *textColor = nil;
+            if (isDanger) {
+                if (armed) {
+                    fillColor = [NSColor colorWithCalibratedRed:0.86 green:0.15 blue:0.15 alpha:0.94];
+                    strokeColor = [NSColor colorWithCalibratedRed:1.0 green:0.86 blue:0.86 alpha:0.94];
+                    textColor = [NSColor whiteColor];
+                } else if (hovered) {
+                    fillColor = [NSColor colorWithCalibratedRed:0.78 green:0.16 blue:0.16 alpha:0.78];
+                    strokeColor = [NSColor colorWithCalibratedRed:1.0 green:0.65 blue:0.65 alpha:0.90];
+                    textColor = [NSColor whiteColor];
+                } else {
+                    fillColor = [NSColor colorWithCalibratedRed:0.24 green:0.06 blue:0.07 alpha:0.58];
+                    strokeColor = [NSColor colorWithCalibratedRed:0.96 green:0.35 blue:0.35 alpha:0.52];
+                    textColor = [NSColor colorWithCalibratedRed:1.0 green:0.86 blue:0.86 alpha:0.90];
+                }
+            } else {
+                if (armed) {
+                    fillColor = [NSColor colorWithCalibratedRed:0.85 green:0.47 blue:0.02 alpha:0.92];
+                    strokeColor = [NSColor colorWithCalibratedRed:1.0 green:0.95 blue:0.78 alpha:0.92];
+                    textColor = [NSColor whiteColor];
+                } else if (hovered) {
+                    fillColor = [NSColor colorWithCalibratedRed:0.15 green:0.39 blue:0.92 alpha:0.68];
+                    strokeColor = [NSColor colorWithCalibratedRed:0.58 green:0.77 blue:0.99 alpha:0.88];
+                    textColor = [NSColor whiteColor];
+                } else {
+                    fillColor = [NSColor colorWithCalibratedWhite:0.0 alpha:0.52];
+                    strokeColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.24];
+                    textColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.88];
+                }
+            }
+            [fillColor setFill];
+            [pillPath fill];
+            [strokeColor setStroke];
+            [pillPath setLineWidth:1.2];
+            [pillPath stroke];
+
+            NSDictionary *attrs = @{
+                NSFontAttributeName: [NSFont systemFontOfSize:pillFontSize
+                                                       weight:armed ? NSFontWeightSemibold : NSFontWeightMedium],
+                NSForegroundColorAttributeName: textColor,
+            };
+            NSSize tSz = [label sizeWithAttributes:attrs];
+            [label drawAtPoint:NSMakePoint(
+                rect.origin.x + (rect.size.width - tSz.width) * 0.5,
+                rect.origin.y + (rect.size.height - tSz.height) * 0.5)
+                withAttributes:attrs];
         };
-        [hintText drawAtPoint:NSMakePoint(pillRect.origin.x + padX, pillRect.origin.y + padY)
-               withAttributes:hintAttrs];
+
+        BOOL leftArmed = (_armedAction == kKapiExitActionExitOnly);
+        BOOL rightArmed = (_armedAction == kKapiExitActionExitAndDisconnect);
+        drawPill(leftRect,
+                 [self exitOnlyTextForArmed:leftArmed],
+                 NO,
+                 _hoveredAction == kKapiExitActionExitOnly,
+                 leftArmed);
+        drawPill(rightRect,
+                 [self exitAndDisconnectTextForArmed:rightArmed],
+                 YES,
+                 _hoveredAction == kKapiExitActionExitAndDisconnect,
+                 rightArmed);
     }
 
     // Local-only pointer (never visible to remote ScreenCaptureKit capture) so the desktop user
@@ -1296,7 +1376,7 @@ static void ApplyPresentationToWallpaperWindowsLocked() {
 static bool g_localCursorInitialized = false;
 static bool g_localCursorVisible = false;
 static NSPoint g_localCursorScreenPt = {0.0, 0.0};
-static bool g_exitPillArmed = false;
+static KapiExitPillAction g_armedExitAction = kKapiExitActionNone;
 static uint64_t g_exitArmGeneration = 0;
 static uint64_t g_localCursorFadeGen = 0;
 
@@ -1305,7 +1385,7 @@ static void ResetLocalExitUiLocked() {
     g_localCursorInitialized = false;
     g_localCursorVisible = false;
     g_localCursorScreenPt = NSZeroPoint;
-    g_exitPillArmed = false;
+    g_armedExitAction = kKapiExitActionNone;
     g_exitArmGeneration++;
     g_localCursorFadeGen++;
 }
@@ -1331,17 +1411,19 @@ static void RefreshLocalExitPillViewsLocked() {
         NSPoint localPt = NSMakePoint(
             g_localCursorScreenPt.x - win.frame.origin.x,
             g_localCursorScreenPt.y - win.frame.origin.y);
-        BOOL hovered = isTarget && g_localCursorVisible && NSPointInRect(localPt, [view exitPillHitRect]);
+        KapiExitPillAction hovered = (isTarget && g_localCursorVisible)
+            ? [view hitActionAtLocalPoint:localPt]
+            : kKapiExitActionNone;
         [view setLocalCursorPoint:localPt
                           visible:(isTarget && g_localCursorVisible)
-                          hovered:hovered
-                            armed:g_exitPillArmed];
+                    hoveredAction:hovered
+                      armedAction:g_armedExitAction];
     }
 }
 
 static void HandleLocalPhysicalMouseOnMainThread(
     bool isClick, CGPoint quartzPt, double dx, double dy, uint64_t epoch) {
-    bool triggerExit = false;
+    KapiExitPillAction triggeredAction = kKapiExitActionNone;
     {
         std::lock_guard<std::mutex> lock(g_privacyModeMutex);
         if (!g_privacyModeActive || !g_privacyModeUsingWallpaper ||
@@ -1401,25 +1483,25 @@ static void HandleLocalPhysicalMouseOnMainThread(
                 }
             });
 
-        BOOL inPill = NO;
+        KapiExitPillAction hitAction = kKapiExitActionNone;
         if (targetWin != nil) {
             NSView *cv = [targetWin contentView];
             if ([cv isKindOfClass:[KapiPrivacyWallpaperView class]]) {
                 NSPoint localPt = NSMakePoint(
                     g_localCursorScreenPt.x - targetWin.frame.origin.x,
                     g_localCursorScreenPt.y - targetWin.frame.origin.y);
-                inPill = NSPointInRect(localPt, [(KapiPrivacyWallpaperView *)cv exitPillHitRect]);
+                hitAction = [(KapiPrivacyWallpaperView *)cv hitActionAtLocalPoint:localPt];
             }
         }
 
         if (isClick) {
-            if (inPill) {
-                if (g_exitPillArmed) {
-                    g_exitPillArmed = false;
+            if (hitAction != kKapiExitActionNone) {
+                if (g_armedExitAction == hitAction) {
+                    g_armedExitAction = kKapiExitActionNone;
                     g_exitArmGeneration++;
-                    triggerExit = true;
+                    triggeredAction = hitAction;
                 } else {
-                    g_exitPillArmed = true;
+                    g_armedExitAction = hitAction;
                     uint64_t armGen = ++g_exitArmGeneration;
                     dispatch_after(
                         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3500 * NSEC_PER_MSEC)),
@@ -1427,13 +1509,13 @@ static void HandleLocalPhysicalMouseOnMainThread(
                         ^{
                             std::lock_guard<std::mutex> armLock(g_privacyModeMutex);
                             if (g_exitArmGeneration == armGen) {
-                                g_exitPillArmed = false;
+                                g_armedExitAction = kKapiExitActionNone;
                                 RefreshLocalExitPillViewsLocked();
                             }
                         });
                 }
-            } else if (g_exitPillArmed) {
-                g_exitPillArmed = false;
+            } else if (g_armedExitAction != kKapiExitActionNone) {
+                g_armedExitAction = kKapiExitActionNone;
                 g_exitArmGeneration++;
             }
         }
@@ -1441,9 +1523,13 @@ static void HandleLocalPhysicalMouseOnMainThread(
         RefreshLocalExitPillViewsLocked();
     }
 
-    if (triggerExit) {
+    if (triggeredAction == kKapiExitActionExitOnly) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             KapiOnLocalPrivacyExitHotkey(epoch);
+        });
+    } else if (triggeredAction == kKapiExitActionExitAndDisconnect) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            KapiOnLocalPrivacyExitAndDisconnect(epoch);
         });
     }
 }
@@ -1640,8 +1726,17 @@ extern "C" void MacConfigurePrivacyPresentation(bool useWallpaper,
                                                 const char *wallpaperPathUtf8,
                                                 const char *hotkeyLabelUtf8) {
     uint64_t mySeq = g_privacyPresentationSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    // When ScreenCaptureKit exclusion is supported, render "pure black" mode via the
+    // SCK-excluded black overlay window (kKapiPresetBlack) instead of pitch-black Gamma
+    // blackout so unlocked local desktop users can always see and click the bottom dual
+    // exit/disconnect pills. Lock Screen still automatically enforces Gamma blackout.
+    bool effectiveUseWallpaper = useWallpaper;
     KapiWallpaperPreset nextPreset = ParseKapiWallpaperPreset(presetUtf8);
-    std::string nextPath = (useWallpaper && nextPreset == kKapiPresetCustom && wallpaperPathUtf8 != NULL)
+    if (!useWallpaper && KapiScrapIsSckOsSupported()) {
+        effectiveUseWallpaper = true;
+        nextPreset = kKapiPresetBlack;
+    }
+    std::string nextPath = (effectiveUseWallpaper && nextPreset == kKapiPresetCustom && wallpaperPathUtf8 != NULL)
         ? std::string(wallpaperPathUtf8)
         : std::string();
     std::string nextLabel = (hotkeyLabelUtf8 != NULL) ? std::string(hotkeyLabelUtf8) : std::string();
@@ -1674,7 +1769,7 @@ extern "C" void MacConfigurePrivacyPresentation(bool useWallpaper,
             oldImageToRelease = loadedImage;
             loadedImage = nil;
         } else {
-            g_privacyPrefUseWallpaper = useWallpaper;
+            g_privacyPrefUseWallpaper = effectiveUseWallpaper;
             g_privacyWallpaperPreset = nextPreset;
             g_privacyWallpaperPath = nextPath;
             g_privacyHotkeyLabel = nextLabel;
@@ -1686,7 +1781,7 @@ extern "C" void MacConfigurePrivacyPresentation(bool useWallpaper,
                 g_cachedWallpaperImageStamp = loadedStamp;
             }
             if (g_privacyModeActive) {
-                g_privacyModeWantsWallpaper = useWallpaper;
+                g_privacyModeWantsWallpaper = effectiveUseWallpaper;
                 needSyncActiveSession = true;
             }
         }

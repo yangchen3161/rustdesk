@@ -30,6 +30,7 @@ use std::{
 };
 
 pub(crate) const ADAPTIVE_ROUTE_CACHE_KEY: &str = "mobile-adaptive-route-cache";
+pub(crate) const DESKTOP_ADAPTIVE_ROUTE_CACHE_KEY: &str = "desktop-adaptive-route-cache";
 pub(crate) const ADAPTIVE_RECOVERY_RELAY_FLUTTER_KEY: &str = "mobile-adaptive-recovery-relay";
 pub(crate) const MOBILE_ICE_SERVERS_BACKUP_KEY: &str = "mobile-full-ice-servers-backup";
 pub(crate) const MAX_ADAPTIVE_ROUTE_RECORDS: usize = 32;
@@ -38,6 +39,7 @@ pub(crate) const RELAY_ONLY_PROBE_COOLDOWN_SECS: u64 = 15 * 60;
 pub(crate) const RELAY_ONLY_PROBE_COOLDOWN_MAX_SECS: u64 = 60 * 60;
 
 pub(crate) const COLD_RELAY_FIRST_MS: u64 = 150;
+pub(crate) const DESKTOP_COLD_RELAY_FIRST_MS: u64 = 200;
 pub(crate) const FAST_DIRECT_WINDOW_MS: u64 = 1_200;
 pub(crate) const P2P_RTT_QUALITY_MARGIN_MS: u32 = 15;
 pub(crate) const BG_P2P_PROBE_STABILIZE_DELAY: Duration = Duration::from_secs(1);
@@ -336,6 +338,14 @@ impl AdaptiveRouteCache {
         LocalConfig::set_option(ADAPTIVE_ROUTE_CACHE_KEY.to_owned(), self.to_json());
     }
 
+    pub(crate) fn load_desktop_from_local_config() -> Self {
+        Self::from_json(&LocalConfig::get_option(DESKTOP_ADAPTIVE_ROUTE_CACHE_KEY))
+    }
+
+    pub(crate) fn save_desktop_to_local_config(&self) {
+        LocalConfig::set_option(DESKTOP_ADAPTIVE_ROUTE_CACHE_KEY.to_owned(), self.to_json());
+    }
+
     pub(crate) fn prune_expired(&mut self, now_epoch_secs: u64) {
         self.records.retain(|r| {
             !r.peer.is_empty() && !r.network_fp.is_empty() && r.is_fresh(now_epoch_secs)
@@ -513,6 +523,168 @@ pub(crate) fn plan_mobile_connect(
         relay_delay_ms: base_delay_ms.min(COLD_RELAY_FIRST_MS),
         should_schedule_bg_p2p_probe: has_verified_network,
     }
+}
+
+/// Computes the desktop adaptive connection plan for a connection attempt.
+///
+/// Guardrails:
+/// - Explicit `force_relay` ALWAYS takes `ForcedRelay`.
+/// - Known `RelayOnly` on the current local network skips all direct prep (0ms fast relay)
+///   while inside the exponential cooldown (15m -> 30m -> 60m); once cooldown expires, falls
+///   back to a single 200ms `ColdRelayFirst` attempt so direct P2P self-heals if the network
+///   policy changes without stalling the user.
+/// - Known `Direct` gives P2P a bounded 1200ms race window.
+/// - Cold / unknown network (or after Wi-Fi/VPN/hotspot switch) uses 200ms `ColdRelayFirst`
+///   with parallel relay Happy Eyeballs so LAN P2P (<20ms) still wins outright while
+///   firewalled networks settle on relay in ~250ms instead of hanging 4.5s.
+pub(crate) fn plan_desktop_connect(
+    force_relay: bool,
+    record: Option<&AdaptiveRouteRecord>,
+    base_delay_ms: u64,
+    now_epoch_secs: u64,
+    has_verified_network: bool,
+) -> AdaptiveConnectPlan {
+    if force_relay {
+        return AdaptiveConnectPlan {
+            mode: AdaptiveConnectMode::ForcedRelay,
+            skip_direct_prep: true,
+            relay_delay_ms: 0,
+            should_schedule_bg_p2p_probe: false,
+        };
+    }
+
+    if has_verified_network {
+        if let Some(rec) = record.filter(|r| r.is_fresh(now_epoch_secs)) {
+            return match rec.route {
+                AdaptiveRoute::RelayOnly if rec.is_probe_in_cooldown(now_epoch_secs) => {
+                    AdaptiveConnectPlan {
+                        mode: AdaptiveConnectMode::KnownRelayFastPath,
+                        skip_direct_prep: true,
+                        relay_delay_ms: 0,
+                        should_schedule_bg_p2p_probe: false,
+                    }
+                }
+                AdaptiveRoute::RelayOnly => AdaptiveConnectPlan {
+                    mode: AdaptiveConnectMode::ColdRelayFirst,
+                    skip_direct_prep: false,
+                    relay_delay_ms: base_delay_ms.min(DESKTOP_COLD_RELAY_FIRST_MS),
+                    should_schedule_bg_p2p_probe: false,
+                },
+                AdaptiveRoute::Direct => AdaptiveConnectPlan {
+                    mode: AdaptiveConnectMode::KnownDirect,
+                    skip_direct_prep: false,
+                    relay_delay_ms: base_delay_ms.min(FAST_DIRECT_WINDOW_MS),
+                    should_schedule_bg_p2p_probe: false,
+                },
+            };
+        }
+    }
+
+    AdaptiveConnectPlan {
+        mode: AdaptiveConnectMode::ColdRelayFirst,
+        skip_direct_prep: false,
+        relay_delay_ms: base_delay_ms.min(DESKTOP_COLD_RELAY_FIRST_MS),
+        should_schedule_bg_p2p_probe: false,
+    }
+}
+
+/// Zero-wire-packet kernel routing lookup returning the local source IP used to reach the
+/// rendezvous host (e.g. `desktop:v4:10.119.45.88`). Automatically changes whenever the user
+/// switches between office Wi-Fi, home Wi-Fi, hotspot, or VPN.
+pub(crate) fn desktop_local_network_fingerprint(rendezvous_hint: &str) -> Option<String> {
+    use std::net::{SocketAddr, UdpSocket};
+
+    let candidate_ip = rendezvous_hint
+        .trim()
+        .strip_prefix("ws://")
+        .or_else(|| rendezvous_hint.trim().strip_prefix("wss://"))
+        .unwrap_or_else(|| rendezvous_hint.trim())
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .parse::<SocketAddr>()
+        .ok()
+        .map(|sa| sa.ip())
+        .or_else(|| {
+            let host = rendezvous_hint.trim().split(':').next().unwrap_or("");
+            host.parse::<IpAddr>().ok()
+        });
+
+    let probes: [SocketAddr; 2] = match candidate_ip {
+        Some(IpAddr::V4(v4)) => [
+            SocketAddr::new(IpAddr::V4(v4), 21116),
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 53),
+        ],
+        _ => [
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(116, 62, 224, 127)), 21116),
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 53),
+        ],
+    };
+
+    for target in probes {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    if !local.ip().is_unspecified() && !local.ip().is_loopback() {
+                        return Some(format!("desktop:v4:{}", local.ip()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+static DESKTOP_ROUTE_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<AdaptiveRouteCache>>> =
+    std::sync::OnceLock::new();
+
+fn desktop_route_cache() -> &'static std::sync::Mutex<Option<AdaptiveRouteCache>> {
+    DESKTOP_ROUTE_CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub(crate) fn prepare_desktop_connect_plan(
+    peer: &str,
+    rendezvous_hint: &str,
+    force_relay: bool,
+    base_delay_ms: u64,
+) -> (AdaptiveConnectPlan, Option<String>) {
+    let fp = desktop_local_network_fingerprint(rendezvous_hint);
+    let now_epoch = current_epoch_secs();
+    let mut guard = desktop_route_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(AdaptiveRouteCache::load_desktop_from_local_config);
+    let record = fp
+        .as_deref()
+        .and_then(|key| cache.get(peer, key, now_epoch));
+    let plan = plan_desktop_connect(force_relay, record, base_delay_ms, now_epoch, fp.is_some());
+    (plan, fp)
+}
+
+pub(crate) fn record_desktop_connect_outcome(
+    peer: &str,
+    network_fp: Option<&str>,
+    direct: bool,
+    relay_rtt_ms: Option<u32>,
+    force_relay: bool,
+) {
+    if force_relay || peer.trim().is_empty() {
+        return;
+    }
+    let Some(fp) = network_fp.filter(|s| !s.trim().is_empty()) else {
+        return;
+    };
+    let now_epoch = current_epoch_secs();
+    let mut guard = desktop_route_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(AdaptiveRouteCache::load_desktop_from_local_config);
+    if direct {
+        cache.record_direct(peer, fp, None, None, now_epoch);
+    } else {
+        cache.record_relay_only(peer, fp, relay_rtt_ms, None, now_epoch);
+    }
+    cache.save_desktop_to_local_config();
 }
 
 /// Phase 1 RTT quality gate (strictly apples-to-apples):
@@ -1204,5 +1376,67 @@ impl MobileAdaptiveSessionState {
 impl Drop for MobileAdaptiveSessionState {
     fn drop(&mut self) {
         self.cancel_probe();
+    }
+}
+
+#[cfg(test)]
+mod desktop_adaptive_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_connect_plan_transitions_across_cold_direct_relay_cooldown_and_network_switch() {
+        let mut cache = AdaptiveRouteCache::default();
+        let t0 = 1_750_000_000u64;
+        let base = 2_500u64;
+        let office_fp = "desktop:v4:10.10.20.30";
+        let home_fp = "desktop:v4:192.168.1.50";
+
+        // Cold network -> 200ms ColdRelayFirst.
+        let cold = plan_desktop_connect(false, cache.get("peer1", office_fp, t0), base, t0, true);
+        assert_eq!(cold.mode, AdaptiveConnectMode::ColdRelayFirst);
+        assert!(!cold.skip_direct_prep);
+        assert_eq!(cold.relay_delay_ms, DESKTOP_COLD_RELAY_FIRST_MS);
+
+        // Landing on relay records RelayOnly -> 0ms KnownRelayFastPath during 15m cooldown.
+        cache.record_relay_only("peer1", office_fp, Some(25), None, t0);
+        let fast = plan_desktop_connect(
+            false,
+            cache.get("peer1", office_fp, t0 + 60),
+            base,
+            t0 + 60,
+            true,
+        );
+        assert_eq!(fast.mode, AdaptiveConnectMode::KnownRelayFastPath);
+        assert!(fast.skip_direct_prep);
+        assert_eq!(fast.relay_delay_ms, 0);
+
+        // After 15m cooldown expires -> single 200ms ColdRelayFirst re-probe.
+        let reprobe = plan_desktop_connect(
+            false,
+            cache.get("peer1", office_fp, t0 + RELAY_ONLY_PROBE_COOLDOWN_SECS + 1),
+            base,
+            t0 + RELAY_ONLY_PROBE_COOLDOWN_SECS + 1,
+            true,
+        );
+        assert_eq!(reprobe.mode, AdaptiveConnectMode::ColdRelayFirst);
+        assert!(!reprobe.skip_direct_prep);
+        assert_eq!(reprobe.relay_delay_ms, DESKTOP_COLD_RELAY_FIRST_MS);
+
+        // Switching to a different network immediately escapes RelayOnly without waiting cooldown.
+        let switched = plan_desktop_connect(false, cache.get("peer1", home_fp, t0 + 60), base, t0 + 60, true);
+        assert_eq!(switched.mode, AdaptiveConnectMode::ColdRelayFirst);
+
+        // Direct win promotes to KnownDirect (1200ms window).
+        cache.record_direct("peer1", home_fp, Some(12), None, t0 + 60);
+        let direct = plan_desktop_connect(false, cache.get("peer1", home_fp, t0 + 120), base, t0 + 120, true);
+        assert_eq!(direct.mode, AdaptiveConnectMode::KnownDirect);
+        assert!(!direct.skip_direct_prep);
+        assert_eq!(direct.relay_delay_ms, FAST_DIRECT_WINDOW_MS);
+
+        // Explicit force_relay always takes ForcedRelay.
+        let forced = plan_desktop_connect(true, cache.get("peer1", home_fp, t0 + 120), base, t0 + 120, true);
+        assert_eq!(forced.mode, AdaptiveConnectMode::ForcedRelay);
+        assert!(forced.skip_direct_prep);
+        assert_eq!(forced.relay_delay_ms, 0);
     }
 }

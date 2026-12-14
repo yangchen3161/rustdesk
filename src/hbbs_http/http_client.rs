@@ -11,6 +11,33 @@ use hbb_common::{
     ResultType,
 };
 use reqwest::{blocking::Client as SyncClient, Client as AsyncClient};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
+
+type AsyncClientCacheKey = (u8, bool, Option<(String, String, String)>);
+
+static ASYNC_HTTP_CLIENT_POOL: OnceLock<Mutex<HashMap<AsyncClientCacheKey, AsyncClient>>> =
+    OnceLock::new();
+
+fn async_http_client_pool() -> &'static Mutex<HashMap<AsyncClientCacheKey, AsyncClient>> {
+    ASYNC_HTTP_CLIENT_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn async_client_cache_key(
+    tls_type: TlsType,
+    danger_accept_invalid_cert: bool,
+) -> AsyncClientCacheKey {
+    let tls_tag = match tls_type {
+        TlsType::Plain => 0,
+        TlsType::NativeTls => 1,
+        TlsType::Rustls => 2,
+    };
+    let proxy_key = Config::get_socks().map(|c| (c.proxy, c.username, c.password));
+    (tls_tag, danger_accept_invalid_cert, proxy_key)
+}
 
 macro_rules! configure_http_client {
     ($builder:expr, $tls_type:expr, $danger_accept_invalid_cert:expr, $Client: ty) => {{
@@ -107,8 +134,27 @@ pub fn create_http_client_async(
     tls_type: TlsType,
     danger_accept_invalid_cert: bool,
 ) -> AsyncClient {
-    let builder = AsyncClient::builder();
-    configure_http_client!(builder, tls_type, danger_accept_invalid_cert, AsyncClient)
+    let key = async_client_cache_key(tls_type, danger_accept_invalid_cert);
+    if let Some(cached) = async_http_client_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return cached;
+    }
+    let builder = AsyncClient::builder()
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30));
+    let client = configure_http_client!(builder, tls_type, danger_accept_invalid_cert, AsyncClient);
+    let mut pool = async_http_client_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if pool.len() >= 8 {
+        pool.clear();
+    }
+    pool.insert(key, client.clone());
+    client
 }
 
 pub fn get_url_for_tls<'a>(url: &'a str, proxy_conf: &'a Option<Socks5Server>) -> &'a str {
