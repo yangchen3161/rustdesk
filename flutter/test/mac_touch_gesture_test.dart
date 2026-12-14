@@ -3438,6 +3438,34 @@ void main() {
       expect(ctrl.hasAnyModifier, isFalse);
       expect(notifications, countBeforeSilentClear);
     });
+
+    testWidgets('onSingleTap notifies in both direct-touch and trackpad presets',
+        (tester) async {
+      final sink = _RecordingSink();
+      var tapCount = 0;
+      var preset = MacGesturePreset.directTouchScroll;
+      final controller = MacTouchGestureController(
+        sink: sink,
+        configProvider: () => MacGestureConfig(preset: preset),
+        onSingleTap: () => tapCount++,
+      );
+      try {
+        // Direct touch single tap inside remote rect triggers onSingleTap.
+        controller.handlePointerDown(_down(1, const Offset(120, 200), 0));
+        controller.handlePointerUp(_up(1, const Offset(120, 200), 40));
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(tapCount, 1);
+
+        // Enhanced trackpad single tap also triggers onSingleTap.
+        preset = MacGesturePreset.enhancedTrackpad;
+        controller.handlePointerDown(_down(2, const Offset(140, 220), 200));
+        controller.handlePointerUp(_up(2, const Offset(140, 220), 240));
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(tapCount, 2);
+      } finally {
+        controller.dispose();
+      }
+    });
   });
 }
 

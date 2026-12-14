@@ -66,6 +66,7 @@ class RawTouchGestureDetectorRegion extends StatefulWidget {
   final Widget child;
   final FFI ffi;
   final bool isCamera;
+  final VoidCallback? onRemoteTap;
   late final InputModel inputModel = ffi.inputModel;
   late final FfiModel ffiModel = ffi.ffiModel;
 
@@ -73,6 +74,7 @@ class RawTouchGestureDetectorRegion extends StatefulWidget {
     required this.child,
     required this.ffi,
     this.isCamera = false,
+    this.onRemoteTap,
   });
 
   @override
@@ -146,6 +148,7 @@ class _RawTouchGestureDetectorRegionState
           if (_shouldUseMacTouchSurface()) {
             return MacTouchGestureSurface(
               ffi: ffi,
+              onSingleTap: widget.onRemoteTap,
               child: widget.child,
             );
           }
@@ -206,6 +209,7 @@ class _RawTouchGestureDetectorRegionState
       if (pos != null) {
         await inputModel.tapAt(pos,
             sendDown: lastTapDownDetails != null && !_touchModePanStarted);
+        widget.onRemoteTap?.call();
       }
     }
   }
@@ -227,6 +231,7 @@ class _RawTouchGestureDetectorRegionState
       }
       // Mobile, "Mouse mode"
       await inputModel.tap(MouseButtons.left);
+      widget.onRemoteTap?.call();
     }
   }
 

@@ -339,6 +339,122 @@ void main() {
       );
       expect(eval.action, KapiUpdateAction.optionalUpdate);
     });
+
+    test('handles Android --split-per-abi (+2000) versionCode compatibility accurately',
+        () {
+      final androidSplit2233 = parseKapiUpdateManifest(
+        _sampleManifest(mobile: {
+          'android': {
+            'version': '1.5.3+2233',
+            'minVersion': '1.5.3+2233',
+            'downloadUrl':
+                'https://pkgm.kapi.work/s/a/4-G35o81GGelH4AaxNolRD82iOeB7lYXwrTOgvsf13o',
+          },
+        }),
+        platform: KapiUpdatePlatform.android,
+      )!;
+
+      // Installed split arm64 1.5.3+2230 (< 2233) -> forceUpdate.
+      expect(
+        evaluateKapiUpdatePolicy(
+          currentVersion: '1.5.3+2230',
+          remote: androidSplit2233,
+        ).action,
+        KapiUpdateAction.forceUpdate,
+      );
+      // Installed split arm64 1.5.3+2233 == 2233 -> upToDate.
+      expect(
+        evaluateKapiUpdatePolicy(
+          currentVersion: '1.5.3+2233',
+          remote: androidSplit2233,
+        ).action,
+        KapiUpdateAction.upToDate,
+      );
+      // Installed universal/debug 1.5.3+233 vs split 1.5.3+2233 -> upToDate (no loop).
+      expect(
+        evaluateKapiUpdatePolicy(
+          currentVersion: '1.5.3+233',
+          remote: androidSplit2233,
+        ).action,
+        KapiUpdateAction.upToDate,
+      );
+      // Installed universal/debug 1.5.3+230 vs split 1.5.3+2233 -> forceUpdate.
+      expect(
+        evaluateKapiUpdatePolicy(
+          currentVersion: '1.5.3+230',
+          remote: androidSplit2233,
+        ).action,
+        KapiUpdateAction.forceUpdate,
+      );
+
+      // Split arm64 1.5.3+2233 vs manifest accidentally using logical 1.5.3+236 -> optionalUpdate.
+      final androidLogical236 = parseKapiUpdateManifest(
+        _sampleManifest(mobile: {
+          'android': {
+            'version': '1.5.3+236',
+            'downloadUrl': 'https://pkgm.kapi.work/s/a/tok',
+          },
+        }),
+        platform: KapiUpdatePlatform.android,
+      )!;
+      expect(
+        evaluateKapiUpdatePolicy(
+          currentVersion: '1.5.3+2233',
+          remote: androidLogical236,
+        ).action,
+        KapiUpdateAction.optionalUpdate,
+      );
+      expect(
+        evaluateKapiUpdatePolicy(
+          currentVersion: '1.5.3+2236',
+          remote: androidLogical236,
+        ).action,
+        KapiUpdateAction.upToDate,
+      );
+
+      // Non-split monotonic transition 999 -> 1001 stays strictly ordered.
+      expect(
+        compareKapiVersionsForPlatform(
+          KapiReleaseVersion.tryParse('1.5.3+999')!,
+          KapiReleaseVersion.tryParse('1.5.3+1001')!,
+          platform: KapiUpdatePlatform.android,
+        ),
+        lessThan(0),
+      );
+
+      // iOS does NOT apply Android ABI split normalization.
+      final ios236 = parseKapiUpdateManifest(
+        _sampleManifest(mobile: {
+          'ios': {
+            'version': '1.5.3+236',
+            'minVersion': '1.5.3+233',
+            'downloadUrl': 'itms-beta://',
+          },
+        }),
+        platform: KapiUpdatePlatform.ios,
+      )!;
+      expect(
+        evaluateKapiUpdatePolicy(
+          currentVersion: '1.5.3+230',
+          remote: ios236,
+        ).action,
+        KapiUpdateAction.forceUpdate,
+      );
+      expect(
+        evaluateKapiUpdatePolicy(
+          currentVersion: '1.5.3+233',
+          remote: ios236,
+        ).action,
+        KapiUpdateAction.optionalUpdate,
+      );
+      expect(
+        evaluateKapiUpdatePolicy(
+          currentVersion: '1.5.3+236',
+          remote: ios236,
+        ).action,
+        KapiUpdateAction.upToDate,
+      );
+    });
   });
 
   group('Info.plist parsing & safe target checks', () {

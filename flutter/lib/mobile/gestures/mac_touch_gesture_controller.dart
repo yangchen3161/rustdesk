@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
@@ -94,6 +95,7 @@ class MacTouchGestureController {
   final MacGestureConfig Function() configProvider;
   final String Function()? peerPlatformProvider;
   final MacTouchFeedbackBus? feedback;
+  final VoidCallback? onSingleTap;
   final Duration clickPulseDuration;
   final Duration autoCopyDelay;
 
@@ -171,6 +173,7 @@ class MacTouchGestureController {
     this.runTapSequence = _runTapImmediately,
     this.peerPlatformProvider,
     this.feedback,
+    this.onSingleTap,
     this.clickPulseDuration = kDefaultClickPulse,
     this.autoCopyDelay = kAutoCopyAfterReleaseDelay,
   });
@@ -937,12 +940,14 @@ class MacTouchGestureController {
             feedback?.emitRipple(tapPos, kind: MacTouchRippleKind.leftTap);
             unawaited(runTapSequence(
                 () => _performDirectTap(tapPos, downPos: track.downPosition)));
+            onSingleTap?.call();
           }
         } else {
           _recordTapForPotentialDoubleTap(tapPos, event.timeStamp);
           feedback?.showReticle(sticky: false);
           unawaited(
               runTapSequence(() => _performPulsedClick(MouseButtons.left)));
+          onSingleTap?.call();
         }
         break;
       case MacGesturePhase.longPressArmed:

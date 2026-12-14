@@ -673,4 +673,193 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('Mobile lock-screen banner & tap advisor', () {
+    test('KapiMobileLockTapAdvisor guides taps with cooldown and restores dismissed banner',
+        () {
+      final advisor = KapiMobileLockTapAdvisor(
+        toastCooldown: const Duration(seconds: 3),
+        queryCooldown: const Duration(milliseconds: 1500),
+      );
+      final t0 = DateTime(2026, 12, 14, 12, 0, 0);
+
+      // Unlocked host -> noop.
+      const unlocked = KapiRemoteAutoUnlockState(
+        supported: true,
+        screenLocked: false,
+        autoUnlockConfigured: false,
+        isPrelogin: false,
+        osUsername: 'alice',
+        promptRecommended: false,
+        promptReason: '',
+      );
+      final dUnlocked = advisor.onTap(
+        state: unlocked,
+        isZh: true,
+        bannerDismissed: true,
+        now: t0,
+      );
+      expect(dUnlocked.shouldRestoreBanner, isFalse);
+      expect(dUnlocked.toastMessage, isNull);
+      expect(dUnlocked.shouldRefreshLockState, isFalse);
+
+      // Locked host, banner previously dismissed -> restores banner + toast + query.
+      const locked = KapiRemoteAutoUnlockState(
+        supported: true,
+        screenLocked: true,
+        autoUnlockConfigured: false,
+        isPrelogin: false,
+        osUsername: 'alice',
+        promptRecommended: false,
+        promptReason: '',
+      );
+      final d1 = advisor.onTap(
+        state: locked,
+        isZh: true,
+        bannerDismissed: true,
+        now: t0,
+      );
+      expect(d1.shouldRestoreBanner, isTrue);
+      expect(d1.toastMessage, contains('解锁电脑'));
+      expect(d1.shouldRefreshLockState, isTrue);
+
+      // Rapid second tap 500ms later -> suppresses duplicate toast & query.
+      final d2 = advisor.onTap(
+        state: locked,
+        isZh: true,
+        bannerDismissed: false,
+        now: t0.add(const Duration(milliseconds: 500)),
+      );
+      expect(d2.shouldRestoreBanner, isFalse);
+      expect(d2.toastMessage, isNull);
+      expect(d2.shouldRefreshLockState, isFalse);
+
+      // Tap after 2s -> refreshes lock state but still respects 3s toast cooldown.
+      final d3 = advisor.onTap(
+        state: locked,
+        isZh: true,
+        bannerDismissed: false,
+        now: t0.add(const Duration(seconds: 2)),
+      );
+      expect(d3.toastMessage, isNull);
+      expect(d3.shouldRefreshLockState, isTrue);
+
+      // Tap after 3.5s on prelogin -> emits prelogin keyboard hint.
+      const prelogin = KapiRemoteAutoUnlockState(
+        supported: true,
+        screenLocked: true,
+        autoUnlockConfigured: false,
+        isPrelogin: true,
+        osUsername: 'alice',
+        promptRecommended: false,
+        promptReason: '',
+      );
+      final d4 = advisor.onTap(
+        state: prelogin,
+        isZh: true,
+        bannerDismissed: false,
+        now: t0.add(const Duration(milliseconds: 3500)),
+      );
+      expect(d4.toastMessage, contains('打开键盘'));
+      expect(d4.shouldRefreshLockState, isTrue);
+    });
+
+    testWidgets('KapiMobileLockScreenBanner shows unlock + keyboard actions and handles dismiss',
+        (tester) async {
+      var unlockTapped = false;
+      var keyboardTapped = false;
+      var dismissed = false;
+
+      const locked = KapiRemoteAutoUnlockState(
+        supported: true,
+        screenLocked: true,
+        autoUnlockConfigured: false,
+        isPrelogin: false,
+        osUsername: 'alice',
+        promptRecommended: false,
+        promptReason: '',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Stack(
+              children: [
+                KapiMobileLockScreenBanner(
+                  state: locked,
+                  isZh: true,
+                  onUnlock: () => unlockTapped = true,
+                  onOpenKeyboard: () => keyboardTapped = true,
+                  onDismiss: () => dismissed = true,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      expect(find.byKey(const Key('kapi_mobile_lock_screen_banner')),
+          findsOneWidget);
+      expect(find.text('被控端已锁屏'), findsOneWidget);
+      expect(find.text('解锁电脑'), findsOneWidget);
+      expect(find.text('键盘'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('kapi_mobile_lock_banner_unlock_btn')));
+      await tester.tap(find.byKey(const Key('kapi_mobile_lock_banner_keyboard_btn')));
+      await tester.tap(find.byKey(const Key('kapi_mobile_lock_banner_dismiss_btn')));
+      await tester.pump();
+
+      expect(unlockTapped, isTrue);
+      expect(keyboardTapped, isTrue);
+      expect(dismissed, isTrue);
+    });
+
+    testWidgets('KapiMobileLockScreenBanner prelogin mode omits unlock button and fits 320px width',
+        (tester) async {
+      tester.view.physicalSize = const Size(320, 568);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      var keyboardTapped = false;
+      const prelogin = KapiRemoteAutoUnlockState(
+        supported: true,
+        screenLocked: true,
+        autoUnlockConfigured: false,
+        isPrelogin: true,
+        osUsername: 'alice',
+        promptRecommended: false,
+        promptReason: '',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Stack(
+              children: [
+                KapiMobileLockScreenBanner(
+                  state: prelogin,
+                  isZh: true,
+                  onUnlock: null,
+                  onOpenKeyboard: () => keyboardTapped = true,
+                  onDismiss: () {},
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('重启后待登录'), findsOneWidget);
+      expect(find.byKey(const Key('kapi_mobile_lock_banner_unlock_btn')),
+          findsNothing);
+      expect(find.text('打开键盘'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('kapi_mobile_lock_banner_keyboard_btn')));
+      expect(keyboardTapped, isTrue);
+      expect(tester.takeException(), isNull);
+    });
+  });
 }
