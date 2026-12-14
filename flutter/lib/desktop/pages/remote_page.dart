@@ -1432,8 +1432,19 @@ class _ImagePaintState extends State<ImagePaint> {
               child: child);
         });
     if (c.imageOverflow.isTrue && c.scrollStyle != ScrollStyle.scrollauto) {
-      final paintWidth = c.getDisplayWidth() * s;
-      final paintHeight = c.getDisplayHeight() * s;
+      final rawPaintWidth = c.getDisplayWidth() * s;
+      final rawPaintHeight = c.getDisplayHeight() * s;
+      // Snap sub-pixel rounding overshoot (<= 0.5px) on an exact-fit axis to
+      // `c.size` so Row/Column in `_buildCrossScrollbarFromLayout` never
+      // triggers Debug RenderFlex overflow warnings.
+      final paintWidth = (rawPaintWidth > c.size.width &&
+              rawPaintWidth - c.size.width <= 0.5)
+          ? c.size.width
+          : rawPaintWidth;
+      final paintHeight = (rawPaintHeight > c.size.height &&
+              rawPaintHeight - c.size.height <= 0.5)
+          ? c.size.height
+          : rawPaintHeight;
       final paintSize = Size(paintWidth, paintHeight);
       final paintWidget =
           m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
