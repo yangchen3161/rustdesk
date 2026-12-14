@@ -298,6 +298,8 @@ class KapiUpdateDialog extends StatelessWidget {
         final viewport = MediaQuery.sizeOf(context);
         final compact = viewport.width < 420 || viewport.height < 420;
         final inset = compact ? 12.0 : 20.0;
+        final maxDialogWidth =
+            (viewport.width - inset * 2).clamp(240.0, 440.0);
         final maxDialogHeight =
             (viewport.height - inset * 2).clamp(180.0, 680.0);
 
@@ -312,12 +314,14 @@ class KapiUpdateDialog extends StatelessWidget {
             backgroundColor: Colors.transparent,
             elevation: 0,
             insetPadding: EdgeInsets.all(inset),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: 440,
-                maxHeight: maxDialogHeight,
-              ),
-              child: Container(
+            child: RepaintBoundary(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: maxDialogWidth,
+                  maxWidth: maxDialogWidth,
+                  maxHeight: maxDialogHeight,
+                ),
+                child: Container(
                 key: Key(
                   isForce
                       ? 'kapi_force_update_dialog'
@@ -514,6 +518,9 @@ class KapiUpdateDialog extends StatelessWidget {
                             style: TextStyle(
                               fontSize: 12,
                               height: 1.4,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
                               color:
                                   progress.phase == KapiUpdateInstallPhase.error
                                       ? p.danger
@@ -595,7 +602,8 @@ class KapiUpdateDialog extends StatelessWidget {
                           ),
                         ],
                       ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -826,4 +834,416 @@ class KapiForceUpdateGateState extends State<KapiForceUpdateGate> {
 
   @override
   Widget build(BuildContext context) => widget.child;
+}
+
+/// Compact About & Check-for-Updates modal triggered from the subtle bottom-left
+/// version bar in KapiDesk's desktop sidebar. Displays the full minor release
+/// version (e.g. `v1.5.3-kapi.25` / `v1.5.5-kapi.6`) and live update status.
+Future<void> showKapiAboutUpdateDialog(
+  BuildContext context, {
+  required KapiAppUpdateController controller,
+  required String currentVersion,
+  String? buildDate,
+  String? platformLabel,
+  bool? forceZh,
+}) {
+  return showDialog<void>(
+    context: context,
+    barrierDismissible: true,
+    useRootNavigator: true,
+    barrierColor: Colors.black.withOpacity(0.42),
+    builder: (dialogCtx) => KapiAboutUpdateDialog(
+      controller: controller,
+      currentVersion: currentVersion,
+      buildDate: buildDate,
+      platformLabel: platformLabel,
+      forceZh: forceZh,
+      onClose: () {
+        if (dialogCtx.mounted) {
+          Navigator.of(dialogCtx).pop();
+        }
+      },
+      onLaunchUpdateDialog: () {
+        if (dialogCtx.mounted) {
+          Navigator.of(dialogCtx).pop();
+        }
+        unawaited(showKapiUpdateDialog(
+          context,
+          controller: controller,
+          autoStart: !controller.isInstalling,
+          forceZh: forceZh,
+          preserveExistingProgress: controller.isInstalling,
+        ));
+      },
+    ),
+  );
+}
+
+class KapiAboutUpdateDialog extends StatefulWidget {
+  final KapiAppUpdateController controller;
+  final String currentVersion;
+  final String? buildDate;
+  final String? platformLabel;
+  final bool? forceZh;
+  final VoidCallback? onClose;
+  final VoidCallback? onLaunchUpdateDialog;
+
+  const KapiAboutUpdateDialog({
+    super.key,
+    required this.controller,
+    required this.currentVersion,
+    this.buildDate,
+    this.platformLabel,
+    this.forceZh,
+    this.onClose,
+    this.onLaunchUpdateDialog,
+  });
+
+  @override
+  State<KapiAboutUpdateDialog> createState() => _KapiAboutUpdateDialogState();
+}
+
+class _KapiAboutUpdateDialogState extends State<KapiAboutUpdateDialog> {
+  bool _checking = false;
+  String? _statusFeedback;
+  bool _feedbackIsError = false;
+
+  Future<void> _checkNow(bool isZh) async {
+    if (_checking) return;
+    setState(() {
+      _checking = true;
+      _statusFeedback = null;
+      _feedbackIsError = false;
+    });
+    try {
+      final eval = await widget.controller.checkNow(userInitiated: true);
+      if (!mounted) return;
+      if (eval.hasUpdate) {
+        setState(() {
+          _statusFeedback = null;
+          _feedbackIsError = false;
+        });
+      } else if (widget.controller.lastCheckFailed) {
+        setState(() {
+          _statusFeedback = isZh
+              ? '检查更新失败，请检查网络后重试'
+              : 'Failed to check for updates. Please retry.';
+          _feedbackIsError = true;
+        });
+      } else {
+        final ver = eval.currentVersion.trim().isNotEmpty
+            ? eval.currentVersion.trim()
+            : widget.currentVersion.trim();
+        setState(() {
+          _statusFeedback = isZh
+              ? '检查完成：当前已是最新版本${ver.isNotEmpty ? ' v$ver' : ''}'
+              : 'Up to date${ver.isNotEmpty ? ' (v$ver)' : ''}';
+          _feedbackIsError = false;
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _checking = false);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: widget.controller,
+      builder: (context, _) {
+        final isZh = _kapiUpdateUseZh(context, forceZh: widget.forceZh);
+        final p = KapiDesktopPalette.of(context);
+        final controllerVer = widget.controller.currentVersion.trim();
+        final fullVer = controllerVer.isNotEmpty
+            ? controllerVer
+            : widget.currentVersion.trim();
+        final entry = widget.controller.remote;
+        final hasUpdate = widget.controller.evaluation.hasUpdate && entry != null;
+        final isChecking = _checking || widget.controller.isChecking;
+        final isInstalling = widget.controller.isInstalling;
+        final viewport = MediaQuery.sizeOf(context);
+        final dialogWidth = (viewport.width - 32).clamp(280.0, 440.0);
+
+        return Dialog(
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          insetPadding: const EdgeInsets.all(16),
+          child: RepaintBoundary(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                minWidth: dialogWidth,
+                maxWidth: dialogWidth,
+              ),
+              child: Container(
+                key: const Key('kapi_about_update_dialog'),
+                padding: const EdgeInsets.all(20),
+                decoration: BoxDecoration(
+                  color: p.surface,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: p.borderStrong),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withOpacity(0.26),
+                      blurRadius: 32,
+                      offset: const Offset(0, 14),
+                    ),
+                  ],
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Container(
+                          width: 40,
+                          height: 40,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(10),
+                            gradient: const LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: [Color(0xFF3B82F6), Color(0xFF1D4ED8)],
+                            ),
+                          ),
+                          alignment: Alignment.center,
+                          child: const Text(
+                            'K',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 19,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'KapiDesk',
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w700,
+                                  color: p.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              SelectableText(
+                                fullVer.isNotEmpty
+                                    ? '${isZh ? '当前版本' : 'Version'} v$fullVer${widget.platformLabel != null && widget.platformLabel!.isNotEmpty ? ' · ${widget.platformLabel}' : ''}'
+                                    : (widget.platformLabel ?? ''),
+                                key: const Key('kapi_about_version_text'),
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: p.textSecondary,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                              if (widget.buildDate != null &&
+                                  widget.buildDate!.trim().isNotEmpty) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  '${isZh ? '构建时间' : 'Built'}: ${widget.buildDate!.trim()}',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: p.textMuted,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        InkWell(
+                          key: const Key('kapi_about_close_btn'),
+                          borderRadius: BorderRadius.circular(7),
+                          onTap: () {
+                            if (widget.onClose != null) {
+                              widget.onClose!();
+                            } else {
+                              Navigator.of(context).maybePop();
+                            }
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.all(4),
+                            child: Icon(
+                              Icons.close_rounded,
+                              size: 18,
+                              color: p.textMuted,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: hasUpdate ? p.accentSoft : p.windowBg,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: hasUpdate
+                              ? p.accent.withOpacity(0.32)
+                              : p.border,
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (hasUpdate) ...[
+                            Text(
+                              isZh
+                                  ? '发现新版本 v${entry.version}'
+                                  : 'New version v${entry.version} available',
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                                color: p.accentText,
+                              ),
+                            ),
+                            if (entry.releaseNotes != null &&
+                                entry.releaseNotes!.trim().isNotEmpty) ...[
+                              const SizedBox(height: 4),
+                              Text(
+                                entry.releaseNotes!.trim(),
+                                maxLines: 4,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  height: 1.45,
+                                  color: p.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ] else ...[
+                            Row(
+                              children: [
+                                Container(
+                                  width: 7,
+                                  height: 7,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: _feedbackIsError
+                                        ? p.danger
+                                        : p.green,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    _statusFeedback ??
+                                        (isZh
+                                            ? '当前已是最新版本${fullVer.isNotEmpty ? ' v$fullVer' : ''}'
+                                            : 'Up to date${fullVer.isNotEmpty ? ' (v$fullVer)' : ''}'),
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: _feedbackIsError
+                                          ? p.danger
+                                          : p.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        TextButton(
+                          key: const Key('kapi_about_download_page_btn'),
+                          onPressed: () {
+                            unawaited(
+                                widget.controller.openFallbackDownloadPage());
+                          },
+                          child: Text(
+                            isZh ? '打开下载页' : 'Download Page',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: p.accentText,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        if (hasUpdate)
+                          ElevatedButton(
+                            key: const Key('kapi_about_update_now_btn'),
+                            onPressed: widget.onLaunchUpdateDialog ??
+                                () {
+                                  unawaited(widget.controller.performUpdate());
+                                },
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: p.accent,
+                              foregroundColor: Colors.white,
+                              elevation: 0,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 9,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                            ),
+                            child: Text(
+                              isInstalling
+                                  ? (isZh ? '查看更新进度' : 'View Progress')
+                                  : (isZh ? '立即更新并重启' : 'Update & Restart'),
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          )
+                        else
+                          ElevatedButton(
+                            key: const Key('kapi_about_check_now_btn'),
+                            onPressed: isChecking
+                                ? null
+                                : () => unawaited(_checkNow(isZh)),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: p.accent,
+                              foregroundColor: Colors.white,
+                              elevation: 0,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 9,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                            ),
+                            child: Text(
+                              isChecking
+                                  ? (isZh ? '正在检查…' : 'Checking…')
+                                  : (isZh ? '检查更新' : 'Check for Updates'),
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
 }

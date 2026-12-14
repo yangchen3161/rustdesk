@@ -200,7 +200,6 @@ enum MobilePeerMenuAction {
   copyId,
   fileTransfer,
   shareDevice,
-  toggleFavorite,
   addToMyDevices,
   rename,
   forgetPassword,
@@ -218,12 +217,10 @@ String resolveMobilePeerDisplayName(Peer peer) {
   return formatID(peer.id);
 }
 
-/// Applies user-defined drag order while strictly preserving the invariant that
-/// all favorited devices stay pinned above all non-favorited devices.
+/// Applies user-defined drag order across all entries in the tab.
 ///
-/// Within each partition (favorites / non-favorites), peers present in
-/// [savedOrderIds] follow their saved order, and any unseen peers preserve
-/// their original relative order after the ordered ones.
+/// Peers present in [savedOrderIds] follow their saved order, and any unseen
+/// peers preserve their original relative order after the ordered ones.
 List<MobileHomePeerEntry> applyMobilePeerCustomOrder(
   List<MobileHomePeerEntry> entries,
   List<String> savedOrderIds,
@@ -236,16 +233,9 @@ List<MobileHomePeerEntry> applyMobilePeerCustomOrder(
     rankById[norm] = rankById.length;
   }
 
-  final favs = <(int, MobileHomePeerEntry)>[];
-  final others = <(int, MobileHomePeerEntry)>[];
-  for (var i = 0; i < entries.length; i++) {
-    final entry = entries[i];
-    if (entry.isFavorite) {
-      favs.add((i, entry));
-    } else {
-      others.add((i, entry));
-    }
-  }
+  final indexed = [
+    for (var i = 0; i < entries.length; i++) (i, entries[i]),
+  ];
 
   int compareIndexed((int, MobileHomePeerEntry) a, (int, MobileHomePeerEntry) b) {
     if (rankById.isNotEmpty) {
@@ -258,12 +248,8 @@ List<MobileHomePeerEntry> applyMobilePeerCustomOrder(
     return a.$1.compareTo(b.$1);
   }
 
-  favs.sort(compareIndexed);
-  others.sort(compareIndexed);
-  return [
-    for (final item in favs) item.$2,
-    for (final item in others) item.$2,
-  ];
+  indexed.sort(compareIndexed);
+  return [for (final item in indexed) item.$2];
 }
 
 @immutable
@@ -283,8 +269,7 @@ class MobilePeerReorderOutcome {
 }
 
 /// Computes a drag-and-drop reorder using Flutter `ReorderableListView`'s
-/// `(oldIndex, newIndex)` convention while enforcing that favorited devices
-/// always remain strictly above non-favorited devices.
+/// `(oldIndex, newIndex)` convention across all entries in the tab.
 MobilePeerReorderOutcome reorderMobilePeerListWithinFavoritePartition({
   required List<MobileHomePeerEntry> entries,
   required int oldIndex,
@@ -303,43 +288,20 @@ MobilePeerReorderOutcome reorderMobilePeerListWithinFavoritePartition({
   }
   adjustedNew = adjustedNew.clamp(0, entries.length - 1);
 
-  final favCount = entries.where((e) => e.isFavorite).length;
-  final draggedIsFavorite = entries[oldIndex].isFavorite;
-
-  final int minIndex;
-  final int maxIndex;
-  if (draggedIsFavorite) {
-    minIndex = 0;
-    maxIndex = favCount > 0 ? favCount - 1 : 0;
-  } else {
-    minIndex = favCount;
-    maxIndex = entries.length - 1;
-  }
-
-  final clampedNew = adjustedNew.clamp(minIndex, maxIndex);
-  final clamped = clampedNew != adjustedNew;
-
-  if (clampedNew == oldIndex) {
-    return MobilePeerReorderOutcome(
+  if (adjustedNew == oldIndex) {
+    return const MobilePeerReorderOutcome(
       updatedOrderIds: null,
-      clampedByFavoriteBoundary: clamped,
+      clampedByFavoriteBoundary: false,
     );
   }
 
   final reordered = List<MobileHomePeerEntry>.of(entries);
   final moved = reordered.removeAt(oldIndex);
-  reordered.insert(clampedNew, moved);
+  reordered.insert(adjustedNew, moved);
 
   final merged = <String>[];
   final seen = <String>{};
-  // Always emit favorites first followed by non-favorites so the output
-  // upholds the invariant even if a caller passes an unpartitioned list.
-  for (final e in [
-    for (final item in reordered)
-      if (item.isFavorite) item,
-    for (final item in reordered)
-      if (!item.isFavorite) item,
-  ]) {
+  for (final e in reordered) {
     final norm = normalizePeerId(e.peer.id);
     if (norm.isNotEmpty && seen.add(norm)) {
       merged.add(norm);
@@ -357,7 +319,7 @@ MobilePeerReorderOutcome reorderMobilePeerListWithinFavoritePartition({
 
   return MobilePeerReorderOutcome(
     updatedOrderIds: merged,
-    clampedByFavoriteBoundary: clamped,
+    clampedByFavoriteBoundary: false,
   );
 }
 
@@ -595,13 +557,6 @@ List<MobilePeerMenuItemSpec> buildMobilePeerMenuSpecs({
       MobilePeerMenuItemSpec(
         action: MobilePeerMenuAction.addToMyDevices,
         label: isZh ? '保存到我的设备' : 'Add to My Devices',
-      )
-    else
-      MobilePeerMenuItemSpec(
-        action: MobilePeerMenuAction.toggleFavorite,
-        label: entry.isFavorite
-            ? (isZh ? '取消收藏' : 'Remove favorite')
-            : (isZh ? '收藏' : 'Favorite'),
       ),
     if (canRename)
       MobilePeerMenuItemSpec(
@@ -1055,11 +1010,6 @@ MobileHomeSections buildMobileHomeSections({
     for (final peer in effectiveLanPeers) peer.id: PeerTabIndex.lan,
     for (final peer in favPeers) peer.id: PeerTabIndex.fav,
   };
-  final allFavoriteIds = <String>{
-    ...favIds,
-    for (final id in accountFavoriteIds)
-      if (id.isNotEmpty) id,
-  };
 
   MobileHomePeerEntry entryFor(
     Peer accountPeer,
@@ -1115,38 +1065,28 @@ MobileHomeSections buildMobileHomeSections({
     syncedPersonalRaw.add(entryFor(
       peer,
       tab,
-      isFav: allFavoriteIds.contains(peer.id),
+      isFav: false,
     ));
   }
   final syncedPersonal = <MobileHomePeerEntry>[
     for (final e in syncedPersonalRaw)
-      if (e.isFavorite && e.peer.ownedByMe) e,
+      if (e.peer.ownedByMe) e,
     for (final e in syncedPersonalRaw)
-      if (e.isFavorite && !e.peer.ownedByMe) e,
-    for (final e in syncedPersonalRaw)
-      if (!e.isFavorite && e.peer.ownedByMe) e,
-    for (final e in syncedPersonalRaw)
-      if (!e.isFavorite && !e.peer.ownedByMe) e,
+      if (!e.peer.ownedByMe) e,
   ];
 
-  final sharedRaw = <MobileHomePeerEntry>[];
+  final shared = <MobileHomePeerEntry>[];
   for (final input in sharedById.values) {
     if (!seen.add(input.peer.id)) continue;
     final tab = sharedAbIds.contains(input.peer.id)
         ? PeerTabIndex.ab
         : PeerTabIndex.group;
-    sharedRaw.add(entryFor(
+    shared.add(entryFor(
       input.peer,
       tab,
-      isFav: allFavoriteIds.contains(input.peer.id),
+      isFav: false,
     ));
   }
-  final shared = <MobileHomePeerEntry>[
-    for (final e in sharedRaw)
-      if (e.isFavorite) e,
-    for (final e in sharedRaw)
-      if (!e.isFavorite) e,
-  ];
 
   final remainingRecent = <MobileHomePeerEntry>[
     for (final entry in favorites)
@@ -1185,7 +1125,7 @@ bool _useChineseLabels(BuildContext context) {
 class MobileHomeSectionsList extends StatefulWidget {
   final MobileHomeSections sections;
   final void Function(MobileHomePeerEntry entry) onTapPeer;
-  final void Function(MobileHomePeerEntry entry) onToggleFavorite;
+  final void Function(MobileHomePeerEntry entry)? onToggleFavorite;
   final void Function(MobileHomePeerEntry entry, Offset globalPosition)?
       onOpenMenu;
   final VoidCallback? onTapNewConnection;
@@ -1217,7 +1157,7 @@ class MobileHomeSectionsList extends StatefulWidget {
     super.key,
     required this.sections,
     required this.onTapPeer,
-    required this.onToggleFavorite,
+    this.onToggleFavorite,
     this.onOpenMenu,
     this.onTapNewConnection,
     this.onRefresh,
@@ -2048,28 +1988,6 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                         ),
                       ],
                     ),
-                  ),
-                  IconButton(
-                    key: Key('mobile_peer_star_${peer.id}'),
-                    tooltip: entry.isFavorite
-                        ? (isZh ? '取消收藏' : 'Remove from Favorites')
-                        : (isZh ? '加入收藏' : 'Add to Favorites'),
-                    style: IconButton.styleFrom(
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    padding: const EdgeInsets.all(6),
-                    constraints:
-                        const BoxConstraints(minWidth: 34, minHeight: 36),
-                    icon: Icon(
-                      entry.isFavorite
-                          ? Icons.star_rounded
-                          : Icons.star_outline_rounded,
-                      size: 20,
-                      color: entry.isFavorite
-                          ? const Color(0xFFF59E0B)
-                          : theme.colorScheme.onSurface.withOpacity(0.32),
-                    ),
-                    onPressed: () => widget.onToggleFavorite(entry),
                   ),
                   if (widget.onOpenMenu != null)
                     GestureDetector(
@@ -3874,32 +3792,6 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
         gFFI.abModel.hasLoadedCacheForCurrentSession;
   }
 
-  Future<void> _handleToggleFavorite(
-      MobileHomePeerEntry entry, String sessionKey) async {
-    final favs = (await bind.mainGetFav()).toList();
-    if (!_canUseEntry(entry, sessionKey)) return;
-    final isZh = _useChineseLabels(context);
-    if (entry.isFavorite) {
-      if (favs.remove(entry.peer.id)) {
-        await bind.mainStoreFav(favs: favs);
-      }
-      await MobileImportedPeersStore.setFav(entry.peer.id, false);
-      showToast(isZh ? '已取消收藏' : translate('Remove from Favorites'));
-    } else {
-      if (!favs.contains(entry.peer.id)) {
-        favs.add(entry.peer.id);
-        await bind.mainStoreFav(favs: favs);
-      }
-      await MobileImportedPeersStore.setFav(entry.peer.id, true);
-      showToast(isZh ? '已置顶到收藏' : translate('Add to Favorites'));
-    }
-    bind.mainLoadFavPeers();
-    bind.mainLoadRecentPeers();
-    if (mounted && sessionKey.isNotEmpty && sessionKey == _currentSessionKey()) {
-      setState(() => _accountFavoriteIds = favs);
-    }
-  }
-
   Future<void> _handleTapPeer(MobileHomePeerEntry entry, String sessionKey,
       {bool isFileTransfer = false}) async {
     if (entry.isShared || entry.isSyncedPersonal) {
@@ -4065,9 +3957,6 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
           _prunePeerFromSavedOrder(peer.id, scopeKey: menuScopeKey);
           showToast(isZh ? '已解绑设备' : 'Device unbound');
         }
-        break;
-      case MobilePeerMenuAction.toggleFavorite:
-        await _handleToggleFavorite(entry, sessionKey);
         break;
       case MobilePeerMenuAction.addToMyDevices:
         final personalName = gFFI.abModel.personalAddressBookName();
@@ -4252,12 +4141,6 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
         myPeerId: _myPeerId,
         customOrderByTab: _peerOrdersByTab,
         onReorderPeers: _handleReorderPeers,
-        onReorderBlockedByFavorites: () {
-          final isZh = _useChineseLabels(context);
-          showToast(
-            isZh ? '已收藏设备固定置顶' : 'Favorites stay pinned on top',
-          );
-        },
         pendingPreLoginCount: pendingCount,
         isSyncingPreLogin: isSyncing,
         onSelectTab: (tab) {
@@ -4270,7 +4153,6 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
         onDismissPreLoginPeers: () =>
             unawaited(gFFI.abModel.dismissPendingPreLoginPeers()),
         onTapPeer: (entry) => _handleTapPeer(entry, sessionKey),
-        onToggleFavorite: (entry) => _handleToggleFavorite(entry, sessionKey),
         onOpenMenu: (entry, pos) => _handleOpenMenu(entry, pos, sessionKey),
         onTapNewConnection: widget.onTapNewConnection,
         onRefresh: _handleRefresh,

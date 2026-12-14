@@ -20,7 +20,7 @@ class InstallPage extends StatefulWidget {
 }
 
 class _InstallPageState extends State<InstallPage> {
-  final tabController = DesktopTabController(tabType: DesktopTabType.main);
+  final tabController = DesktopTabController(tabType: DesktopTabType.install);
 
   _InstallPageState() {
     Get.put<DesktopTabController>(tabController);

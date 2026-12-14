@@ -101,10 +101,27 @@ if [ "$AGENT_WAS" = "1" ] && [ -n "$CONSOLE_UID" ] && [ -n "$AGENT_PLIST_PATH" ]
 fi
 
 # On interactive GUI Installer runs (COMMAND_LINE_INSTALL unset), open KapiDesk
-# automatically so users land straight in the upgraded app.
+# automatically so users land straight in the upgraded app. Because LaunchAgent
+# (`RustDesk --server`) shares the same bundle ID (`work.kapi.kapidesk`), a bare
+# `open -a` will NOT spawn a GUI process while `--server` is already running;
+# check whether a non-helper GUI process exists and pass `-n` when absent.
 if [ "${COMMAND_LINE_INSTALL:-0}" != "1" ] && [ -n "$CONSOLE_UID" ] && [ -d "$APP_PATH" ]; then
-  log "launching $APP_PATH for uid $CONSOLE_UID (UI_WAS=$UI_WAS)"
-  /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open -a "$APP_PATH" >/dev/null 2>&1 || true
+  GUI_PID="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="${APP_PATH}/Contents/MacOS/" '{
+    pid=$1
+    sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+    if (substr($0, 1, length(pfx)) != pfx) next
+    rest = substr($0, length(pfx) + 1)
+    if (rest == "service" || index(rest, "service ") == 1) next
+    if (rest ~ /(^|[[:space:]])--(server|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next
+    print pid
+    exit
+  }' || true)"
+  log "launching $APP_PATH for uid $CONSOLE_UID (UI_WAS=$UI_WAS, GUI_PID=${GUI_PID:-none})"
+  if [ -n "$GUI_PID" ]; then
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open -a "$APP_PATH" >/dev/null 2>&1 || true
+  else
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open -n -a "$APP_PATH" >/dev/null 2>&1 || /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open -a "$APP_PATH" >/dev/null 2>&1 || true
+  fi
 fi
 
 exit 0

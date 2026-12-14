@@ -6,6 +6,7 @@ import 'package:auto_size_text/auto_size_text.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/kapi_app_updater.dart';
 import 'package:flutter_hbb/common/widgets/animated_rotation_widget.dart';
 import 'package:flutter_hbb/common/widgets/custom_password.dart';
 import 'package:flutter_hbb/common/widgets/kapi_takeover_ui.dart';
@@ -54,6 +55,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   var watchIsInputMonitoring = false;
   var watchIsCanRecordAudio = false;
   Timer? _updateTimer;
+  final DateTime _homeStartedAt = DateTime.now();
   bool isCardClosed = false;
 
   final RxBool _editHover = false.obs;
@@ -755,13 +757,22 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     super.initState();
     _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
       await gFFI.serverModel.fetchID();
+      // Pause transient service-error/stopped banner churn while an in-app
+      // update is swapping the app & restarting background services, and
+      // suppress brief startup noise before daemon IPC finishes syncing.
+      final suppressTransientBanners =
+          KapiAppUpdateController.instance.isInstalling ||
+              DateTime.now().difference(_homeStartedAt) <
+                  const Duration(milliseconds: 2500);
       final error = await bind.mainGetError();
-      if (systemError != error) {
-        systemError = error;
-        setState(() {});
+      if (!suppressTransientBanners || error.isEmpty) {
+        if (systemError != error) {
+          systemError = error;
+          setState(() {});
+        }
       }
       final v = await mainGetBoolOption(kOptionStopService);
-      if (v != svcStopped.value) {
+      if ((!suppressTransientBanners || !v) && v != svcStopped.value) {
         svcStopped.value = v;
         setState(() {});
       }

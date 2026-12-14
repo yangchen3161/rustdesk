@@ -241,7 +241,7 @@ void main() {
 
       final pinnedShared = sections.shared.first;
       expect(pinnedShared.peer.id, 'fav');
-      expect(pinnedShared.isFavorite, isTrue);
+      expect(pinnedShared.isFavorite, isFalse);
       expect(pinnedShared.isLan, isFalse);
       expect(pinnedShared.isShared, isTrue);
       expect(pinnedShared.isAccountOnly, isFalse);
@@ -268,7 +268,7 @@ void main() {
       expect(sections.recent.single.peer.id, 'recent');
     });
 
-    test('favorites an account device in-place before its first connection',
+    test('ignores legacy accountFavoriteIds now that favorites are removed',
         () {
       MobileHomeSections build(List<String> favorites) =>
           buildMobileHomeSections(
@@ -284,17 +284,17 @@ void main() {
             ],
             accountFavoriteIds: favorites,
           );
-      final pinned = build(['shared', 'stale']);
-      expect(pinned.allPeerIds, ['shared']);
-      expect(pinned.favorites, isEmpty);
-      expect(pinned.shared.single.isFavorite, isTrue);
-      expect(pinned.shared.single.isAccountOnly, isTrue);
-      expect(pinned.shared.single.sharedPassword, 'test-only');
-      final unpinned = build([]);
-      expect(unpinned.isEmpty, isFalse);
-      expect(unpinned.favorites, isEmpty);
-      expect(unpinned.shared.single.isFavorite, isFalse);
-      expect(unpinned.shared.single.ownerLabel, 'Team');
+      final withLegacy = build(['shared', 'stale']);
+      expect(withLegacy.allPeerIds, ['shared']);
+      expect(withLegacy.favorites, isEmpty);
+      expect(withLegacy.shared.single.isFavorite, isFalse);
+      expect(withLegacy.shared.single.isAccountOnly, isTrue);
+      expect(withLegacy.shared.single.sharedPassword, 'test-only');
+      final withoutLegacy = build([]);
+      expect(withoutLegacy.isEmpty, isFalse);
+      expect(withoutLegacy.favorites, isEmpty);
+      expect(withoutLegacy.shared.single.isFavorite, isFalse);
+      expect(withoutLegacy.shared.single.ownerLabel, 'Team');
     });
   });
 
@@ -350,9 +350,8 @@ void main() {
     });
 
     testWidgets(
-        'pins favorites above recent inside Recent tab with quick star toggle and zero LAN badges',
+        'omits favorite star toggles and LAN badges on mobile peer cards',
         (tester) async {
-      var favIds = <String>{'124562959'};
       final allRecent = [
         _makePeer('289873391', alias: 'Home-Ubuntu', online: true),
         _makePeer('124562959', alias: 'M5-Mac', online: true),
@@ -361,58 +360,26 @@ void main() {
         _makePeer('124562959', alias: 'M5-Mac', online: true),
         _makePeer('884210931', alias: 'Studio-iMac', online: true),
       ];
+      final sections = buildMobileHomeSections(
+        favPeers: [allRecent[1]],
+        lanPeers: lan,
+        recentPeers: allRecent,
+      );
 
-      await tester.pumpWidget(wrap(StatefulBuilder(
-        builder: (context, setState) {
-          final favPeers =
-              allRecent.where((p) => favIds.contains(p.id)).toList();
-          final sections = buildMobileHomeSections(
-            favPeers: favPeers,
-            lanPeers: lan,
-            recentPeers: allRecent,
-          );
-          return MobileHomeSectionsList(
-            sections: sections,
-            forceZh: true,
-            platformIconBuilder: (_) => const Icon(Icons.computer),
-            onTapPeer: (_) {},
-            onToggleFavorite: (entry) {
-              setState(() {
-                if (favIds.contains(entry.peer.id)) {
-                  favIds.remove(entry.peer.id);
-                } else {
-                  favIds.add(entry.peer.id);
-                }
-              });
-            },
-          );
-        },
+      await tester.pumpWidget(wrap(MobileHomeSectionsList(
+        sections: sections,
+        forceZh: true,
+        platformIconBuilder: (_) => const Icon(Icons.computer),
+        onTapPeer: (_) {},
       )));
 
-      final macY = tester
-          .getTopLeft(find.byKey(const Key('mobile_peer_card_124562959')))
-          .dy;
-      final ubuntuY = tester
-          .getTopLeft(find.byKey(const Key('mobile_peer_card_289873391')))
-          .dy;
-
-      // Favorited M5-Mac is pinned above Home-Ubuntu; LAN-only Studio-iMac is blocked.
-      expect(macY, lessThan(ubuntuY));
+      expect(find.byKey(const Key('mobile_peer_card_124562959')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peer_card_289873391')), findsOneWidget);
+      expect(find.byKey(const Key('mobile_peer_star_124562959')), findsNothing);
+      expect(find.byKey(const Key('mobile_peer_star_289873391')), findsNothing);
       expect(find.byKey(const Key('mobile_peer_lan_badge_124562959')),
           findsNothing);
       expect(find.byKey(const Key('mobile_peer_card_884210931')), findsNothing);
-
-      // Unstar M5-Mac -> moves back into natural order below Home-Ubuntu.
-      await tester.tap(find.byKey(const Key('mobile_peer_star_124562959')));
-      await tester.pumpAndSettle();
-
-      final macAfterY = tester
-          .getTopLeft(find.byKey(const Key('mobile_peer_card_124562959')))
-          .dy;
-      final ubuntuAfterY = tester
-          .getTopLeft(find.byKey(const Key('mobile_peer_card_289873391')))
-          .dy;
-      expect(ubuntuAfterY, lessThan(macAfterY));
     });
 
     testWidgets(
@@ -1040,8 +1007,8 @@ void main() {
     });
   });
 
-  group('drag-to-reorder with favorites always pinned on top', () {
-    MobileHomePeerEntry mkEntry(String id, {required bool fav, String alias = ''}) {
+  group('drag-to-reorder across flat peer list without favorite partition', () {
+    MobileHomePeerEntry mkEntry(String id, {bool fav = false, String alias = ''}) {
       return MobileHomePeerEntry(
         peer: _makePeer(id, alias: alias.isEmpty ? 'Dev-$id' : alias, online: true),
         isFavorite: fav,
@@ -1051,7 +1018,7 @@ void main() {
       );
     }
 
-    test('applyMobilePeerCustomOrder preserves custom order within each zone and always keeps favorites above non-favorites', () {
+    test('applyMobilePeerCustomOrder preserves flat custom order freely without favorite pinning', () {
       final raw = [
         mkEntry('fav1', fav: true),
         mkEntry('fav2', fav: true),
@@ -1060,83 +1027,64 @@ void main() {
         mkEntry('non2', fav: false),
         mkEntry('non3', fav: false),
       ];
-      // Even if savedOrderIds lists non2 first, favorites MUST stay pinned above all non-favorites.
       final ordered = applyMobilePeerCustomOrder(
         raw,
         const ['non2', 'fav3', 'fav1', 'non3', 'non1'],
       );
       expect(
         ordered.map((e) => e.peer.id).toList(),
-        ['fav3', 'fav1', 'fav2', 'non2', 'non3', 'non1'],
+        ['non2', 'fav3', 'fav1', 'non3', 'non1', 'fav2'],
       );
     });
 
-    test('reorderMobilePeerListWithinFavoritePartition allows in-zone drags and strictly clamps cross-boundary drags', () {
+    test('reorderMobilePeerListWithinFavoritePartition allows unrestricted flat drags', () {
       final list = [
-        mkEntry('100001', fav: true),
-        mkEntry('100002', fav: true),
-        mkEntry('200001', fav: false),
-        mkEntry('200002', fav: false),
-        mkEntry('200003', fav: false),
+        mkEntry('100001'),
+        mkEntry('100002'),
+        mkEntry('200001'),
+        mkEntry('200002'),
+        mkEntry('200003'),
       ];
 
-      // 1. Reorder inside favorites: move fav0 -> after fav1 (newIndex=2).
-      final favMove = reorderMobilePeerListWithinFavoritePartition(
+      // 1. Move first item after second item.
+      final move1 = reorderMobilePeerListWithinFavoritePartition(
         entries: list,
         oldIndex: 0,
         newIndex: 2,
       );
-      expect(favMove.clampedByFavoriteBoundary, isFalse);
-      expect(favMove.updatedOrderIds, ['100002', '100001', '200001', '200002', '200003']);
+      expect(move1.clampedByFavoriteBoundary, isFalse);
+      expect(move1.updatedOrderIds, ['100002', '100001', '200001', '200002', '200003']);
 
-      // 2. Reorder inside non-favorites: move non2 (idx 4) -> before non0 (newIndex=2).
-      final nonMove = reorderMobilePeerListWithinFavoritePartition(
-        entries: list,
-        oldIndex: 4,
-        newIndex: 2,
-      );
-      expect(nonMove.clampedByFavoriteBoundary, isFalse);
-      expect(nonMove.updatedOrderIds, ['100001', '100002', '200003', '200001', '200002']);
-
-      // 3. Cross-boundary: drag non2 (idx 4) up to top (newIndex=0) -> clamped to index 2 (below favs!).
-      final nonToTop = reorderMobilePeerListWithinFavoritePartition(
+      // 2. Drag bottom item freely all the way to the top (preserving offline tail IDs).
+      final toTop = reorderMobilePeerListWithinFavoritePartition(
         entries: list,
         oldIndex: 4,
         newIndex: 0,
         previousSavedOrderIds: const ['999999'],
       );
-      expect(nonToTop.clampedByFavoriteBoundary, isTrue);
+      expect(toTop.clampedByFavoriteBoundary, isFalse);
       expect(
-        nonToTop.updatedOrderIds,
-        ['100001', '100002', '200003', '200001', '200002', '999999'],
+        toTop.updatedOrderIds,
+        ['200003', '100001', '100002', '200001', '200002', '999999'],
       );
 
-      // 4. Cross-boundary no-op: drag first non-fav (idx 2) up to index 0 -> clamped back to 2 (null).
-      final blockedUp = reorderMobilePeerListWithinFavoritePartition(
-        entries: list,
-        oldIndex: 2,
-        newIndex: 0,
-      );
-      expect(blockedUp.clampedByFavoriteBoundary, isTrue);
-      expect(blockedUp.updatedOrderIds, isNull);
-
-      // 5. Cross-boundary: drag first fav (idx 0) all the way to bottom (newIndex=5) -> clamped to idx 1.
-      final favToBottom = reorderMobilePeerListWithinFavoritePartition(
+      // 3. Drag first item freely to the bottom.
+      final toBottom = reorderMobilePeerListWithinFavoritePartition(
         entries: list,
         oldIndex: 0,
         newIndex: 5,
       );
-      expect(favToBottom.clampedByFavoriteBoundary, isTrue);
-      expect(favToBottom.updatedOrderIds, ['100002', '100001', '200001', '200002', '200003']);
+      expect(toBottom.clampedByFavoriteBoundary, isFalse);
+      expect(toBottom.updatedOrderIds, ['100002', '200001', '200002', '200003', '100001']);
 
-      // 6. Cross-boundary no-op: drag last fav (idx 1) to bottom (newIndex=5) -> stays idx 1 (null).
-      final blockedDown = reorderMobilePeerListWithinFavoritePartition(
+      // 4. Same position is a no-op.
+      final noop = reorderMobilePeerListWithinFavoritePartition(
         entries: list,
         oldIndex: 1,
-        newIndex: 5,
+        newIndex: 1,
       );
-      expect(blockedDown.clampedByFavoriteBoundary, isTrue);
-      expect(blockedDown.updatedOrderIds, isNull);
+      expect(noop.clampedByFavoriteBoundary, isFalse);
+      expect(noop.updatedOrderIds, isNull);
     });
 
     test('MobilePeerOrderStore encodes, decodes, caps scopes, and handles corrupted input safely', () {
@@ -1163,7 +1111,7 @@ void main() {
       expect(decoded['u:user9']?[MobilePeerTabKind.shared], ['900112233']);
     });
 
-    testWidgets('MobileHomeSectionsList reorders within a single flat list and keeps favorites pinned above non-favorites', (tester) async {
+    testWidgets('MobileHomeSectionsList reorders freely across the flat peer list', (tester) async {
       await tester.binding.setSurfaceSize(const Size(390, 844));
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
@@ -1171,16 +1119,14 @@ void main() {
         favPeers: const [],
         recentPeers: const [],
         personalAbPeers: [
-          _makePeer('100001', alias: 'Fav A', online: true),
-          _makePeer('100002', alias: 'Fav B', online: true),
+          _makePeer('100001', alias: 'Peer A', online: true),
+          _makePeer('100002', alias: 'Peer B', online: true),
           _makePeer('200001', alias: 'Normal 1', online: true),
           _makePeer('200002', alias: 'Normal 2', online: true),
         ],
-        accountFavoriteIds: const ['100001', '100002'],
       );
 
       var orderByTab = <MobilePeerTabKind, List<String>>{};
-      var blockedCount = 0;
 
       await tester.pumpWidget(MaterialApp(
         home: Scaffold(
@@ -1194,9 +1140,7 @@ void main() {
               onReorderPeers: (tab, nextOrder) {
                 setState(() => orderByTab = {...orderByTab, tab: nextOrder});
               },
-              onReorderBlockedByFavorites: () => blockedCount++,
               onTapPeer: (_) {},
-              onToggleFavorite: (_) {},
               onOpenMenu: (_, __) {},
             ),
           ),
@@ -1204,31 +1148,27 @@ void main() {
       ));
       await tester.pump();
 
-      // Flat unified list: zero section headers!
+      // Flat unified list: zero section headers and zero favorite stars.
       expect(find.textContaining('置顶收藏'), findsNothing);
       expect(find.textContaining('全部设备'), findsNothing);
+      expect(find.byKey(const Key('mobile_peer_star_100001')), findsNothing);
 
       final reorderable = tester.widget<ReorderableListView>(
         find.byKey(const Key('mobile_peers_reorderable_list_myDevices')),
       );
 
-      // Drag Normal 2 (index 3) up to index 0 (above favorites) -> clamped to index 2 (still below Fav A & Fav B!).
+      // Drag Normal 2 (index 3) all the way up to index 0 freely.
       final ReorderCallback? onReorder1 = reorderable.onReorder;
       onReorder1!(3, 0);
       await tester.pumpAndSettle();
 
-      expect(blockedCount, 1);
-      expect(orderByTab[MobilePeerTabKind.myDevices], ['100001', '100002', '200002', '200001']);
+      expect(orderByTab[MobilePeerTabKind.myDevices], ['200002', '100001', '100002', '200001']);
 
-      final favAY = tester.getTopLeft(find.byKey(const Key('mobile_peer_card_100001'))).dy;
-      final favBY = tester.getTopLeft(find.byKey(const Key('mobile_peer_card_100002'))).dy;
       final n2Y = tester.getTopLeft(find.byKey(const Key('mobile_peer_card_200002'))).dy;
-      final n1Y = tester.getTopLeft(find.byKey(const Key('mobile_peer_card_200001'))).dy;
-      expect(favAY, lessThan(favBY));
-      expect(favBY, lessThan(n2Y));
-      expect(n2Y, lessThan(n1Y));
+      final peerAY = tester.getTopLeft(find.byKey(const Key('mobile_peer_card_100001'))).dy;
+      expect(n2Y, lessThan(peerAY));
 
-      // Drag Fav A (index 0) down to index 4 (bottom) -> clamped to index 1 (below Fav B, still above Normal 2!).
+      // Drag Normal 2 (index 0) down to index 4 (bottom) freely.
       final reorderable2 = tester.widget<ReorderableListView>(
         find.byKey(const Key('mobile_peers_reorderable_list_myDevices')),
       );
@@ -1236,14 +1176,7 @@ void main() {
       onReorder2!(0, 4);
       await tester.pumpAndSettle();
 
-      expect(blockedCount, 2);
-      expect(orderByTab[MobilePeerTabKind.myDevices], ['100002', '100001', '200002', '200001']);
-
-      final favB2Y = tester.getTopLeft(find.byKey(const Key('mobile_peer_card_100002'))).dy;
-      final favA2Y = tester.getTopLeft(find.byKey(const Key('mobile_peer_card_100001'))).dy;
-      final n2AfterY = tester.getTopLeft(find.byKey(const Key('mobile_peer_card_200002'))).dy;
-      expect(favB2Y, lessThan(favA2Y));
-      expect(favA2Y, lessThan(n2AfterY));
+      expect(orderByTab[MobilePeerTabKind.myDevices], ['100001', '100002', '200001', '200002']);
       expect(tester.takeException(), isNull);
     });
 

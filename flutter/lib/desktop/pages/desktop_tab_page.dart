@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
@@ -19,7 +20,22 @@ class DesktopTabPage extends StatefulWidget {
   State<DesktopTabPage> createState() => _DesktopTabPageState();
 
   static void onAddSetting(
-      {SettingsTabKey initialPage = SettingsTabKey.general}) {
+      {SettingsTabKey initialPage = SettingsTabKey.safety}) {
+    if (shouldUseKapiMacDesktopUi() &&
+        !bind.isIncomingOnly() &&
+        KapiDesktopEmbeddedSettingsRouter.tryOpen(initialPage)) {
+      try {
+        if (Get.isRegistered<DesktopTabController>()) {
+          final tabController = Get.find<DesktopTabController>();
+          final homeIdx = tabController.state.value.tabs
+              .indexWhere((t) => t.key == kTabLabelHomePage);
+          if (homeIdx >= 0 && tabController.state.value.selected != homeIdx) {
+            tabController.jumpTo(homeIdx);
+          }
+        }
+      } catch (_) {}
+      return;
+    }
     try {
       DesktopTabController tabController = Get.find<DesktopTabController>();
       tabController.add(TabInfo(
@@ -97,7 +113,9 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
             body: DesktopTab(
               controller: tabController,
               tail: Offstage(
-                offstage: bind.isIncomingOnly() || bind.isDisableSettings(),
+                offstage: shouldUseKapiMacDesktopUi() ||
+                    bind.isIncomingOnly() ||
+                    bind.isDisableSettings(),
                 child: ActionIcon(
                   message: 'Settings',
                   icon: IconFont.menu,

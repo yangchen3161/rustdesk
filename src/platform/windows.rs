@@ -4107,15 +4107,26 @@ sc start {app_name}
 
 fn run_after_run_cmds(silent: bool) {
     let (_, _, _, exe) = get_install_info();
-    if !silent {
-        log::debug!("Spawn new window");
-        allow_err!(std::process::Command::new("cmd")
-            .args(&["/c", "timeout", "/t", "2", "&", &format!("{exe}")])
-            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
-            .spawn());
-    }
     if Config::get_option("stop-service") != "Y" {
         allow_err!(std::process::Command::new(&exe).arg("--tray").spawn());
+    }
+    if !silent {
+        log::debug!("Spawn new window: {}", exe);
+        // Launch the installed executable directly (never via unquoted `cmd /c`
+        // + `timeout`, which fails when stdin is redirected under
+        // CREATE_NO_WINDOW and breaks paths with spaces like
+        // `C:\Program Files\KapiDesk\KapiDesk.exe`).
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.env(SET_FOREGROUND_WINDOW, "1");
+        match cmd.spawn() {
+            Ok(child) => unsafe {
+                let _ = AllowSetForegroundWindow(child.id());
+            },
+            Err(err) => {
+                log::warn!("Failed to spawn upgraded GUI {}: {}", exe, err);
+            }
+        }
     }
     std::thread::sleep(std::time::Duration::from_millis(300));
 }

@@ -40,6 +40,14 @@ class ServerModel with ChangeNotifier {
   bool _allowNumericOneTimePassword = false;
   String _approveMode = "";
   int _zeroClientLengthCounter = 0;
+  bool _closingDueToEmpty = false;
+
+  bool get closingDueToEmpty => _closingDueToEmpty;
+
+  void cancelEmptyClose() {
+    _zeroClientLengthCounter = 0;
+    _closingDueToEmpty = false;
+  }
 
   late String _emptyIdShow;
   late final IDTextEditingController _serverId;
@@ -166,12 +174,24 @@ class ServerModel with ChangeNotifier {
         } else {
           if (_clients.isEmpty) {
             hideCmWindow();
-            if (_zeroClientLengthCounter++ == 12) {
-              // 6 second
-              windowManager.close();
+            if (++_zeroClientLengthCounter >= 12 && !_closingDueToEmpty) {
+              // 6 seconds empty grace window — re-verify Rust CM still has 0
+              // clients before initiating an auto-empty close so a taking-over
+              // connection arriving at the boundary is never killed.
+              final latest = await bind.cmCheckClientsLength(length: 0);
+              if (latest != null) {
+                cancelEmptyClose();
+                updateClientState(latest);
+              } else if (_clients.isEmpty &&
+                  tabController.state.value.tabs.isEmpty) {
+                _closingDueToEmpty = true;
+                windowManager.close();
+              } else {
+                cancelEmptyClose();
+              }
             }
           } else {
-            _zeroClientLengthCounter = 0;
+            cancelEmptyClose();
             if (!hideCm) showCmWindow();
           }
         }
@@ -522,8 +542,9 @@ class ServerModel with ChangeNotifier {
     if (desktopType == DesktopType.cm) {
       if (_clients.isEmpty) {
         hideCmWindow();
-      } else if (!hideCm) {
-        showCmWindow();
+      } else {
+        cancelEmptyClose();
+        if (!hideCm) showCmWindow();
       }
     }
     if (_clients.length != oldClientLenght) {
@@ -535,6 +556,7 @@ class ServerModel with ChangeNotifier {
   void addConnection(Map<String, dynamic> evt) {
     try {
       final client = Client.fromJson(jsonDecode(evt["client"]));
+      cancelEmptyClose();
       if (client.authorized) {
         parent.target?.dialogManager.dismissByTag(getLoginDialogTag(client.id));
         final index = _clients.indexWhere((c) => c.id == client.id);
@@ -590,6 +612,7 @@ class ServerModel with ChangeNotifier {
     });
     // Only do the hidden task when on Desktop.
     if (client.authorized && isDesktop) {
+      cmHiddenTimer?.cancel();
       cmHiddenTimer = Timer(const Duration(seconds: 3), () {
         if (!hideCm) windowManager.minimize();
         cmHiddenTimer = null;

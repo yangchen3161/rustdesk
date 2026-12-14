@@ -22,13 +22,12 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:window_manager/window_manager.dart';
 
-enum KapiPeerTabKind { myDevices, shared, recent, favorites, lan }
+enum KapiPeerTabKind { myDevices, shared, recent, lan }
 
 enum KapiPeerCardAction {
   connect,
   fileTransfer,
   shareDevice,
-  toggleFavorite,
   moveUp,
   moveDown,
   addToMyDevices,
@@ -90,8 +89,8 @@ Set<String> collectKapiVisibleOnlinePeerIds({
 }
 
 /// Applies a user-saved custom peer ordering within each rank tier (e.g. keeping
-/// self first, favorites pinned at top, then regular peers) while preserving
-/// original relative order for any newly added peer IDs.
+/// self first, then regular peers) while preserving original relative order for
+/// any newly added peer IDs.
 List<T> applyKapiDesktopCustomPeerOrder<T>(
   List<T> items, {
   required String Function(T) idOf,
@@ -149,7 +148,6 @@ class KapiPeerEntry {
   final String tag;
   final bool? _onlineOverride;
   final bool isSelf;
-  final bool isFavorite;
   final bool canAddToMyDevices;
   final bool canShare;
   final bool canUnbind;
@@ -165,7 +163,6 @@ class KapiPeerEntry {
     required this.tag,
     bool? online,
     this.isSelf = false,
-    this.isFavorite = false,
     this.canAddToMyDevices = false,
     this.canShare = false,
     this.canUnbind = false,
@@ -247,8 +244,8 @@ bool resolveKapiPeerOnline({
 /// Computes the ordered list of visible segmented tabs for the KapiDesk desktop
 /// device panel (Demo 3 — aligned with mobile `mobile_home_peers.dart`).
 ///
-/// - Logged-in users see a clean 2-tab structure (`我的设备`, `共享设备`), where
-///   favorites pin to the top of each list (zero extra `最近`/`局域网` clutter).
+/// - Logged-in users see a clean 2-tab structure (`我的设备`, `共享设备`) with
+///   custom drag-to-reorder persistence (zero extra `最近`/`局域网` clutter).
 /// - Unlogged users (or when address books & groups are disabled) fall back to
 ///   `最近` and `局域网` (when discovery is enabled).
 List<KapiPeerTabKind> computeKapiPeerTabs({
@@ -351,8 +348,6 @@ String kapiPeerTabLabel(KapiPeerTabKind kind, {required bool isZh}) {
       return isZh ? '共享设备' : 'Shared';
     case KapiPeerTabKind.recent:
       return isZh ? '最近' : 'Recent';
-    case KapiPeerTabKind.favorites:
-      return isZh ? '收藏' : 'Favorites';
     case KapiPeerTabKind.lan:
       return isZh ? '局域网' : 'LAN';
   }
@@ -373,8 +368,6 @@ String kapiPeerEmptyLabel(
       return isZh ? '暂无共享设备' : 'No shared devices';
     case KapiPeerTabKind.recent:
       return isZh ? '暂无会话' : 'No recent sessions';
-    case KapiPeerTabKind.favorites:
-      return isZh ? '暂无收藏设备' : 'No favorite devices';
     case KapiPeerTabKind.lan:
       return isZh ? '未发现局域网设备' : 'No LAN devices found';
   }
@@ -453,7 +446,7 @@ class KapiDesktopPeersWorkspaceData {
 }
 
 /// Live desktop device panel that binds to RustDesk's `recentPeersModel`,
-/// `favoritePeersModel`, `lanPeersModel`, `abModel`, and `groupModel`.
+/// `lanPeersModel`, `abModel`, and `groupModel`.
 /// When [builder] is supplied, exposes live sidebar device lists, multi-session
 /// actions, and the full "All Devices" panel for the UU Master-Detail home shell.
 class KapiDesktopPeersPanel extends StatefulWidget {
@@ -489,7 +482,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   Worker? _loginWorker;
   Timer? _onlineTimer;
   bool _windowActive = true;
-  Set<String> _favoriteIds = const <String>{};
   final Map<String, bool> _onlineOverrides = <String, bool>{};
   final Map<KapiPeerTabKind, List<String>> _customOrders =
       <KapiPeerTabKind, List<String>>{};
@@ -501,7 +493,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     super.initState();
     windowManager.addListener(this);
     gFFI.recentPeersModel.addListener(_onPeersModelChanged);
-    gFFI.favoritePeersModel.addListener(_onPeersModelChanged);
     gFFI.lanPeersModel.addListener(_onPeersModelChanged);
     gFFI.abModel.peersModel.addListener(_onPeersModelChanged);
     gFFI.groupModel.peersModel.addListener(_onPeersModelChanged);
@@ -558,10 +549,8 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _loadFavoritesCache();
       _loadTabData(_activeTab, forceCloud: false);
       bind.mainLoadRecentPeers();
-      bind.mainLoadFavPeers();
       _queryVisibleOnlines(force: true);
     });
 
@@ -586,7 +575,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     _loginWorker?.dispose();
     windowManager.removeListener(this);
     gFFI.recentPeersModel.removeListener(_onPeersModelChanged);
-    gFFI.favoritePeersModel.removeListener(_onPeersModelChanged);
     gFFI.lanPeersModel.removeListener(_onPeersModelChanged);
     gFFI.abModel.peersModel.removeListener(_onPeersModelChanged);
     gFFI.groupModel.peersModel.removeListener(_onPeersModelChanged);
@@ -661,9 +649,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
 
   void _onPeersModelChanged() {
     if (!mounted) return;
-    // Refresh from persistent mainGetFav() instead of overwriting _favoriteIds
-    // with favoritePeersModel.peers, which omits cloud-only favorites.
-    unawaited(_loadFavoritesCache());
     setState(() {});
     _queryVisibleOnlines();
   }
@@ -672,20 +657,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     if (!mounted) return;
     setState(() {});
     _queryVisibleOnlines();
-  }
-
-  Future<void> _loadFavoritesCache() async {
-    try {
-      final favs = await bind.mainGetFav();
-      if (!mounted) return;
-      setState(() => _favoriteIds =
-          favs.map(trimID).where((id) => id.isNotEmpty).toSet());
-    } catch (_) {}
-  }
-
-  bool _isFavoriteId(String peerId) {
-    final clean = trimID(peerId);
-    return clean.isNotEmpty && _favoriteIds.contains(clean);
   }
 
   List<KapiPeerTabKind> _visibleTabs(bool isLoggedIn) {
@@ -709,7 +680,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     final visibleTabs = _visibleTabs(isLoggedIn);
     switch (tab) {
       case KapiPeerTabKind.recent:
-        bind.mainLoadFavPeers();
         bind.mainLoadRecentPeers();
         if (shouldMergeLanIntoRecent(
           isLoggedIn: isLoggedIn,
@@ -719,9 +689,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
           bind.mainLoadLanPeers();
           bind.mainDiscover();
         }
-        break;
-      case KapiPeerTabKind.favorites:
-        bind.mainLoadFavPeers();
         break;
       case KapiPeerTabKind.lan:
         bind.mainLoadLanPeers();
@@ -877,10 +844,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
           idOf: (peer) => peer.id,
           tierOf: (peer) {
             final isSelf = myCleanId.isNotEmpty && trimID(peer.id) == myCleanId;
-            if (isSelf) return 0;
-            final isFav = _isFavoriteId(peer.id);
-            if (isFav) return 1;
-            return 2;
+            return isSelf ? 0 : 1;
           },
           savedOrder: _customOrders[KapiPeerTabKind.myDevices] ?? const [],
         );
@@ -901,7 +865,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             tag: tag,
             online: isOnlineFor(peer, isSelf),
             isSelf: isSelf,
-            isFavorite: _isFavoriteId(peer.id),
             canAddToMyDevices: false,
             canShare: isLoggedIn && peer.ownedByMe,
             canUnbind: isLoggedIn && peer.ownedByMe,
@@ -944,7 +907,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
               tag: tag,
               online: isOnlineFor(peer, false),
               isSelf: false,
-              isFavorite: _isFavoriteId(peer.id),
               canAddToMyDevices: isLoggedIn &&
                   personalAb != null &&
                   personalAb.canWrite() &&
@@ -980,7 +942,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             tag: tag,
             online: isOnlineFor(peer, false),
             isSelf: false,
-            isFavorite: _isFavoriteId(peer.id),
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
                 personalAb.canWrite() &&
@@ -990,7 +951,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         return applyKapiDesktopCustomPeerOrder<KapiPeerEntry>(
           result,
           idOf: (entry) => entry.peer.id,
-          tierOf: (entry) => entry.isFavorite ? 0 : 1,
+          tierOf: (_) => 0,
           savedOrder: _customOrders[KapiPeerTabKind.shared] ?? const [],
         );
 
@@ -1005,37 +966,16 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         );
         final merged = <KapiPeerEntry>[];
         final seen = <String>{};
-        for (final peer in gFFI.favoritePeersModel.peers) {
-          final cleanId = trimID(peer.id);
-          if (cleanId.isEmpty || !seen.add(cleanId)) continue;
-          final isSelf = myCleanId.isNotEmpty && cleanId == myCleanId;
-          merged.add(KapiPeerEntry(
-            peer: peer,
-            sourceTab: PeerTabIndex.fav,
-            tag: isZh ? '收藏' : 'Favorite',
-            online: isOnlineFor(peer, isSelf),
-            isSelf: isSelf,
-            isFavorite: true,
-            canAddToMyDevices: isLoggedIn &&
-                personalAb != null &&
-                personalAb.canWrite() &&
-                !personalCleanIds.contains(cleanId),
-            canRename: true,
-            canRemove: true,
-          ));
-        }
         for (final peer in gFFI.recentPeersModel.peers) {
           final cleanId = trimID(peer.id);
           if (cleanId.isEmpty || !seen.add(cleanId)) continue;
           final isSelf = myCleanId.isNotEmpty && cleanId == myCleanId;
-          final isFav = _isFavoriteId(peer.id);
           merged.add(KapiPeerEntry(
             peer: peer,
             sourceTab: PeerTabIndex.recent,
-            tag: isFav ? (isZh ? '收藏' : 'Favorite') : '',
+            tag: '',
             online: isOnlineFor(peer, isSelf),
             isSelf: isSelf,
-            isFavorite: isFav,
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
                 personalAb.canWrite() &&
@@ -1055,7 +995,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
               tag: isZh ? '局域网' : 'LAN',
               online: isOnlineFor(peer, isSelf),
               isSelf: isSelf,
-              isFavorite: _isFavoriteId(peer.id),
               canAddToMyDevices: personalAb != null &&
                   personalAb.canWrite() &&
                   !personalCleanIds.contains(cleanId),
@@ -1064,26 +1003,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
           }
         }
         return merged;
-
-      case KapiPeerTabKind.favorites:
-        return gFFI.favoritePeersModel.peers.map((peer) {
-          final cleanId = trimID(peer.id);
-          final isSelf = myCleanId.isNotEmpty && cleanId == myCleanId;
-          return KapiPeerEntry(
-            peer: peer,
-            sourceTab: PeerTabIndex.fav,
-            tag: isZh ? '收藏' : 'Favorite',
-            online: isOnlineFor(peer, isSelf),
-            isSelf: isSelf,
-            isFavorite: true,
-            canAddToMyDevices: isLoggedIn &&
-                personalAb != null &&
-                personalAb.canWrite() &&
-                !personalCleanIds.contains(cleanId),
-            canRename: true,
-            canRemove: true,
-          );
-        }).toList(growable: false);
 
       case KapiPeerTabKind.lan:
         return gFFI.lanPeersModel.peers.map((peer) {
@@ -1095,7 +1014,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             tag: isZh ? '局域网' : 'LAN',
             online: isOnlineFor(peer, isSelf),
             isSelf: isSelf,
-            isFavorite: _isFavoriteId(peer.id),
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
                 personalAb.canWrite() &&
@@ -1245,19 +1163,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
           showToast(_isZhUi ? '已解绑设备' : 'Device unbound');
         }
         break;
-      case KapiPeerCardAction.toggleFavorite:
-        final favs = (await bind.mainGetFav()).toList();
-        final cleanId = trimID(peer.id);
-        final existed = favs.any((id) => trimID(id) == cleanId);
-        if (existed) {
-          favs.removeWhere((id) => trimID(id) == cleanId);
-        } else if (cleanId.isNotEmpty) {
-          favs.add(cleanId);
-        }
-        await bind.mainStoreFav(favs: favs);
-        await bind.mainLoadFavPeers();
-        await _loadFavoritesCache();
-        break;
       case KapiPeerCardAction.moveUp:
       case KapiPeerCardAction.moveDown:
         _movePeerByStep(
@@ -1342,7 +1247,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     } else {
       await bind.mainSetPeerAlias(id: entry.peer.id, alias: newAlias);
       bind.mainLoadRecentPeers();
-      bind.mainLoadFavPeers();
     }
   }
 
@@ -1364,7 +1268,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
       final targetIdx = idx + delta;
       if (targetIdx < 0 || targetIdx >= entries.length) return;
       if (entries[idx].isSelf || entries[targetIdx].isSelf) return;
-      if (entries[idx].isFavorite != entries[targetIdx].isFavorite) return;
       final updated = reorderKapiDesktopPeerIds(
         currentIds: ids,
         draggedId: ids[idx],
@@ -1394,7 +1297,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         .firstWhereOrNull((e) => trimID(e.peer.id) == cleanTarget);
     if (draggedEntry == null || targetEntry == null) return;
     if (draggedEntry.isSelf || targetEntry.isSelf) return;
-    if (draggedEntry.isFavorite != targetEntry.isFavorite) return;
     final ids = visibleEntries.map((e) => trimID(e.peer.id)).toList();
     final updated = reorderKapiDesktopPeerIds(
       currentIds: ids,
@@ -1412,23 +1314,13 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
       case PeerTabIndex.fav:
       case PeerTabIndex.lan:
         // In the converged `最近` tab, a local peer can exist simultaneously in
-        // favorites, recent history, and LAN discovery; remove all matching
-        // local records so one "移除" does not make the peer reappear below.
+        // recent history and LAN discovery; remove all matching local records so
+        // one "移除" does not make the peer reappear below.
         final cleanId = trimID(id);
-        final inFav = entry.sourceTab == PeerTabIndex.fav ||
-            _isFavoriteId(id) ||
-            gFFI.favoritePeersModel.peers.any((p) => trimID(p.id) == cleanId);
         final inRecent = entry.sourceTab == PeerTabIndex.recent ||
             gFFI.recentPeersModel.peers.any((p) => trimID(p.id) == cleanId);
         final inLan = entry.sourceTab == PeerTabIndex.lan ||
             gFFI.lanPeersModel.peers.any((p) => trimID(p.id) == cleanId);
-        if (inFav) {
-          final favs = (await bind.mainGetFav()).toList()
-            ..removeWhere((item) => trimID(item) == cleanId);
-          await bind.mainStoreFav(favs: favs);
-          await bind.mainLoadFavPeers();
-          await _loadFavoritesCache();
-        }
         if (inRecent) {
           await bind.mainRemovePeer(id: id);
           await bind.mainLoadRecentPeers();
@@ -2105,7 +1997,7 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
         final dragged =
             filtered.firstWhereOrNull((e) => trimID(e.peer.id) == cleanDragged);
         if (dragged == null || dragged.isSelf || entry.isSelf) return false;
-        return dragged.isFavorite == entry.isFavorite;
+        return true;
       },
       onAcceptWithDetails: (details) {
         onReorderPeers?.call(details.data, peerId);
@@ -2175,7 +2067,7 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     final current = filtered[idx];
     final target = filtered[targetIdx];
     if (current.isSelf || target.isSelf) return false;
-    return current.isFavorite == target.isFavorite;
+    return true;
   }
 
   /// Demo 3 default desktop view: UU-inspired desktop screen thumbnail preview card
@@ -2303,43 +2195,6 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                       ),
                     ),
                   ),
-                  // Top-right favorite star pin button (hidden for self)
-                  if (!entry.isSelf)
-                    Positioned(
-                      right: 7,
-                      top: 6,
-                      child: Tooltip(
-                        message: entry.isFavorite
-                            ? (isZh ? '取消星标置顶' : 'Unpin favorite')
-                            : (isZh ? '星标置顶' : 'Pin favorite'),
-                        child: InkWell(
-                          key: Key('kapi_peer_star_${peer.id}'),
-                          borderRadius: BorderRadius.circular(999),
-                          onTap: () => onAction(
-                              entry, KapiPeerCardAction.toggleFavorite),
-                          child: Container(
-                            width: 24,
-                            height: 24,
-                            decoration: BoxDecoration(
-                              color: entry.isFavorite
-                                  ? const Color(0xD91E293B)
-                                  : const Color(0x880F172A),
-                              shape: BoxShape.circle,
-                            ),
-                            alignment: Alignment.center,
-                            child: Icon(
-                              entry.isFavorite
-                                  ? Icons.star_rounded
-                                  : Icons.star_outline_rounded,
-                              size: 14,
-                              color: entry.isFavorite
-                                  ? const Color(0xFFFBBF24)
-                                  : const Color(0xFFE2E8F0),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
                   // Hover quick action overlay (UU-style instant connect + file transfer)
                   if (hovered)
                     Positioned.fill(
@@ -2593,14 +2448,6 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                           children: [
                             Row(
                               children: [
-                                if (entry.isFavorite && !entry.isSelf) ...[
-                                  const Icon(
-                                    Icons.star_rounded,
-                                    size: 13.5,
-                                    color: Color(0xFFF59E0B),
-                                  ),
-                                  const SizedBox(width: 4),
-                                ],
                                 Flexible(
                                   child: Text(
                                     entry.displayTitle,
@@ -2861,13 +2708,6 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
         item(
           KapiPeerCardAction.addToMyDevices,
           isZh ? '保存到我的设备' : 'Add to My Devices',
-        ),
-      if (!entry.isSelf)
-        item(
-          KapiPeerCardAction.toggleFavorite,
-          entry.isFavorite
-              ? (isZh ? '取消收藏' : 'Remove favorite')
-              : (isZh ? '收藏' : 'Favorite'),
         ),
       if (canMoveUp)
         item(
