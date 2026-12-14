@@ -2221,7 +2221,7 @@ fn get_server_start_time(sys: &mut System, path: &Path) -> Option<(i64, Pid)> {
     None
 }
 
-fn is_macos_background_helper_arg(arg: &str) -> bool {
+pub fn is_macos_background_helper_arg(arg: &str) -> bool {
     matches!(
         arg,
         "--server"

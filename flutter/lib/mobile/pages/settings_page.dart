@@ -72,6 +72,62 @@ bool _mobileSettingsUseZh(BuildContext context) {
 /// exact same inset-grouped card layout, switches, chevrons, and spacing.
 const DevicePlatform kMobileSettingsPlatform = DevicePlatform.iOS;
 
+/// Builds a mobile navigation tile with a Material chevron instead of
+/// `settings_ui`'s default `CupertinoIcons.chevron_forward`.
+///
+/// The app bundles `MaterialIcons` (not `cupertino_icons`), so letting
+/// `IOSSettingsTile` render `CupertinoIcons.chevron_forward` produces boxed `?`
+/// replacement glyphs on the right edge of every navigation row.
+SettingsTile _mobileNavigationTile({
+  Key? key,
+  required Widget title,
+  Widget? leading,
+  Widget? value,
+  bool enabled = true,
+  Function(BuildContext context)? onPressed,
+}) {
+  return SettingsTile.navigation(
+    key: key,
+    title: title,
+    leading: leading,
+    value: value,
+    enabled: enabled,
+    onPressed: onPressed,
+    trailing: Builder(
+      builder: (context) {
+        final theme = SettingsTheme.of(context);
+        final trailingColor = enabled
+            ? theme.themeData.trailingTextColor
+            : theme.themeData.inactiveTitleColor;
+        final chevronColor = enabled
+            ? theme.themeData.leadingIconsColor
+            : theme.themeData.inactiveTitleColor;
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (value != null)
+              DefaultTextStyle(
+                style: TextStyle(
+                  color: trailingColor,
+                  fontSize: 16,
+                ),
+                child: value,
+              ),
+            Padding(
+              padding: const EdgeInsetsDirectional.only(start: 6, end: 2),
+              child: Icon(
+                Icons.chevron_right_rounded,
+                size: 20,
+                color: chevronColor,
+              ),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+}
+
 /// Builds a mobile switch tile that toggles whether the user taps the switch
 /// itself or anywhere on the row label (matching both Android and iOS ergonomics).
 SettingsTile _mobileSwitchTile({
@@ -120,7 +176,7 @@ List<AbstractSettingsSection> buildMobileEssentialSettingsSections({
     SettingsSection(
       title: Text(isZh ? '常用' : 'General'),
       tiles: [
-        SettingsTile.navigation(
+        _mobileNavigationTile(
           key: const Key('mobile_settings_touch_gesture_tile'),
           title: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -150,13 +206,13 @@ List<AbstractSettingsSection> buildMobileEssentialSettingsSections({
             initialValue: preventSleepWhileConnected,
             onToggle: onToggleKeepAwake,
           ),
-        SettingsTile.navigation(
+        _mobileNavigationTile(
           key: const Key('mobile_settings_language_tile'),
           title: Text(isZh ? '语言' : 'Language'),
           leading: const Icon(Icons.translate),
           onPressed: (_) => onTapLanguage(),
         ),
-        SettingsTile.navigation(
+        _mobileNavigationTile(
           key: const Key('mobile_settings_theme_tile'),
           title: Text(isZh ? '主题外观' : 'Appearance'),
           value: Text(isLight
@@ -170,7 +226,7 @@ List<AbstractSettingsSection> buildMobileEssentialSettingsSections({
     SettingsSection(
       title: Text(isZh ? '高级' : 'Advanced'),
       tiles: [
-        SettingsTile.navigation(
+        _mobileNavigationTile(
           key: const Key('mobile_settings_advanced_tile'),
           title: Text(isZh ? '高级设置' : 'Advanced Settings'),
           leading: const Icon(Icons.tune_rounded),
@@ -198,7 +254,7 @@ List<AbstractSettingsSection> buildMobileEssentialSettingsSections({
           onPressed: onTapVersion == null ? null : (_) => onTapVersion(),
         ),
         if (onCheckUpdate != null)
-          SettingsTile.navigation(
+          _mobileNavigationTile(
             key: const Key('mobile_settings_check_update_tile'),
             title: Text(checkingUpdate
                 ? (isZh ? '正在检查更新…' : 'Checking…')
@@ -208,7 +264,7 @@ List<AbstractSettingsSection> buildMobileEssentialSettingsSections({
             onPressed: checkingUpdate ? null : (_) => onCheckUpdate(),
           ),
         if (onOpenDownloadPage != null)
-          SettingsTile.navigation(
+          _mobileNavigationTile(
             key: const Key('mobile_settings_download_page_tile'),
             title: Text(isZh ? '打开下载页' : 'Download Page'),
             leading: const Icon(Icons.open_in_new_rounded),
@@ -297,7 +353,7 @@ class _SettingsState extends State<SettingsPage> {
           SettingsSection(
             title: Text(translate('Account')),
             tiles: [
-              SettingsTile.navigation(
+              _mobileNavigationTile(
                 title: Obx(() => Text(gFFI.userModel.userName.value.isEmpty
                     ? (translate('Login') == '登录'
                         ? '公司 SSO 登录'
@@ -549,7 +605,7 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
 
     final codecAndDisplayTiles = <AbstractSettingsTile>[
       if (showDisplaySettings)
-        SettingsTile.navigation(
+        _mobileNavigationTile(
           key: const Key('mobile_adv_display_tile'),
           title: Text(isZh ? '显示设置' : 'Display Settings'),
           leading: const Icon(Icons.desktop_windows_outlined),
@@ -557,7 +613,7 @@ class MobileAdvancedSettingsContent extends StatelessWidget {
               onTapDisplaySettings == null ? null : (_) => onTapDisplaySettings!(),
         ),
       if (showKeyboardShortcuts)
-        SettingsTile.navigation(
+        _mobileNavigationTile(
           key: const Key('mobile_adv_shortcuts_tile'),
           leading: const Icon(Icons.keyboard_outlined),
           title: Text(isZh ? '键盘快捷键' : 'Keyboard shortcuts'),
@@ -1198,7 +1254,7 @@ SettingsTile _getPopupDialogRadioEntry({
     }, backDismiss: true, clickMaskDismiss: true);
   }
 
-  return SettingsTile.navigation(
+  return _mobileNavigationTile(
     title: Text(translate(title)),
     onPressed: asyncSetter == null ? null : (context) => showDialog(),
     value: ConstrainedBox(
