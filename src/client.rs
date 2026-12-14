@@ -4583,6 +4583,7 @@ pub struct LoginConfigHandler {
     rejected_personal_ab_password: Option<Vec<u8>>, // personal ab password already rejected in this session
     pub(crate) used_account_ticket: bool, // true when current login attempt attached a KapiDesk Ed25519 connect ticket
     pub(crate) kapi_force_takeover: bool, // one-shot owner confirmation flag for taking over another active session
+    pub(crate) kapi_join_mode: String, // "", "takeover", "co_connect", or "view_only"
     shared_password: Option<String>, // Store the shared password
     pub enable_trusted_devices: bool,
     pub record_state: bool,
@@ -6988,20 +6989,31 @@ async fn send_login_with_ticket(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
-    let force_takeover = {
+    let (force_takeover, join_mode) = {
         let mut guard = lc.write().unwrap();
         let v = guard.kapi_force_takeover;
         guard.kapi_force_takeover = false;
-        v
+        let jm = guard.kapi_join_mode.clone();
+        (v, jm)
     };
     let mut msg_out = lc
         .read()
         .unwrap()
         .create_login_msg(os_username, os_password, password);
-    if !account_ticket.is_empty() {
-        if let Some(message::Union::LoginRequest(lr)) = msg_out.union.as_mut() {
+    if let Some(message::Union::LoginRequest(lr)) = msg_out.union.as_mut() {
+        if !account_ticket.is_empty() {
             lr.kapi_account_ticket = account_ticket;
-            lr.kapi_force_takeover = force_takeover;
+        }
+        lr.kapi_force_takeover = force_takeover;
+        let normalized_join_mode = crate::kapi_takeover::JoinMode::parse(&join_mode);
+        if !join_mode.trim().is_empty() {
+            lr.kapi_join_mode = normalized_join_mode.as_str().to_owned();
+        }
+        if normalized_join_mode.is_view_only() {
+            let opt = lr.option.mut_or_insert_default();
+            opt.disable_keyboard = BoolOption::Yes.into();
+            opt.disable_clipboard = BoolOption::Yes.into();
+            opt.enable_file_transfer = BoolOption::No.into();
         }
     }
     let msg_out = trust.login(msg_out).await?;

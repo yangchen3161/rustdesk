@@ -1664,9 +1664,52 @@ class FfiModel with ChangeNotifier {
             isOutline: true,
           ),
           dialogButton(
+            isZh ? '多设备同时接入' : 'Co-Connect',
+            isOutline: true,
+            onPressed: () async {
+              close();
+              await bind.sessionSetCommon(
+                sessionId: sessionId,
+                key: kSessionCommonKeyKapiJoinMode,
+                value: KapiJoinMode.coConnect.wireValue,
+              );
+              await bind.sessionSetCommon(
+                sessionId: sessionId,
+                key: kSessionCommonKeyKapiForceTakeover,
+                value: '',
+              );
+              final ffi = parent.target;
+              if (ffi == null || ffi.closed) return;
+              clearSilentResumeReconnect();
+              ffi.inputModel.setRelativeMouseMode(false);
+              _cancelPendingMonitorRestore();
+              waitForImageTimer?.cancel();
+              waitForImageTimer = null;
+              waitForFirstImage.value = true;
+              waitForImageDialogShow.value = true;
+              isRefreshing = false;
+              ffi.imageModel.clearImage();
+              clearPermissions();
+              if (isMobile) {
+                _peerCloseGuard.clearEstablished(currentMobileCloseGeneration);
+              }
+              bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
+              dialogManager.dismissAll();
+              dialogManager.showLoading(
+                isZh ? '正在多设备同时接入…' : 'Connecting...',
+                onCancel: () => closeConnection(id: peerId),
+              );
+            },
+          ),
+          dialogButton(
             isZh ? '接管控制' : 'Take Over',
             onPressed: () async {
               close();
+              await bind.sessionSetCommon(
+                sessionId: sessionId,
+                key: kSessionCommonKeyKapiJoinMode,
+                value: KapiJoinMode.takeover.wireValue,
+              );
               await bind.sessionSetCommon(
                 sessionId: sessionId,
                 key: kSessionCommonKeyKapiForceTakeover,
@@ -5480,6 +5523,8 @@ class FFI {
     int? display,
     List<int>? displays,
     String loginMethod = '',
+    String? kapiJoinMode,
+    bool kapiForceTakeover = false,
   }) {
     final previousToken = _warmupAttemptToken;
     final attemptToken = _warmupAttemptToken =
@@ -5604,12 +5649,39 @@ class FFI {
           qualityMonitorModel.checkShowQualityMonitor(sessionId);
         }
       }
-      if (isNewPeer || display == null || displays == null) {
-        return bind.sessionStart(sessionId: sessionId, id: id);
+      Stream<EventToUI> launchNativeSession() {
+        if (isNewPeer || display == null || displays == null) {
+          return bind.sessionStart(sessionId: sessionId, id: id);
+        }
+        // Supply displays when opening the stream so capture requests follow it.
+        return bind.sessionStartWithDisplays(
+            sessionId: sessionId,
+            id: id,
+            displays: Int32List.fromList(displays));
       }
-      // Supply displays when opening the stream so capture requests follow it.
-      return bind.sessionStartWithDisplays(
-          sessionId: sessionId, id: id, displays: Int32List.fromList(displays));
+      final trimmedJoinMode = (kapiJoinMode ?? '').trim();
+      if (trimmedJoinMode.isNotEmpty || kapiForceTakeover) {
+        Future<void> applyKapiMode() async {
+          if (trimmedJoinMode.isNotEmpty) {
+            await bind.sessionSetCommon(
+              sessionId: sessionId,
+              key: kSessionCommonKeyKapiJoinMode,
+              value: trimmedJoinMode,
+            );
+          }
+          if (kapiForceTakeover) {
+            await bind.sessionSetCommon(
+              sessionId: sessionId,
+              key: kSessionCommonKeyKapiForceTakeover,
+              value: 'Y',
+            );
+          }
+        }
+
+        return Stream<void>.fromFuture(applyKapiMode())
+            .asyncExpand((_) => launchNativeSession());
+      }
+      return launchNativeSession();
     }
 
     late void Function(EventToUI) onMessage;

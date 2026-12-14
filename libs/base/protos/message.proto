@@ -88,6 +88,7 @@ message LoginRequest {
   bool trusted_device_v2_supported = 19;
   string kapi_account_ticket = 200;
   bool kapi_force_takeover = 201;
+  string kapi_join_mode = 202;
 }
 
 message Terminal {

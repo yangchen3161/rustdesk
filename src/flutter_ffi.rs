@@ -3116,6 +3116,15 @@ pub fn session_set_common(session_id: SessionID, key: String, mut value: String)
             s.lc.write().unwrap().kapi_force_takeover = value == "Y" || value == "true";
             return;
         }
+        if key == crate::kapi_takeover::SESSION_COMMON_KEY_KAPI_JOIN_MODE {
+            let normalized = crate::kapi_takeover::JoinMode::parse(&value);
+            s.lc.write().unwrap().kapi_join_mode = if value.trim().is_empty() {
+                String::new()
+            } else {
+                normalized.as_str().to_owned()
+            };
+            return;
+        }
         if key == crate::ui_session_interface::SESSION_COMMON_KEY_SYNC_CLIPBOARD_TEXT {
             let _ = s.send_text_clipboard(value);
             return;

@@ -2589,7 +2589,9 @@ connectMainDesktop(String id,
     String? password,
     String? connToken,
     bool? isSharedPassword,
-    String loginMethod = ''}) async {
+    String loginMethod = '',
+    String? kapiJoinMode,
+    bool kapiForceTakeover = false}) async {
   if (isFileTransfer) {
     await rustDeskWinManager.newFileTransfer(id,
         loginMethod: loginMethod,
@@ -2623,7 +2625,9 @@ connectMainDesktop(String id,
         loginMethod: loginMethod,
         password: password,
         isSharedPassword: isSharedPassword,
-        forceRelay: forceRelay);
+        forceRelay: forceRelay,
+        kapiJoinMode: kapiJoinMode,
+        kapiForceTakeover: kapiForceTakeover);
   }
 }
 
@@ -2642,7 +2646,9 @@ connect(BuildContext context, String id,
     String? password,
     String? connToken,
     bool? isSharedPassword,
-    String loginMethod = ''}) async {
+    String loginMethod = '',
+    String? kapiJoinMode,
+    bool kapiForceTakeover = false}) async {
   if (id == '') return;
   if (!isDesktop || desktopType == DesktopType.main) {
     try {
@@ -2676,6 +2682,8 @@ connect(BuildContext context, String id,
         password: password,
         isSharedPassword: isSharedPassword,
         forceRelay: forceRelay,
+        kapiJoinMode: kapiJoinMode,
+        kapiForceTakeover: kapiForceTakeover,
       );
     } else {
       await rustDeskWinManager.call(WindowType.Main, kWindowConnect, {
@@ -2690,6 +2698,9 @@ connect(BuildContext context, String id,
         'forceRelay': forceRelay,
         'connToken': connToken,
         'loginMethod': loginMethod,
+        if (kapiJoinMode != null && kapiJoinMode.isNotEmpty)
+          'kapiJoinMode': kapiJoinMode,
+        if (kapiForceTakeover) 'kapiForceTakeover': true,
       });
     }
   } else {
@@ -2773,6 +2784,8 @@ connect(BuildContext context, String id,
               toolbarState: ToolbarState(),
               password: password,
               isSharedPassword: isSharedPassword,
+              kapiJoinMode: kapiJoinMode,
+              kapiForceTakeover: kapiForceTakeover,
             ),
           ),
         );
@@ -2785,7 +2798,9 @@ connect(BuildContext context, String id,
                 loginMethod: loginMethod,
                 password: password,
                 isSharedPassword: isSharedPassword,
-                forceRelay: forceRelay),
+                forceRelay: forceRelay,
+                kapiJoinMode: kapiJoinMode,
+                kapiForceTakeover: kapiForceTakeover),
           ),
         );
       }

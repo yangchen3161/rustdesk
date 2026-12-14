@@ -331,14 +331,87 @@ String kapiPeerEmptyLabel(
   }
 }
 
-/// Live macOS device panel that binds to RustDesk's `recentPeersModel`,
+String kapiFriendlyPlatformLabel(String platform, {required bool isZh}) {
+  final lower = platform.toLowerCase();
+  if (lower.contains('mac') || lower.contains('darwin')) return 'macOS';
+  if (lower.contains('win')) return 'Windows';
+  if (lower.contains('linux') || lower.contains('ubuntu')) return 'Linux';
+  if (lower.contains('ios')) return 'iOS';
+  if (lower.contains('android')) return 'Android';
+  return isZh ? '桌面设备' : 'Desktop';
+}
+
+IconData kapiPlatformIcon(String platform) {
+  final lower = platform.toLowerCase();
+  if (lower.contains('mac') || lower.contains('darwin')) {
+    return Icons.laptop_mac_rounded;
+  }
+  if (lower.contains('win')) return Icons.desktop_windows_rounded;
+  if (lower.contains('linux') || lower.contains('ubuntu')) {
+    return Icons.terminal_rounded;
+  }
+  if (lower.contains('ios') || lower.contains('android')) {
+    return Icons.smartphone_rounded;
+  }
+  return Icons.computer_rounded;
+}
+
+typedef KapiConnectEntryCallback = Future<void> Function(
+  KapiPeerEntry entry, {
+  bool isFileTransfer,
+  KapiJoinMode? joinMode,
+  bool forceTakeover,
+  bool promptIfBusy,
+});
+
+typedef KapiDisconnectSessionCallback = Future<bool> Function(
+  String peerId, {
+  String? connId,
+  bool all,
+});
+
+class KapiDesktopPeersWorkspaceData {
+  final List<KapiPeerEntry> myDevices;
+  final List<KapiPeerEntry> sharedDevices;
+  final String myPeerId;
+  final List<KapiActiveSessionInfo> Function(String peerId) sessionsFor;
+  final KapiPeerThumbnailMeta? Function(String peerId) thumbnailFor;
+  final VoidCallback onRefresh;
+  final KapiConnectEntryCallback onConnectEntry;
+  final Future<void> Function(KapiPeerEntry entry, KapiPeerCardAction action)
+      onAction;
+  final KapiDisconnectSessionCallback onDisconnectSession;
+  final Widget allDevicesPanel;
+
+  const KapiDesktopPeersWorkspaceData({
+    required this.myDevices,
+    required this.sharedDevices,
+    required this.myPeerId,
+    required this.sessionsFor,
+    required this.thumbnailFor,
+    required this.onRefresh,
+    required this.onConnectEntry,
+    required this.onAction,
+    required this.onDisconnectSession,
+    required this.allDevicesPanel,
+  });
+}
+
+/// Live desktop device panel that binds to RustDesk's `recentPeersModel`,
 /// `favoritePeersModel`, `lanPeersModel`, `abModel`, and `groupModel`.
+/// When [builder] is supplied, exposes live sidebar device lists, multi-session
+/// actions, and the full "All Devices" panel for the UU Master-Detail home shell.
 class KapiDesktopPeersPanel extends StatefulWidget {
   final String myId;
+  final Widget Function(
+    BuildContext context,
+    KapiDesktopPeersWorkspaceData data,
+  )? builder;
 
   const KapiDesktopPeersPanel({
     Key? key,
     required this.myId,
+    this.builder,
   }) : super(key: key);
 
   @override
@@ -905,8 +978,33 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   Future<void> _connectEntry(
     KapiPeerEntry entry, {
     bool isFileTransfer = false,
+    KapiJoinMode? joinMode,
+    bool forceTakeover = false,
+    bool promptIfBusy = true,
   }) async {
     final peer = entry.peer;
+    var effectiveJoinMode = joinMode;
+    var effectiveForceTakeover = forceTakeover;
+
+    if (!isFileTransfer && effectiveJoinMode == null && promptIfBusy) {
+      final activeSessions =
+          KapiActiveSessionStore.instance.sessionsFor(peer.id);
+      final isLocalOnly = activeSessions.length == 1 &&
+          activeSessions.first.isControlledByLocalPeer(_myPeerId);
+      if (activeSessions.isNotEmpty && !isLocalOnly && mounted) {
+        final chosen = await showKapiMultiSessionJoinDialog(
+          context,
+          deviceTitle: entry.displayTitle,
+          activeSessions: activeSessions,
+          myPeerId: _myPeerId,
+          isZh: _isZhUi,
+        );
+        if (chosen == null || !mounted) return;
+        effectiveJoinMode = chosen;
+        effectiveForceTakeover = chosen == KapiJoinMode.takeover;
+      }
+    }
+
     if (entry.sharedAbName != null) {
       if (peer.alias.isNotEmpty &&
           (await bind.mainGetPeerOption(id: peer.id, key: 'alias')).isEmpty) {
@@ -929,6 +1027,8 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         password: password,
         isSharedPassword: isSharedPassword,
         isFileTransfer: isFileTransfer,
+        kapiJoinMode: effectiveJoinMode?.wireValue,
+        kapiForceTakeover: effectiveForceTakeover,
       );
       return;
     }
@@ -938,7 +1038,31 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
       peer,
       entry.sourceTab,
       isFileTransfer: isFileTransfer,
+      kapiJoinMode: effectiveJoinMode?.wireValue,
+      kapiForceTakeover: effectiveForceTakeover,
     );
+  }
+
+  Future<bool> _disconnectSession(
+    String peerId, {
+    String? connId,
+    bool all = false,
+  }) async {
+    final ok = await KapiActiveSessionStore.instance.disconnectSession(
+      peerId,
+      connId: connId,
+      all: all,
+    );
+    if (mounted) {
+      showToast(
+        ok
+            ? (_isZhUi
+                ? (all ? '已发送断开所有远控指令' : '已发送断开指令')
+                : (all ? 'Disconnect all requested' : 'Disconnect requested'))
+            : (_isZhUi ? '断开失败，请稍后重试' : 'Disconnect failed'),
+      );
+    }
+    return ok;
   }
 
   Future<void> _handleAction(
@@ -1235,7 +1359,14 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
               ? entries.length
               : _collectEntries(tab, isZh, svcStatus).length,
       };
-      return KapiDesktopPeersPanelContent(
+      void refreshAll() {
+        unawaited(KapiActiveSessionStore.instance.refresh(force: true));
+        unawaited(KapiPeerThumbnailStore.instance.refreshFromDisk());
+        _loadTabData(activeTab, forceCloud: true);
+        _queryVisibleOnlines(force: true);
+      }
+
+      final allDevicesPanel = KapiDesktopPeersPanelContent(
         tabs: tabs,
         activeTab: activeTab,
         tabCounts: tabCounts,
@@ -1289,18 +1420,46 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             v: _isGridView ? '0' : '2',
           );
         },
-        onRefresh: () {
-          unawaited(KapiActiveSessionStore.instance.refresh());
-          unawaited(KapiPeerThumbnailStore.instance.refreshFromDisk());
-          _loadTabData(activeTab, forceCloud: true);
-        },
+        onRefresh: refreshAll,
         activeSessionLookup: KapiActiveSessionStore.instance.sessionFor,
+        activeSessionsLookup: KapiActiveSessionStore.instance.sessionsFor,
         thumbnailLookup: KapiPeerThumbnailStore.instance.thumbnailFor,
         myPeerId: _myPeerId,
         onReorderPeers: (draggedId, targetId) =>
             _handleDragReorder(activeTab, entries, draggedId, targetId),
         onConnect: (entry) => unawaited(_connectEntry(entry)),
         onAction: (entry, action) => unawaited(_handleAction(entry, action)),
+      );
+
+      if (widget.builder == null) {
+        return allDevicesPanel;
+      }
+
+      final myDevices = tabs.contains(KapiPeerTabKind.myDevices)
+          ? (activeTab == KapiPeerTabKind.myDevices
+              ? entries
+              : _collectEntries(KapiPeerTabKind.myDevices, isZh, svcStatus))
+          : const <KapiPeerEntry>[];
+      final sharedDevices = tabs.contains(KapiPeerTabKind.shared)
+          ? (activeTab == KapiPeerTabKind.shared
+              ? entries
+              : _collectEntries(KapiPeerTabKind.shared, isZh, svcStatus))
+          : const <KapiPeerEntry>[];
+
+      return widget.builder!(
+        context,
+        KapiDesktopPeersWorkspaceData(
+          myDevices: myDevices,
+          sharedDevices: sharedDevices,
+          myPeerId: _myPeerId,
+          sessionsFor: KapiActiveSessionStore.instance.sessionsFor,
+          thumbnailFor: KapiPeerThumbnailStore.instance.thumbnailFor,
+          onRefresh: refreshAll,
+          onConnectEntry: _connectEntry,
+          onAction: _handleAction,
+          onDisconnectSession: _disconnectSession,
+          allDevicesPanel: allDevicesPanel,
+        ),
       );
     });
   }
@@ -1331,6 +1490,8 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
   final VoidCallback onToggleViewMode;
   final VoidCallback? onRefresh;
   final KapiActiveSessionInfo? Function(String peerId)? activeSessionLookup;
+  final List<KapiActiveSessionInfo> Function(String peerId)?
+      activeSessionsLookup;
   final KapiPeerThumbnailMeta? Function(String peerId)? thumbnailLookup;
   final String myPeerId;
   final void Function(String draggedPeerId, String targetPeerId)?
@@ -1362,6 +1523,7 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     required this.onToggleViewMode,
     this.onRefresh,
     this.activeSessionLookup,
+    this.activeSessionsLookup,
     this.thumbnailLookup,
     this.myPeerId = '',
     this.onReorderPeers,
@@ -1847,6 +2009,14 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
 
   /// Demo 3 default desktop view: UU-inspired desktop screen thumbnail preview card
   /// with hover quick actions, star pinning, takeover highlight, and footer controls.
+  List<KapiActiveSessionInfo> _sessionsForPeer(String peerId) {
+    if (activeSessionsLookup != null) {
+      return activeSessionsLookup!(peerId);
+    }
+    final single = activeSessionLookup?.call(peerId);
+    return single != null ? <KapiActiveSessionInfo>[single] : const [];
+  }
+
   Widget _buildThumbnailGridCard(
     KapiDesktopPalette p,
     KapiPeerEntry entry,
@@ -1857,12 +2027,16 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     required bool canReorder,
   }) {
     final peer = entry.peer;
-    final activeSession = activeSessionLookup?.call(peer.id);
+    final activeSessions = _sessionsForPeer(peer.id);
+    final activeSession =
+        activeSessions.isNotEmpty ? activeSessions.first : null;
+    final sessionCount = activeSessions.length;
     final thumbMeta = thumbnailLookup?.call(peer.id);
-    final isLocalControlled =
-        activeSession?.isControlledByLocalPeer(myPeerId) ?? false;
-    final isSelfOtherDevice =
-        activeSession != null && activeSession.isSelfAccount && !isLocalControlled;
+    final isLocalControlled = sessionCount == 1 &&
+        (activeSession?.isControlledByLocalPeer(myPeerId) ?? false);
+    final isSelfOtherDevice = activeSession != null &&
+        (sessionCount > 1 ||
+            (activeSession.isSelfAccount && !isLocalControlled));
     final onlineColor =
         isDark ? const Color(0xFF22C55E) : const Color(0xFF16A34A);
 
@@ -1892,7 +2066,7 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                   GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onDoubleTap: () => onConnect(entry),
-                    child: _KapiPeerThumbnailPreview(
+                    child: KapiPeerThumbnailPreview(
                       key: Key('kapi_peer_thumb_${peer.id}'),
                       platform: peer.platform,
                       meta: thumbMeta,
@@ -2131,17 +2305,18 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                                   myPeerId: myPeerId,
                                   isZh: isZh,
                                   compact: true,
+                                  sessionCount: sessionCount,
                                 )
                               : Text(
-                                  formatID(peer.id),
+                                  kapiFriendlyPlatformLabel(
+                                    peer.platform,
+                                    isZh: isZh,
+                                  ),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                     fontSize: 11,
                                     color: p.textMuted,
-                                    fontFeatures: const [
-                                      FontFeature.tabularFigures(),
-                                    ],
                                   ),
                                 ),
                         ),
@@ -2186,12 +2361,16 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     required bool canReorder,
   }) {
     final peer = entry.peer;
-    final activeSession = activeSessionLookup?.call(peer.id);
+    final activeSessions = _sessionsForPeer(peer.id);
+    final activeSession =
+        activeSessions.isNotEmpty ? activeSessions.first : null;
+    final sessionCount = activeSessions.length;
     final thumbMeta = thumbnailLookup?.call(peer.id);
-    final isLocalControlled =
-        activeSession?.isControlledByLocalPeer(myPeerId) ?? false;
-    final isSelfOtherDevice =
-        activeSession != null && activeSession.isSelfAccount && !isLocalControlled;
+    final isLocalControlled = sessionCount == 1 &&
+        (activeSession?.isControlledByLocalPeer(myPeerId) ?? false);
+    final isSelfOtherDevice = activeSession != null &&
+        (sessionCount > 1 ||
+            (activeSession.isSelfAccount && !isLocalControlled));
     final onlineColor =
         isDark ? const Color(0xFF22C55E) : const Color(0xFF16A34A);
     final borderColor = isSelfOtherDevice
@@ -2224,7 +2403,7 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                         child: SizedBox(
                           width: 80,
                           height: 50,
-                          child: _KapiPeerThumbnailPreview(
+                          child: KapiPeerThumbnailPreview(
                             key: Key('kapi_peer_thumb_${peer.id}'),
                             platform: peer.platform,
                             meta: thumbMeta,
@@ -2333,20 +2512,21 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                                       myPeerId: myPeerId,
                                       isZh: isZh,
                                       compact: true,
+                                      sessionCount: sessionCount,
                                     ),
                                   )
                                 else
                                   Flexible(
                                     child: Text(
-                                      formatID(peer.id),
+                                      kapiFriendlyPlatformLabel(
+                                        peer.platform,
+                                        isZh: isZh,
+                                      ),
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
                                         fontSize: 11,
                                         color: p.textMuted,
-                                        fontFeatures: const [
-                                          FontFeature.tabularFigures(),
-                                        ],
                                       ),
                                     ),
                                   ),
@@ -2609,20 +2789,22 @@ class _KapiHoverablePeerCardState extends State<_KapiHoverablePeerCard> {
 
 /// Renders either the cached local remote-desktop JPEG screenshot from
 /// [KapiPeerThumbnailStore] or a clean, OS-tinted desktop mockup placeholder.
-class _KapiPeerThumbnailPreview extends StatelessWidget {
+class KapiPeerThumbnailPreview extends StatelessWidget {
   final String platform;
   final KapiPeerThumbnailMeta? meta;
   final bool online;
   final bool isDark;
   final bool compact;
+  final bool showCenterEmblem;
 
-  const _KapiPeerThumbnailPreview({
+  const KapiPeerThumbnailPreview({
     Key? key,
     required this.platform,
     required this.meta,
     required this.online,
     required this.isDark,
     required this.compact,
+    this.showCenterEmblem = true,
   }) : super(key: key);
 
   @override
@@ -2711,30 +2893,31 @@ class _KapiPeerThumbnailPreview extends StatelessWidget {
                 ),
               ),
             ),
-          Center(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  osIcon,
-                  size: compact ? 20 : 24,
-                  color: Colors.white.withOpacity(online ? 0.9 : 0.5),
-                ),
-                if (!compact) ...[
-                  const SizedBox(height: 3),
-                  Text(
-                    osLabel,
-                    style: TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w500,
-                      letterSpacing: 0.4,
-                      color: Colors.white.withOpacity(online ? 0.72 : 0.45),
-                    ),
+          if (showCenterEmblem)
+            Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    osIcon,
+                    size: compact ? 20 : 24,
+                    color: Colors.white.withOpacity(online ? 0.9 : 0.5),
                   ),
+                  if (!compact) ...[
+                    const SizedBox(height: 3),
+                    Text(
+                      osLabel,
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w500,
+                        letterSpacing: 0.4,
+                        color: Colors.white.withOpacity(online ? 0.72 : 0.45),
+                      ),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
-          ),
         ],
       ),
     );

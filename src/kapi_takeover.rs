@@ -9,9 +9,49 @@ pub const KAPI_TAKEN_OVER_PREFIX: &str = "__kapi_taken_over__:";
 pub const KAPI_OCCUPIED_OWNER_CONFIRM_PREFIX: &str = "__kapi_occupied_owner_confirm__:";
 pub const KAPI_OCCUPIED_BY_OTHER_PREFIX: &str = "__kapi_occupied_by_other__:";
 pub const SESSION_COMMON_KEY_KAPI_FORCE_TAKEOVER: &str = "kapi_force_takeover";
+pub const SESSION_COMMON_KEY_KAPI_JOIN_MODE: &str = "kapi_join_mode";
+pub const KAPI_JOIN_MODE_TAKEOVER: &str = "takeover";
+pub const KAPI_JOIN_MODE_CO_CONNECT: &str = "co_connect";
+pub const KAPI_JOIN_MODE_VIEW_ONLY: &str = "view_only";
 
 #[cfg(not(target_os = "ios"))]
 pub const ACTIVE_SESSION_HEARTBEAT_SECS: u64 = 20;
+#[cfg(not(target_os = "ios"))]
+pub const ACTIVE_SESSION_POLL_SECS: u64 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JoinMode {
+    #[default]
+    Takeover,
+    CoConnect,
+    ViewOnly,
+}
+
+impl JoinMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            KAPI_JOIN_MODE_CO_CONNECT => Self::CoConnect,
+            KAPI_JOIN_MODE_VIEW_ONLY => Self::ViewOnly,
+            _ => Self::Takeover,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Takeover => KAPI_JOIN_MODE_TAKEOVER,
+            Self::CoConnect => KAPI_JOIN_MODE_CO_CONNECT,
+            Self::ViewOnly => KAPI_JOIN_MODE_VIEW_ONLY,
+        }
+    }
+
+    pub fn is_co_connect(self) -> bool {
+        matches!(self, Self::CoConnect | Self::ViewOnly)
+    }
+
+    pub fn is_view_only(self) -> bool {
+        matches!(self, Self::ViewOnly)
+    }
+}
 
 #[cfg(any(test, not(target_os = "ios")))]
 lazy_static::lazy_static! {
@@ -62,6 +102,10 @@ pub enum TakeoverDecision {
     AllowTakeover {
         displaced_conn_ids: Vec<i32>,
         by_owner: bool,
+    },
+    /// Join alongside existing live remote session(s) without displacing them.
+    AllowCoConnect {
+        share_privacy: bool,
     },
     /// A strictly newer remote connection already superseded this handshake.
     SupersededByNewer,
@@ -128,8 +172,8 @@ pub fn strip_occupied_by_other(raw: &str) -> Option<&str> {
 
 /// Evaluates whether an authenticated KapiDesk remote connection (`incoming_conn_id`,
 /// verified `incoming_actor_id`, verified `incoming_scope`) can connect normally,
-/// silently take over same-account sessions, force-take over as owner, or must
-/// prompt/reject when another user is controlling the host.
+/// silently take over same-account sessions, co-connect alongside live sessions,
+/// force-take over as owner, or must prompt/reject when another user is controlling the host.
 pub fn evaluate_remote_takeover(
     incoming_conn_id: i32,
     incoming_actor_id: &str,
@@ -138,14 +182,33 @@ pub fn evaluate_remote_takeover(
     live_remotes: &[ActiveRemoteSnapshot],
     privacy_active: bool,
 ) -> TakeoverDecision {
-    // Monotonicity guard: if a strictly newer remote connection of the SAME actor
-    // has already registered, this older same-actor handshake is superseded.
-    // (Do NOT fold different-actor owner sessions into SupersededByNewer, so a
-    // shared colleague whose TCP accept preceded the owner still receives a clear
-    // RejectOccupiedByOther instead of a silent drop.)
-    if live_remotes.iter().any(|c| {
-        c.conn_id > incoming_conn_id && c.actor_user_id.as_deref() == Some(incoming_actor_id)
-    }) {
+    evaluate_remote_takeover_with_mode(
+        incoming_conn_id,
+        incoming_actor_id,
+        incoming_scope,
+        incoming_force_takeover,
+        JoinMode::Takeover,
+        live_remotes,
+        privacy_active,
+    )
+}
+
+pub fn evaluate_remote_takeover_with_mode(
+    incoming_conn_id: i32,
+    incoming_actor_id: &str,
+    incoming_scope: &str,
+    incoming_force_takeover: bool,
+    join_mode: JoinMode,
+    live_remotes: &[ActiveRemoteSnapshot],
+    privacy_active: bool,
+) -> TakeoverDecision {
+    // Monotonicity guard only applies in exclusive Takeover mode; co-connect allows
+    // multiple concurrent devices of the same account regardless of arrival order.
+    if !join_mode.is_co_connect()
+        && live_remotes.iter().any(|c| {
+            c.conn_id > incoming_conn_id && c.actor_user_id.as_deref() == Some(incoming_actor_id)
+        })
+    {
         return TakeoverDecision::SupersededByNewer;
     }
 
@@ -157,7 +220,6 @@ pub fn evaluate_remote_takeover(
     let mut others: Vec<&ActiveRemoteSnapshot> = Vec::new();
     for c in live_remotes {
         if c.actor_user_id.as_deref() == Some(incoming_actor_id) {
-            // Only older same-actor connections remain here because newer ones returned above.
             same_actor_ids.push(c.conn_id);
         } else {
             others.push(c);
@@ -165,6 +227,11 @@ pub fn evaluate_remote_takeover(
     }
 
     if others.is_empty() {
+        if join_mode.is_co_connect() {
+            return TakeoverDecision::AllowCoConnect {
+                share_privacy: privacy_active,
+            };
+        }
         return TakeoverDecision::AllowTakeover {
             displaced_conn_ids: same_actor_ids,
             by_owner: false,
@@ -178,6 +245,11 @@ pub fn evaluate_remote_takeover(
         .unwrap_or_else(|| live_remotes[0].clone());
 
     if incoming_scope == crate::kapi_account_trust::TICKET_SCOPE_OWNER {
+        if join_mode.is_co_connect() {
+            return TakeoverDecision::AllowCoConnect {
+                share_privacy: privacy_active,
+            };
+        }
         if incoming_force_takeover {
             let all_live_ids = live_remotes.iter().map(|c| c.conn_id).collect();
             TakeoverDecision::AllowTakeover {
@@ -204,6 +276,49 @@ pub fn active_session_conn_key(conn_id: i32) -> String {
 }
 
 #[cfg(any(test, not(target_os = "ios")))]
+pub fn parse_local_conn_id_from_key(conn_key: &str) -> Option<i32> {
+    let prefix = format!("{}-", *PROCESS_BOOT_ID);
+    conn_key.trim().strip_prefix(&prefix)?.parse::<i32>().ok()
+}
+
+#[cfg(any(test, not(target_os = "ios")))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteDisconnectCommands {
+    pub disconnect_all: bool,
+    pub disconnect_conn_ids: Vec<i32>,
+}
+
+#[cfg(any(test, not(target_os = "ios")))]
+impl RemoteDisconnectCommands {
+    pub fn is_empty(&self) -> bool {
+        !self.disconnect_all && self.disconnect_conn_ids.is_empty()
+    }
+
+    pub fn parse_from_json(v: &serde_json::Value) -> Self {
+        let disconnect_all = v
+            .get("disconnect_all")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+        let mut disconnect_conn_ids = Vec::new();
+        if let Some(arr) = v.get("disconnect_conn_ids").and_then(|a| a.as_array()) {
+            for item in arr {
+                if let Some(raw) = item.as_str() {
+                    if let Some(cid) = parse_local_conn_id_from_key(raw) {
+                        if !disconnect_conn_ids.contains(&cid) {
+                            disconnect_conn_ids.push(cid);
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            disconnect_all,
+            disconnect_conn_ids,
+        }
+    }
+}
+
+#[cfg(any(test, not(target_os = "ios")))]
 #[derive(Debug, Clone)]
 pub struct ActiveSessionTelemetry {
     pub conn_id: i32,
@@ -215,15 +330,21 @@ pub struct ActiveSessionTelemetry {
     pub controller_name: String,
     pub controller_platform: String,
     pub privacy_active: bool,
+    pub co_connect: bool,
+    pub view_only: bool,
 }
 
 #[cfg(any(test, not(target_os = "ios")))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveSessionReportOutcome {
     /// Skipped (public API server or missing local peer id / device uuid).
     Skipped,
-    /// HTTP 2xx received; `updated` carries the parsed JSON `"updated"` boolean if present.
-    Ok { updated: Option<bool> },
+    /// HTTP 2xx received; `updated` carries the parsed JSON `"updated"` boolean if present,
+    /// and `commands` carries any pending remote disconnect orders from the device owner.
+    Ok {
+        updated: Option<bool>,
+        commands: RemoteDisconnectCommands,
+    },
     /// Transport failure or non-2xx HTTP status.
     Failed,
 }
@@ -249,10 +370,13 @@ pub fn build_active_session_payload(
             ("", "", "", "")
         };
     json!({
+        "id": target_peer_id,
+        "uuid": device_uuid,
         "target_peer_id": target_peer_id,
         "device_uuid": device_uuid,
         "conn_id": active_session_conn_key(info.conn_id),
         "action": action,
+        "co_connect": info.co_connect,
         "actor_user_id": actor_user_id,
         "actor_username": actor_username,
         "actor_name": actor_name,
@@ -261,11 +385,12 @@ pub fn build_active_session_payload(
         "controller_name": info.controller_name,
         "controller_platform": info.controller_platform,
         "privacy_active": info.privacy_active,
+        "view_only": info.view_only,
     })
 }
 
 #[cfg(not(target_os = "ios"))]
-fn active_session_url() -> String {
+fn active_session_base_url() -> String {
     let url = crate::common::get_api_server(
         Config::get_option("api-server"),
         Config::get_option("custom-rendezvous-server"),
@@ -273,7 +398,16 @@ fn active_session_url() -> String {
     if url.is_empty() || crate::is_public(&url) {
         return String::new();
     }
-    format!("{}/api/active-session", url.trim_end_matches('/'))
+    url.trim_end_matches('/').to_owned()
+}
+
+#[cfg(not(target_os = "ios"))]
+fn active_session_url() -> String {
+    let base = active_session_base_url();
+    if base.is_empty() {
+        return String::new();
+    }
+    format!("{base}/api/active-session")
 }
 
 /// Reports host-side active remote session state (`open`, `heartbeat`, or `close`)
@@ -296,10 +430,15 @@ pub async fn report_active_session(
         .to_string();
     match crate::post_request_with_status(url, body, "").await {
         Ok((status, resp)) if (200..300).contains(&status) => {
-            let updated = serde_json::from_str::<serde_json::Value>(&resp)
-                .ok()
+            let parsed = serde_json::from_str::<serde_json::Value>(&resp).ok();
+            let updated = parsed
+                .as_ref()
                 .and_then(|v| v.get("updated").and_then(|u| u.as_bool()));
-            ActiveSessionReportOutcome::Ok { updated }
+            let commands = parsed
+                .as_ref()
+                .map(RemoteDisconnectCommands::parse_from_json)
+                .unwrap_or_default();
+            ActiveSessionReportOutcome::Ok { updated, commands }
         }
         Ok((status, resp)) => {
             log::trace!("report_active_session({action}) HTTP {status}: {resp}");
@@ -309,6 +448,34 @@ pub async fn report_active_session(
             log::trace!("report_active_session({action}) failed: {err:?}");
             ActiveSessionReportOutcome::Failed
         }
+    }
+}
+
+/// Lightweight host-side poll for pending remote disconnect commands issued by
+/// the device owner or controller UI (`POST /api/active-session/poll`).
+#[cfg(not(target_os = "ios"))]
+pub async fn poll_active_session_commands() -> Option<RemoteDisconnectCommands> {
+    let base = active_session_base_url();
+    if base.is_empty() {
+        return None;
+    }
+    let target_peer_id = Config::get_id();
+    let device_uuid = crate::encode64(hbb_common::get_uuid());
+    if target_peer_id.is_empty() || device_uuid.is_empty() {
+        return None;
+    }
+    let url = format!("{base}/api/active-session/poll");
+    let body = json!({
+        "id": target_peer_id,
+        "uuid": device_uuid,
+    })
+    .to_string();
+    match crate::post_request_with_status(url, body, "").await {
+        Ok((status, resp)) if (200..300).contains(&status) => {
+            let parsed = serde_json::from_str::<serde_json::Value>(&resp).ok()?;
+            Some(RemoteDisconnectCommands::parse_from_json(&parsed))
+        }
+        _ => None,
     }
 }
 
@@ -477,16 +644,20 @@ mod tests {
             controller_name: "MacBook Pro".to_owned(),
             controller_platform: "macOS".to_owned(),
             privacy_active: true,
+            co_connect: true,
+            view_only: false,
         };
         let payload = build_active_session_payload("987654321", "dev-uuid-1", "open", &info);
+        assert_eq!(payload["id"], "987654321");
+        assert_eq!(payload["uuid"], "dev-uuid-1");
         assert_eq!(payload["target_peer_id"], "987654321");
         assert_eq!(payload["device_uuid"], "dev-uuid-1");
-        assert!(payload.get("id").is_none());
-        assert!(payload.get("uuid").is_none());
         assert_eq!(payload["action"], "open");
+        assert_eq!(payload["co_connect"], true);
         assert_eq!(payload["actor_user_id"], "u_alice");
         assert_eq!(payload["actor_scope"], "owner");
         assert_eq!(payload["privacy_active"], true);
+        assert_eq!(payload["view_only"], false);
 
         // Unpaired actor_user_id without actor_scope must serialize both empty.
         let half = ActiveSessionTelemetry {
@@ -497,6 +668,84 @@ mod tests {
             build_active_session_payload("987654321", "dev-uuid-1", "heartbeat", &half);
         assert_eq!(legacy_payload["actor_user_id"], "");
         assert_eq!(legacy_payload["actor_scope"], "");
+    }
+
+    #[test]
+    fn co_connect_and_view_only_allow_same_actor_and_owner_multi_session() {
+        let existing_owner = vec![snap(5, Some("u_alice"), Some("owner"), "MacBook")];
+        assert_eq!(
+            evaluate_remote_takeover_with_mode(
+                10,
+                "u_alice",
+                "owner",
+                false,
+                JoinMode::CoConnect,
+                &existing_owner,
+                true,
+            ),
+            TakeoverDecision::AllowCoConnect {
+                share_privacy: true,
+            }
+        );
+        // Out-of-order conn_id in CoConnect still joins cleanly instead of SupersededByNewer.
+        assert_eq!(
+            evaluate_remote_takeover_with_mode(
+                3,
+                "u_alice",
+                "owner",
+                false,
+                JoinMode::ViewOnly,
+                &existing_owner,
+                false,
+            ),
+            TakeoverDecision::AllowCoConnect {
+                share_privacy: false,
+            }
+        );
+        // Owner can co-connect alongside a colleague's session without kicking them.
+        let existing_bob = vec![snap(7, Some("u_bob"), Some("shared"), "Bob-PC")];
+        assert_eq!(
+            evaluate_remote_takeover_with_mode(
+                12,
+                "u_alice",
+                "owner",
+                false,
+                JoinMode::CoConnect,
+                &existing_bob,
+                true,
+            ),
+            TakeoverDecision::AllowCoConnect {
+                share_privacy: true,
+            }
+        );
+        // Shared colleague still cannot co-connect onto owner's active session.
+        assert_eq!(
+            evaluate_remote_takeover_with_mode(
+                12,
+                "u_bob",
+                "shared",
+                false,
+                JoinMode::ViewOnly,
+                &existing_owner,
+                true,
+            ),
+            TakeoverDecision::RejectOccupiedByOther {
+                occupant: existing_owner[0].clone(),
+                privacy_active: true,
+            }
+        );
+    }
+
+    #[test]
+    fn remote_disconnect_commands_parse_local_boot_keys_only() {
+        let local_key = active_session_conn_key(77);
+        let v = json!({
+            "disconnect_all": false,
+            "disconnect_conn_ids": [local_key, "otherboot-88", "malformed"]
+        });
+        let cmds = RemoteDisconnectCommands::parse_from_json(&v);
+        assert!(!cmds.disconnect_all);
+        assert_eq!(cmds.disconnect_conn_ids, vec![77]);
     }
 
     #[test]

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
+import 'package:flutter_hbb/common/widgets/kapi_takeover_ui.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_home_view.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
@@ -11,6 +12,7 @@ import 'package:flutter_hbb/desktop/kapidesk/kapi_peers_panel.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_server_card.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_sso_login.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
+import 'package:flutter_hbb/models/kapi_active_session_service.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
@@ -184,14 +186,18 @@ void main() {
 
       await tester.pumpWidget(buildHome(passwordVisible: false));
       expect(find.text('CustomDesk'), findsOneWidget);
-      // Demo 3 starts on Remote Control view with sidebar host mini-card & full device panel.
-      expect(find.text('360 934 354'), findsOneWidget);
+      // Clean UU layout hides 9-digit device IDs from home/sidebar until Assist (`临时协助`) is opened.
+      expect(find.text('360 934 354'), findsNothing);
+      expect(find.byKey(const Key('kapi_home_sidebar_copy_id_btn')), findsNothing);
+      expect(find.byKey(const Key('kapi_home_remote_id_input')), findsNothing);
       expect(find.text('EmbeddedPeerTabPage'), findsOneWidget);
 
-      // Quick-copy local device ID directly from the sidebar mini-card.
-      await tester.tap(find.byKey(const Key('kapi_home_sidebar_copy_id_btn')));
-      expect(copiedId, isTrue);
-      copiedId = false;
+      // Switch to Assist & Local Host (`临时协助（设备码）`) view via left sidebar nav.
+      await tester.tap(find.byKey(const Key('kapi_home_nav_host')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('kapi_home_local_host_view')), findsOneWidget);
+      expect(find.text('360 934 354'), findsOneWidget);
+      expect(find.text('••••••'), findsOneWidget);
 
       // Empty remote ID connect is a no-op.
       await tester.tap(find.byKey(const Key('kapi_home_connect_btn')));
@@ -208,12 +214,6 @@ void main() {
 
       // Simplified remote control bar has no connect-mode dropdown arrow.
       expect(find.byKey(const Key('kapi_home_connect_mode_btn')), findsNothing);
-
-      // Switch to Local Host (`本机被控`) view via left sidebar nav.
-      await tester.tap(find.byKey(const Key('kapi_home_nav_host')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('kapi_home_local_host_view')), findsOneWidget);
-      expect(find.text('••••••'), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('kapi_home_copy_id_btn')));
       expect(copiedId, isTrue);
@@ -598,6 +598,7 @@ void main() {
             onOpenSafetySettings: () {},
             onStartService: () {},
             onConnect: (id, _) => connectedId = id,
+            initialSection: KapiDesktopNavSection.localHost,
           ),
         ),
       );
@@ -690,6 +691,7 @@ void main() {
                 onOpenSafetySettings: () {},
                 onStartService: () {},
                 onConnect: (id, _) => connectedId = id,
+                initialSection: KapiDesktopNavSection.localHost,
               ),
             ),
           );
@@ -2107,16 +2109,19 @@ void main() {
     });
 
     testWidgets(
-        'macOS Home exposes prominent passwordless sidebar entry and one-click auto-unlock card strip',
+        'Home hides passwordless banner and sidebar amber dot once same-account passwordless is enabled',
         (tester) async {
       kapiTranslateOverride = (key) => key == 'Login' ? '登录' : key;
       var safetyOpened = 0;
       var autoUnlockTapped = 0;
 
       Widget buildHome({
+        required bool sameAccountPasswordless,
         required bool autoUnlockEnabled,
         required bool autoUnlockPasswordSet,
         bool isIncomingOnly = false,
+        KapiDesktopNavSection initialSection =
+            KapiDesktopNavSection.remoteControl,
       }) {
         return _wrapTheme(
           KapiDesktopHomeContent(
@@ -2138,57 +2143,225 @@ void main() {
             onOpenSettings: () {},
             onOpenSafetySettings: () => safetyOpened++,
             showPasswordlessQuickEntry: true,
-            sameAccountPasswordless: true,
+            sameAccountPasswordless: sameAccountPasswordless,
             autoUnlockEnabled: autoUnlockEnabled,
             autoUnlockPasswordSet: autoUnlockPasswordSet,
             onConfigureAutoUnlock: () => autoUnlockTapped++,
             onStartService: () {},
             onConnect: (_, __) {},
+            initialSection: initialSection,
           ),
         );
       }
 
-      // When lock-screen auto-unlock is not yet configured -> prominent 一键开启 CTA + sidebar 免密与安全.
+      // 1. When sameAccountPasswordless is ON (even with autoUnlockEnabled=false, e.g. Windows):
+      // main screen hides redundant passwordless banner AND clears the stuck amber dot on `免密与安全`.
       await tester.pumpWidget(buildHome(
+        sameAccountPasswordless: true,
         autoUnlockEnabled: false,
         autoUnlockPasswordSet: false,
       ));
-      expect(find.byKey(const Key('kapi_home_sidebar_passwordless_btn')),
-          findsOneWidget);
+      final pwdSidebarBtn =
+          find.byKey(const Key('kapi_home_sidebar_passwordless_btn'));
+      expect(pwdSidebarBtn, findsOneWidget);
+      expect(find.byKey(const Key('kapi_home_passwordless_row')), findsNothing);
+      // Verify no amber trailing dot inside the sidebar passwordless nav item.
+      final pwdBtnDot = find.descendant(
+        of: pwdSidebarBtn,
+        matching: find.byWidgetPredicate(
+          (w) =>
+              w is Container &&
+              w.decoration is BoxDecoration &&
+              (w.decoration as BoxDecoration).shape == BoxShape.circle,
+        ),
+      );
+      expect(pwdBtnDot, findsNothing);
+
+      await tester.tap(pwdSidebarBtn);
+      expect(safetyOpened, 1);
+
+      // 2. When sameAccountPasswordless is OFF -> shows compact setup banner & sidebar amber dot.
+      await tester.pumpWidget(buildHome(
+        sameAccountPasswordless: false,
+        autoUnlockEnabled: false,
+        autoUnlockPasswordSet: false,
+      ));
       expect(find.byKey(const Key('kapi_home_passwordless_row')),
           findsOneWidget);
-      expect(find.text('锁屏免密未开启'), findsOneWidget);
-      expect(find.byKey(const Key('kapi_home_auto_unlock_btn')),
-          findsOneWidget);
+      expect(pwdBtnDot, findsOneWidget);
       await tester.tap(find.byKey(const Key('kapi_home_auto_unlock_btn')));
       expect(autoUnlockTapped, 1);
-      await tester
-          .tap(find.byKey(const Key('kapi_home_sidebar_passwordless_btn')));
-      expect(safetyOpened, 1);
       expect(tester.takeException(), isNull);
 
-      // When lock-screen auto-unlock is ready -> green status + 免密设置 manage button.
+      // 3. Incoming-only narrow (280px) card renders cleanly with zero overflow.
       await tester.pumpWidget(buildHome(
-        autoUnlockEnabled: true,
-        autoUnlockPasswordSet: true,
-      ));
-      expect(find.text('锁屏免密已开启'), findsOneWidget);
-      expect(find.byKey(const Key('kapi_home_auto_unlock_btn')), findsNothing);
-      expect(find.byKey(const Key('kapi_home_passwordless_settings_btn')),
-          findsOneWidget);
-      await tester
-          .tap(find.byKey(const Key('kapi_home_passwordless_settings_btn')));
-      expect(safetyOpened, 2);
-      expect(tester.takeException(), isNull);
-
-      // Incoming-only narrow (280px) card renders cleanly with zero overflow.
-      await tester.pumpWidget(buildHome(
+        sameAccountPasswordless: true,
         autoUnlockEnabled: false,
         autoUnlockPasswordSet: false,
         isIncomingOnly: true,
       ));
       expect(find.byKey(const Key('kapi_home_passwordless_row')),
           findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'UU Master-Detail workspace hides remote IDs, shows sidebar session count badges, and manages multi-device disconnect & connect modes',
+        (tester) async {
+      kapiTranslateOverride = (key) => key == 'Login' ? '登录' : key;
+      final futureExp = DateTime.now()
+          .toUtc()
+          .add(const Duration(minutes: 5))
+          .toIso8601String();
+
+      final macEntry = KapiPeerEntry(
+        peer: Peer.fromJson({
+          'id': '20108820',
+          'hostname': "Yomi's iMac",
+          'platform': 'macOS',
+          'online': true,
+        }),
+        sourceTab: PeerTabIndex.ab,
+        tag: '',
+        online: true,
+        canShare: true,
+        canRename: true,
+      );
+      final winEntry = KapiPeerEntry(
+        peer: Peer.fromJson({
+          'id': '484637620',
+          'hostname': 'powerpc',
+          'platform': 'Windows',
+          'online': true,
+        }),
+        sourceTab: PeerTabIndex.ab,
+        tag: '',
+        online: true,
+        isSelf: true,
+      );
+
+      final sessionsMap = <String, List<KapiActiveSessionInfo>>{
+        '20108820': [
+          KapiActiveSessionInfo(
+            connId: 'boot-11',
+            isSelfAccount: true,
+            isOwnerControlled: true,
+            controllerPeerId: '777000111',
+            controllerName: 'MacBook Pro',
+            controllerPlatform: 'macOS',
+            privacyActive: true,
+            expiresAt: futureExp,
+          ),
+          KapiActiveSessionInfo(
+            connId: 'boot-12',
+            isSelfAccount: true,
+            isOwnerControlled: true,
+            controllerPeerId: '888000222',
+            controllerName: 'iPhone 16 Pro',
+            controllerPlatform: 'iOS',
+            viewOnly: true,
+            expiresAt: futureExp,
+          ),
+        ],
+      };
+
+      KapiJoinMode? lastJoinMode;
+      bool? lastForceTakeover;
+      String? lastDisconnectConnId;
+      bool? lastDisconnectAll;
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          KapiDesktopHomeContent(
+            serverId: '484 637 620',
+            password: 'secret',
+            showOneTimePassword: false,
+            passwordVisible: false,
+            isIncomingOnly: false,
+            isOutgoingOnly: false,
+            disableSettings: false,
+            isLoggedIn: true,
+            accountDisplayName: 'miyongpeng',
+            serviceStopped: false,
+            serviceStatus: SvcStatus.ready,
+            systemError: '',
+            idController: IDTextEditingController(),
+            myDevices: [winEntry, macEntry],
+            myPeerId: '484637620',
+            sessionsForPeer: (id) => sessionsMap[id] ?? const [],
+            onConnectPeerEntry: (
+              entry, {
+              bool isFileTransfer = false,
+              KapiJoinMode? joinMode,
+              bool forceTakeover = false,
+              bool promptIfBusy = true,
+            }) async {
+              lastJoinMode = joinMode;
+              lastForceTakeover = forceTakeover;
+            },
+            onDisconnectPeerSession: (
+              peerId, {
+              String? connId,
+              bool all = false,
+            }) async {
+              lastDisconnectConnId = connId;
+              lastDisconnectAll = all;
+              return true;
+            },
+            onCopyId: () {},
+            onCopyPassword: () {},
+            onTogglePasswordVisible: () {},
+            onRefreshPassword: () {},
+            onOpenSettings: () {},
+            onOpenSafetySettings: () {},
+            showPasswordlessQuickEntry: true,
+            sameAccountPasswordless: true,
+            onStartService: () {},
+            onConnect: (_, __) {},
+          ),
+          size: const Size(1024, 680),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Zero 9-digit remote IDs displayed anywhere on the clean UU workspace.
+      expect(find.textContaining('20 108 820'), findsNothing);
+      expect(find.textContaining('484 637 620'), findsNothing);
+
+      // Sidebar shows direct device list + [2] session count badge on Yomi's iMac.
+      expect(find.byKey(const Key('kapi_sidebar_peer_20108820')), findsOneWidget);
+      expect(find.byKey(const Key('kapi_sidebar_peer_sessions_20108820')),
+          findsOneWidget);
+      expect(find.text('2'), findsOneWidget);
+
+      // Auto-selected non-self online device renders detail banner with both live sessions.
+      expect(find.byKey(const Key('kapi_detail_active_sessions_banner')),
+          findsOneWidget);
+      expect(find.byKey(const Key('kapi_detail_session_row_boot-11')),
+          findsOneWidget);
+      expect(find.byKey(const Key('kapi_detail_session_row_boot-12')),
+          findsOneWidget);
+
+      // Per-session disconnect and disconnect-all trigger callbacks accurately.
+      await tester.tap(find.byKey(const Key('kapi_detail_disconnect_one_boot-12')));
+      expect(lastDisconnectConnId, 'boot-12');
+      expect(lastDisconnectAll, isFalse);
+
+      await tester.tap(find.byKey(const Key('kapi_detail_disconnect_all_btn')));
+      expect(lastDisconnectAll, isTrue);
+
+      // Hero stage offers Force Takeover, Co-Connect, and View-Only directly.
+      await tester.tap(find.byKey(const Key('kapi_detail_force_takeover_btn')));
+      expect(lastJoinMode, KapiJoinMode.takeover);
+      expect(lastForceTakeover, isTrue);
+
+      await tester.tap(find.byKey(const Key('kapi_detail_co_connect_btn')));
+      expect(lastJoinMode, KapiJoinMode.coConnect);
+      expect(lastForceTakeover, isFalse);
+
+      await tester.tap(find.byKey(const Key('kapi_detail_view_only_btn')));
+      expect(lastJoinMode, KapiJoinMode.viewOnly);
+
       expect(tester.takeException(), isNull);
     });
 

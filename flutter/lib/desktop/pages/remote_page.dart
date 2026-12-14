@@ -52,6 +52,8 @@ class RemotePage extends StatefulWidget {
     this.switchUuid,
     this.forceRelay,
     this.isSharedPassword,
+    this.kapiJoinMode,
+    this.kapiForceTakeover = false,
   }) : super(key: key) {
     initSharedStates(id);
   }
@@ -67,6 +69,8 @@ class RemotePage extends StatefulWidget {
   final String? switchUuid;
   final bool? forceRelay;
   final bool? isSharedPassword;
+  final String? kapiJoinMode;
+  final bool kapiForceTakeover;
   final SimpleWrapper<State<RemotePage>?> _lastState = SimpleWrapper(null);
   final DesktopTabController? tabController;
 
@@ -200,6 +204,8 @@ class _RemotePageState extends State<RemotePage>
       tabWindowId: widget.tabWindowId,
       display: widget.display,
       displays: widget.displays,
+      kapiJoinMode: widget.kapiJoinMode,
+      kapiForceTakeover: widget.kapiForceTakeover,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);

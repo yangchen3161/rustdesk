@@ -452,6 +452,8 @@ class RustDeskMultiWindowManager {
     bool? isRDP,
     bool? isSharedPassword,
     String? connToken,
+    String? kapiJoinMode,
+    bool kapiForceTakeover = false,
   }) async {
     var params = {
       "type": type.index,
@@ -473,6 +475,12 @@ class RustDeskMultiWindowManager {
     }
     if (loginMethod.isNotEmpty) {
       params['loginMethod'] = loginMethod;
+    }
+    if (kapiJoinMode != null && kapiJoinMode.isNotEmpty) {
+      params['kapiJoinMode'] = kapiJoinMode;
+    }
+    if (kapiForceTakeover) {
+      params['kapiForceTakeover'] = true;
     }
     final msg = jsonEncode(params);
 
@@ -499,6 +507,8 @@ class RustDeskMultiWindowManager {
     bool? isSharedPassword,
     String? switchUuid,
     bool? forceRelay,
+    String? kapiJoinMode,
+    bool kapiForceTakeover = false,
   }) async {
     return await newSession(
       WindowType.RemoteDesktop,
@@ -510,6 +520,8 @@ class RustDeskMultiWindowManager {
       forceRelay: forceRelay,
       switchUuid: switchUuid,
       isSharedPassword: isSharedPassword,
+      kapiJoinMode: kapiJoinMode,
+      kapiForceTakeover: kapiForceTakeover,
     );
   }
 

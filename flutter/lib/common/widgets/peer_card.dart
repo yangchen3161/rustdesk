@@ -1621,7 +1621,9 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
     bool isTcpTunneling = false,
     bool isRDP = false,
     bool isTerminal = false,
-    String loginMethod = ''}) async {
+    String loginMethod = '',
+    String? kapiJoinMode,
+    bool kapiForceTakeover = false}) async {
   var password = '';
   bool isSharedPassword = false;
   if (tab == PeerTabIndex.ab) {
@@ -1656,5 +1658,7 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
       isTerminal: isTerminal,
       isViewCamera: isViewCamera,
       isTcpTunneling: isTcpTunneling,
-      isRDP: isRDP);
+      isRDP: isRDP,
+      kapiJoinMode: kapiJoinMode,
+      kapiForceTakeover: kapiForceTakeover);
 }

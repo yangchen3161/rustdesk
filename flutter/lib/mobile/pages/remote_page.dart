@@ -122,7 +122,9 @@ class RemotePage extends StatefulWidget {
       this.loginMethod = '',
       this.password,
       this.isSharedPassword,
-      this.forceRelay})
+      this.forceRelay,
+      this.kapiJoinMode,
+      this.kapiForceTakeover = false})
       : super(key: key);
 
   final String id;
@@ -130,6 +132,8 @@ class RemotePage extends StatefulWidget {
   final String? password;
   final bool? isSharedPassword;
   final bool? forceRelay;
+  final String? kapiJoinMode;
+  final bool kapiForceTakeover;
 
   @override
   State<RemotePage> createState() => _RemotePageState(id);
@@ -261,6 +265,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       password: widget.password,
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
+      kapiJoinMode: widget.kapiJoinMode,
+      kapiForceTakeover: widget.kapiForceTakeover,
     );
     unawaited(MobileBackgroundKeepalive.beginSession(sessionId.toString()));
     unawaited(MobileNetworkReadiness.instance.ensureInitialized());

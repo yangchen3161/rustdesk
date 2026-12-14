@@ -867,6 +867,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           forceRelay: call.arguments['forceRelay'],
           connToken: call.arguments['connToken'],
           loginMethod: call.arguments['loginMethod'] ?? '',
+          kapiJoinMode: call.arguments['kapiJoinMode'] as String?,
+          kapiForceTakeover: call.arguments['kapiForceTakeover'] == true,
         );
       } else if (call.method == kWindowBumpMouse) {
         return RdPlatformChannel.instance.bumpMouse(

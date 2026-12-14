@@ -1022,6 +1022,7 @@ fn exit_macos_privacy_mode_safely(
         return;
     }
     let impl_key = crate::privacy_mode::get_cur_impl_key().unwrap_or_default();
+    let participant_ids = crate::privacy_mode::active_privacy_participant_conn_ids();
     if let Some(Err(e)) = crate::privacy_mode::turn_off_privacy(current_conn_id, None) {
         log::error!("Failed to exit privacy mode ({}): {}", reason, e);
         let _ = LAST_LOCAL_EXIT_EPOCH.compare_exchange(
@@ -1033,7 +1034,17 @@ fn exit_macos_privacy_mode_safely(
         return;
     }
     drop(_auto_unlock_guard);
-    crate::server::notify_privacy_mode_exited_locally(current_conn_id, impl_key, notify_state);
+    if participant_ids.is_empty() {
+        crate::server::notify_privacy_mode_exited_locally(current_conn_id, impl_key, notify_state);
+    } else {
+        for pid in participant_ids {
+            crate::server::notify_privacy_mode_exited_locally(
+                pid,
+                impl_key.clone(),
+                notify_state.clone(),
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

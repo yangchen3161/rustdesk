@@ -435,5 +435,128 @@ void main() {
       await tester.tap(find.byKey(const Key('mobile_peer_card_200001')));
       expect(tapped?.peer.id, '200001');
     });
+
+    test('KapiActiveSessionStore parses multi-session lists and sends remote disconnect requests',
+        () async {
+      final posted = <Map<String, dynamic>>[];
+      final store = KapiActiveSessionStore(
+        apiBaseUrlProvider: () async => 'https://api.kapi.test',
+        headersProvider: () => {'Authorization': 'Bearer tok'},
+        requestOverride: (uri, {headers}) async => KapiDeviceManageHttpResponse(
+          200,
+          jsonEncode({
+            'sessions_by_peer': {
+              '20108820': [
+                {
+                  'conn_id': 'b-1',
+                  'is_self_account': true,
+                  'is_owner_controlled': true,
+                  'controller_name': 'MacBook Pro',
+                  'controller_platform': 'macOS',
+                  'privacy_active': true,
+                  'view_only': false,
+                  'expires_at': futureExp,
+                },
+                {
+                  'conn_id': 'b-2',
+                  'is_self_account': true,
+                  'is_owner_controlled': true,
+                  'controller_name': 'iPhone 16',
+                  'controller_platform': 'iOS',
+                  'privacy_active': false,
+                  'view_only': true,
+                  'expires_at': futureExp,
+                },
+              ],
+            },
+          }),
+        ),
+        postOverride: (uri, {headers, body}) async {
+          posted.add({
+            'path': uri.path,
+            'body': jsonDecode(body ?? '{}'),
+          });
+          return const KapiDeviceManageHttpResponse(200, '{"queued":true}');
+        },
+      );
+
+      await store.refresh(force: true);
+      expect(store.sessionCountFor('20108820'), 2);
+      expect(store.sessionsFor('20108820')[0].connId, 'b-1');
+      expect(store.sessionsFor('20108820')[1].viewOnly, isTrue);
+
+      final okOne = await store.disconnectSession('20108820', connId: 'b-2');
+      expect(okOne, isTrue);
+      expect(posted.last['path'], '/api/active-session/disconnect');
+      expect(posted.last['body'], {
+        'target_peer_id': '20108820',
+        'all': false,
+        'conn_id': 'b-2',
+      });
+
+      final okAll = await store.disconnectSession('20108820', all: true);
+      expect(okAll, isTrue);
+      expect(posted.last['body'], {
+        'target_peer_id': '20108820',
+        'all': true,
+      });
+    });
+
+    testWidgets('showKapiMultiSessionJoinDialog lets user pick Takeover, CoConnect, or ViewOnly',
+        (tester) async {
+      KapiJoinMode? chosen;
+      final live = [
+        KapiActiveSessionInfo(
+          connId: 'b-1',
+          isSelfAccount: true,
+          isOwnerControlled: true,
+          controllerName: 'MacBook Pro',
+          controllerPlatform: 'macOS',
+          privacyActive: true,
+          expiresAt: futureExp,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: ElevatedButton(
+                onPressed: () async {
+                  chosen = await showKapiMultiSessionJoinDialog(
+                    context,
+                    deviceTitle: "Yomi's iMac",
+                    activeSessions: live,
+                    myPeerId: '484637620',
+                    isZh: true,
+                  );
+                },
+                child: const Text('Open'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('kapi_multi_session_join_dialog')),
+          findsOneWidget);
+      await tester.tap(find.byKey(const Key('kapi_join_mode_co_connect_btn')));
+      await tester.pumpAndSettle();
+      expect(chosen, KapiJoinMode.coConnect);
+
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('kapi_join_mode_view_only_btn')));
+      await tester.pumpAndSettle();
+      expect(chosen, KapiJoinMode.viewOnly);
+
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('kapi_join_mode_takeover_btn')));
+      await tester.pumpAndSettle();
+      expect(chosen, KapiJoinMode.takeover);
+    });
   });
 }

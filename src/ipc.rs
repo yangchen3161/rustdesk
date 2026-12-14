@@ -383,6 +383,7 @@ pub enum Data {
         by_platform: String,
         by_owner: bool,
     },
+    KapiRemoteDisconnect,
     #[cfg(windows)]
     SAS,
     UserSid(Option<u32>),

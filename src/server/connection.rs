@@ -417,6 +417,7 @@ pub struct Connection<'a> {
     kapi_actor_username: String,
     kapi_actor_name: String,
     kapi_force_takeover: bool,
+    kapi_join_mode: crate::kapi_takeover::JoinMode,
     kapi_takeover_occurred: bool,
     kapi_superseded_by_takeover: bool,
     kapi_active_session_tx: Option<mpsc::UnboundedSender<ActiveSessionCmd>>,
@@ -504,6 +505,7 @@ pub struct Connection<'a> {
 enum ActiveSessionCmd {
     Open(crate::kapi_takeover::ActiveSessionTelemetry),
     Heartbeat(crate::kapi_takeover::ActiveSessionTelemetry),
+    PollCommands,
     Close(crate::kapi_takeover::ActiveSessionTelemetry),
 }
 
@@ -678,6 +680,7 @@ impl Connection<'_> {
             kapi_actor_username: String::new(),
             kapi_actor_name: String::new(),
             kapi_force_takeover: false,
+            kapi_join_mode: crate::kapi_takeover::JoinMode::Takeover,
             kapi_takeover_occurred: false,
             kapi_superseded_by_takeover: false,
             kapi_active_session_tx: None,
@@ -798,6 +801,12 @@ impl Connection<'_> {
             Instant::now() + active_session_hb,
             active_session_hb,
         ));
+        let active_session_poll =
+            Duration::from_secs(crate::kapi_takeover::ACTIVE_SESSION_POLL_SECS);
+        let mut active_session_poll_timer = crate::rustdesk_interval(time::interval_at(
+            Instant::now() + active_session_poll,
+            active_session_poll,
+        ));
 
         #[cfg(feature = "unix-file-copy-paste")]
         let rx_clip_holder;
@@ -847,6 +856,7 @@ impl Connection<'_> {
                             conn.kapi_actor_username.clear();
                             conn.kapi_actor_name.clear();
                             conn.kapi_force_takeover = false;
+                            conn.kapi_join_mode = crate::kapi_takeover::JoinMode::Takeover;
                             conn.require_2fa.take();
                             if conn.is_remote() && !conn.check_privacy_mode_on().await {
                                 break;
@@ -1046,7 +1056,7 @@ impl Connection<'_> {
                             }
                         }
                         ipc::Data::PrivacyModeState((_, state, impl_key)) => {
-                            if privacy_mode::get_privacy_mode_conn_id() == Some(conn.inner.id()) {
+                            if privacy_mode::is_privacy_participant(conn.inner.id()) {
                                 log::debug!(
                                     "#{} ignoring stale cm PrivacyModeState while owning active privacy mode",
                                     conn.inner.id()
@@ -1264,9 +1274,9 @@ impl Connection<'_> {
                 Some(data) = rx_from_authed.recv() => {
                     match data {
                         ipc::Data::Close => {
-                            if privacy_mode::get_privacy_mode_conn_id() == Some(conn.inner.id()) {
+                            if privacy_mode::is_privacy_participant(conn.inner.id()) {
                                 log::debug!(
-                                    "#{} ignoring stale privacy Close while owning active privacy mode",
+                                    "#{} ignoring stale privacy Close while participating in active privacy mode",
                                     conn.inner.id()
                                 );
                             } else {
@@ -1279,6 +1289,14 @@ impl Connection<'_> {
                                 conn.on_close("privacy mode", false).await;
                                 break;
                             }
+                        }
+                        ipc::Data::KapiRemoteDisconnect => {
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            conn.release_pressed_modifiers();
+                            conn.send_close_reason_no_retry("当前远程会话已被设备主人断开")
+                                .await;
+                            conn.on_close("kapi remote disconnect", true).await;
+                            break;
                         }
                         ipc::Data::KapiTakeoverClose {
                             by_conn_id,
@@ -1319,7 +1337,7 @@ impl Connection<'_> {
                             break;
                         }
                         ipc::Data::PrivacyModeState((_, state, impl_key)) => {
-                            if privacy_mode::get_privacy_mode_conn_id() == Some(conn.inner.id()) {
+                            if privacy_mode::is_privacy_participant(conn.inner.id()) {
                                 log::debug!(
                                     "#{} ignoring stale PrivacyModeState while owning active privacy mode",
                                     conn.inner.id()
@@ -1381,6 +1399,9 @@ impl Connection<'_> {
                 }
                 _ = active_session_timer.tick() => {
                     conn.spawn_active_session_heartbeat();
+                }
+                _ = active_session_poll_timer.tick() => {
+                    conn.spawn_active_session_command_poll();
                 }
                 _ = test_delay_timer.tick() => {
                     if last_recv_time.elapsed() >= SEC30 {
@@ -1447,6 +1468,7 @@ impl Connection<'_> {
         // linearizable: either the handover beat this drop (and we observe it below)
         // or this drop beat the handover (so the older sibling cannot target `id`).
         conn.authed_conn_id = None;
+        privacy_mode::remove_privacy_co_owner(id);
         if let Some(video_privacy_conn_id) = privacy_mode::get_privacy_mode_conn_id() {
             if video_privacy_conn_id == id {
                 // First try atomically transferring ownership to a live newer same-session
@@ -1763,8 +1785,7 @@ impl Connection<'_> {
     }
 
     fn build_active_session_telemetry(&self) -> crate::kapi_takeover::ActiveSessionTelemetry {
-        let privacy_active =
-            privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id());
+        let privacy_active = privacy_mode::is_privacy_participant(self.inner.id());
         let (actor_user_id, actor_username, actor_name, actor_scope) =
             if let (Some(aid), Some(scope)) = (
                 self.kapi_actor_user_id.as_ref(),
@@ -1789,6 +1810,8 @@ impl Connection<'_> {
             controller_name: self.lr.my_name.clone(),
             controller_platform: self.lr.my_platform.clone(),
             privacy_active,
+            co_connect: self.kapi_join_mode.is_co_connect(),
+            view_only: self.kapi_join_mode.is_view_only(),
         }
     }
 
@@ -1804,9 +1827,18 @@ impl Connection<'_> {
                             match crate::kapi_takeover::report_active_session("open", telemetry)
                                 .await
                             {
-                                crate::kapi_takeover::ActiveSessionReportOutcome::Ok { .. } => {
+                                crate::kapi_takeover::ActiveSessionReportOutcome::Ok {
+                                    commands,
+                                    ..
+                                } => {
                                     has_opened = true;
                                     needs_reopen = false;
+                                    if !commands.is_empty() {
+                                        privacy_mode::close_remote_connections_by_host_command(
+                                            commands.disconnect_all,
+                                            &commands.disconnect_conn_ids,
+                                        );
+                                    }
                                 }
                                 crate::kapi_takeover::ActiveSessionReportOutcome::Failed => {
                                     needs_reopen = true;
@@ -1816,8 +1848,14 @@ impl Connection<'_> {
                         }
                         ActiveSessionCmd::Heartbeat(telemetry) => {
                             let conn_id = telemetry.conn_id;
+                            let is_co_connect = telemetry.co_connect;
                             if needs_reopen || !has_opened {
-                                if !raii::AuthedConnID::is_conn_latest_live_remote(conn_id) {
+                                let still_eligible = if is_co_connect {
+                                    raii::AuthedConnID::is_conn_live_remote(conn_id)
+                                } else {
+                                    raii::AuthedConnID::is_conn_latest_live_remote(conn_id)
+                                };
+                                if !still_eligible {
                                     continue;
                                 }
                                 match crate::kapi_takeover::report_active_session(
@@ -1826,10 +1864,17 @@ impl Connection<'_> {
                                 .await
                                 {
                                     crate::kapi_takeover::ActiveSessionReportOutcome::Ok {
+                                        commands,
                                         ..
                                     } => {
                                         has_opened = true;
                                         needs_reopen = false;
+                                        if !commands.is_empty() {
+                                            privacy_mode::close_remote_connections_by_host_command(
+                                                commands.disconnect_all,
+                                                &commands.disconnect_conn_ids,
+                                            );
+                                        }
                                     }
                                     crate::kapi_takeover::ActiveSessionReportOutcome::Failed => {
                                         needs_reopen = true;
@@ -1844,13 +1889,43 @@ impl Connection<'_> {
                                 .await
                                 {
                                     crate::kapi_takeover::ActiveSessionReportOutcome::Ok {
-                                        updated: Some(false),
+                                        updated,
+                                        commands,
                                     } => {
-                                        if raii::AuthedConnID::is_conn_latest_live_remote(conn_id) {
-                                            needs_reopen = true;
+                                        let self_ordered_disconnect = commands.disconnect_all
+                                            || commands.disconnect_conn_ids.contains(&conn_id);
+                                        if !commands.is_empty() {
+                                            privacy_mode::close_remote_connections_by_host_command(
+                                                commands.disconnect_all,
+                                                &commands.disconnect_conn_ids,
+                                            );
+                                        }
+                                        if updated == Some(false) && !self_ordered_disconnect {
+                                            let still_eligible = if is_co_connect {
+                                                raii::AuthedConnID::is_conn_live_remote(conn_id)
+                                            } else {
+                                                raii::AuthedConnID::is_conn_latest_live_remote(
+                                                    conn_id,
+                                                )
+                                            };
+                                            if still_eligible {
+                                                needs_reopen = true;
+                                            }
                                         }
                                     }
                                     _ => {}
+                                }
+                            }
+                        }
+                        ActiveSessionCmd::PollCommands => {
+                            if let Some(commands) =
+                                crate::kapi_takeover::poll_active_session_commands().await
+                            {
+                                if !commands.is_empty() {
+                                    privacy_mode::close_remote_connections_by_host_command(
+                                        commands.disconnect_all,
+                                        &commands.disconnect_conn_ids,
+                                    );
                                 }
                             }
                         }
@@ -1865,6 +1940,17 @@ impl Connection<'_> {
             });
             tx
         })
+    }
+
+    fn spawn_active_session_command_poll(&mut self) {
+        if !self.is_authed_remote_conn()
+            || self.kapi_superseded_by_takeover
+            || !raii::AuthedConnID::is_conn_latest_live_remote(self.inner.id())
+        {
+            return;
+        }
+        let tx = self.ensure_active_session_worker();
+        let _ = tx.send(ActiveSessionCmd::PollCommands);
     }
 
     fn spawn_active_session_open(&mut self) {
@@ -2448,11 +2534,12 @@ impl Connection<'_> {
                     Some(scope.clone()),
                 );
                 let (decision, displaced_senders, privacy_transferred) =
-                    privacy_mode::admit_and_commit_kapi_remote_takeover(
+                    privacy_mode::admit_and_commit_kapi_remote_takeover_with_mode(
                         candidate,
                         &actor_id,
                         &scope,
                         self.kapi_force_takeover,
+                        self.kapi_join_mode,
                     );
                 match decision {
                     crate::kapi_takeover::TakeoverDecision::AllowNormal => {
@@ -2460,6 +2547,25 @@ impl Connection<'_> {
                             self.inner.id(),
                             auth_conn_type,
                         ));
+                    }
+                    crate::kapi_takeover::TakeoverDecision::AllowCoConnect { share_privacy } => {
+                        self.authed_conn_id = Some(self::raii::AuthedConnID::finalize_admitted(
+                            self.inner.id(),
+                            auth_conn_type,
+                        ));
+                        takeover_privacy_transferred = share_privacy;
+                        if share_privacy
+                            && crate::kapi_privacy_guard::is_privacy_guard_enabled()
+                        {
+                            self.kapi_privacy_guard_active = true;
+                        }
+                        log::info!(
+                            "#{} KapiDesk co-connect admitted (scope={}, mode={}, share_privacy={})",
+                            self.inner.id(),
+                            scope,
+                            self.kapi_join_mode.as_str(),
+                            share_privacy
+                        );
                     }
                     crate::kapi_takeover::TakeoverDecision::AllowTakeover {
                         displaced_conn_ids,
@@ -2534,17 +2640,63 @@ impl Connection<'_> {
             }
         }
         if self.authed_conn_id.is_none() {
-            self.authed_conn_id = Some(self::raii::AuthedConnID::new(
-                self.inner.id(),
-                auth_conn_type,
-                self.session_key(),
-                self.tx_from_authed.clone(),
-                self.lr.clone(),
-                self.kapi_actor_user_id.clone(),
-                self.kapi_actor_username.clone(),
-                self.kapi_actor_name.clone(),
-                self.kapi_ticket_scope.clone(),
-            ));
+            if auth_conn_type == AuthConnType::Remote {
+                let candidate = self::raii::AuthedConnID::build_conn(
+                    self.inner.id(),
+                    auth_conn_type,
+                    self.session_key(),
+                    self.tx_from_authed.clone(),
+                    self.lr.clone(),
+                    self.kapi_actor_user_id.clone(),
+                    self.kapi_actor_username.clone(),
+                    self.kapi_actor_name.clone(),
+                    self.kapi_ticket_scope.clone(),
+                );
+                let (displaced_senders, privacy_transferred, privacy_shared) =
+                    privacy_mode::admit_and_commit_password_remote(
+                        candidate,
+                        self.kapi_force_takeover,
+                        self.kapi_join_mode,
+                    );
+                self.authed_conn_id = Some(self::raii::AuthedConnID::finalize_admitted(
+                    self.inner.id(),
+                    auth_conn_type,
+                ));
+                if privacy_transferred || privacy_shared {
+                    takeover_privacy_transferred = true;
+                    if crate::kapi_privacy_guard::is_privacy_guard_enabled() {
+                        self.kapi_privacy_guard_active = true;
+                    }
+                }
+                if !displaced_senders.is_empty() {
+                    self.kapi_takeover_occurred = true;
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    input_service::reset_input_on_takeover();
+                    let by_conn_id = self.inner.id();
+                    let by_name = self.lr.my_name.clone();
+                    let by_platform = self.lr.my_platform.clone();
+                    for (_old_id, sender) in displaced_senders {
+                        let _ = sender.send(ipc::Data::KapiTakeoverClose {
+                            by_conn_id,
+                            by_name: by_name.clone(),
+                            by_platform: by_platform.clone(),
+                            by_owner: false,
+                        });
+                    }
+                }
+            } else {
+                self.authed_conn_id = Some(self::raii::AuthedConnID::new(
+                    self.inner.id(),
+                    auth_conn_type,
+                    self.session_key(),
+                    self.tx_from_authed.clone(),
+                    self.lr.clone(),
+                    self.kapi_actor_user_id.clone(),
+                    self.kapi_actor_username.clone(),
+                    self.kapi_actor_name.clone(),
+                    self.kapi_ticket_scope.clone(),
+                ));
+            }
         }
         // One-time means gone once it has let a peer in (after takeover admission succeeded),
         // not when a connection was rejected by occupancy checks.
@@ -2934,6 +3086,11 @@ impl Connection<'_> {
             self.keyboard = false;
             self.send_permission(Permission::Keyboard, false).await;
         } else if sub_service {
+            if self.kapi_join_mode.is_view_only() {
+                self.send_permission(Permission::Keyboard, false).await;
+                self.send_permission(Permission::Clipboard, false).await;
+                self.send_permission(Permission::File, false).await;
+            }
             if !wait_session_id_confirm {
                 // Apply host Privacy Guard BEFORE subscribing monitor services so privacy_mode_conn_id
                 // and macOS ScreenCaptureKit hooks are latched before the first capturer starts
@@ -2943,9 +3100,9 @@ impl Connection<'_> {
                 }
                 self.spawn_active_session_open();
                 self.send_kapi_remote_auto_unlock_state(true).await;
-                if privacy_mode::get_privacy_mode_conn_id().map_or(true, |id| {
-                    id == privacy_mode::INVALID_PRIVACY_MODE_CONN_ID || id == self.inner.id()
-                }) {
+                if !privacy_mode::is_in_privacy_mode()
+                    || privacy_mode::is_privacy_participant(self.inner.id())
+                {
                     self.try_sub_monitor_services();
                     if self.kapi_takeover_occurred {
                         self.refresh_video_display(None);
@@ -3010,31 +3167,32 @@ impl Connection<'_> {
             return true;
         }
         if !crate::kapi_privacy_guard::is_privacy_guard_enabled() {
-            // If manual Privacy Mode was inherited during a KapiDesk takeover (with host
-            // Privacy Guard OFF), sync silent PrvOnSucceeded so the taking-over client UI
-            // accurately reflects the active blackout and can toggle it off normally.
+            // If manual Privacy Mode was inherited during a KapiDesk takeover or shared via
+            // co-connect (with host Privacy Guard OFF), sync silent PrvOnSucceeded so the
+            // client UI accurately reflects the active blackout and can toggle it off normally.
             if self.kapi_takeover_occurred {
                 let _ = privacy_mode::transfer_privacy_from_displaced_kapi_takeover_remote(
                     self.inner.id(),
                     self.kapi_actor_user_id.as_deref(),
                     self.kapi_ticket_scope.as_deref(),
                 );
-                if privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id()) {
-                    let active_impl = privacy_mode::get_cur_impl_key()
-                        .unwrap_or_else(|| privacy_mode::DEFAULT_PRIVACY_MODE_IMPL.clone());
-                    self.send(crate::common::make_privacy_mode_msg_with_details(
-                        back_notification::PrivacyModeState::PrvOnSucceeded,
-                        crate::kapi_privacy_guard::KAPI_PRIVACY_SILENT_DETAILS.to_owned(),
-                        active_impl,
-                    ))
-                    .await;
-                }
+            }
+            if privacy_mode::is_privacy_participant(self.inner.id()) {
+                let active_impl = privacy_mode::get_cur_impl_key()
+                    .unwrap_or_else(|| privacy_mode::DEFAULT_PRIVACY_MODE_IMPL.clone());
+                self.send(crate::common::make_privacy_mode_msg_with_details(
+                    back_notification::PrivacyModeState::PrvOnSucceeded,
+                    crate::kapi_privacy_guard::KAPI_PRIVACY_SILENT_DETAILS.to_owned(),
+                    active_impl,
+                ))
+                .await;
             }
             return true;
         }
         // Never allow an older superseded connection to steal Privacy Mode backwards from,
         // close, or stream alongside a newer live same-session sibling or takeover successor.
-        if self.is_superseded_by_newer_remote_or_handoff() {
+        if !self.kapi_join_mode.is_co_connect() && self.is_superseded_by_newer_remote_or_handoff()
+        {
             return false;
         }
 
@@ -3044,7 +3202,7 @@ impl Connection<'_> {
         // Enable Privacy Mode BEFORE waking the display whenever possible to avoid
         // any brief wake flash; if displays were asleep with 0 online outputs, wake
         // once and retry immediately.
-        let transferred = privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id())
+        let transferred = privacy_mode::is_privacy_participant(self.inner.id())
             || privacy_mode::transfer_privacy_from_older_session_remote(
                 self.inner.id(),
                 &self.session_key(),
@@ -3124,13 +3282,12 @@ impl Connection<'_> {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             }
         }
-        let privacy_active_for_me =
-            privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id());
+        let privacy_active_for_me = privacy_mode::is_privacy_participant(self.inner.id());
         self.kapi_privacy_guard_active = privacy_active_for_me;
         #[cfg(target_os = "macos")]
         let initial_epoch = if privacy_active_for_me {
             let ep = crate::kapi_privacy_guard::current_privacy_mode_epoch();
-            if privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id()) {
+            if privacy_mode::is_privacy_participant(self.inner.id()) {
                 ep
             } else {
                 0
@@ -3139,10 +3296,14 @@ impl Connection<'_> {
             0
         };
         if privacy_active_for_me {
-            if self.is_superseded_by_newer_remote_or_handoff() {
+            if !self.kapi_join_mode.is_co_connect()
+                && self.is_superseded_by_newer_remote_or_handoff()
+            {
                 return false;
             }
-            privacy_mode::close_other_remote_connections_for_privacy(self.inner.id());
+            if privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id()) {
+                privacy_mode::close_other_remote_connections_for_privacy(self.inner.id());
+            }
             let active_impl = privacy_mode::get_cur_impl_key()
                 .unwrap_or_else(|| privacy_mode::DEFAULT_PRIVACY_MODE_IMPL.clone());
             self.send(crate::common::make_privacy_mode_msg_with_details(
@@ -3151,7 +3312,9 @@ impl Connection<'_> {
                 active_impl,
             ))
             .await;
-        } else if self.is_superseded_by_newer_remote_or_handoff() {
+        } else if !self.kapi_join_mode.is_co_connect()
+            && self.is_superseded_by_newer_remote_or_handoff()
+        {
             return false;
         }
 
@@ -4487,6 +4650,7 @@ impl Connection<'_> {
         self.kapi_actor_username.clear();
         self.kapi_actor_name.clear();
         self.kapi_force_takeover = false;
+        self.kapi_join_mode = crate::kapi_takeover::JoinMode::Takeover;
     }
 
     // Approval and whitelist decisions must stay bound to the same controller identity and
@@ -4702,7 +4866,15 @@ impl Connection<'_> {
                     self.port_forward_address = addr;
                 }
                 _ => {
+                    self.kapi_force_takeover = lr.kapi_force_takeover;
+                    self.kapi_join_mode = crate::kapi_takeover::JoinMode::parse(&lr.kapi_join_mode);
+                    if self.kapi_join_mode.is_view_only() {
+                        self.keyboard = false;
+                        self.clipboard = false;
+                        self.file = false;
+                    }
                     if !self.should_defer_privacy_check_for_kapi_ticket(&lr)
+                        && lr.password.is_empty()
                         && !self.check_privacy_mode_on().await
                     {
                         return false;
@@ -4821,9 +4993,12 @@ impl Connection<'_> {
                             self.inner.id,
                             err
                         );
-                        // Fail closed: if privacy-mode check was deferred awaiting ticket verification,
-                        // enforce it immediately before any password or click-approval fallback.
-                        if self.is_remote() && !self.check_privacy_mode_on().await {
+                        // Fail closed: if privacy-mode check was deferred awaiting ticket verification
+                        // and no password fallback is provided, enforce it immediately.
+                        if self.is_remote()
+                            && lr.password.is_empty()
+                            && !self.check_privacy_mode_on().await
+                        {
                             return false;
                         }
                         if lr.password.is_empty() {
@@ -4844,6 +5019,9 @@ impl Connection<'_> {
             if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
             {
+                if self.is_remote() && !self.check_privacy_mode_on().await {
+                    return false;
+                }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
                     if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await
@@ -4883,7 +5061,9 @@ impl Connection<'_> {
                     self.check_update_temporary_password(false);
                     self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
                         .await;
-                    self.try_start_cm(lr.my_id, lr.my_name, false);
+                    if !(self.is_remote() && privacy_mode::is_in_privacy_mode()) {
+                        self.try_start_cm(lr.my_id, lr.my_name, false);
+                    }
                 } else {
                     self.update_failure_with_scope(failure, true, 0, FailureScope::Default);
                     if !self.begin_trusted_device().await {
@@ -5877,10 +6057,9 @@ impl Connection<'_> {
                                     return false;
                                 }
                                 self.send_kapi_remote_auto_unlock_state(true).await;
-                                if privacy_mode::get_privacy_mode_conn_id().map_or(true, |id| {
-                                    id == privacy_mode::INVALID_PRIVACY_MODE_CONN_ID
-                                        || id == self.inner.id()
-                                }) {
+                                if !privacy_mode::is_in_privacy_mode()
+                                    || privacy_mode::is_privacy_participant(self.inner.id())
+                                {
                                     self.try_sub_monitor_services();
                                 }
                             }
@@ -7131,7 +7310,7 @@ impl Connection<'_> {
     #[inline]
     fn is_effective_privacy_guard_active(&self) -> bool {
         self.kapi_privacy_guard_active
-            || (privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id())
+            || (privacy_mode::is_privacy_participant(self.inner.id())
                 && crate::kapi_privacy_guard::is_privacy_guard_enabled())
     }
 
@@ -7160,10 +7339,24 @@ impl Connection<'_> {
                 impl_key,
             )
         } else {
+            let other_participants: Vec<i32> = privacy_mode::active_privacy_participant_conn_ids()
+                .into_iter()
+                .filter(|&cid| cid != self.inner.id())
+                .collect();
             let turn_off_res = privacy_mode::turn_off_privacy(self.inner.id(), None);
             if matches!(turn_off_res, Some(Ok(_))) {
                 self.kapi_privacy_guard_active = false;
                 self.spawn_active_session_heartbeat();
+                for other_cid in other_participants {
+                    let conns = AUTHED_CONNS.lock().unwrap();
+                    if let Some(c) = conns.iter().find(|c| c.conn_id == other_cid) {
+                        let _ = c.sender.send(ipc::Data::PrivacyModeState((
+                            other_cid,
+                            privacy_mode::PrivacyModeState::OffSucceeded,
+                            impl_key.clone(),
+                        )));
+                    }
+                }
                 crate::common::make_privacy_mode_msg_with_details(
                     back_notification::PrivacyModeState::PrvOffSucceeded,
                     crate::kapi_privacy_guard::KAPI_PRIVACY_SILENT_DETAILS.to_owned(),
@@ -9174,6 +9367,7 @@ pub struct AuthedConn {
     pub kapi_actor_username: String,
     pub kapi_actor_name: String,
     pub kapi_actor_scope: Option<String>,
+    pub kapi_co_connect: bool,
     pub controller_peer_id: String,
     pub controller_name: String,
     pub controller_platform: String,
@@ -9269,6 +9463,13 @@ mod raii {
             Some(newer_id)
         }
 
+        pub fn is_conn_live_remote(conn_id: i32) -> bool {
+            let conns = AUTHED_CONNS.lock().unwrap();
+            conns
+                .iter()
+                .any(|c| c.conn_id == conn_id && c.conn_type == AuthConnType::Remote)
+        }
+
         pub fn is_conn_latest_live_remote(conn_id: i32) -> bool {
             let conns = AUTHED_CONNS.lock().unwrap();
             let Some(me) = conns
@@ -9358,6 +9559,8 @@ mod raii {
             let printer = conn_type == crate::server::AuthConnType::Remote
                 && crate::is_support_remote_print(&lr.version)
                 && lr.my_platform == hbb_common::whoami::Platform::Windows.to_string();
+            let kapi_co_connect =
+                crate::kapi_takeover::JoinMode::parse(&lr.kapi_join_mode).is_co_connect();
             AuthedConn {
                 conn_id,
                 conn_type,
@@ -9368,6 +9571,7 @@ mod raii {
                 kapi_actor_username,
                 kapi_actor_name,
                 kapi_actor_scope,
+                kapi_co_connect,
                 controller_peer_id: lr.my_id,
                 controller_name: lr.my_name,
                 controller_platform: lr.my_platform,
@@ -10456,6 +10660,7 @@ mod test {
             kapi_actor_username: String::new(),
             kapi_actor_name: String::new(),
             kapi_actor_scope: None,
+            kapi_co_connect: false,
             controller_peer_id: String::new(),
             controller_name: String::new(),
             controller_platform: String::new(),
@@ -10481,6 +10686,7 @@ mod test {
 
     #[test]
     fn admit_and_commit_kapi_remote_takeover_transfers_auto_unlock_and_preserves_file_transfer() {
+        let _guard = TEST_TAKEOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let make_conn = |conn_id, conn_type, actor: Option<&str>, scope: Option<&str>, name: &str| {
             let (tx, rx) = mpsc::unbounded_channel();
             (
@@ -10498,6 +10704,7 @@ mod test {
                     kapi_actor_username: actor.unwrap_or("").to_owned(),
                     kapi_actor_name: actor.unwrap_or("").to_owned(),
                     kapi_actor_scope: scope.map(|s| s.to_owned()),
+                    kapi_co_connect: false,
                     controller_peer_id: format!("peer-{conn_id}"),
                     controller_name: name.to_owned(),
                     controller_platform: "macOS".to_owned(),
@@ -10683,6 +10890,104 @@ mod test {
                 Connection::authorized_message_scope_violation(restricted, &query_msg),
                 Some("misc.kapi_auto_unlock_state_query")
             );
+        }
+    }
+
+    static TEST_TAKEOVER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn co_connect_preserves_existing_session_and_host_disconnect_signals_targets() {
+        let _guard = TEST_TAKEOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let make_conn = |conn_id, actor: Option<&str>, scope: Option<&str>, co_connect: bool| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (
+                AuthedConn {
+                    conn_id,
+                    conn_type: AuthConnType::Remote,
+                    session_key: SessionKey {
+                        peer_id: format!("peer-{conn_id}"),
+                        name: format!("dev-{conn_id}"),
+                        session_id: conn_id as u64,
+                    },
+                    sender: tx,
+                    printer: false,
+                    kapi_actor_user_id: actor.map(|s| s.to_owned()),
+                    kapi_actor_username: actor.unwrap_or("").to_owned(),
+                    kapi_actor_name: actor.unwrap_or("").to_owned(),
+                    kapi_actor_scope: scope.map(|s| s.to_owned()),
+                    kapi_co_connect: co_connect,
+                    controller_peer_id: format!("peer-{conn_id}"),
+                    controller_name: format!("dev-{conn_id}"),
+                    controller_platform: "macOS".to_owned(),
+                },
+                rx,
+            )
+        };
+
+        let test_ids = [92001, 92002, 92003];
+        AUTHED_CONNS
+            .lock()
+            .unwrap()
+            .retain(|c| !test_ids.contains(&c.conn_id));
+
+        let (c1, mut rx1) = make_conn(92001, Some("u_alice"), Some("owner"), false);
+        AUTHED_CONNS.lock().unwrap().push(c1);
+
+        // Co-connect second device of same owner must keep 92001 alive and not mark it superseded.
+        let (c2, mut rx2) = make_conn(92002, Some("u_alice"), Some("owner"), true);
+        let (dec, displaced, _) = privacy_mode::admit_and_commit_kapi_remote_takeover_with_mode(
+            c2,
+            "u_alice",
+            "owner",
+            false,
+            crate::kapi_takeover::JoinMode::CoConnect,
+        );
+        assert!(matches!(
+            dec,
+            crate::kapi_takeover::TakeoverDecision::AllowCoConnect { .. }
+        ));
+        assert!(displaced.is_empty());
+        assert!(!super::raii::AuthedConnID::has_kapi_takeover_successor(
+            92001,
+            Some("u_alice"),
+            Some("owner"),
+        ));
+        assert!(rx1.try_recv().is_err());
+
+        // Password force-takeover displaces existing sessions cleanly.
+        let (c3, mut rx3) = make_conn(92003, None, None, false);
+        let (pw_displaced, _, _) = privacy_mode::admit_and_commit_password_remote(
+            c3,
+            true,
+            crate::kapi_takeover::JoinMode::Takeover,
+        );
+        let pw_ids: Vec<i32> = pw_displaced.iter().map(|(id, _)| *id).collect();
+        assert!(pw_ids.contains(&92001) && pw_ids.contains(&92002));
+
+        // Host disconnect command targets specific conn_id with KapiRemoteDisconnect.
+        let signaled = privacy_mode::close_remote_connections_by_host_command(false, &[92002]);
+        assert_eq!(signaled, 1);
+        assert!(matches!(
+            rx2.try_recv(),
+            Ok(crate::ipc::Data::KapiRemoteDisconnect)
+        ));
+        assert!(rx3.try_recv().is_err());
+
+        // Disconnect all signals remaining connections.
+        let signaled_all = privacy_mode::close_remote_connections_by_host_command(true, &[]);
+        assert!(signaled_all >= 2);
+        assert!(matches!(
+            rx3.try_recv(),
+            Ok(crate::ipc::Data::KapiRemoteDisconnect)
+        ));
+
+        AUTHED_CONNS
+            .lock()
+            .unwrap()
+            .retain(|c| !test_ids.contains(&c.conn_id));
+        for id in test_ids {
+            privacy_mode::remove_privacy_co_owner(id);
+            crate::kapi_privacy_guard::clear_session_auto_unlocked(id);
         }
     }
 }
