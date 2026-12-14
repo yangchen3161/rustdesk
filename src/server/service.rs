@@ -237,10 +237,14 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
     }
 
     pub fn send_to_others(&self, msg: Message, id: i32) {
+        self.send_to_others_excluding(msg, |sid| sid == id);
+    }
+
+    pub fn send_to_others_excluding<F: Fn(i32) -> bool>(&self, msg: Message, should_exclude: F) {
         let msg = Arc::new(msg);
         let mut lock = self.0.write().unwrap();
         for (sid, s) in lock.subscribes.iter_mut() {
-            if *sid != id {
+            if !should_exclude(*sid) {
                 s.send(msg.clone());
             }
         }

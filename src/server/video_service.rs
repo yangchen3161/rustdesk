@@ -1429,7 +1429,9 @@ fn check_privacy_mode_changed(
                 back_notification::PrivacyModeState::PrvOnByOther,
                 "".to_owned(),
             );
-            sp.send_to_others(msg_out, privacy_mode_id_2);
+            sp.send_to_others_excluding(msg_out, |sid| {
+                sid == privacy_mode_id_2 || crate::privacy_mode::is_privacy_participant(sid)
+            });
         }
         log::info!("switch due to privacy mode changed");
         try_broadcast_display_changed(&sp, display_idx, ci, true).ok();
