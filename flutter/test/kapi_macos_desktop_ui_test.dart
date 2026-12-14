@@ -2526,6 +2526,18 @@ void main() {
         ),
         isTrue,
       );
+      // Own team/group peer matching loginName excluded even before personal AB loads.
+      expect(
+        shouldExcludeFromKapiSharedTab(
+          peerId: '777888999',
+          ownedByMe: false,
+          personalCleanIds: const {},
+          myCleanId: myCleanId,
+          peerLoginName: ' miyongpeng ',
+          currentUserName: 'miyongpeng',
+        ),
+        isTrue,
+      );
       // Colleague's shared device must be kept.
       expect(
         shouldExcludeFromKapiSharedTab(
@@ -2533,13 +2545,32 @@ void main() {
           ownedByMe: false,
           personalCleanIds: personal,
           myCleanId: myCleanId,
+          peerLoginName: 'zhangyang',
+          currentUserName: 'miyongpeng',
         ),
         isFalse,
       );
     });
 
+    test(
+        'collectKapiVisibleOnlinePeerIds combines active tab with sidebar my and shared devices',
+        () {
+      KapiPeerEntry entry(String id) => KapiPeerEntry(
+            peer: Peer.fromJson({'id': id, 'hostname': id}),
+            sourceTab: PeerTabIndex.ab,
+            tag: '',
+            online: false,
+          );
+      final ids = collectKapiVisibleOnlinePeerIds(
+        activeEntries: [entry('20108820'), entry('   ')],
+        sidebarMyDevices: [entry('20108820'), entry('360934354')],
+        sidebarSharedDevices: [entry('555666777'), entry(' 888999000 ')],
+      );
+      expect(ids, {'20108820', '360934354', '555666777', '888999000'});
+    });
+
     testWidgets(
-        'UU sidebar shows favorite star badge only on favorited peers and header toggles favorite',
+        'UU sidebar shows favorite star badge only on favorited remote peers and self hides favorite actions',
         (tester) async {
       kapiTranslateOverride = (key) => key;
       final idController = IDTextEditingController();
@@ -2558,7 +2589,8 @@ void main() {
         tag: '本机',
         online: true,
         isSelf: true,
-        isFavorite: false,
+        isFavorite: true,
+        canRename: true,
       );
       final favEntry = KapiPeerEntry(
         peer: Peer.fromJson({
@@ -2625,7 +2657,7 @@ void main() {
         ),
       );
 
-      // Sidebar shows star ONLY on the favorited device row.
+      // Sidebar shows star ONLY on favorited non-self device row (even if self has isFavorite=true).
       expect(find.byKey(const Key('kapi_sidebar_peer_fav_20108820')),
           findsOneWidget);
       expect(find.byKey(const Key('kapi_sidebar_peer_fav_360934354')),
@@ -2633,9 +2665,27 @@ void main() {
       expect(find.byKey(const Key('kapi_sidebar_peer_fav_484637620')),
           findsNothing);
 
-      // Self is selected initially -> header hides favorite toggle for self.
+      // Tap self -> header hides favorite toggle, action strip omits favorite button,
+      // file/view buttons are disabled, and More menu omits toggleFavorite.
+      await tester.tap(find.byKey(const Key('kapi_sidebar_peer_360934354')));
+      await tester.pumpAndSettle();
       expect(find.byKey(const Key('kapi_header_fav_toggle_360934354')),
           findsNothing);
+      expect(find.byKey(const Key('kapi_detail_action_favorite')), findsNothing);
+      final fileInk = tester
+          .widget<InkWell>(find.byKey(const Key('kapi_detail_action_file')));
+      expect(fileInk.onTap, isNull);
+      final viewInk = tester.widget<InkWell>(
+          find.byKey(const Key('kapi_detail_action_view_only')));
+      expect(viewInk.onTap, isNull);
+      await tester.tap(find.byKey(const Key('kapi_detail_action_more')));
+      await tester.pumpAndSettle();
+      expect(find.text('Favorite'), findsNothing);
+      expect(find.text('Unfavorite'), findsNothing);
+      expect(find.text('Rename'), findsOneWidget);
+      // Dismiss popup menu.
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
 
       // Tap favorited remote peer -> header shows active star toggle and invokes toggleFavorite.
       await tester.tap(find.byKey(const Key('kapi_sidebar_peer_20108820')));

@@ -1844,11 +1844,9 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
               _selectedPeerId = cleanId;
             });
           },
-          onDoubleTap: () {
-            if (!entry.isSelf && widget.onConnectPeerEntry != null) {
-              unawaited(widget.onConnectPeerEntry!(entry));
-            }
-          },
+          onDoubleTap: (!entry.isSelf && widget.onConnectPeerEntry != null)
+              ? () => unawaited(widget.onConnectPeerEntry!(entry))
+              : null,
           child: Container(
             height: 34,
             padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -1885,7 +1883,7 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                     ),
                   ),
                 ),
-                if (entry.isFavorite) ...[
+                if (entry.isFavorite && !entry.isSelf) ...[
                   const SizedBox(width: 4),
                   Tooltip(
                     message: isZh ? '已收藏置顶' : 'Pinned favorite',
@@ -3977,37 +3975,101 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
       required IconData icon,
       required String label,
       required VoidCallback? onTap,
+      String? disabledTooltip,
     }) {
-      return Expanded(
-        child: InkWell(
-          key: key,
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(8),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 6),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(icon, size: 16, color: p.textSecondary),
-                const SizedBox(width: 6),
-                Flexible(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w500,
-                      color: p.textPrimary,
-                    ),
+      final enabled = onTap != null;
+      final btn = InkWell(
+        key: key,
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(8),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 6),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 16,
+                color: enabled
+                    ? p.textSecondary
+                    : p.textMuted.withOpacity(0.45),
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    color: enabled
+                        ? p.textPrimary
+                        : p.textMuted.withOpacity(0.5),
                   ),
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       );
+      return Expanded(
+        child: !enabled && disabledTooltip != null
+            ? Tooltip(message: disabledTooltip, child: btn)
+            : btn,
+      );
     }
+
+    final selfDisabledTip = isZh ? '当前为本机设备' : 'Unavailable for this device';
+    final moreItems = <PopupMenuEntry<KapiPeerCardAction>>[
+      if (!entry.isSelf)
+        PopupMenuItem(
+          value: KapiPeerCardAction.toggleFavorite,
+          height: 32,
+          child: Text(
+            entry.isFavorite
+                ? (isZh ? '取消收藏' : 'Unfavorite')
+                : (isZh ? '收藏置顶' : 'Favorite'),
+            style: TextStyle(fontSize: 12.5, color: p.textPrimary),
+          ),
+        ),
+      if (entry.canRename)
+        PopupMenuItem(
+          value: KapiPeerCardAction.rename,
+          height: 32,
+          child: Text(
+            isZh ? '重命名设备' : 'Rename',
+            style: TextStyle(fontSize: 12.5, color: p.textPrimary),
+          ),
+        ),
+      if (entry.hasSavedPassword)
+        PopupMenuItem(
+          value: KapiPeerCardAction.forgetPassword,
+          height: 32,
+          child: Text(
+            isZh ? '忘记密码' : 'Forget Password',
+            style: TextStyle(fontSize: 12.5, color: p.textPrimary),
+          ),
+        ),
+      if (entry.canUnbind)
+        PopupMenuItem(
+          value: KapiPeerCardAction.unbindDevice,
+          height: 32,
+          child: Text(
+            isZh ? '解绑设备' : 'Unbind Device',
+            style: TextStyle(fontSize: 12.5, color: p.danger),
+          ),
+        ),
+      if (entry.canRemove)
+        PopupMenuItem(
+          value: KapiPeerCardAction.remove,
+          height: 32,
+          child: Text(
+            isZh ? '移除记录' : 'Remove',
+            style: TextStyle(fontSize: 12.5, color: p.danger),
+          ),
+        ),
+    ];
 
     return Container(
       key: const Key('kapi_detail_action_strip'),
@@ -4022,6 +4084,7 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
             key: const Key('kapi_detail_action_file'),
             icon: Icons.folder_outlined,
             label: isZh ? '文件传输' : 'File Transfer',
+            disabledTooltip: entry.isSelf ? selfDisabledTip : null,
             onTap: (!entry.isSelf && widget.onConnectPeerEntry != null)
                 ? () => unawaited(
                       widget.onConnectPeerEntry!(
@@ -4037,6 +4100,7 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
             key: const Key('kapi_detail_action_view_only'),
             icon: Icons.visibility_outlined,
             label: isZh ? '观看模式' : 'View Mode',
+            disabledTooltip: entry.isSelf ? selfDisabledTip : null,
             onTap: (!entry.isSelf && widget.onConnectPeerEntry != null)
                 ? () => unawaited(
                       widget.onConnectPeerEntry!(
@@ -4047,130 +4111,87 @@ class _KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                     )
                 : null,
           ),
-          Container(width: 1, height: 22, color: p.border),
-          if (entry.canShare)
-            actionBtn(
-              key: const Key('kapi_detail_action_share'),
-              icon: Icons.share_outlined,
-              label: isZh ? '共享管理' : 'Share',
-              onTap: widget.onPeerEntryAction != null
-                  ? () => unawaited(
-                        widget.onPeerEntryAction!(
-                          entry,
-                          KapiPeerCardAction.shareDevice,
-                        ),
-                      )
-                  : null,
-            )
-          else
-            actionBtn(
-              key: const Key('kapi_detail_action_favorite'),
-              icon: entry.isFavorite
-                  ? Icons.star_rounded
-                  : Icons.star_outline_rounded,
-              label: entry.isFavorite
-                  ? (isZh ? '已收藏' : 'Starred')
-                  : (isZh ? '收藏设备' : 'Favorite'),
-              onTap: widget.onPeerEntryAction != null
-                  ? () => unawaited(
-                        widget.onPeerEntryAction!(
-                          entry,
-                          KapiPeerCardAction.toggleFavorite,
-                        ),
-                      )
-                  : null,
-            ),
-          Container(width: 1, height: 22, color: p.border),
-          Expanded(
-            child: PopupMenuButton<KapiPeerCardAction>(
-              key: const Key('kapi_detail_action_more'),
-              tooltip: isZh ? '更多功能' : 'More',
-              color: p.surface,
-              surfaceTintColor: Colors.transparent,
-              elevation: 6,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(10),
-                side: BorderSide(color: p.border),
+          if (entry.canShare || !entry.isSelf) ...[
+            Container(width: 1, height: 22, color: p.border),
+            if (entry.canShare)
+              actionBtn(
+                key: const Key('kapi_detail_action_share'),
+                icon: Icons.share_outlined,
+                label: isZh ? '共享管理' : 'Share',
+                onTap: widget.onPeerEntryAction != null
+                    ? () => unawaited(
+                          widget.onPeerEntryAction!(
+                            entry,
+                            KapiPeerCardAction.shareDevice,
+                          ),
+                        )
+                    : null,
+              )
+            else
+              actionBtn(
+                key: const Key('kapi_detail_action_favorite'),
+                icon: entry.isFavorite
+                    ? Icons.star_rounded
+                    : Icons.star_outline_rounded,
+                label: entry.isFavorite
+                    ? (isZh ? '已收藏' : 'Starred')
+                    : (isZh ? '收藏设备' : 'Favorite'),
+                onTap: widget.onPeerEntryAction != null
+                    ? () => unawaited(
+                          widget.onPeerEntryAction!(
+                            entry,
+                            KapiPeerCardAction.toggleFavorite,
+                          ),
+                        )
+                    : null,
               ),
-              onSelected: (action) {
-                if (widget.onPeerEntryAction != null) {
-                  unawaited(widget.onPeerEntryAction!(entry, action));
-                }
-              },
-              itemBuilder: (_) => [
-                PopupMenuItem(
-                  value: KapiPeerCardAction.toggleFavorite,
-                  height: 32,
-                  child: Text(
-                    entry.isFavorite
-                        ? (isZh ? '取消收藏' : 'Unfavorite')
-                        : (isZh ? '收藏置顶' : 'Favorite'),
-                    style: TextStyle(fontSize: 12.5, color: p.textPrimary),
-                  ),
+          ],
+          if (moreItems.isNotEmpty) ...[
+            Container(width: 1, height: 22, color: p.border),
+            Expanded(
+              child: PopupMenuButton<KapiPeerCardAction>(
+                key: const Key('kapi_detail_action_more'),
+                tooltip: isZh ? '更多功能' : 'More',
+                color: p.surface,
+                surfaceTintColor: Colors.transparent,
+                elevation: 6,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  side: BorderSide(color: p.border),
                 ),
-                if (entry.canRename)
-                  PopupMenuItem(
-                    value: KapiPeerCardAction.rename,
-                    height: 32,
-                    child: Text(
-                      isZh ? '重命名设备' : 'Rename',
-                      style: TextStyle(fontSize: 12.5, color: p.textPrimary),
-                    ),
-                  ),
-                if (entry.hasSavedPassword)
-                  PopupMenuItem(
-                    value: KapiPeerCardAction.forgetPassword,
-                    height: 32,
-                    child: Text(
-                      isZh ? '忘记密码' : 'Forget Password',
-                      style: TextStyle(fontSize: 12.5, color: p.textPrimary),
-                    ),
-                  ),
-                if (entry.canUnbind)
-                  PopupMenuItem(
-                    value: KapiPeerCardAction.unbindDevice,
-                    height: 32,
-                    child: Text(
-                      isZh ? '解绑设备' : 'Unbind Device',
-                      style: TextStyle(fontSize: 12.5, color: p.danger),
-                    ),
-                  ),
-                if (entry.canRemove)
-                  PopupMenuItem(
-                    value: KapiPeerCardAction.remove,
-                    height: 32,
-                    child: Text(
-                      isZh ? '移除记录' : 'Remove',
-                      style: TextStyle(fontSize: 12.5, color: p.danger),
-                    ),
-                  ),
-              ],
-              child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(vertical: 11, horizontal: 6),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(Icons.more_horiz_rounded,
-                        size: 16, color: p.textSecondary),
-                    const SizedBox(width: 6),
-                    Flexible(
-                      child: Text(
-                        isZh ? '更多功能' : 'More',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w500,
-                          color: p.textPrimary,
+                onSelected: (action) {
+                  if (widget.onPeerEntryAction != null) {
+                    unawaited(widget.onPeerEntryAction!(entry, action));
+                  }
+                },
+                itemBuilder: (_) => moreItems,
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(vertical: 11, horizontal: 6),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(Icons.more_horiz_rounded,
+                          size: 16, color: p.textSecondary),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          isZh ? '更多功能' : 'More',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w500,
+                            color: p.textPrimary,
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
+          ],
         ],
       ),
     );
