@@ -1,3 +1,33 @@
+# KapiDesk 多端发版与交接规范（必读）
+
+凡涉及 KapiDesk 多端同步、提交 MR、打包或上线交接时，必须严格遵守以下两条项目协作规则：
+
+## 1. Windows 端（`star/devops/kapidesk-windows`）：必须通过 Linear Issue 离线包交接
+
+* **硬约束**：Windows 构建机**无法访问内网 GitLab**（`gitlab.bj.sensetime.com`），绝不能只口头要求 Windows 侧「拉取最新 `main`」。
+* **标准交接动作**：每次向 `star/devops/kapidesk-windows` `main` 合入需要打包上线的新代码后，必须在对应的 Windows 打包 Linear Issue（当前进行中的构建单或新替代单）评论区上传离线交付包并写明精确 SHA-256 与改动清单：
+  1. **全量离线源码包** `kapidesk-windows-main-<short_sha>-full.zip`：由最新 `main` 归档生成，**必须已展开固定版本的 `libs/hbb_common` 子模块**，并确认包含 `tools/kapi/build.ps1` 与 `tools/kapi/bridge-9612878.zip`（零 GitLab 依赖，解压即可直接运行 `pwsh -NoProfile -File .\tools\kapi\build.ps1 -Tools C:\kd`）。
+  2. **增量补丁（可选但推荐）** `kapidesk-windows-<base_sha>-to-<short_sha>.patch`：便于已有工作区的 Windows 构建机核对差异或快速 `git apply`。
+
+## 2. 移动端 APP（iOS / Android）：必须通过飞书 `@KapiDesk开发小妹` 并给出固定话术
+
+* **硬约束**：`zhangyang10/rustdesk-touch` 主干合入与 iOS（TestFlight）/ Android（PKGM）正式出包统一由飞书群机器人 **`@KapiDesk开发小妹`** 操作。
+* **前置检查**：给出话术前，必须确认目标 MR 状态为 `opened` / `mergeable`（如旧 MR 已合入则基于最新 `origin/main` 另开新 MR），并用 `git merge-tree` 预演与当前 `origin/main` 合并零冲突。
+* **固定话术模板**（每次需要合入或发版时必须直接给出可直接复制的完整文本）：
+
+```text
+@KapiDesk开发小妹 麻烦把 !<MR号> 合并到 main 并重新出 Android + iOS 两个平台的正式包（merge !<MR号> --both），Android 请同步上传到 PKGM（kapidesk-android），iOS 上传到 TestFlight，发版完成后回复新版本号。
+
+📦 变更范围（已预演 main + !<MR号> 合并零冲突）：
+1. [!<MR号>] <一句话核心变更摘要>
+
+⚠️ 构建提示：<注明是否包含 Rust / proto / Info.plist 改动、是否有 FRB 签名变更或需重跑 codegen、是否修改 pubspec.yaml 或 hbb_common 子模块，以及是否需要完整原生（Rust + Flutter）构建>。基于最新 main（<short_sha> / <pubspec版本号>）已验证合并零冲突。
+```
+
+* 若 MR 仅涉及桌面端或非移动端代码、只需合入 `main` 而无需重打移动端包，同步提供仅合入版指令：`@KapiDesk开发小妹 麻烦把 !<MR号> 合并到 main（merge !<MR号>），本次仅涉及桌面端/公共非移动端改动，无需重打 Android/iOS 包。`
+
+---
+
 # RustDesk Guide
 
 ## Project Layout
