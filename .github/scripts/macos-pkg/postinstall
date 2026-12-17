@@ -12,7 +12,10 @@ fi
 APP_PATH="/Applications/KapiDesk.app"
 DAEMON_LABEL="com.carriez.RustDesk_service"
 AGENT_LABEL="com.carriez.RustDesk_server"
+TRAY_LABEL="work.kapi.kapidesk.tray"
 DAEMON_PLIST="/Library/LaunchDaemons/${DAEMON_LABEL}.plist"
+SYSTEM_AGENT_PLIST="/Library/LaunchAgents/${AGENT_LABEL}.plist"
+SYSTEM_TRAY_PLIST="/Library/LaunchAgents/${TRAY_LABEL}.plist"
 STATE_DIR="/private/var/run/kapidesk-pkg-install"
 STATE_FILE="${STATE_DIR}/state"
 
@@ -30,18 +33,30 @@ read_state() {
 DAEMON_WAS="$(read_state DAEMON_WAS)"
 AGENT_WAS="$(read_state AGENT_WAS)"
 UI_WAS="$(read_state UI_WAS)"
+STOP_SERVICE="$(read_state STOP_SERVICE)"
 CONSOLE_UID="$(read_state CONSOLE_UID)"
 AGENT_PLIST_PATH="$(read_state AGENT_PLIST_PATH)"
 
 : "${DAEMON_WAS:=0}"
 : "${AGENT_WAS:=0}"
 : "${UI_WAS:=0}"
+: "${STOP_SERVICE:=0}"
 
 # Fallback console UID detection if state file was absent.
+CONSOLE_HOME=""
 if [ -z "$CONSOLE_UID" ]; then
   CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
   if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ] && [ "$CONSOLE_USER" != "_mbsetupuser" ]; then
     CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
+    CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/sed -n 's/^NFSHomeDirectory:[[:space:]]*//p' || true)"
+  fi
+fi
+
+# Fallback stop-service check if state file was absent.
+if [ "$STOP_SERVICE" != "1" ] && [ -n "$CONSOLE_HOME" ]; then
+  CHECK_CFG="${CONSOLE_HOME}/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml"
+  if [ -f "$CHECK_CFG" ] && [ ! -L "$CHECK_CFG" ] && /usr/bin/grep -Eiq "^[[:space:]]*stop-service[[:space:]]*=[[:space:]]*['\"]?(Y|true|1)['\"]?[[:space:]]*(#.*)?$" "$CHECK_CFG" 2>/dev/null; then
+    STOP_SERVICE=1
   fi
 fi
 
@@ -56,48 +71,86 @@ if [ -d "$APP_PATH" ] && [ ! -L "$APP_PATH" ]; then
   /bin/chmod -R go-w "$APP_PATH" >/dev/null 2>&1 || true
 fi
 
-# Restore LaunchDaemon if it was active before installation.
-if [ "$DAEMON_WAS" = "1" ] && [ -f "$DAEMON_PLIST" ] && [ ! -L "$DAEMON_PLIST" ]; then
-  log "restoring system/${DAEMON_LABEL}"
-  /bin/launchctl enable "system/${DAEMON_LABEL}" >/dev/null 2>&1 || true
-  if ! /bin/launchctl print "system/${DAEMON_LABEL}" >/dev/null 2>&1; then
-    if ! /bin/launchctl bootstrap system "$DAEMON_PLIST" >/dev/null 2>&1; then
-      /bin/sleep 0.5
-      /bin/launchctl bootstrap system "$DAEMON_PLIST" >/dev/null 2>&1 || /bin/launchctl load "$DAEMON_PLIST" >/dev/null 2>&1 || true
+if [ "$STOP_SERVICE" = "1" ]; then
+  log "skipping plist installation and service startup because stop-service=Y"
+else
+  # Write/refresh Phase 2 LaunchDaemon, headless LaunchAgent, and tray helper plists.
+  PLIST_WRITER=""
+  if [ -x "${APP_PATH}/Contents/MacOS/kapidesk-daemon" ] && [ ! -L "${APP_PATH}/Contents/MacOS/kapidesk-daemon" ]; then
+    PLIST_WRITER="${APP_PATH}/Contents/MacOS/kapidesk-daemon"
+  elif [ -x "${APP_PATH}/Contents/MacOS/service" ] && [ ! -L "${APP_PATH}/Contents/MacOS/service" ]; then
+    PLIST_WRITER="${APP_PATH}/Contents/MacOS/service"
+  fi
+  if [ -n "$PLIST_WRITER" ]; then
+    log "writing launchd plists via ${PLIST_WRITER} --write-plists"
+    if ! "$PLIST_WRITER" --write-plists >/dev/null 2>&1; then
+      log "warning: ${PLIST_WRITER} --write-plists failed"
     fi
   fi
-  /bin/launchctl kickstart -k "system/${DAEMON_LABEL}" >/dev/null 2>&1 || true
-fi
 
-# Restore LaunchAgent if it was active before installation.
-if [ "$AGENT_WAS" = "1" ] && [ -n "$CONSOLE_UID" ] && [ -n "$AGENT_PLIST_PATH" ] && [ -f "$AGENT_PLIST_PATH" ] && [ ! -L "$AGENT_PLIST_PATH" ]; then
-  log "restoring gui/${CONSOLE_UID}/${AGENT_LABEL}"
-  /bin/launchctl enable "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1 || true
-  if ! /bin/launchctl print "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1; then
-    if ! /bin/launchctl bootstrap "gui/${CONSOLE_UID}" "$AGENT_PLIST_PATH" >/dev/null 2>&1; then
-      /bin/sleep 0.5
-      /bin/launchctl bootstrap "gui/${CONSOLE_UID}" "$AGENT_PLIST_PATH" >/dev/null 2>&1 || /bin/launchctl asuser "$CONSOLE_UID" /bin/launchctl load "$AGENT_PLIST_PATH" >/dev/null 2>&1 || true
+  if [ -f "$SYSTEM_AGENT_PLIST" ] && [ ! -L "$SYSTEM_AGENT_PLIST" ]; then
+    AGENT_PLIST_PATH="$SYSTEM_AGENT_PLIST"
+  fi
+
+  # Enable and start LaunchDaemon by default on fresh installs and upgrades.
+  if [ -f "$DAEMON_PLIST" ] && [ ! -L "$DAEMON_PLIST" ]; then
+    log "starting system/${DAEMON_LABEL} (DAEMON_WAS=${DAEMON_WAS})"
+    /bin/launchctl enable "system/${DAEMON_LABEL}" >/dev/null 2>&1 || true
+    if /bin/launchctl print "system/${DAEMON_LABEL}" >/dev/null 2>&1; then
+      /bin/launchctl kickstart -k "system/${DAEMON_LABEL}" >/dev/null 2>&1 || true
+    else
+      if ! /bin/launchctl bootstrap system "$DAEMON_PLIST" >/dev/null 2>&1; then
+        /bin/sleep 0.5
+        /bin/launchctl bootstrap system "$DAEMON_PLIST" >/dev/null 2>&1 || /bin/launchctl load "$DAEMON_PLIST" >/dev/null 2>&1 || true
+      fi
+      /bin/launchctl kickstart "system/${DAEMON_LABEL}" >/dev/null 2>&1 || true
     fi
   fi
-  /bin/launchctl kickstart -k "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1 || true
 
-  # Wait briefly for LaunchAgent IPC readiness before opening GUI.
-  k=0
-  while [ "$k" -lt 80 ]; do
-    INFO="$(/bin/launchctl print "gui/${CONSOLE_UID}/${AGENT_LABEL}" 2>/dev/null || true)"
-    AGENT_PID="$(printf '%s\n' "$INFO" | /usr/bin/awk '/^[[:space:]]*pid = / { print $3; exit }')"
-    if printf '%s\n' "$INFO" | /usr/bin/grep -Eq '^[[:space:]]*state = running' \
-       && [ -n "$AGENT_PID" ] \
-       && [ -S "/tmp/RustDesk-${CONSOLE_UID}/ipc" ] \
-       && [ -f "/tmp/RustDesk-${CONSOLE_UID}/ipc.pid" ] \
-       && [ ! -L "/tmp/RustDesk-${CONSOLE_UID}/ipc.pid" ] \
-       && [ "$(/bin/cat "/tmp/RustDesk-${CONSOLE_UID}/ipc.pid" 2>/dev/null || true)" = "$AGENT_PID" ]; then
-      break
+  # Enable and start LaunchAgent for the active console user by default.
+  if [ -n "$CONSOLE_UID" ] && [ -n "$AGENT_PLIST_PATH" ] && [ -f "$AGENT_PLIST_PATH" ] && [ ! -L "$AGENT_PLIST_PATH" ]; then
+    log "starting gui/${CONSOLE_UID}/${AGENT_LABEL} (AGENT_WAS=${AGENT_WAS})"
+    /bin/launchctl enable "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1 || true
+    if /bin/launchctl print "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1; then
+      /bin/launchctl kickstart -k "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1 || true
+    else
+      if ! /bin/launchctl bootstrap "gui/${CONSOLE_UID}" "$AGENT_PLIST_PATH" >/dev/null 2>&1; then
+        /bin/sleep 0.5
+        /bin/launchctl bootstrap "gui/${CONSOLE_UID}" "$AGENT_PLIST_PATH" >/dev/null 2>&1 || /bin/launchctl asuser "$CONSOLE_UID" /bin/launchctl load "$AGENT_PLIST_PATH" >/dev/null 2>&1 || true
+      fi
+      /bin/launchctl kickstart "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1 || true
     fi
-    /bin/sleep 0.1
-    k=$((k + 1))
-  done
-  /bin/sleep 0.5
+
+    # Wait briefly for headless LaunchAgent running state (MachServices/XPC is
+    # immediately ready once running; do not block if /tmp is read-only/full).
+    k=0
+    while [ "$k" -lt 60 ]; do
+      INFO="$(/bin/launchctl print "gui/${CONSOLE_UID}/${AGENT_LABEL}" 2>/dev/null || true)"
+      AGENT_PID="$(printf '%s\n' "$INFO" | /usr/bin/awk '/^[[:space:]]*pid = / { print $3; exit }')"
+      if printf '%s\n' "$INFO" | /usr/bin/grep -Eq '^[[:space:]]*state = running' \
+         && [ -n "$AGENT_PID" ]; then
+        break
+      fi
+      /bin/sleep 0.1
+      k=$((k + 1))
+    done
+
+    # Enable and start isolated lightweight tray helper in Aqua session.
+    if [ -f "$SYSTEM_TRAY_PLIST" ] && [ ! -L "$SYSTEM_TRAY_PLIST" ]; then
+      log "starting gui/${CONSOLE_UID}/${TRAY_LABEL}"
+      /bin/launchctl enable "gui/${CONSOLE_UID}/${TRAY_LABEL}" >/dev/null 2>&1 || true
+      if /bin/launchctl print "gui/${CONSOLE_UID}/${TRAY_LABEL}" >/dev/null 2>&1; then
+        /bin/launchctl kickstart -k "gui/${CONSOLE_UID}/${TRAY_LABEL}" >/dev/null 2>&1 || true
+      else
+        if ! /bin/launchctl bootstrap "gui/${CONSOLE_UID}" "$SYSTEM_TRAY_PLIST" >/dev/null 2>&1; then
+          /bin/sleep 0.5
+          /bin/launchctl bootstrap "gui/${CONSOLE_UID}" "$SYSTEM_TRAY_PLIST" >/dev/null 2>&1 || true
+        fi
+        /bin/launchctl kickstart "gui/${CONSOLE_UID}/${TRAY_LABEL}" >/dev/null 2>&1 || true
+      fi
+    fi
+    /bin/sleep 0.5
+  fi
 fi
 
 # On interactive GUI Installer runs (COMMAND_LINE_INSTALL unset), open KapiDesk
@@ -112,7 +165,10 @@ if [ "${COMMAND_LINE_INSTALL:-0}" != "1" ] && [ -n "$CONSOLE_UID" ] && [ -d "$AP
     if (substr($0, 1, length(pfx)) != pfx) next
     rest = substr($0, length(pfx) + 1)
     if (rest == "service" || index(rest, "service ") == 1) next
-    if (rest ~ /(^|[[:space:]])--(server|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next
+    if (rest == "kapidesk-daemon" || index(rest, "kapidesk-daemon ") == 1) next
+    if (rest == "kapidesk-agent" || index(rest, "kapidesk-agent ") == 1) next
+    if (rest == "kapidesk-tray" || index(rest, "kapidesk-tray ") == 1) next
+    if (rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next
     print pid
     exit
   }' || true)"

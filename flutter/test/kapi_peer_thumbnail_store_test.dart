@@ -283,6 +283,128 @@ void main() {
       expect(mainStore.thumbnailFor('300001'), isNotNull);
       expect(mainStore.revision.value, greaterThan(revBefore));
     });
+
+    test('disk-full ENOSPC triggers cooldown, evicts oldest thumbnails, and auto-recovers',
+        () async {
+      expect(
+        isKapiDiskFullOrReadOnlyError(
+          const FileSystemException('Write failed', '/tmp/a.tmp', OSError('No space left on device', 28)),
+        ),
+        isTrue,
+      );
+      expect(
+        isKapiDiskFullOrReadOnlyError(
+          const FileSystemException('Write failed', 'C:\\a.tmp', OSError('Disk full', 112)),
+          isWindowsOverride: true,
+        ),
+        isTrue,
+      );
+      expect(
+        isKapiDiskFullOrReadOnlyError(
+          const FileSystemException('Access denied', 'C:\\a.tmp', OSError('Access is denied', 5)),
+          isWindowsOverride: true,
+        ),
+        isFalse,
+      );
+      expect(
+        isKapiDiskFullOrReadOnlyError(
+          const FileSystemException('Write failed', '/tmp/a.tmp', OSError('Read-only file system', 30)),
+        ),
+        isTrue,
+      );
+      expect(
+        isKapiDiskFullOrReadOnlyError(
+          const FileSystemException('Not found', '/tmp/a.tmp', OSError('No such file', 2)),
+        ),
+        isFalse,
+      );
+
+      var now = DateTime(2026, 12, 17, 20, 0, 0);
+      var failWithEnospc = false;
+      var writeCalls = 0;
+
+      final store = KapiPeerThumbnailStore.forTesting(
+        tempDir,
+        maxEntries: 10,
+        diskFullCooldown: const Duration(seconds: 60),
+        clock: () => now,
+        writeFileFn: (file, bytes) async {
+          writeCalls++;
+          if (failWithEnospc) {
+            throw const FileSystemException(
+              'Write failed',
+              'thumb.tmp',
+              OSError('No space left on device', 28),
+            );
+          }
+          await file.writeAsBytes(bytes, flush: true);
+        },
+      );
+
+      // Seed 3 cached thumbnails at distinct timestamps.
+      for (final id in ['400001', '400002', '400003']) {
+        now = now.add(const Duration(seconds: 5));
+        expect(
+          await store.saveRgba(
+            peerId: id,
+            rgba: _makeDesktopRgba(160, 90, accentR: 100),
+            width: 160,
+            height: 90,
+            runInIsolate: false,
+          ),
+          isTrue,
+        );
+      }
+      expect(store.thumbnailFor('400001'), isNotNull);
+      expect(store.thumbnailFor('400002'), isNotNull);
+      expect(store.thumbnailFor('400003'), isNotNull);
+
+      // Simulate 0-byte disk ENOSPC on next write.
+      failWithEnospc = true;
+      now = now.add(const Duration(seconds: 5));
+      final writesBeforeFailure = writeCalls;
+      final failedSave = await store.saveRgba(
+        peerId: '400004',
+        rgba: _makeDesktopRgba(160, 90, accentR: 140),
+        width: 160,
+        height: 90,
+        runInIsolate: false,
+      );
+      expect(failedSave, isFalse);
+      expect(store.isDiskWriteInCooldown, isTrue);
+      expect(writeCalls, writesBeforeFailure + 1);
+      // Oldest half ((3 + 1) ~/ 2 = 2) proactively evicted to free disk space.
+      expect(store.thumbnailFor('400001'), isNull);
+      expect(store.thumbnailFor('400002'), isNull);
+      expect(store.thumbnailFor('400003'), isNotNull);
+
+      // During 60s cooldown, subsequent saves short-circuit with ZERO disk write attempts.
+      now = now.add(const Duration(seconds: 20));
+      final skippedDuringCooldown = await store.saveRgba(
+        peerId: '400005',
+        rgba: _makeDesktopRgba(160, 90, accentR: 160),
+        width: 160,
+        height: 90,
+        runInIsolate: false,
+      );
+      expect(skippedDuringCooldown, isFalse);
+      expect(writeCalls, writesBeforeFailure + 1);
+
+      // After cooldown expires and disk space recovers, writes automatically resume.
+      failWithEnospc = false;
+      now = now.add(const Duration(seconds: 45));
+      expect(store.isDiskWriteInCooldown, isFalse);
+      final recoveredSave = await store.saveRgba(
+        peerId: '400005',
+        rgba: _makeDesktopRgba(160, 90, accentR: 180),
+        width: 160,
+        height: 90,
+        runInIsolate: false,
+      );
+      expect(recoveredSave, isTrue);
+      expect(store.thumbnailFor('400005'), isNotNull);
+      expect(store.isDiskWriteInCooldown, isFalse);
+    });
   });
 
   group('formatKapiThumbnailAge', () {

@@ -201,28 +201,81 @@ String formatKapiThumbnailAge(
   return isZh ? '上次画面' : 'Last frame';
 }
 
+/// Default write-cooldown window after hitting disk-full / read-only filesystem errors.
+const Duration kKapiThumbnailDiskFullCooldown = Duration(seconds: 60);
+
+/// Returns `true` when [error] indicates an exhausted or read-only filesystem
+/// (POSIX `ENOSPC=28`, `EROFS=30`, `EDQUOT=69/122`, `EIO=5`; Windows
+/// `ERROR_DISK_FULL=112`, `ERROR_HANDLE_DISK_FULL=39`, `ERROR_WRITE_PROTECT=19`).
+bool isKapiDiskFullOrReadOnlyError(Object error, {bool? isWindowsOverride}) {
+  if (error is FileSystemException) {
+    final isWin = isWindowsOverride ?? Platform.isWindows;
+    final code = error.osError?.errorCode;
+    if (code != null) {
+      final codes = isWin
+          ? const <int>{19, 39, 112}
+          : const <int>{5, 28, 30, 69, 122};
+      if (codes.contains(code)) {
+        return true;
+      }
+    }
+    final combined = '${error.message} ${error.osError?.message ?? ''}'.toLowerCase();
+    if (combined.contains('no space left') ||
+        combined.contains('disk full') ||
+        combined.contains('not enough space') ||
+        combined.contains('read-only file system') ||
+        combined.contains('write protected')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// Local-only per-peer desktop thumbnail cache (Option A).
 ///
 /// Stores small JPEG previews (~15–25 KB) under Application Support, strictly
 /// isolated from network/server sync, serialized & atomically written, bounded
-/// by LRU cap, and cleared on user logout or peer removal.
+/// by LRU cap, resilient to 0-byte full disks (cooldown + proactive eviction),
+/// and cleared on user logout or peer removal.
 class KapiPeerThumbnailStore {
   static final KapiPeerThumbnailStore instance = KapiPeerThumbnailStore._();
 
   KapiPeerThumbnailStore._({
     Directory? overrideDir,
     this.maxEntries = kKapiThumbnailMaxEntries,
-  }) : _overrideDir = overrideDir;
+    Duration diskFullCooldown = kKapiThumbnailDiskFullCooldown,
+    DateTime Function()? clock,
+    Future<void> Function(File file, Uint8List bytes)? writeFileFn,
+  })  : _overrideDir = overrideDir,
+        _diskFullCooldown = diskFullCooldown,
+        _clock = clock ?? DateTime.now,
+        _writeFileFn = writeFileFn ?? _defaultWriteFile;
+
+  static Future<void> _defaultWriteFile(File file, Uint8List bytes) async {
+    await file.writeAsBytes(bytes, flush: true);
+  }
 
   @visibleForTesting
   factory KapiPeerThumbnailStore.forTesting(
     Directory dir, {
     int maxEntries = kKapiThumbnailMaxEntries,
+    Duration diskFullCooldown = kKapiThumbnailDiskFullCooldown,
+    DateTime Function()? clock,
+    Future<void> Function(File file, Uint8List bytes)? writeFileFn,
   }) =>
-      KapiPeerThumbnailStore._(overrideDir: dir, maxEntries: maxEntries);
+      KapiPeerThumbnailStore._(
+        overrideDir: dir,
+        maxEntries: maxEntries,
+        diskFullCooldown: diskFullCooldown,
+        clock: clock,
+        writeFileFn: writeFileFn,
+      );
 
   final Directory? _overrideDir;
   final int maxEntries;
+  final Duration _diskFullCooldown;
+  final DateTime Function() _clock;
+  final Future<void> Function(File file, Uint8List bytes) _writeFileFn;
 
   /// Incremented whenever the in-memory thumbnail index changes.
   final ValueNotifier<int> revision = ValueNotifier<int>(0);
@@ -233,9 +286,17 @@ class KapiPeerThumbnailStore {
   int _tempCounter = 0;
   Directory? _resolvedDir;
   bool _initialized = false;
+  DateTime? _diskWriteCooldownUntil;
   Future<void> _diskQueue = Future<void>.value();
 
   bool get isInitialized => _initialized;
+
+  /// `true` while disk writes are suppressed after an `ENOSPC`/`EROFS` failure.
+  bool get isDiskWriteInCooldown {
+    final until = _diskWriteCooldownUntil;
+    if (until == null) return false;
+    return _clock().isBefore(until);
+  }
 
   /// Monotonic generation incremented on every `clearAll()` (logout/reset) so
   /// callers can snapshot it before async frame capture and prevent stale
@@ -266,8 +327,18 @@ class KapiPeerThumbnailStore {
 
   Future<Directory?> _ensureDir({bool createIfMissing = true}) async {
     if (_resolvedDir != null) {
-      if (createIfMissing && !await _resolvedDir!.exists()) {
-        await _resolvedDir!.create(recursive: true);
+      if (createIfMissing) {
+        try {
+          if (!await _resolvedDir!.exists()) {
+            await _resolvedDir!.create(recursive: true);
+          }
+        } catch (e) {
+          debugPrint('[kapi_thumb] recreate dir failed: $e');
+          if (isKapiDiskFullOrReadOnlyError(e)) {
+            _diskWriteCooldownUntil = _clock().add(_diskFullCooldown);
+          }
+          return null;
+        }
       }
       return _resolvedDir;
     }
@@ -284,6 +355,9 @@ class KapiPeerThumbnailStore {
       return base;
     } catch (e) {
       debugPrint('[kapi_thumb] resolve dir failed: $e');
+      if (isKapiDiskFullOrReadOnlyError(e)) {
+        _diskWriteCooldownUntil = _clock().add(_diskFullCooldown);
+      }
       return null;
     }
   }
@@ -449,6 +523,7 @@ class KapiPeerThumbnailStore {
 
     final startGlobalGen = expectedGlobalGeneration ?? _globalGeneration;
     if (_globalGeneration != startGlobalGen) return false;
+    if (isDiskWriteInCooldown) return false;
     final startPeerGen = (_peerGenerations[key] ?? 0) + 1;
     _peerGenerations[key] = startPeerGen;
 
@@ -491,6 +566,9 @@ class KapiPeerThumbnailStore {
         (_peerGenerations[key] ?? 0) != startPeerGen) {
       return false;
     }
+    if (isDiskWriteInCooldown) {
+      return false;
+    }
     if (!_initialized) {
       await _loadIndexLocked(startGlobalGen);
       if (_globalGeneration != startGlobalGen ||
@@ -503,10 +581,10 @@ class KapiPeerThumbnailStore {
     final target = _fileForKey(dir, key);
     if (target == null) return false;
 
-    final nonce = '${DateTime.now().microsecondsSinceEpoch}_${++_tempCounter}';
+    final nonce = '${_clock().microsecondsSinceEpoch}_${++_tempCounter}';
     final tmp = File('${dir.path}${Platform.pathSeparator}$key.$nonce.tmp');
     try {
-      await tmp.writeAsBytes(jpg, flush: true);
+      await _writeFileFn(tmp, jpg);
       // Because all disk mutations are serialized via `_diskQueue`, checking
       // generations right before `rename` ensures a stale write NEVER touches
       // or deletes `target.path` after a newer save/delete/clearAll took over.
@@ -521,8 +599,13 @@ class KapiPeerThumbnailStore {
       try {
         if (await tmp.exists()) await tmp.delete();
       } catch (_) {}
+      if (isKapiDiskFullOrReadOnlyError(e)) {
+        _diskWriteCooldownUntil = _clock().add(_diskFullCooldown);
+        await _evictOldestOnDiskPressureLocked(dir);
+      }
       return false;
     }
+    _diskWriteCooldownUntil = null;
 
     // Re-check generations after `await tmp.rename`: if `clearAll()` or
     // `deleteThumbnail()` ran while `rename` was in flight, do NOT re-insert
@@ -538,12 +621,59 @@ class KapiPeerThumbnailStore {
     _entries[key] = KapiPeerThumbnailMeta(
       peerKey: key,
       filePath: target.path,
-      updatedAt: DateTime.now(),
+      updatedAt: _clock(),
       version: (prev?.version ?? 0) + 1,
     );
     await _pruneIfNeededLocked(dir);
     revision.value++;
     return true;
+  }
+
+  /// Proactively frees space when a thumbnail write hits `ENOSPC` / `ERROR_DISK_FULL`
+  /// by deleting stale `.tmp` files and evicting the oldest half of cached thumbnails.
+  Future<void> _evictOldestOnDiskPressureLocked(Directory dir) async {
+    try {
+      if (await dir.exists()) {
+        await for (final entity in dir.list(followLinks: false)) {
+          if (entity is File && entity.path.endsWith('.tmp')) {
+            try {
+              await entity.delete();
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+
+    if (_entries.isEmpty) return;
+    final sorted = _entries.values.toList()
+      ..sort((a, b) => a.updatedAt.compareTo(b.updatedAt));
+    final evictCount = (sorted.length + 1) ~/ 2;
+    var evictedAny = false;
+    for (var i = 0; i < evictCount; i++) {
+      final victim = sorted[i];
+      final file = _fileForKey(dir, victim.peerKey);
+      var removedFromDisk = file == null;
+      if (file != null) {
+        try {
+          if (await file.exists()) {
+            await file.delete();
+          }
+          removedFromDisk = true;
+        } catch (_) {
+          // On a strictly read-only filesystem (EROFS), preserve in-memory metadata
+          // for previews that remain readable on disk.
+          removedFromDisk = false;
+        }
+      }
+      if (removedFromDisk) {
+        _entries.remove(victim.peerKey);
+        _evictFileImage(victim.filePath);
+        evictedAny = true;
+      }
+    }
+    if (evictedAny) {
+      revision.value++;
+    }
   }
 
   Future<void> _pruneIfNeededLocked(Directory dir) async {

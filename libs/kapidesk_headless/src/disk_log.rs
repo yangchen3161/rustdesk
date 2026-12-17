@@ -1,0 +1,387 @@
+//! Bounded, non-blocking, ENOSPC-shedding logger + stale confy temp cleanup
+//! for pure headless KapiDesk daemons.
+
+use hbb_common::{
+    config::Config,
+    flexi_logger::{opt_format, writers::LogWriter, DeferredNow, Logger, LoggerHandle},
+    log::Record,
+};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
+        Arc, Mutex, OnceLock,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const CHANNEL_CAPACITY: usize = 256;
+const MAX_LINE_BYTES: usize = 8 * 1024;
+const ROTATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const NORMAL_KEEP_FILES: usize = 8;
+const NORMAL_MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+const LOW_DISK_TRIM_BYTES: u64 = 512 * 1024 * 1024;
+const LOW_DISK_KEEP_FILES: usize = 2;
+const LOW_DISK_MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+const LOW_DISK_SHED_BYTES: u64 = 100 * 1024 * 1024;
+const LOW_DISK_RECOVER_BYTES: u64 = 200 * 1024 * 1024;
+const DISK_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+const LOW_DISK_TRIM_INTERVAL: Duration = Duration::from_secs(300);
+
+const DEFAULT_LOG_SPEC: &str = "info,reqwest=warn,hyper_util=warn,rustls=warn,webrtc-sctp=warn,webrtc=warn,webrtc_ice::agent::agent_internal=error,webrtc::peer_connection=error";
+
+static DISK_LOGGER_HANDLE: OnceLock<Mutex<Option<LoggerHandle>>> = OnceLock::new();
+
+pub fn should_shed_disk_writes(free_bytes: Option<u64>, currently_shedding: bool) -> bool {
+    match free_bytes {
+        Some(free) if free < LOW_DISK_SHED_BYTES => true,
+        Some(free) if free >= LOW_DISK_RECOVER_BYTES => false,
+        _ => currently_shedding,
+    }
+}
+
+pub fn is_disk_shed_io_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    if let Some(code) = err.raw_os_error() {
+        #[cfg(unix)]
+        {
+            return matches!(
+                code,
+                libc::ENOSPC | libc::EROFS | libc::EIO | libc::EACCES | libc::EPERM | libc::EDQUOT
+            );
+        }
+    }
+    false
+}
+
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let mut probe = path;
+        while !probe.exists() {
+            match probe.parent() {
+                Some(p) if !p.as_os_str().is_empty() => probe = p,
+                _ => break,
+            }
+        }
+        let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+        let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs as *mut _) } != 0 {
+            return None;
+        }
+        let frag = if vfs.f_frsize > 0 {
+            vfs.f_frsize as u64
+        } else {
+            vfs.f_bsize as u64
+        };
+        Some((vfs.f_bavail as u64).saturating_mul(frag))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub fn prune_old_logs_in_dir(
+    dir: &Path,
+    keep_files: usize,
+    max_total_bytes: u64,
+    exclude_file_name: Option<&str>,
+) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut files: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(excluded) = exclude_file_name {
+            if path.file_name().and_then(|n| n.to_str()) == Some(excluded) {
+                continue;
+            }
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let is_log = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("log"));
+        if !is_log {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        files.push((path, mtime, meta.len()));
+    }
+    files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let mut kept_bytes: u64 = 0;
+    let mut removed = 0usize;
+    for (idx, (path, _, len)) in files.into_iter().enumerate() {
+        let over_count = idx >= keep_files;
+        let over_budget = idx > 0 && kept_bytes.saturating_add(len) > max_total_bytes;
+        if over_count || over_budget {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        } else {
+            kept_bytes = kept_bytes.saturating_add(len);
+        }
+    }
+    removed
+}
+
+pub fn cleanup_stale_config_temp_files_default() -> usize {
+    let Some(dir) = Config::file().parent().map(Path::to_path_buf) else {
+        return 0;
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.contains("_ThreadId(") && !name.ends_with(".toml") {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+struct BoundedDiskLogWriter {
+    tx: SyncSender<Vec<u8>>,
+    shedding: Arc<AtomicBool>,
+    dropped_full: Arc<AtomicU64>,
+    dropped_disk: Arc<AtomicU64>,
+}
+
+impl BoundedDiskLogWriter {
+    fn spawn(log_dir: PathBuf, file_stem: String) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_CAPACITY);
+        let initial_shed = should_shed_disk_writes(available_disk_bytes(&log_dir), false);
+        let shedding = Arc::new(AtomicBool::new(initial_shed));
+        let dropped_full = Arc::new(AtomicU64::new(0));
+        let dropped_disk = Arc::new(AtomicU64::new(0));
+
+        let w_shed = shedding.clone();
+        let w_full = dropped_full.clone();
+        let w_disk = dropped_disk.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("kapi-log-{file_stem}"))
+            .spawn(move || {
+                run_writer_loop(log_dir, file_stem, rx, w_shed, w_full, w_disk);
+            });
+
+        Self {
+            tx,
+            shedding,
+            dropped_full,
+            dropped_disk,
+        }
+    }
+}
+
+impl LogWriter for BoundedDiskLogWriter {
+    fn write(&self, now: &mut DeferredNow, record: &Record) -> io::Result<()> {
+        if self.shedding.load(Ordering::Relaxed) {
+            self.dropped_disk.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let mut buf = Vec::with_capacity(256);
+        let _ = opt_format(&mut buf, now, record);
+        if buf.len() > MAX_LINE_BYTES {
+            buf.truncate(MAX_LINE_BYTES);
+        }
+        buf.push(b'\n');
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(buf) {
+            self.dropped_full.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn open_active_log_file(log_dir: &Path, active_path: &Path) -> io::Result<(File, u64)> {
+    fs::create_dir_all(log_dir)?;
+    let file = OpenOptions::new().create(true).append(true).open(active_path)?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    Ok((file, len))
+}
+
+fn rotate_active_log_file(log_dir: &Path, active_path: &Path, stem: &str) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let rotated = log_dir.join(format!("{stem}_r{ts}.log"));
+    let _ = fs::rename(active_path, rotated);
+}
+
+fn run_writer_loop(
+    log_dir: PathBuf,
+    file_stem: String,
+    rx: mpsc::Receiver<Vec<u8>>,
+    shedding: Arc<AtomicBool>,
+    dropped_full: Arc<AtomicU64>,
+    dropped_disk: Arc<AtomicU64>,
+) {
+    let active_file_name = format!("{file_stem}_rCURRENT.log");
+    let active_path = log_dir.join(&active_file_name);
+    let mut active_file: Option<(File, u64)> = None;
+    let mut last_probe: Option<Instant> = None;
+    let mut last_trim: Option<Instant> = None;
+    let mut low_disk_mode = false;
+
+    loop {
+        let now = Instant::now();
+        if last_probe.map_or(true, |t| now.duration_since(t) >= DISK_PROBE_INTERVAL) {
+            last_probe = Some(now);
+            let free = available_disk_bytes(&log_dir);
+            low_disk_mode = free.is_some_and(|b| b < LOW_DISK_TRIM_BYTES);
+            let was_shedding = shedding.load(Ordering::Relaxed);
+            let next_shed = should_shed_disk_writes(free, was_shedding);
+            if next_shed != was_shedding {
+                shedding.store(next_shed, Ordering::Relaxed);
+                if next_shed {
+                    active_file = None;
+                }
+            }
+            if low_disk_mode
+                && last_trim.map_or(true, |t| now.duration_since(t) >= LOW_DISK_TRIM_INTERVAL)
+            {
+                last_trim = Some(now);
+                let _ = prune_old_logs_in_dir(
+                    &log_dir,
+                    LOW_DISK_KEEP_FILES,
+                    LOW_DISK_MAX_TOTAL_BYTES,
+                    Some(&active_file_name),
+                );
+                let _ = cleanup_stale_config_temp_files_default();
+            }
+        }
+
+        let line = match rx.recv_timeout(DISK_PROBE_INTERVAL) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some((ref mut f, _)) = active_file {
+                    if let Err(err) = f.flush() {
+                        if is_disk_shed_io_error(&err) {
+                            shedding.store(true, Ordering::Relaxed);
+                            active_file = None;
+                        }
+                    }
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+
+        if shedding.load(Ordering::Relaxed) {
+            dropped_disk.fetch_add(1, Ordering::Relaxed);
+            active_file = None;
+            continue;
+        }
+
+        if active_file.is_none() {
+            match open_active_log_file(&log_dir, &active_path) {
+                Ok(pair) => {
+                    active_file = Some(pair);
+                    let (keep, max_bytes) = if low_disk_mode {
+                        (LOW_DISK_KEEP_FILES, LOW_DISK_MAX_TOTAL_BYTES)
+                    } else {
+                        (NORMAL_KEEP_FILES, NORMAL_MAX_TOTAL_BYTES)
+                    };
+                    let _ = prune_old_logs_in_dir(&log_dir, keep, max_bytes, Some(&active_file_name));
+                }
+                Err(err) => {
+                    if is_disk_shed_io_error(&err) {
+                        shedding.store(true, Ordering::Relaxed);
+                    }
+                    dropped_disk.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+        }
+
+        let full_dropped = dropped_full.swap(0, Ordering::Relaxed);
+        let disk_dropped = dropped_disk.swap(0, Ordering::Relaxed);
+        let write_result: io::Result<()> = (|| {
+            let (ref mut file, ref mut size) = active_file.as_mut().unwrap();
+            if full_dropped > 0 || disk_dropped > 0 {
+                let notice = format!(
+                    "[kapi-disk-log] resumed after shedding (dropped_disk={disk_dropped}, dropped_full={full_dropped})\n"
+                );
+                file.write_all(notice.as_bytes())?;
+                *size = size.saturating_add(notice.len() as u64);
+            }
+            file.write_all(&line)?;
+            *size = size.saturating_add(line.len() as u64);
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            if is_disk_shed_io_error(&err) {
+                shedding.store(true, Ordering::Relaxed);
+            }
+            active_file = None;
+            dropped_disk.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
+        if active_file
+            .as_ref()
+            .is_some_and(|(_, size)| *size >= ROTATE_FILE_BYTES)
+        {
+            active_file = None;
+            rotate_active_log_file(&log_dir, &active_path, &file_stem);
+            let (keep, max_bytes) = if low_disk_mode {
+                (LOW_DISK_KEEP_FILES, LOW_DISK_MAX_TOTAL_BYTES)
+            } else {
+                (NORMAL_KEEP_FILES, NORMAL_MAX_TOTAL_BYTES)
+            };
+            let _ = prune_old_logs_in_dir(&log_dir, keep, max_bytes, Some(&active_file_name));
+        }
+    }
+}
+
+pub fn init_bounded_disk_log(log_name: &str) {
+    let mut dir = Config::log_path();
+    let stem = if log_name.is_empty() {
+        "kapidesk".to_owned()
+    } else {
+        dir.push(log_name);
+        log_name.to_owned()
+    };
+    let writer = BoundedDiskLogWriter::spawn(dir, stem);
+    if let Ok(logger) = Logger::try_with_env_or_str(DEFAULT_LOG_SPEC) {
+        if let Ok(handle) = logger.log_to_writer(Box::new(writer)).start() {
+            let slot = DISK_LOGGER_HANDLE.get_or_init(|| Mutex::new(None));
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(handle);
+            }
+        }
+    }
+}

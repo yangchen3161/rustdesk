@@ -68,7 +68,7 @@ const PRIVILEGED_UPDATE_BODY: &str = r#"
 	    set expected_bundle_id_q to quoted form of expected_bundle_id
 
 	    set check_source to "if [ -n " & expected_sha256_q & " ]; then test -f " & source_path_q & "; else test -d " & source_path_q & "; fi;"
-	    set kill_others to "pids=$(pgrep -x '" & app_name & "' | grep -vx " & cur_pid & " || true); if [ -n \"$pids\" ]; then echo \"$pids\" | xargs kill -9 || true; fi;"
+	    set kill_others to "pids=$( (pgrep -x '" & app_name & "' || true; pgrep -x 'kapidesk-agent' || true; pgrep -x 'kapidesk-tray' || true; pgrep -x 'kapidesk-daemon' || true) | grep -vx " & cur_pid & " | sort -u || true); if [ -n \"$pids\" ]; then echo \"$pids\" | xargs kill -9 || true; fi;"
 	    -- Rehash the root-owned copy in a clean environment before staging bytes.
 	    set prepare_verified to "verified_dir=$(/usr/bin/mktemp -d /tmp/.rustdeskupdate-verified.XXXXXX); /bin/chmod 0700 \"$verified_dir\"; verified_app=\"$verified_dir/" & app_name & ".app\"; dmg_attached=0; if [ -n " & expected_sha256_q & " ]; then verified_dmg=\"$verified_dir/update.dmg\"; /bin/cp " & source_path_q & " \"$verified_dmg\"; /usr/sbin/chown root:wheel \"$verified_dmg\"; /bin/chmod 0400 \"$verified_dmg\"; actual_sha256=$(/usr/bin/env -i /usr/bin/shasum -a 256 \"$verified_dmg\"); actual_sha256=${actual_sha256%% *}; if [ \"$actual_sha256\" != " & expected_sha256_q & " ]; then echo 'Update DMG SHA256 mismatch' >&2; exit 1; fi; dmg_mount=\"$verified_dir/mount\"; /bin/mkdir \"$dmg_mount\"; dmg_attached=1; /usr/bin/hdiutil attach -readonly -nobrowse -mountpoint \"$dmg_mount\" \"$verified_dmg\" >/dev/null; /usr/bin/ditto \"$dmg_mount/" & app_name & ".app\" \"$verified_app\"; /usr/bin/hdiutil detach \"$dmg_mount\" -force >/dev/null; dmg_attached=0; /bin/rm -f \"$verified_dmg\"; else /usr/bin/ditto " & source_path_q & " \"$verified_app\"; fi; /usr/sbin/chown -R root:wheel \"$verified_app\"; /bin/chmod -R go-w \"$verified_app\";"
 	    set validate_verified_app to "candidate_bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$verified_app/Contents/Info.plist\"); if [ -z " & expected_bundle_id_q & " ] || [ \"$candidate_bundle_id\" != " & expected_bundle_id_q & " ]; then echo 'Update app bundle identifier mismatch' >&2; exit 1; fi; if [ -e " & app_bundle_q & " ]; then installed_bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' " & installed_info_q & "); if [ \"$installed_bundle_id\" != " & expected_bundle_id_q & " ]; then echo 'Installed app bundle identifier mismatch' >&2; exit 1; fi; fi;"
@@ -121,6 +121,14 @@ extern "C" {
     fn CGWarpMouseCursorPosition(newCursorPosition: CGPoint) -> CGError;
     fn CGAssociateMouseAndMouseCursorPosition(connected: BooleanT) -> CGError;
     fn MacActivateProcessByPid(pid: i32);
+    fn MacIsScreenLocked() -> bool;
+    fn MacDisableAppNapAndTermination();
+    fn MacPrepareMainRunLoop();
+    fn MacRunMainRunLoop();
+    fn MacStopMainRunLoop();
+    fn MacCreateIdleSleepAssertion(reason: *const hbb_common::libc::c_char) -> u32;
+    fn MacReleasePowerAssertion(assertion_id: u32);
+    fn MacIsOnACPower() -> bool;
 }
 
 pub fn major_version() -> u32 {
@@ -433,16 +441,26 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
         return false;
     };
 
+    let tray_plist_body = PRIVILEGES_SCRIPTS_DIR
+        .get_file("tray.plist")
+        .and_then(|f| f.contents_utf8())
+        .map(render_plist_for_current_app)
+        .unwrap_or_default();
+    let tray_plist_file = "/Library/LaunchAgents/work.kapi.kapidesk.tray.plist".to_owned();
+    let tray_label = "work.kapi.kapidesk.tray".to_owned();
+
     let agent_label = format!("{}_server", crate::get_full_name());
     std::thread::spawn(move || {
-        match std::process::Command::new("osascript")
-            .arg("-e")
+        let mut cmd = std::process::Command::new("osascript");
+        cmd.arg("-e")
             .arg(install_script_body)
             .arg(daemon_plist_body)
             .arg(agent_plist_body)
-            .arg(&get_active_username())
-            .status()
-        {
+            .arg(&get_active_username());
+        if !tray_plist_body.is_empty() {
+            cmd.arg(tray_plist_body);
+        }
+        match cmd.status() {
             Err(e) => {
                 log::error!("run osascript failed: {}", e);
             }
@@ -493,6 +511,23 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
                                 .args(["load", "-w", &agent_plist_file])
                                 .status()
                                 .ok();
+                        }
+                        if std::path::Path::new(&tray_plist_file).exists() {
+                            let tray_target = format!("{}/{}", gui_domain, tray_label);
+                            std::process::Command::new("launchctl")
+                                .args(["bootout", &tray_target])
+                                .status()
+                                .ok();
+                            let tray_bootstrapped = std::process::Command::new("launchctl")
+                                .args(["bootstrap", &gui_domain, &tray_plist_file])
+                                .status()
+                                .is_ok_and(|s| s.success());
+                            if !tray_bootstrapped {
+                                std::process::Command::new("launchctl")
+                                    .args(["load", "-w", &tray_plist_file])
+                                    .status()
+                                    .ok();
+                            }
                         }
                     } else {
                         std::process::Command::new("launchctl")
@@ -674,9 +709,15 @@ pub fn write_plists() -> ResultType<()> {
     else {
         bail!("Failed to read agent.plist");
     };
+    let tray_plist_path = "/Library/LaunchAgents/work.kapi.kapidesk.tray.plist";
     write_plist_atomically(&daemon_plist_path, &daemon_plist_body)?;
     write_plist_atomically(&agent_plist_path, &agent_plist_body)?;
-    log::info!("[write-plists] Wrote daemon and agent plists");
+    if let Some(tray_plist) = PRIVILEGES_SCRIPTS_DIR.get_file("tray.plist") {
+        if let Some(tray_plist_body) = tray_plist.contents_utf8().map(render_plist_for_current_app) {
+            write_plist_atomically(tray_plist_path, &tray_plist_body)?;
+        }
+    }
+    log::info!("[write-plists] Wrote daemon, agent, and tray plists");
     Ok(())
 }
 
@@ -694,11 +735,15 @@ pub fn uninstall_service(show_new_window: bool, sync: bool) -> bool {
     };
 
     let func = move || {
-        match std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(script_body)
-            .status()
-        {
+        let caller_uid = unsafe { hbb_common::libc::getuid() };
+        let mut cmd = std::process::Command::new("osascript");
+        cmd.arg("-e").arg(script_body);
+        // When invoked from `--server` (e.g. menu bar tray), defer booting out our
+        // own LaunchAgent until after close_all_instances() and stop-service=Y are saved.
+        if crate::is_server() && caller_uid != 0 {
+            cmd.arg(caller_uid.to_string());
+        }
+        match cmd.status() {
             Err(e) => {
                 log::error!("run osascript failed: {}", e);
             }
@@ -718,10 +763,35 @@ pub fn uninstall_service(show_new_window: bool, sync: bool) -> bool {
                         std::thread::sleep(std::time::Duration::from_millis(300));
                     }
                     crate::ipc::set_option("stop-service", "Y");
-                    std::process::Command::new("launchctl")
-                        .args(&["remove", &format!("{}_server", crate::get_full_name())])
-                        .status()
-                        .ok();
+                    hbb_common::config::Config::set_option("stop-service".into(), "Y".into());
+                    let _ = kapidesk_xpc::send_rpc(
+                        &kapidesk_xpc::active_agent_mach_service(),
+                        false,
+                        &kapidesk_xpc::XpcRpcRequest::StopService,
+                        1000,
+                    );
+                    let label = format!("{}_server", crate::get_full_name());
+                    let uid = unsafe { hbb_common::libc::getuid() };
+                    if uid != 0 {
+                        let _ = std::process::Command::new("/bin/launchctl")
+                            .args(["bootout", &format!("gui/{}/work.kapi.kapidesk.tray", uid)])
+                            .status();
+                    }
+                    let booted_out = if uid != 0 {
+                        let target = format!("gui/{}/{}", uid, label);
+                        std::process::Command::new("/bin/launchctl")
+                            .args(["bootout", &target])
+                            .status()
+                            .is_ok_and(|s| s.success())
+                    } else {
+                        false
+                    };
+                    if !booted_out {
+                        std::process::Command::new("/bin/launchctl")
+                            .args(["remove", &label])
+                            .status()
+                            .ok();
+                    }
                     if show_new_window {
                         std::process::Command::new("open")
                             .arg("-n")
@@ -962,26 +1032,67 @@ fn unsafe_get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
     }
 }
 
-fn get_active_user(t: &str) -> String {
-    if let Ok(output) = std::process::Command::new("ls")
-        .args(vec![t, "/dev/console"])
-        .output()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if let Some(n) = line.split_whitespace().nth(2) {
-                return n.to_owned();
-            }
-        }
+fn console_owner_uid() -> Option<u32> {
+    let mut st: hbb_common::libc::stat = unsafe { std::mem::zeroed() };
+    let path = b"/dev/console\0";
+    let rc = unsafe {
+        hbb_common::libc::stat(
+            path.as_ptr() as *const hbb_common::libc::c_char,
+            &mut st as *mut _,
+        )
+    };
+    if rc == 0 {
+        Some(st.st_uid as u32)
+    } else {
+        None
     }
-    "".to_owned()
+}
+
+fn lookup_passwd_by_uid(uid: u32) -> Option<(String, Option<PathBuf>)> {
+    let mut pwd: hbb_common::libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut hbb_common::libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0u8; 4096];
+    let rc = unsafe {
+        hbb_common::libc::getpwuid_r(
+            uid as hbb_common::libc::uid_t,
+            &mut pwd as *mut _,
+            buf.as_mut_ptr() as *mut hbb_common::libc::c_char,
+            buf.len(),
+            &mut result as *mut _,
+        )
+    };
+    if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+        .to_string_lossy()
+        .into_owned();
+    let home = if pwd.pw_dir.is_null() {
+        None
+    } else {
+        let dir = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }
+            .to_string_lossy()
+            .into_owned();
+        if dir.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(dir))
+        }
+    };
+    Some((name, home))
 }
 
 pub fn get_active_username() -> String {
-    get_active_user("-l")
+    console_owner_uid()
+        .and_then(lookup_passwd_by_uid)
+        .map(|(name, _)| name)
+        .unwrap_or_default()
 }
 
 pub fn get_active_userid() -> String {
-    get_active_user("-n")
+    console_owner_uid()
+        .map(|uid| uid.to_string())
+        .unwrap_or_default()
 }
 
 /// Return every UID with a login-window/session entry. Fast user switching
@@ -1040,6 +1151,11 @@ pub(crate) fn get_logged_in_uids() -> Vec<u32> {
 }
 
 pub fn get_active_user_home() -> Option<PathBuf> {
+    if let Some((_, Some(home))) = console_owner_uid().and_then(lookup_passwd_by_uid) {
+        if home.exists() {
+            return Some(home);
+        }
+    }
     let username = get_active_username();
     if !username.is_empty() {
         let home = PathBuf::from(format!("/Users/{}", username));
@@ -1054,36 +1170,8 @@ pub fn is_prelogin() -> bool {
     get_active_userid() == "0"
 }
 
-// https://stackoverflow.com/questions/11505255/osx-check-if-the-screen-is-locked
-// No "CGSSessionScreenIsLocked" can be found when macOS is not locked.
-//
-// `ioreg -n Root -d1` returns `"CGSSessionScreenIsLocked"=Yes`
-// `ioreg -n Root -d1 -a` returns
-// ```
-// ...
-//    <key>CGSSessionScreenIsLocked</key>
-//    <true/>
-// ...
-// ```
 pub fn is_locked() -> bool {
-    match std::process::Command::new("ioreg")
-        .arg("-n")
-        .arg("Root")
-        .arg("-d1")
-        .output()
-    {
-        Ok(output) => {
-            let output_str = String::from_utf8_lossy(&output.stdout);
-            // Although `"CGSSessionScreenIsLocked"=Yes` was printed on my macOS,
-            // I also check `"CGSSessionScreenIsLocked"=true` for better compability.
-            output_str.contains("\"CGSSessionScreenIsLocked\"=Yes")
-                || output_str.contains("\"CGSSessionScreenIsLocked\"=true")
-        }
-        Err(e) => {
-            log::error!("Failed to query ioreg for the lock state: {}", e);
-            false
-        }
-    }
+    unsafe { MacIsScreenLocked() }
 }
 
 pub fn is_logon_screen() -> bool {
@@ -1112,73 +1200,455 @@ pub fn lock_screen() {
     .ok();
 }
 
-/// Starts the macOS system service IPC listener and the background
-/// silent auto-update thread.
+const OPTION_KEEP_AWAKE_IDLE_SYSTEM_SLEEP: &str = "keep-awake-idle-system-sleep";
+
+pub(crate) fn should_hold_idle_sleep_assertion(option_val: &str, on_ac_power: bool) -> bool {
+    let trimmed = option_val.trim();
+    if trimmed.eq_ignore_ascii_case("N")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed == "0"
+    {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("always") {
+        return true;
+    }
+    on_ac_power
+}
+
+/// Disables macOS App Nap, Sudden Termination, and Automatic Termination without
+/// acquiring a separate idle-system-sleep assertion (used by on-demand `--media-worker`).
+pub fn disable_macos_app_nap_and_termination() {
+    unsafe {
+        MacDisableAppNapAndTermination();
+    }
+}
+
+/// Resets the main-runloop stop flag before spawning the `--media-worker` background thread.
+pub fn prepare_macos_main_runloop() {
+    unsafe {
+        MacPrepareMainRunLoop();
+    }
+}
+
+/// Pumps the macOS main thread AppKit / CFRunLoop in `NSApplicationActivationPolicyProhibited`
+/// mode so `dispatch_sync(dispatch_get_main_queue())` (ScreenCaptureKit, PrivacyMode overlays,
+/// CGDisplay callbacks) never deadlocks during `--media-worker` sessions.
+pub fn run_macos_main_runloop() {
+    unsafe {
+        MacRunMainRunLoop();
+    }
+}
+
+/// Signals `run_macos_main_runloop()` to exit cleanly from any thread.
+pub fn stop_macos_main_runloop() {
+    unsafe {
+        MacStopMainRunLoop();
+    }
+}
+
+/// Disables macOS App Nap / Sudden Termination / Automatic Termination for the
+/// background `--server` process and holds a configurable
+/// `kIOPMAssertionTypePreventUserIdleSystemSleep` assertion (default enabled on
+/// AC power) so unattended macOS hosts stay reachable during idle periods.
+/// Decoupled from active-session `PreventUserIdleDisplaySleep` in `connection.rs`.
+pub fn start_macos_server_power_management() {
+    disable_macos_app_nap_and_termination();
+    static POWER_GUARD_STARTED: std::sync::Once = std::sync::Once::new();
+    POWER_GUARD_STARTED.call_once(|| {
+        if let Err(err) = std::thread::Builder::new()
+            .name("macos-idle-sleep-guard".into())
+            .spawn(|| {
+                let reason = b"KapiDesk Unattended Host Idle Sleep Guard\0";
+                let mut assertion_id: u32 = 0;
+                loop {
+                    let stop_service = hbb_common::config::option2bool(
+                        "stop-service",
+                        &hbb_common::config::Config::get_option("stop-service"),
+                    );
+                    let opt = hbb_common::config::Config::get_option(
+                        OPTION_KEEP_AWAKE_IDLE_SYSTEM_SLEEP,
+                    );
+                    let on_ac = unsafe { MacIsOnACPower() };
+                    let want_assertion =
+                        !stop_service && should_hold_idle_sleep_assertion(&opt, on_ac);
+                    if want_assertion && assertion_id == 0 {
+                        assertion_id = unsafe {
+                            MacCreateIdleSleepAssertion(
+                                reason.as_ptr() as *const hbb_common::libc::c_char,
+                            )
+                        };
+                        if assertion_id != 0 {
+                            log::info!(
+                                "[power] Acquired PreventUserIdleSystemSleep assertion id={} (on_ac={})",
+                                assertion_id,
+                                on_ac
+                            );
+                        }
+                    } else if !want_assertion && assertion_id != 0 {
+                        let old_id = assertion_id;
+                        assertion_id = 0;
+                        unsafe {
+                            MacReleasePowerAssertion(old_id);
+                        }
+                        log::info!(
+                            "[power] Released PreventUserIdleSystemSleep assertion id={} (stop_service={}, on_ac={})",
+                            old_id,
+                            stop_service,
+                            on_ac
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                }
+            })
+        {
+            log::warn!("Failed to spawn macos-idle-sleep-guard thread: {err}");
+        }
+    });
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    let rc = unsafe { hbb_common::libc::kill(pid as hbb_common::libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(hbb_common::libc::EPERM)
+}
+
+/// Removes orphaned `confy` temporary config files (`<stem>.<pid>_ThreadId(*`)
+/// left behind when a previous config write failed with `ENOSPC` / I/O error.
+pub(crate) fn cleanup_stale_config_temp_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        // confy writes `<stem>.<pid>_ThreadId(...)_<nanos>`.
+        let Some(dot_pos) = name.rfind('.') else {
+            continue;
+        };
+        let ext = &name[dot_pos + 1..];
+        let Some((pid_str, rest)) = ext.split_once("_ThreadId(") else {
+            continue;
+        };
+        if !rest.contains(')') {
+            continue;
+        }
+        let Ok(owner_pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let is_zero_and_old = meta.len() == 0
+            && meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= std::time::Duration::from_secs(30));
+        if !is_pid_alive(owner_pid) || is_zero_and_old {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+pub fn cleanup_stale_config_temp_files_default() {
+    let cfg_file = hbb_common::config::Config::file();
+    if let Some(parent) = cfg_file.parent() {
+        let removed = cleanup_stale_config_temp_files(parent);
+        if removed > 0 {
+            log::info!(
+                "[config] Cleaned up {} stale temporary config file(s) in {}",
+                removed,
+                parent.display()
+            );
+        }
+    }
+}
+
+pub(crate) fn parse_stop_service_toml(content: &str) -> bool {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim() != "stop-service" {
+            continue;
+        }
+        let val = v.split('#').next().unwrap_or("").trim();
+        let unquoted = val
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .or_else(|| val.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+            .unwrap_or(val)
+            .trim();
+        return unquoted.eq_ignore_ascii_case("Y")
+            || unquoted.eq_ignore_ascii_case("true")
+            || unquoted == "1";
+    }
+    false
+}
+
+fn read_regular_file_bounded_nofollow(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::{ffi::OsStrExt, io::FromRawFd};
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let flags = hbb_common::libc::O_RDONLY
+        | hbb_common::libc::O_NOFOLLOW
+        | hbb_common::libc::O_NONBLOCK
+        | hbb_common::libc::O_CLOEXEC;
+    let fd = unsafe { hbb_common::libc::open(c_path.as_ptr(), flags) };
+    if fd < 0 {
+        return None;
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut st: hbb_common::libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { hbb_common::libc::fstat(fd, &mut st as *mut _) } != 0 {
+        return None;
+    }
+    let is_reg = (st.st_mode & (hbb_common::libc::S_IFMT as hbb_common::libc::mode_t))
+        == hbb_common::libc::S_IFREG;
+    if !is_reg || (st.st_size as usize) > max_bytes {
+        return None;
+    }
+    let mut buf = String::new();
+    file.take(max_bytes as u64).read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn is_user_stop_service_enabled(uid: u32) -> bool {
+    let Some((_, Some(home))) = lookup_passwd_by_uid(uid) else {
+        return false;
+    };
+    let app = crate::get_app_name();
+    let cfg_path = home
+        .join("Library")
+        .join("Preferences")
+        .join(format!("com.carriez.{}", app))
+        .join(format!("{}2.toml", app));
+    match read_regular_file_bounded_nofollow(&cfg_path, 256 * 1024) {
+        Some(content) => parse_stop_service_toml(&content),
+        None => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WatchdogBackoff {
+    base_secs: u64,
+    max_secs: u64,
+    consecutive_recoveries: u32,
+    healthy_since: Option<std::time::Instant>,
+}
+
+impl WatchdogBackoff {
+    pub(crate) fn new(base_secs: u64, max_secs: u64) -> Self {
+        Self {
+            base_secs: base_secs.max(1),
+            max_secs: max_secs.max(base_secs.max(1)),
+            consecutive_recoveries: 0,
+            healthy_since: None,
+        }
+    }
+
+    pub(crate) fn record_healthy(&mut self, now: std::time::Instant) {
+        let since = *self.healthy_since.get_or_insert(now);
+        if now.duration_since(since) >= std::time::Duration::from_secs(60) {
+            self.consecutive_recoveries = 0;
+        }
+    }
+
+    pub(crate) fn record_recovery_attempt(&mut self, _now: std::time::Instant) -> std::time::Duration {
+        self.healthy_since = None;
+        self.consecutive_recoveries = self.consecutive_recoveries.saturating_add(1);
+        let shift = self.consecutive_recoveries.saturating_sub(1).min(6);
+        let delay = self
+            .base_secs
+            .saturating_mul(1u64 << shift)
+            .min(self.max_secs);
+        std::time::Duration::from_secs(delay)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.consecutive_recoveries = 0;
+        self.healthy_since = None;
+    }
+
+    pub(crate) fn base_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.base_secs)
+    }
+}
+
+fn has_live_server_process_for_uid(uid: u32, expected_exe: &Path) -> bool {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessRefreshKind::new());
+    let expected_canon = std::fs::canonicalize(expected_exe).ok();
+    for proc_ in sys.processes().values() {
+        let Some(proc_uid) = proc_.user_id() else {
+            continue;
+        };
+        if **proc_uid != uid {
+            continue;
+        }
+        if !proc_.cmd().iter().skip(1).any(|arg| arg == "--server") {
+            continue;
+        }
+        if let Some(ref want) = expected_canon {
+            if let Ok(actual) = std::fs::canonicalize(proc_.exe()) {
+                if &actual == want {
+                    return true;
+                }
+            }
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_gui_agent_running(uid: u32, label: &str, agent_plist_path: &str) -> bool {
+    let domain = format!("gui/{}", uid);
+    let target = format!("{}/{}", domain, label);
+    let print_out = std::process::Command::new("/bin/launchctl")
+        .args(["print", &target])
+        .output();
+    match print_out {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if stdout.lines().any(|l| l.trim() == "state = running") {
+                return true;
+            }
+            log::warn!(
+                "[watchdog] {} is loaded but not running; kickstarting",
+                target
+            );
+            let _ = std::process::Command::new("/bin/launchctl")
+                .args(["enable", &target])
+                .status();
+            std::process::Command::new("/bin/launchctl")
+                .args(["kickstart", &target])
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+        _ => {
+            log::warn!(
+                "[watchdog] {} is not loaded; bootstrapping {}",
+                target,
+                agent_plist_path
+            );
+            let _ = std::process::Command::new("/bin/launchctl")
+                .args(["enable", &target])
+                .status();
+            let bootstrapped = std::process::Command::new("/bin/launchctl")
+                .args(["bootstrap", &domain, agent_plist_path])
+                .status()
+                .is_ok_and(|s| s.success());
+            let kickstarted = std::process::Command::new("/bin/launchctl")
+                .args(["kickstart", &target])
+                .status()
+                .is_ok_and(|s| s.success());
+            bootstrapped || kickstarted
+        }
+    }
+}
+
+fn start_macos_agent_watchdog() {
+    if let Err(err) = std::thread::Builder::new()
+        .name("macos-agent-watchdog".into())
+        .spawn(|| {
+            let mut backoff = WatchdogBackoff::new(20, 300);
+            // Allow boot/loginwindow or .pkg postinstall a short grace window.
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let label = format!("com.carriez.{}_server", crate::get_app_name());
+            let agent_plist_path = format!("/Library/LaunchAgents/{}.plist", label);
+            let expected_exe = active_installed_app_bundle()
+                .join("Contents")
+                .join("MacOS")
+                .join(crate::get_app_name());
+
+            loop {
+                let mut next_sleep = backoff.base_interval();
+                let now = std::time::Instant::now();
+                let plist_meta = std::fs::symlink_metadata(&agent_plist_path);
+                let plist_valid = plist_meta.is_ok_and(|m| m.file_type().is_file());
+
+                if !plist_valid {
+                    backoff.reset();
+                } else if let Some(uid) = console_owner_uid().filter(|&u| u != 0) {
+                    if is_user_stop_service_enabled(uid) {
+                        backoff.reset();
+                    } else if has_live_server_process_for_uid(uid, &expected_exe) {
+                        backoff.record_healthy(now);
+                    } else {
+                        let recovered = ensure_gui_agent_running(uid, &label, &agent_plist_path);
+                        next_sleep = backoff.record_recovery_attempt(now);
+                        log::info!(
+                            "[watchdog] Recovery attempt for gui/{}/{} finished (ok={}, next_check={}s)",
+                            uid,
+                            label,
+                            recovered,
+                            next_sleep.as_secs()
+                        );
+                    }
+                } else {
+                    backoff.reset();
+                }
+                std::thread::sleep(next_sleep);
+            }
+        })
+    {
+        log::error!("[watchdog] Failed to spawn macos-agent-watchdog thread: {err}");
+    }
+}
+
+/// Starts the macOS system service IPC listener, lightweight user-agent
+/// watchdog, and background silent auto-update thread.
 pub fn start_os_service() {
     log::info!("Username: {}", crate::username());
     // Silent auto-update — runs as root via LaunchDaemon, no osascript dialog needed
     crate::updater::start_auto_update_macos();
-    if let Err(err) = crate::ipc::start("_service") {
-        log::error!("Failed to start ipc_service: {}", err);
+    // Lightweight root watchdog ensures the user LaunchAgent recovers if unloaded
+    // or lost while the plist is installed and stop-service != Y.
+    start_macos_agent_watchdog();
+
+    let mut backoff_secs: u64 = 2;
+    let mut attempts: u32 = 0;
+    loop {
+        match crate::ipc::start("_service") {
+            Ok(()) => break,
+            Err(err) => {
+                attempts = attempts.saturating_add(1);
+                if attempts <= 3 || backoff_secs >= 60 {
+                    log::error!(
+                        "Failed to start ipc_service (attempt {}, retry in {}s): {:#}",
+                        attempts,
+                        backoff_secs,
+                        err
+                    );
+                }
+                cleanup_stale_config_temp_files_default();
+                std::thread::sleep(std::time::Duration::from_secs(backoff_secs));
+                backoff_secs = (backoff_secs.saturating_mul(2)).min(60);
+            }
+        }
     }
-
-    /* // mouse/keyboard works in prelogin now with launchctl asuser.
-       // below can avoid multi-users logged in problem, but having its own below problem.
-       // Not find a good way to start --cm without root privilege (affect file transfer).
-       // one way is to start with `launchctl asuser <uid> open -n -a /Applications/RustDesk.app/ --args --cm`,
-       // this way --cm is started with the user privilege, but we will have problem to start another RustDesk.app
-       // with open in explorer.
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        };
-        let running = Arc::new(AtomicBool::new(true));
-        let r = running.clone();
-        let mut uid = "".to_owned();
-        let mut server: Option<std::process::Child> = None;
-        if let Err(err) = ctrlc::set_handler(move || {
-            r.store(false, Ordering::SeqCst);
-        }) {
-            println!("Failed to set Ctrl-C handler: {}", err);
-        }
-        while running.load(Ordering::SeqCst) {
-            let tmp = get_active_userid();
-            let mut start_new = false;
-            if tmp != uid && !tmp.is_empty() {
-                uid = tmp;
-                log::info!("active uid: {}", uid);
-                if let Some(ps) = server.as_mut() {
-                    hbb_common::allow_err!(ps.kill());
-                }
-            }
-            if let Some(ps) = server.as_mut() {
-                match ps.try_wait() {
-                    Ok(Some(_)) => {
-                        server = None;
-                        start_new = true;
-                    }
-                    _ => {}
-                }
-            } else {
-                start_new = true;
-            }
-            if start_new {
-                match run_as_user("--server") {
-                    Ok(Some(ps)) => server = Some(ps),
-                    Err(err) => {
-                        log::error!("Failed to start server: {}", err);
-                    }
-                    _ => { /*no happen*/ }
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(super::SERVICE_INTERVAL));
-        }
-
-        if let Some(ps) = server.take().as_mut() {
-            hbb_common::allow_err!(ps.kill());
-        }
-        log::info!("Exit");
-    */
 }
 
 pub fn toggle_blank_screen(_v: bool) {
@@ -1579,18 +2049,30 @@ pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> Result
     // Backup current plists before overwriting — needed for restore on reload failure
     let daemon_plist_bak = format!("{}/daemon_plist.bak", tmp_dir);
     let agent_plist_bak = format!("{}/agent_plist.bak", tmp_dir);
+    let tray_plist = "/Library/LaunchAgents/work.kapi.kapidesk.tray.plist";
+    let tray_plist_bak = format!("{}/tray_plist.bak", tmp_dir);
+    let tray_label = "work.kapi.kapidesk.tray";
     // Backups are part of the update transaction. Do not allow the new
     // service binary to overwrite either live plist unless both installed
     // definitions have been captured successfully.
     backup_update_plist(&daemon_plist, &daemon_plist_bak)?;
     backup_update_plist(&agent_plist, &agent_plist_bak)?;
+    let tray_plist_existed = std::path::Path::new(tray_plist).exists();
+    if tray_plist_existed {
+        backup_update_plist(tray_plist, &tray_plist_bak)?;
+    }
 
-    // Ensure the staged release contains the service executable before we
-    // proceed. Plist generation itself is done in this already-root process;
-    // launching a freshly extracted service binary from /tmp is not required.
+    // Ensure the staged release contains the daemon/service executable before we
+    // proceed. Plist generation itself is done after the bundle is moved into place.
+    let new_daemon = format!("{}/Contents/MacOS/kapidesk-daemon", src_app);
     let new_service = format!("{}/Contents/MacOS/service", src_app);
-    if !std::path::Path::new(&new_service).is_file() {
-        bail!("[root-update] staged service binary is missing: {}", new_service);
+    if !std::path::Path::new(&new_daemon).is_file() && !std::path::Path::new(&new_service).is_file()
+    {
+        bail!(
+            "[root-update] staged daemon/service binary is missing: {} / {}",
+            new_daemon,
+            new_service
+        );
     }
     // The new binary writes its own plist definitions after the bundle is
     // moved into its final root-owned location.  This avoids executing code
@@ -1633,7 +2115,11 @@ bootstrap_agent() {{
     if [ "$agent_uid" != "0" ]; then
         launchctl bootstrap gui/"$agent_uid" "{agent_plist}" 2>/dev/null || \
             launchctl bootstrap user/"$agent_uid" "{agent_plist}" 2>/dev/null || \
-            launchctl load -w "{agent_plist}" 2>/dev/null
+            launchctl load -w "{agent_plist}" 2>/dev/null || return 1
+        if [ -f "{tray_plist}" ]; then
+            launchctl bootstrap gui/"$agent_uid" "{tray_plist}" 2>/dev/null || \
+                launchctl load -w "{tray_plist}" 2>/dev/null || true
+        fi
     else
         # At the login window there is no gui/0 domain.  launchctl load uses
         # the plist's LoginWindow/Aqua session policy instead.
@@ -1661,6 +2147,7 @@ bootout_agents() {{
     stopping_loginwindow_asid=""
     for agent_uid in {uid_list}; do
         if [ "$agent_uid" != "0" ]; then
+            launchctl bootout gui/"$agent_uid"/{tray_label} 2>/dev/null || true
             launchctl bootout gui/"$agent_uid"/{agent_label} 2>/dev/null || true
             launchctl bootout user/"$agent_uid"/{agent_label} 2>/dev/null || true
         else
@@ -1679,15 +2166,27 @@ bootout_agents() {{
         fi
     done
 }}
+agent_process_matches() {{
+    agent_uid="$1"
+    agent_pid="$2"
+    process_uid=$(ps -p "$agent_pid" -o uid= 2>/dev/null | tr -d '[:space:]')
+    process_args=$(ps -p "$agent_pid" -o args= 2>/dev/null || true)
+    [ "$process_uid" = "$agent_uid" ] || return 1
+    if printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/Contents/MacOS/kapidesk-agent" >/dev/null; then
+        return 0
+    fi
+    printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/Contents/MacOS/{app_name}" >/dev/null && \
+        printf '%s\n' "$process_args" | grep -E '(^|[[:space:]])--server([[:space:]]|$)' >/dev/null
+}}
 find_agent_pid() {{
     agent_uid="$1"
-    for candidate_pid in $(pgrep -u "$agent_uid" -x {app_name} 2>/dev/null || true); do
-        process_args=$(ps -p "$candidate_pid" -o args= 2>/dev/null || true)
-        if printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/Contents/MacOS/{app_name}" >/dev/null && \
-           printf '%s\n' "$process_args" | grep -E '(^|[[:space:]])--server([[:space:]]|$)' >/dev/null; then
-            printf '%s\n' "$candidate_pid"
-            return 0
-        fi
+    for proc_name in kapidesk-agent {app_name}; do
+        for candidate_pid in $(pgrep -u "$agent_uid" -x "$proc_name" 2>/dev/null || true); do
+            if agent_process_matches "$agent_uid" "$candidate_pid"; then
+                printf '%s\n' "$candidate_pid"
+                return 0
+            fi
+        done
     done
     return 1
 }}
@@ -1707,57 +2206,56 @@ agent_pid_for_uid() {{
     agent_uid="$1"
     if [ "$agent_uid" = "0" ]; then
         # LoginWindow agents have no ordinary gui/0 bootstrap domain. Locate
-        # the root-owned --server process and validate it below instead.
+        # the root-owned agent process and validate it below instead.
         find_agent_pid "$agent_uid"
     else
         launchd_agent_pid "$agent_uid"
     fi
 }}
-agent_process_matches() {{
-    agent_uid="$1"
-    agent_pid="$2"
-    process_uid=$(ps -p "$agent_pid" -o uid= 2>/dev/null | tr -d '[:space:]')
-    process_args=$(ps -p "$agent_pid" -o args= 2>/dev/null || true)
-    [ "$process_uid" = "$agent_uid" ] && \
-        printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/Contents/MacOS/{app_name}" >/dev/null && \
-        printf '%s\n' "$process_args" | grep -E '(^|[[:space:]])--server([[:space:]]|$)' >/dev/null
-}}
 capture_stopping_agent_pids() {{
     stopping_agent_pids=""
     for agent_uid in {uid_list}; do
-        for candidate_pid in $(pgrep -u "$agent_uid" -x {app_name} 2>/dev/null || true); do
-            if agent_process_matches "$agent_uid" "$candidate_pid"; then
-                stopping_agent_pids="$stopping_agent_pids $candidate_pid"
-            fi
+        for proc_name in kapidesk-agent {app_name}; do
+            for candidate_pid in $(pgrep -u "$agent_uid" -x "$proc_name" 2>/dev/null || true); do
+                if agent_process_matches "$agent_uid" "$candidate_pid"; then
+                    stopping_agent_pids="$stopping_agent_pids $candidate_pid"
+                fi
+            done
         done
     done
 }}
 terminate_agent_processes() {{
     for agent_uid in {uid_list}; do
-        for candidate_pid in $(pgrep -u "$agent_uid" -x {app_name} 2>/dev/null || true); do
-            if agent_process_matches "$agent_uid" "$candidate_pid"; then
-                kill -KILL "$candidate_pid" 2>/dev/null || true
-            fi
+        for proc_name in kapidesk-agent kapidesk-tray {app_name}; do
+            for candidate_pid in $(pgrep -u "$agent_uid" -x "$proc_name" 2>/dev/null || true); do
+                if [ "$proc_name" = "kapidesk-tray" ] || agent_process_matches "$agent_uid" "$candidate_pid"; then
+                    kill -KILL "$candidate_pid" 2>/dev/null || true
+                fi
+            done
         done
     done
 }}
 terminate_user_bundle_processes() {{
     for agent_uid in {uid_list}; do
-        for candidate_pid in $(pgrep -u "$agent_uid" -x {app_name} 2>/dev/null || true); do
-            process_args=$(ps -p "$candidate_pid" -o args= 2>/dev/null || true)
-            if printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/" >/dev/null; then
-                kill -KILL "$candidate_pid" 2>/dev/null || true
-            fi
+        for proc_name in {app_name} kapidesk-agent kapidesk-daemon kapidesk-tray service; do
+            for candidate_pid in $(pgrep -u "$agent_uid" -x "$proc_name" 2>/dev/null || true); do
+                process_args=$(ps -p "$candidate_pid" -o args= 2>/dev/null || true)
+                if printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/" >/dev/null; then
+                    kill -KILL "$candidate_pid" 2>/dev/null || true
+                fi
+            done
         done
     done
 }}
 user_bundle_processes_absent() {{
     for agent_uid in {uid_list}; do
-        for candidate_pid in $(pgrep -u "$agent_uid" -x {app_name} 2>/dev/null || true); do
-            process_args=$(ps -p "$candidate_pid" -o args= 2>/dev/null || true)
-            if printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/" >/dev/null; then
-                return 1
-            fi
+        for proc_name in {app_name} kapidesk-agent kapidesk-daemon kapidesk-tray service; do
+            for candidate_pid in $(pgrep -u "$agent_uid" -x "$proc_name" 2>/dev/null || true); do
+                process_args=$(ps -p "$candidate_pid" -o args= 2>/dev/null || true)
+                if printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/" >/dev/null; then
+                    return 1
+                fi
+            done
         done
     done
     return 0
@@ -1822,7 +2320,6 @@ capture_agent_snapshot() {{
     for agent_uid in {uid_list}; do
         agent_pid=$(agent_pid_for_uid "$agent_uid" || true)
         [ -n "$agent_pid" ] || return 1
-        [ -S "/tmp/{app_name}-$agent_uid/ipc" ] || return 1
         kill -0 "$agent_pid" 2>/dev/null || return 1
         agent_process_matches "$agent_uid" "$agent_pid" || return 1
         agent_pids="$agent_pids $agent_uid:$agent_pid"
@@ -1835,7 +2332,6 @@ agent_snapshot_stable() {{
         expected_pid=$(printf '%s\n' "$agent_entry" | cut -d: -f2)
         current_pid=$(agent_pid_for_uid "$agent_uid" || true)
         [ -n "$current_pid" ] && [ "$current_pid" = "$expected_pid" ] || return 1
-        [ -S "/tmp/{app_name}-$agent_uid/ipc" ] || return 1
         kill -0 "$current_pid" 2>/dev/null || return 1
         agent_process_matches "$agent_uid" "$current_pid" || return 1
     done
@@ -1857,7 +2353,6 @@ daemon_snapshot_stable() {{
     [ -n "$daemon_pid" ] && \
         [ "$stable_daemon_pid" = "$daemon_pid" ] && \
         printf '%s\n' "$stable_daemon_info" | grep -E '^[[:space:]]*state = running[[:space:]]*$' >/dev/null && \
-        [ -S "/tmp/{app_name}-service/ipc_service" ] && \
         kill -0 "$daemon_pid" 2>/dev/null
 }}
 daemon_ready() {{
@@ -1867,7 +2362,6 @@ daemon_ready() {{
         daemon_pid=$(printf '%s\n' "$daemon_info" | awk '/^[[:space:]]*pid = / {{print $3; exit}}')
         if [ -n "$daemon_pid" ] && \
            printf '%s\n' "$daemon_info" | grep -E '^[[:space:]]*state = running[[:space:]]*$' >/dev/null && \
-           [ -S "/tmp/{app_name}-service/ipc_service" ] && \
            kill -0 "$daemon_pid" 2>/dev/null; then
             sleep 2
             daemon_snapshot_stable && return 0
@@ -1902,7 +2396,9 @@ stop_daemon() {{
     return 1
 }}
 write_new_plists() {{
-    /Applications/{app_name}.app/Contents/MacOS/service --write-plists \
+    plist_helper="/Applications/{app_name}.app/Contents/MacOS/kapidesk-daemon"
+    [ -x "$plist_helper" ] || plist_helper="/Applications/{app_name}.app/Contents/MacOS/service"
+    "$plist_helper" --write-plists \
         >"{tmp_dir}/write-plists.log" 2>&1 &
     write_pid=$!
     for _ in $(/usr/bin/seq 1 60); do
@@ -1954,6 +2450,11 @@ rollback_transaction() {{
     restore_old_bundle || restore_failed=1
     cp "{daemon_plist_bak}" "{daemon_plist}" || restore_failed=1
     cp "{agent_plist_bak}" "{agent_plist}" || restore_failed=1
+    if [ "{tray_plist_existed}" = "1" ]; then
+        cp "{tray_plist_bak}" "{tray_plist}" || restore_failed=1
+    else
+        rm -f "{tray_plist}" || restore_failed=1
+    fi
     touch /var/root/.rustdeskupdate_failed || restore_failed=1
     if ! launchctl load -w "{daemon_plist}" 2>/dev/null && \
        ! launchctl bootstrap system "{daemon_plist}" 2>/dev/null; then
@@ -1978,7 +2479,7 @@ for agent_uid in {uid_list}; do
     for pid in $(pgrep -u "$agent_uid" -x {app_name} || true); do
         process_args=$(ps -p "$pid" -o args= 2>/dev/null || true)
         if printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/" >/dev/null && \
-           ! printf '%s\n' "$process_args" | grep -E "(^|[[:space:]])(--server|--service|--update)([[:space:]]|$)" >/dev/null; then
+           ! printf '%s\n' "$process_args" | grep -E "(^|[[:space:]])(--server|--service|--update|--media-worker|--cm|--tray)([[:space:]]|$)" >/dev/null; then
             gui_uids="$gui_uids $agent_uid"
             break
         fi
@@ -2047,13 +2548,20 @@ if ! chown root:wheel {app_bundle} || \
    ! chmod 755 {app_bundle}/Contents || \
    ! chown root:wheel {app_bundle}/Contents/MacOS || \
    ! chmod 755 {app_bundle}/Contents/MacOS || \
-   ! chown root:wheel {app_bundle}/Contents/MacOS/service || \
-   ! chmod 755 {app_bundle}/Contents/MacOS/service || \
    ! chown root:wheel {app_bundle}/Contents/MacOS/{app_name} || \
    ! chmod 755 {app_bundle}/Contents/MacOS/{app_name}; then
     echo "[root-update] hardening failed, restoring backup" >> {tmp_dir}/rustdesk_root_update.log
     exit 1
 fi
+for helper_bin in service kapidesk-daemon kapidesk-agent kapidesk-tray; do
+    if [ -e "{app_bundle}/Contents/MacOS/$helper_bin" ]; then
+        if ! chown root:wheel "{app_bundle}/Contents/MacOS/$helper_bin" || \
+           ! chmod 755 "{app_bundle}/Contents/MacOS/$helper_bin"; then
+            echo "[root-update] hardening failed for $helper_bin, restoring backup" >> {tmp_dir}/rustdesk_root_update.log
+            exit 1
+        fi
+    fi
+done
 # Generate launchd definitions from the new, final-location binary.  The
 # subprocess is bounded and its output is retained for diagnosis; failure
 # causes the existing bundle/plists to be restored by the EXIT trap.
@@ -2109,6 +2617,10 @@ rm -rf {tmp_dir}
         agent_label = agent_label,
         daemon_plist_bak = daemon_plist_bak,
         agent_plist_bak = agent_plist_bak,
+        tray_plist = tray_plist,
+        tray_plist_bak = tray_plist_bak,
+        tray_label = tray_label,
+        tray_plist_existed = if tray_plist_existed { "1" } else { "0" },
     );
 
     {
@@ -2225,6 +2737,7 @@ pub fn is_macos_background_helper_arg(arg: &str) -> bool {
     matches!(
         arg,
         "--server"
+            | "--media-worker"
             | "--cm"
             | "--tray"
             | "--service"
@@ -2681,28 +3194,28 @@ mod update_tests {
         assert!(daemon_kapi.contains("<string>com.carriez.RustDesk_service</string>"));
         assert!(daemon_kapi.contains("<string>work.kapi.kapidesk</string>"));
         assert!(
-            daemon_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/service</string>")
+            daemon_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/kapidesk-daemon</string>")
         );
         assert!(daemon_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/</string>"));
         assert!(!daemon_kapi.contains("/Applications/RustDesk.app"));
         assert_eq!(
             extract_plist_executable_from_xml(&daemon_kapi),
             Some(PathBuf::from(
-                "/Applications/KapiDesk.app/Contents/MacOS/service"
+                "/Applications/KapiDesk.app/Contents/MacOS/kapidesk-daemon"
             ))
         );
 
         assert!(agent_kapi.contains("<string>com.carriez.RustDesk_server</string>"));
         assert!(agent_kapi.contains("<string>work.kapi.kapidesk</string>"));
         assert!(
-            agent_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/RustDesk</string>")
+            agent_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/kapidesk-agent</string>")
         );
         assert!(agent_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/</string>"));
         assert!(!agent_kapi.contains("/Applications/RustDesk.app"));
         assert_eq!(
             extract_plist_executable_from_xml(&agent_kapi),
             Some(PathBuf::from(
-                "/Applications/KapiDesk.app/Contents/MacOS/RustDesk"
+                "/Applications/KapiDesk.app/Contents/MacOS/kapidesk-agent"
             ))
         );
 
@@ -2719,7 +3232,7 @@ mod update_tests {
         assert_eq!(
             extract_plist_executable_from_xml(&daemon_rd),
             Some(PathBuf::from(
-                "/Applications/RustDesk.app/Contents/MacOS/service"
+                "/Applications/RustDesk.app/Contents/MacOS/kapidesk-daemon"
             ))
         );
     }
@@ -2872,6 +3385,7 @@ mod update_tests {
         assert!(rendered.contains("/var/root/Library/Preferences/com.carriez.RustDesk"));
         assert!(rendered.contains("/Library/LaunchDaemons/com.carriez.RustDesk_service.plist"));
         assert!(rendered.contains("/Library/LaunchAgents/com.carriez.RustDesk_server.plist"));
+        assert!(rendered.contains("/Library/LaunchAgents/work.kapi.kapidesk.tray.plist"));
         assert!(rendered.contains("launchctl print system/com.carriez.RustDesk_service"));
         assert!(rendered.contains("launchctl bootstrap system /Library/LaunchDaemons/com.carriez.RustDesk_service.plist"));
     }
@@ -2880,6 +3394,7 @@ mod update_tests {
     fn macos_background_helper_arg_classification() {
         for flag in [
             "--server",
+            "--media-worker",
             "--cm",
             "--tray",
             "--service",
@@ -2914,6 +3429,158 @@ mod update_tests {
                 !is_macos_background_helper_arg(gui_arg),
                 "expected {gui_arg:?} to be classified as GUI process"
             );
+        }
+    }
+
+    #[test]
+    fn phase1_plists_and_uninstall_script_contract() {
+        let agent = PRIVILEGES_SCRIPTS_DIR
+            .get_file("agent.plist")
+            .unwrap()
+            .contents_utf8()
+            .unwrap();
+        let rendered_agent = render_plist_for_app_bundle(
+            agent,
+            "RustDesk",
+            Some("work.kapi.kapidesk"),
+            Path::new("/Applications/KapiDesk.app"),
+        );
+        assert!(rendered_agent.contains("<key>KeepAlive</key>\n        <true/>"));
+        assert!(!rendered_agent.contains("SuccessfulExit"));
+        assert!(rendered_agent.contains("<key>ProcessType</key>\n        <string>Interactive</string>"));
+        assert!(rendered_agent.contains("/Applications/KapiDesk.app/Contents/MacOS/kapidesk-agent"));
+        assert!(rendered_agent.contains("<key>work.kapi.kapidesk.agent</key>"));
+
+        let daemon = PRIVILEGES_SCRIPTS_DIR
+            .get_file("daemon.plist")
+            .unwrap()
+            .contents_utf8()
+            .unwrap();
+        let rendered_daemon = render_plist_for_app_bundle(
+            daemon,
+            "RustDesk",
+            Some("work.kapi.kapidesk"),
+            Path::new("/Applications/KapiDesk.app"),
+        );
+        assert!(rendered_daemon.contains("<key>ProcessType</key>\n        <string>Interactive</string>"));
+        assert!(rendered_daemon.contains("<string>/dev/null</string>"));
+        assert!(!rendered_daemon.contains("/var/log/rustdesk_service."));
+        assert!(rendered_daemon.contains("/Applications/KapiDesk.app/Contents/MacOS/kapidesk-daemon"));
+        assert!(rendered_daemon.contains("<key>work.kapi.kapidesk.daemon</key>"));
+
+        let tray = PRIVILEGES_SCRIPTS_DIR
+            .get_file("tray.plist")
+            .unwrap()
+            .contents_utf8()
+            .unwrap();
+        let rendered_tray = render_plist_for_app_bundle(
+            tray,
+            "RustDesk",
+            Some("work.kapi.kapidesk"),
+            Path::new("/Applications/KapiDesk.app"),
+        );
+        assert!(rendered_tray.contains("/Applications/KapiDesk.app/Contents/MacOS/kapidesk-tray"));
+        assert!(rendered_tray.contains("<key>KeepAlive</key>\n        <true/>"));
+        assert!(!rendered_tray.contains("LoginWindow"));
+
+        let uninstall = PRIVILEGES_SCRIPTS_DIR
+            .get_file("uninstall.scpt")
+            .unwrap()
+            .contents_utf8()
+            .unwrap();
+        assert!(uninstall.contains("launchctl bootout gui/$uid/com.carriez.RustDesk_server"));
+        assert!(uninstall.contains("launchctl remove com.carriez.RustDesk_server"));
+    }
+
+    #[test]
+    fn parse_stop_service_toml_handles_variants() {
+        assert!(parse_stop_service_toml("[options]\nstop-service = 'Y'\n"));
+        assert!(parse_stop_service_toml("stop-service = \"Y\" # comment\n"));
+        assert!(parse_stop_service_toml("  stop-service = true  "));
+        assert!(!parse_stop_service_toml("stop-service = 'N'\n"));
+        assert!(!parse_stop_service_toml("stop-service = ''\n"));
+        assert!(!parse_stop_service_toml("# stop-service = 'Y'\n"));
+        assert!(!parse_stop_service_toml("[options]\nother = 'Y'\n"));
+    }
+
+    #[test]
+    fn idle_sleep_assertion_policy_matrix() {
+        assert!(should_hold_idle_sleep_assertion("", true));
+        assert!(!should_hold_idle_sleep_assertion("", false));
+        assert!(should_hold_idle_sleep_assertion("Y", true));
+        assert!(!should_hold_idle_sleep_assertion("Y", false));
+        assert!(!should_hold_idle_sleep_assertion("N", true));
+        assert!(!should_hold_idle_sleep_assertion("false", true));
+        assert!(should_hold_idle_sleep_assertion("always", false));
+        assert!(should_hold_idle_sleep_assertion("ALWAYS", true));
+    }
+
+    #[test]
+    fn watchdog_backoff_grows_on_rapid_failures_and_resets_after_healthy_window() {
+        let mut wb = WatchdogBackoff::new(20, 300);
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            wb.record_recovery_attempt(t0),
+            std::time::Duration::from_secs(20)
+        );
+        assert_eq!(
+            wb.record_recovery_attempt(t0 + std::time::Duration::from_secs(25)),
+            std::time::Duration::from_secs(40)
+        );
+        assert_eq!(
+            wb.record_recovery_attempt(t0 + std::time::Duration::from_secs(50)),
+            std::time::Duration::from_secs(80)
+        );
+        assert_eq!(
+            wb.record_recovery_attempt(t0 + std::time::Duration::from_secs(130)),
+            std::time::Duration::from_secs(160)
+        );
+        assert_eq!(
+            wb.record_recovery_attempt(t0 + std::time::Duration::from_secs(290)),
+            std::time::Duration::from_secs(300)
+        );
+        wb.record_healthy(t0 + std::time::Duration::from_secs(310));
+        wb.record_healthy(t0 + std::time::Duration::from_secs(375));
+        assert_eq!(
+            wb.record_recovery_attempt(t0 + std::time::Duration::from_secs(380)),
+            std::time::Duration::from_secs(20)
+        );
+    }
+
+    #[test]
+    fn cleanup_stale_config_temp_files_only_removes_orphaned_confy_temps() {
+        let dir = std::env::temp_dir().join(format!(
+            "kapi-stale-cfg-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid_cfg = dir.join("RustDesk2.toml");
+        let dead_pid_tmp = dir.join("RustDesk2.999999_ThreadId(7)_1700000000000");
+        let live_nonempty_tmp = dir.join(format!(
+            "RustDesk2.{}_ThreadId(1)_1700000000001",
+            std::process::id()
+        ));
+        std::fs::write(&valid_cfg, "[options]\n").unwrap();
+        std::fs::write(&dead_pid_tmp, "").unwrap();
+        std::fs::write(&live_nonempty_tmp, "in-progress").unwrap();
+
+        let removed = cleanup_stale_config_temp_files(&dir);
+        assert_eq!(removed, 1);
+        assert!(valid_cfg.exists());
+        assert!(!dead_pid_tmp.exists());
+        assert!(live_nonempty_tmp.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_console_user_lookup_runs_without_fork() {
+        // Smoke test that native stat("/dev/console") + getpwuid_r works cleanly.
+        let uid = get_active_userid();
+        let name = get_active_username();
+        if !uid.is_empty() {
+            assert!(uid.parse::<u32>().is_ok());
+            assert!(!name.is_empty());
         }
     }
 }

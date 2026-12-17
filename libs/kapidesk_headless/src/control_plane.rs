@@ -1,0 +1,1003 @@
+//! Pure-headless local control plane serving BOTH:
+//! 1. macOS `MachServices` / XPC (`work.kapi.kapidesk.agent` / `work.kapi.kapidesk.daemon`),
+//!    which requires ZERO `/tmp` disk I/O and survives read-only / 0-byte full filesystems.
+//! 2. Legacy `/tmp/RustDesk-<uid>/ipc` (and `_service`) Unix domain socket with
+//!    dirfd-anchored `O_NOFOLLOW` symlink defense, live-listener preservation,
+//!    same-bundle peer executable verification, and ENOSPC non-exit backoff.
+
+use std::{
+    collections::HashMap,
+    ffi::CString,
+    io::Write as _,
+    os::unix::{
+        io::{AsRawFd, FromRawFd, OwnedFd},
+        net::UnixStream as StdUnixStream,
+    },
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+use bytes::Bytes;
+use hbb_common::{
+    bytes_codec::BytesCodec,
+    config::{self, Config, Config2},
+    futures::{SinkExt, StreamExt},
+    log, password_security,
+    tokio::{
+        self,
+        net::UnixStream as TokioUnixStream,
+        sync::{mpsc, Notify},
+    },
+    tokio_util::codec::Framed,
+    ResultType,
+};
+use kapidesk_xpc::{
+    AgentStatus, PeerCredentials, XpcMachServer, XpcRpcReply, XpcRpcRequest, XpcRpcResponse,
+    XpcServerHandler,
+};
+use serde_json::{json, Value};
+
+use crate::media_supervisor::MediaSupervisor;
+use crate::rendezvous_mediator::RendezvousMediator;
+
+pub const ALLOWED_BUNDLE_EXECUTABLES: &[&str] = &[
+    "RustDesk",
+    "KapiDesk",
+    "kapidesk-agent",
+    "kapidesk-daemon",
+    "kapidesk-tray",
+    "service",
+];
+
+const OPTION_KAPI_AUTO_UNLOCK_PASSWORD: &str = "kapi-auto-unlock-password";
+const OPTION_KAPI_AUTO_UNLOCK_PASSWORD_SET: &str = "kapi-auto-unlock-password-set";
+
+static CONTROLLING_SESSION_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ROOT_SYNC_NOTIFY: Notify = Notify::const_new();
+lazy_static::lazy_static! {
+    static ref CACHED_HWCODEC_CONFIG: Mutex<Option<String>> = Mutex::new(None);
+}
+
+fn scrub_auto_unlock_secret_options(map: &mut HashMap<String, String>) {
+    map.remove(OPTION_KAPI_AUTO_UNLOCK_PASSWORD);
+    map.remove(OPTION_KAPI_AUTO_UNLOCK_PASSWORD_SET);
+}
+
+fn revoke_trusted_devices_on_auth_change() {
+    if let Err(err) = crate::trusted_devices_store::clear() {
+        log::warn!("[agent-ipc] failed revoking trusted devices after auth change: {err}");
+    }
+}
+
+fn notify_root_sync() {
+    ROOT_SYNC_NOTIFY.notify_one();
+}
+
+pub struct AgentXpcHandler {
+    ipc_tx: mpsc::UnboundedSender<StdUnixStream>,
+    self_euid: u32,
+}
+
+impl AgentXpcHandler {
+    pub fn new_for_test(ipc_tx: mpsc::UnboundedSender<StdUnixStream>) -> Self {
+        Self {
+            ipc_tx,
+            self_euid: unsafe { libc::geteuid() },
+        }
+    }
+
+    fn authorize_peer(&self, peer: PeerCredentials) -> bool {
+        if peer.euid != self.self_euid && peer.euid != 0 {
+            return false;
+        }
+        crate::power::is_peer_same_bundle_executable(peer.pid, ALLOWED_BUNDLE_EXECUTABLES)
+    }
+}
+
+impl XpcServerHandler for AgentXpcHandler {
+    fn on_open_ipc(&self, peer: PeerCredentials, server_stream: StdUnixStream) -> bool {
+        if !self.authorize_peer(peer) {
+            log::warn!(
+                "[xpc-agent] rejected open_ipc from unauthorized euid={} pid={}",
+                peer.euid,
+                peer.pid
+            );
+            return false;
+        }
+        self.ipc_tx.send(server_stream).is_ok()
+    }
+
+    fn on_rpc(&self, peer: PeerCredentials, req: XpcRpcRequest) -> Result<XpcRpcReply, String> {
+        if !self.authorize_peer(peer) {
+            return Err(format!(
+                "unauthorized peer euid={} pid={}",
+                peer.euid, peer.pid
+            ));
+        }
+        let sup = MediaSupervisor::global();
+        match req {
+            XpcRpcRequest::Ping => Ok(XpcRpcReply::json_only(XpcRpcResponse::Pong {
+                agent_pid: std::process::id(),
+            })),
+            XpcRpcRequest::Status => {
+                let stop_service = config::option2bool(
+                    "stop-service",
+                    &Config::get_option("stop-service"),
+                );
+                Ok(XpcRpcReply::json_only(XpcRpcResponse::Status(AgentStatus {
+                    agent_pid: std::process::id(),
+                    online_state: config::get_online_state(),
+                    key_confirmed: Config::get_key_confirmed(),
+                    active_sessions: sup.active_sessions(),
+                    media_worker_pid: sup.media_worker_pid(),
+                    app_name: "KapiDesk".to_owned(),
+                    stop_service,
+                })))
+            }
+            XpcRpcRequest::StopService => {
+                log::info!(
+                    "[xpc-agent] StopService requested by pid={} euid={}",
+                    peer.pid,
+                    peer.euid
+                );
+                let _ = Config::set_option("stop-service".to_owned(), "Y".to_owned());
+                sup.terminate_worker_if_running();
+                RendezvousMediator::restart();
+                notify_root_sync();
+                Ok(XpcRpcReply::json_only(XpcRpcResponse::Ack {
+                    ok: true,
+                    message: "stop-service set".to_owned(),
+                }))
+            }
+            XpcRpcRequest::WorkerHello { .. } => {
+                if !sup.is_authorized_worker_pid(peer.pid) {
+                    return Err(format!("unauthorized worker pid={}", peer.pid));
+                }
+                Ok(XpcRpcReply::json_only(XpcRpcResponse::Ack {
+                    ok: true,
+                    message: "registered".to_owned(),
+                }))
+            }
+            XpcRpcRequest::WorkerSessionCount { .. } => {
+                if !sup.is_authorized_worker_pid(peer.pid) {
+                    return Err(format!("unauthorized worker pid={}", peer.pid));
+                }
+                Ok(XpcRpcReply::json_only(XpcRpcResponse::Ack {
+                    ok: true,
+                    message: "ok".to_owned(),
+                }))
+            }
+            XpcRpcRequest::WorkerPullSession { wait_ms, .. } => {
+                // Strictly bind WorkerPullSession to the exact spawned worker PID;
+                // never trust caller-supplied worker_pid in the JSON payload.
+                match sup.pull_session_for_worker(peer.pid, wait_ms)? {
+                    Some((desc, client_fd)) => Ok(XpcRpcReply::with_fd(
+                        XpcRpcResponse::SessionHandoff(Some(desc)),
+                        client_fd,
+                    )),
+                    None => Ok(XpcRpcReply::json_only(XpcRpcResponse::SessionHandoff(None))),
+                }
+            }
+        }
+    }
+}
+
+pub fn start_agent_xpc_server(
+) -> ResultType<(XpcMachServer, mpsc::UnboundedReceiver<StdUnixStream>)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let self_euid = unsafe { libc::geteuid() };
+    let service_name = kapidesk_xpc::active_agent_mach_service();
+    let handler = Arc::new(AgentXpcHandler {
+        ipc_tx: tx,
+        self_euid,
+    });
+    let server = XpcMachServer::start_mach_service(&service_name, handler)?;
+    log::info!(
+        "[xpc-agent] MachService '{}' initialized (pid={}, euid={})",
+        service_name,
+        std::process::id(),
+        self_euid
+    );
+    Ok((server, rx))
+}
+
+async fn send_json(framed: &mut Framed<TokioUnixStream, BytesCodec>, val: &Value) -> ResultType<()> {
+    let bytes = serde_json::to_vec(val)?;
+    framed.send(Bytes::from(bytes)).await?;
+    Ok(())
+}
+
+/// Strict SyncConfig-only IPC stream handler for the privileged root
+/// `kapidesk-daemon` `_service` channel. Mirrors `src/ipc.rs:679` by rejecting
+/// any non-`SyncConfig` tag and syncing `trusted_devices` via `Config2::get_for_sync()`
+/// / `Config2::sync_trusted_devices()`.
+pub async fn serve_daemon_sync_only_ipc_stream(stream: TokioUnixStream) {
+    let mut framed = Framed::new(stream, BytesCodec::new());
+    while let Some(item) = framed.next().await {
+        let bytes = match item {
+            Ok(b) => b,
+            Err(err) => {
+                log::trace!("[daemon-ipc] stream closed: {err}");
+                break;
+            }
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            break;
+        };
+        let tag = val.get("t").and_then(Value::as_str).unwrap_or("");
+        if tag != "SyncConfig" {
+            log::warn!(
+                "[daemon-ipc] rejected non-SyncConfig message tag '{}' on privileged _service channel",
+                tag
+            );
+            break;
+        }
+        let content = val.get("c");
+        match content {
+            None | Some(Value::Null) => {
+                let cfg2 = Config2::get_for_sync().unwrap_or_else(|_| Config2::get());
+                let pair = (Config::get(), cfg2);
+                if send_json(&mut framed, &json!({"t": "SyncConfig", "c": pair}))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Some(v) => {
+                if let Ok((cfg, mut cfg2)) = serde_json::from_value::<(Config, Config2)>(v.clone())
+                {
+                    scrub_auto_unlock_secret_options(&mut cfg2.options);
+                    Config::set(cfg);
+                    Config2::set(cfg2.clone());
+                    if let Err(err) = cfg2.sync_trusted_devices() {
+                        log::warn!("[daemon-ipc] sync_trusted_devices failed: {err}");
+                    }
+                    if send_json(&mut framed, &json!({"t": "SyncConfig", "c": null}))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub async fn serve_ipc_stream(stream: TokioUnixStream) {
+    let mut framed = Framed::new(stream, BytesCodec::new());
+    while let Some(item) = framed.next().await {
+        let bytes = match item {
+            Ok(b) => b,
+            Err(err) => {
+                log::trace!("[agent-ipc] stream closed: {err}");
+                break;
+            }
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if let Err(err) = handle_ipc_json(&mut framed, val).await {
+            log::debug!("[agent-ipc] handler error: {err}");
+            break;
+        }
+    }
+}
+
+fn check_restart_needed(
+    prev_stop: &str,
+    prev_rs: &[String],
+    prev_ws: &str,
+    prev_disable_udp: &str,
+    prev_api: &str,
+    prev_key: &str,
+    prev_relay: &str,
+) {
+    if prev_stop != Config::get_option("stop-service")
+        || prev_rs != Config::get_rendezvous_servers().as_slice()
+        || prev_ws != Config::get_option(base::config::keys::OPTION_ALLOW_WEBSOCKET)
+        || prev_disable_udp != Config::get_option(base::config::keys::OPTION_DISABLE_UDP)
+        || prev_api != Config::get_option("api-server")
+        || prev_key != Config::get_option("key")
+        || prev_relay != Config::get_option("relay-server")
+    {
+        RendezvousMediator::restart();
+    }
+}
+
+async fn handle_ipc_json(
+    framed: &mut Framed<TokioUnixStream, BytesCodec>,
+    val: Value,
+) -> ResultType<()> {
+    let tag = val.get("t").and_then(Value::as_str).unwrap_or("");
+    let content = val.get("c");
+
+    match tag {
+        "SystemInfo" => {
+            let info = format!(
+                "log_path: {}, config: {}, username: {}",
+                Config::log_path().to_str().unwrap_or(""),
+                Config::file().to_str().unwrap_or(""),
+                crate::power::console_user()
+                    .map(|u| u.username)
+                    .unwrap_or_default(),
+            );
+            send_json(framed, &json!({"t": "SystemInfo", "c": info})).await?;
+        }
+        "OnlineStatus" => {
+            let state = config::get_online_state();
+            let confirmed = Config::get_key_confirmed();
+            send_json(framed, &json!({"t": "OnlineStatus", "c": [state, confirmed]})).await?;
+        }
+        "ConfirmedKey" => {
+            let out = if Config::get_key_confirmed() {
+                let (sk, pk) = Config::get_key_pair();
+                Some((sk, pk))
+            } else {
+                None
+            };
+            send_json(framed, &json!({"t": "ConfirmedKey", "c": out})).await?;
+        }
+        "NatType" => {
+            send_json(framed, &json!({"t": "NatType", "c": Config::get_nat_type()})).await?;
+        }
+        "VideoConnCount" => {
+            let n = MediaSupervisor::global().active_sessions();
+            send_json(framed, &json!({"t": "VideoConnCount", "c": n})).await?;
+        }
+        "ControllingSessionCount" => {
+            if let Some(n) = content.and_then(Value::as_u64) {
+                CONTROLLING_SESSION_COUNT.store(n as usize, Ordering::Release);
+            }
+        }
+        "HasNoActiveConns" => {
+            let empty = MediaSupervisor::global().active_sessions() == 0
+                && CONTROLLING_SESSION_COUNT.load(Ordering::Acquire) == 0;
+            send_json(framed, &json!({"t": "HasNoActiveConns", "c": empty})).await?;
+        }
+        "ControlPermissionsRemoteModify" => {
+            send_json(
+                framed,
+                &json!({"t": "ControlPermissionsRemoteModify", "c": null}),
+            )
+            .await?;
+        }
+        "HwCodecConfig" => match content {
+            None | Some(Value::Null) => {
+                let cfg = CACHED_HWCODEC_CONFIG.lock().unwrap().clone();
+                send_json(framed, &json!({"t": "HwCodecConfig", "c": cfg})).await?;
+            }
+            Some(v) => {
+                if let Some(s) = v.as_str() {
+                    *CACHED_HWCODEC_CONFIG.lock().unwrap() = Some(s.to_owned());
+                }
+            }
+        },
+        "TrustedDeviceManagement" => {
+            let parsed_req: Result<crate::trusted_devices_store::Request, _> = match content {
+                Some(v) => serde_json::from_value(v.clone()),
+                None => Err(serde_json::Error::io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "missing TrustedDeviceManagement payload",
+                ))),
+            };
+            let is_mutation = matches!(
+                parsed_req,
+                Ok(crate::trusted_devices_store::Request::Clear
+                    | crate::trusted_devices_store::Request::Remove(_)
+                    | crate::trusted_devices_store::Request::Renew(_))
+            );
+            let result: Result<crate::trusted_devices_store::Response, String> = match parsed_req {
+                Ok(req) => match tokio::task::spawn_blocking(move || {
+                    crate::trusted_devices_store::handle(req)
+                })
+                .await
+                {
+                    Ok(Ok(ok)) => {
+                        if is_mutation {
+                            notify_root_sync();
+                        }
+                        Ok(ok)
+                    }
+                    Ok(Err(err)) => Err(err.to_string()),
+                    Err(err) => Err(format!("trusted-device task failed: {err}")),
+                },
+                Err(err) => Err(format!("Invalid trusted-device management request: {err}")),
+            };
+            send_json(framed, &json!({"t": "TrustedDeviceResponse", "c": result})).await?;
+        }
+        "ClickTime" => {
+            send_json(framed, &json!({"t": "ClickTime", "c": 0})).await?;
+        }
+        "MouseMoveTime" => {
+            send_json(framed, &json!({"t": "MouseMoveTime", "c": 0})).await?;
+        }
+        "Socks" => match content {
+            None | Some(Value::Null) => {
+                send_json(framed, &json!({"t": "Socks", "c": Config::get_socks()})).await?;
+            }
+            Some(v) => {
+                if let Ok(s) = serde_json::from_value::<config::Socks5Server>(v.clone()) {
+                    if s.proxy.is_empty() {
+                        Config::set_socks(None);
+                    } else {
+                        Config::set_socks(Some(s));
+                    }
+                    RendezvousMediator::restart();
+                    notify_root_sync();
+                }
+            }
+        },
+        "SocksWs" => {
+            let socks = Config::get_socks();
+            let ws = Config::get_option(base::config::keys::OPTION_ALLOW_WEBSOCKET);
+            send_json(framed, &json!({"t": "SocksWs", "c": [socks, ws]})).await?;
+        }
+        "Options" => match content {
+            None | Some(Value::Null) => {
+                let mut opts = Config::get_options();
+                scrub_auto_unlock_secret_options(&mut opts);
+                send_json(framed, &json!({"t": "Options", "c": opts})).await?;
+            }
+            Some(v) => {
+                if let Ok(mut map) = serde_json::from_value::<HashMap<String, String>>(v.clone()) {
+                    scrub_auto_unlock_secret_options(&mut map);
+                    let prev_stop = Config::get_option("stop-service");
+                    let prev_rs = Config::get_rendezvous_servers();
+                    let prev_ws = Config::get_option(base::config::keys::OPTION_ALLOW_WEBSOCKET);
+                    let prev_udp = Config::get_option(base::config::keys::OPTION_DISABLE_UDP);
+                    let prev_api = Config::get_option("api-server");
+                    let prev_key = Config::get_option("key");
+                    let prev_relay = Config::get_option("relay-server");
+                    if let Err(err) = crate::trusted_devices_store::apply_options_update(map.clone()) {
+                        log::warn!("[agent-ipc] trusted-devices option update fallback: {err}");
+                        Config::set_options(map);
+                    }
+                    if config::option2bool("stop-service", &Config::get_option("stop-service")) {
+                        MediaSupervisor::global().terminate_worker_if_running();
+                    }
+                    check_restart_needed(
+                        &prev_stop,
+                        &prev_rs,
+                        &prev_ws,
+                        &prev_udp,
+                        &prev_api,
+                        &prev_key,
+                        &prev_relay,
+                    );
+                    notify_root_sync();
+                    // Mandatory ACK expected by `ipc::update_option_strict` and `ipc::set_options`.
+                    send_json(framed, &json!({"t": "Options", "c": null})).await?;
+                }
+            }
+        },
+        "Config" => {
+            if let Some(arr) = content.and_then(Value::as_array) {
+                if arr.len() == 2 {
+                    let name = arr[0].as_str().unwrap_or("");
+                    let val_opt = arr[1].as_str();
+                    match val_opt {
+                        None => {
+                            let res: Option<String> = match name {
+                                "id" => Some(Config::get_id()),
+                                "temporary-password" => Some(password_security::temporary_password()),
+                                "permanent-password-storage-and-salt" => {
+                                    let (storage, salt) =
+                                        Config::get_local_permanent_password_storage_and_salt();
+                                    Some(format!("{storage}\n{salt}"))
+                                }
+                                "permanent-password-set" => Some(
+                                    if Config::has_permanent_password() { "Y" } else { "N" }
+                                        .to_owned(),
+                                ),
+                                "permanent-password-is-preset" => Some(
+                                    if Config::is_using_preset_password() { "Y" } else { "N" }
+                                        .to_owned(),
+                                ),
+                                "salt" => Some(Config::get_salt()),
+                                "rendezvous_server" => Some(format!(
+                                    "{},{}",
+                                    Config::get_rendezvous_server(),
+                                    Config::get_rendezvous_servers().join(",")
+                                )),
+                                "rendezvous_servers" => {
+                                    Some(Config::get_rendezvous_servers().join(","))
+                                }
+                                "fingerprint" => {
+                                    if Config::get_key_confirmed() {
+                                        Some(crate::common::pk_to_fingerprint(
+                                            Config::get_key_pair().1,
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                "hide_cm" => Some(password_security::hide_cm().to_string()),
+                                "unlock-pin" => Some(Config::get_unlock_pin()),
+                                _ => None,
+                            };
+                            send_json(framed, &json!({"t": "Config", "c": [name, res]})).await?;
+                        }
+                        Some(new_val) => {
+                            if name == "id" && !new_val.is_empty() {
+                                Config::set_key_confirmed(false);
+                                Config::set_id(new_val);
+                                RendezvousMediator::restart();
+                                notify_root_sync();
+                            } else if name == "temporary-password" {
+                                password_security::update_temporary_password();
+                            } else if name == "permanent-password" {
+                                let ok = if Config::is_disable_change_permanent_password() {
+                                    false
+                                } else {
+                                    let old_storage =
+                                        Config::get_local_permanent_password_storage_and_salt();
+                                    let updated = Config::set_permanent_password(new_val);
+                                    if updated {
+                                        if Config::get_local_permanent_password_storage_and_salt()
+                                            != old_storage
+                                        {
+                                            revoke_trusted_devices_on_auth_change();
+                                        }
+                                        notify_root_sync();
+                                    }
+                                    updated
+                                };
+                                let ack = if ok { "Y" } else { "N" };
+                                send_json(framed, &json!({"t": "Config", "c": [name, ack]})).await?;
+                            } else if name == "salt" {
+                                let changed =
+                                    Config::get_local_permanent_password_storage_and_salt().1
+                                        != new_val;
+                                Config::set_salt(new_val);
+                                if changed {
+                                    revoke_trusted_devices_on_auth_change();
+                                }
+                                notify_root_sync();
+                            } else if name == "unlock-pin" {
+                                Config::set_unlock_pin(new_val);
+                                notify_root_sync();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "SyncConfig" => match content {
+            None | Some(Value::Null) => {
+                let cfg2 = Config2::get_for_sync().unwrap_or_else(|_| Config2::get());
+                let pair = (Config::get(), cfg2);
+                send_json(framed, &json!({"t": "SyncConfig", "c": pair})).await?;
+            }
+            Some(v) => {
+                if let Ok((cfg, mut cfg2)) = serde_json::from_value::<(Config, Config2)>(v.clone())
+                {
+                    scrub_auto_unlock_secret_options(&mut cfg2.options);
+                    let prev_id = Config::get_id();
+                    let prev_pk = Config::get_key_pair().1;
+                    let prev_rs = Config::get_rendezvous_servers();
+                    Config::set(cfg);
+                    Config2::set(cfg2.clone());
+                    let _ = cfg2.sync_trusted_devices();
+                    if prev_id != Config::get_id()
+                        || prev_pk != Config::get_key_pair().1
+                        || prev_rs != Config::get_rendezvous_servers()
+                    {
+                        RendezvousMediator::restart();
+                    }
+                    notify_root_sync();
+                    send_json(framed, &json!({"t": "SyncConfig", "c": null})).await?;
+                }
+            }
+        },
+        "TestRendezvousServer" => {
+            crate::test_rendezvous_server();
+        }
+        "Deployed" => {
+            RendezvousMediator::restart();
+        }
+        "Close" => {
+            log::info!("[agent-ipc] received Close; terminating worker & exiting cleanly");
+            MediaSupervisor::global().terminate_worker_if_running();
+            std::process::exit(0);
+        }
+        _ => {
+            log::trace!("[agent-ipc] ignoring unhandled ipc tag '{}'", tag);
+        }
+    }
+    Ok(())
+}
+
+/// Connects to the privileged root `kapidesk-daemon` over MachServices/XPC,
+/// falling back to `/tmp/RustDesk-service/ipc_service` ONLY after strictly
+/// verifying `peer_cred().uid() == 0` AND same-bundle executable identity via
+/// `LOCAL_PEERPID` so private keys (`sk`) and password hashes can NEVER leak
+/// to an unprivileged listener.
+async fn connect_root_daemon_verified() -> Option<TokioUnixStream> {
+    let daemon_svc = kapidesk_xpc::active_daemon_mach_service();
+    if let Ok(Ok(std_s)) = tokio::task::spawn_blocking(move || {
+        kapidesk_xpc::open_ipc_stream(&daemon_svc, true, 1500)
+    })
+    .await
+    {
+        if let Ok(stream) = TokioUnixStream::from_std(std_s) {
+            return Some(stream);
+        }
+    }
+
+    let legacy_path = Config::ipc_path("_service");
+    let stream = TokioUnixStream::connect(&legacy_path).await.ok()?;
+    let peer_uid = stream.peer_cred().ok()?.uid();
+    let peer_pid = crate::power::unix_peer_pid(stream.as_raw_fd()).unwrap_or(-1);
+    if peer_uid != 0
+        || !crate::power::is_peer_same_bundle_executable(peer_pid, ALLOWED_BUNDLE_EXECUTABLES)
+    {
+        log::warn!(
+            "[root-sync] refusing unverified _service fallback socket (peer_uid={}, peer_pid={})",
+            peer_uid,
+            peer_pid
+        );
+        return None;
+    }
+    Some(stream)
+}
+
+/// Synchronizes user config (`Config`, `Config2` including trusted devices) with
+/// the root `kapidesk-daemon` over privileged MachServices/XPC (with authenticated
+/// root-only Unix fallback).
+///
+/// Mirrors `src/server.rs::sync_and_watch_config_dir`:
+/// 1. Never runs as root (LoginWindow already shares `/var/root/...`).
+/// 2. Always performs initial root -> user `SyncConfig(None)` pull FIRST so an
+///    MDM-preconfigured or LoginWindow-configured ID/keypair/password is never
+///    clobbered by a newly logged-in user's fresh auto-generated config.
+/// 3. Only after initial reconciliation succeeds does it watch and push user
+///    changes to root.
+pub async fn run_root_config_sync_loop(mut sync_done_tx: Option<tokio::sync::oneshot::Sender<()>>) {
+    if unsafe { libc::geteuid() } == 0 {
+        if let Some(tx) = sync_done_tx.take() {
+            let _ = tx.send(());
+        }
+        return;
+    }
+
+    let mut last_synced_pair: Option<(Config, Config2)> = None;
+    let mut is_root_config_empty = false;
+    let mut initial_synced = false;
+
+    // Phase 1: initial root -> user reconciliation (up to 30 tries with linear backoff)
+    for attempt in 1..=30u64 {
+        if let Some(stream) = connect_root_daemon_verified().await {
+            let mut framed = Framed::new(stream, BytesCodec::new());
+            if send_json(&mut framed, &json!({"t": "SyncConfig", "c": null}))
+                .await
+                .is_ok()
+            {
+                if let Ok(Some(Ok(bytes))) =
+                    tokio::time::timeout(Duration::from_secs(2), framed.next()).await
+                {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                        if val.get("t").and_then(Value::as_str) == Some("SyncConfig") {
+                            if let Some(c) = val.get("c") {
+                                if let Ok((root_cfg, mut root_cfg2)) =
+                                    serde_json::from_value::<(Config, Config2)>(c.clone())
+                                {
+                                    scrub_auto_unlock_secret_options(&mut root_cfg2.options);
+                                    if !root_cfg.is_empty() {
+                                        let prev_id = Config::get_id();
+                                        let prev_pk = Config::get_key_pair().1;
+                                        Config::set(root_cfg.clone());
+                                        Config2::set(root_cfg2.clone());
+                                        if let Err(err) = root_cfg2.sync_trusted_devices() {
+                                            log::warn!(
+                                                "[root-sync] initial sync_trusted_devices failed: {err}"
+                                            );
+                                        }
+                                        if prev_id != Config::get_id()
+                                            || prev_pk != Config::get_key_pair().1
+                                        {
+                                            RendezvousMediator::restart();
+                                        }
+                                        last_synced_pair = Some((root_cfg, root_cfg2));
+                                        is_root_config_empty = false;
+                                        log::info!("[root-sync] synced initial config from root daemon");
+                                    } else {
+                                        is_root_config_empty = true;
+                                        log::info!("[root-sync] root config empty; will initialize from user config");
+                                    }
+                                    initial_synced = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis((attempt * 300).min(3_000))).await;
+    }
+
+    if let Some(tx) = sync_done_tx.take() {
+        let _ = tx.send(());
+    }
+
+    if !initial_synced {
+        log::warn!("[root-sync] initial pull from root daemon skipped after 30 tries; refusing blind overwrite");
+        return;
+    }
+
+    // Phase 2: steady-state user -> root push loop
+    loop {
+        let cfg = Config::get();
+        let cfg2 = Config2::get_for_sync().unwrap_or_else(|_| Config2::get());
+        let current_pair = (cfg, cfg2);
+        let should_push = last_synced_pair.as_ref() != Some(&current_pair)
+            || (is_root_config_empty && !current_pair.0.is_empty());
+
+        if should_push {
+            if let Some(stream) = connect_root_daemon_verified().await {
+                let mut framed = Framed::new(stream, BytesCodec::new());
+                let payload = json!({"t": "SyncConfig", "c": [&current_pair.0, &current_pair.1]});
+                if send_json(&mut framed, &payload).await.is_ok() {
+                    if let Ok(Some(Ok(resp_bytes))) =
+                        tokio::time::timeout(Duration::from_secs(2), framed.next()).await
+                    {
+                        if let Ok(val) = serde_json::from_slice::<Value>(&resp_bytes) {
+                            if val.get("t").and_then(Value::as_str) == Some("SyncConfig")
+                                && val.get("c").map_or(true, Value::is_null)
+                            {
+                                last_synced_pair = Some(current_pair);
+                                is_root_config_empty = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let sleep_dur = if is_root_config_empty {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(30)
+        };
+        tokio::select! {
+            _ = ROOT_SYNC_NOTIFY.notified() => {}
+            _ = tokio::time::sleep(sleep_dur) => {}
+        }
+    }
+}
+
+/// Opens `dir` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`, verifies ownership by
+/// `self_uid`, tightens permissions via `fchmod(dirfd, mode)`, and returns the
+/// owned directory file descriptor so subsequent unlink/pid writes are immune
+/// to symlink/TOCTOU races (even when running as `root`).
+fn open_secure_ipc_dir_fd(dir: &Path, mode: u32) -> std::io::Result<OwnedFd> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_dir = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid dir path"))?;
+
+    let open_existing = || -> std::io::Result<OwnedFd> {
+        let fd = unsafe {
+            libc::open(
+                c_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+
+    let dir_fd = match open_existing() {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if unsafe { libc::mkdir(c_dir.as_ptr(), mode as libc::mode_t) } != 0 {
+                let mk_err = std::io::Error::last_os_error();
+                if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(mk_err);
+                }
+            }
+            open_existing()?
+        }
+        Err(err) => return Err(err),
+    };
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let self_uid = unsafe { libc::geteuid() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != self_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "ipc parent '{}' owned by uid {} (expected {})",
+                dir.display(),
+                st.st_uid,
+                self_uid
+            ),
+        ));
+    }
+    if unsafe { libc::fchmod(dir_fd.as_raw_fd(), mode as libc::mode_t) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(dir_fd)
+}
+
+/// Writes `pid` to `pid_name` inside `dir_fd` using `openat(..., O_NOFOLLOW)`
+/// so `kapidesk-daemon` (root) never follows a symlink in `/tmp`.
+fn write_pid_file_nofollow(dir_fd: &OwnedFd, pid_name: &str, pid: u32) -> std::io::Result<()> {
+    let c_name = CString::new(pid_name)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid pid name"))?;
+    let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    write!(file, "{pid}")
+}
+
+/// Starts legacy `/tmp/RustDesk-<uid>/ipc` (or `_service`) listener for backward
+/// compatibility. Hardened with `O_NOFOLLOW` dirfd verification, live-listener
+/// preservation (never unlinks a live server's socket), same-bundle peer exe
+/// check via `LOCAL_PEERPID`, and non-fatal ENOSPC backoff.
+pub async fn run_legacy_unix_ipc_loop(postfix: String, daemon_sync_only: bool) {
+    let mut backoff_secs: u64 = 2;
+    let mut logged_failures: u32 = 0;
+    loop {
+        let path = Config::ipc_path(&postfix);
+        let path_obj = Path::new(&path);
+        let (Some(dir), Some(sock_name)) = (
+            path_obj.parent(),
+            path_obj.file_name().and_then(|s| s.to_str()),
+        ) else {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            continue;
+        };
+
+        let dir_mode = if daemon_sync_only { 0o711 } else { 0o700 };
+        let dir_fd = match open_secure_ipc_dir_fd(dir, dir_mode) {
+            Ok(fd) => fd,
+            Err(err) => {
+                logged_failures = logged_failures.saturating_add(1);
+                if logged_failures <= 3 || backoff_secs >= 60 {
+                    log::warn!(
+                        "[legacy-ipc] parent dir '{}' unavailable (XPC MachService still active; retry in {}s): {}",
+                        dir.display(),
+                        backoff_secs,
+                        err
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(60);
+                continue;
+            }
+        };
+
+        // Never unlink a live rival listener's socket.
+        if StdUnixStream::connect(&path).is_ok() {
+            logged_failures = logged_failures.saturating_add(1);
+            if logged_failures <= 3 || backoff_secs >= 60 {
+                log::warn!(
+                    "[legacy-ipc] socket '{}' is already owned by a live listener (retry in {}s)",
+                    path,
+                    backoff_secs
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs * 2).min(60);
+            continue;
+        }
+
+        if let Ok(c_sock) = CString::new(sock_name) {
+            let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_sock.as_ptr(), 0) };
+        }
+
+        // Tighten umask around bind so even for the microsecond before chmod,
+        // non-daemon sockets are never world-readable/writable.
+        let prev_umask = if daemon_sync_only {
+            None
+        } else {
+            Some(unsafe { libc::umask(0o077) })
+        };
+        let bind_res = tokio::net::UnixListener::bind(&path);
+        if let Some(u) = prev_umask {
+            unsafe {
+                libc::umask(u);
+            }
+        }
+
+        match bind_res {
+            Ok(listener) => {
+                backoff_secs = 2;
+                logged_failures = 0;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let sock_mode = if daemon_sync_only { 0o666 } else { 0o600 };
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(sock_mode));
+                }
+                let pid_name = format!("{sock_name}.pid");
+                let _ = write_pid_file_nofollow(&dir_fd, &pid_name, std::process::id());
+                log::info!("[legacy-ipc] listening on {}", path);
+                let self_uid = unsafe { libc::geteuid() };
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, _)) => {
+                            let peer_uid = stream.peer_cred().ok().map(|c| c.uid());
+                            let peer_pid = crate::power::unix_peer_pid(stream.as_raw_fd());
+                            let uid_ok = if daemon_sync_only {
+                                match peer_uid {
+                                    Some(0) => true,
+                                    Some(uid) => crate::power::console_user()
+                                        .map(|u| u.uid == uid)
+                                        .unwrap_or(false),
+                                    None => false,
+                                }
+                            } else {
+                                matches!(peer_uid, Some(uid) if uid == self_uid || uid == 0)
+                            };
+                            let exe_ok = peer_pid.is_some_and(|pid| {
+                                crate::power::is_peer_same_bundle_executable(
+                                    pid,
+                                    ALLOWED_BUNDLE_EXECUTABLES,
+                                )
+                            });
+                            if !uid_ok || !exe_ok {
+                                log::warn!(
+                                    "[legacy-ipc] rejected peer uid={:?} pid={:?} on '{}'",
+                                    peer_uid,
+                                    peer_pid,
+                                    path
+                                );
+                                continue;
+                            }
+                            if daemon_sync_only {
+                                tokio::spawn(async move {
+                                    serve_daemon_sync_only_ipc_stream(stream).await;
+                                });
+                            } else {
+                                tokio::spawn(async move {
+                                    serve_ipc_stream(stream).await;
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!("[legacy-ipc] accept error on '{}': {}", path, err);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                logged_failures = logged_failures.saturating_add(1);
+                if logged_failures <= 3 || backoff_secs >= 60 {
+                    log::warn!(
+                        "[legacy-ipc] bind '{}' degraded (XPC MachService still active; retry in {}s): {}",
+                        path,
+                        backoff_secs,
+                        err
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(60);
+            }
+        }
+    }
+}
