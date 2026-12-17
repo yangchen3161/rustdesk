@@ -12,8 +12,10 @@ fi
 APP_PATH="/Applications/KapiDesk.app"
 DAEMON_LABEL="com.carriez.RustDesk_service"
 AGENT_LABEL="com.carriez.RustDesk_server"
+TRAY_LABEL="work.kapi.kapidesk.tray"
 DAEMON_PLIST="/Library/LaunchDaemons/${DAEMON_LABEL}.plist"
 SYSTEM_AGENT_PLIST="/Library/LaunchAgents/${AGENT_LABEL}.plist"
+SYSTEM_TRAY_PLIST="/Library/LaunchAgents/${TRAY_LABEL}.plist"
 STATE_DIR="/private/var/run/kapidesk-pkg-install"
 STATE_FILE="${STATE_DIR}/state"
 
@@ -72,13 +74,17 @@ fi
 if [ "$STOP_SERVICE" = "1" ]; then
   log "skipping plist installation and service startup because stop-service=Y"
 else
-  # Write/refresh LaunchDaemon and LaunchAgent plists so both fresh installs
-  # and upgrades pick up the latest KeepAlive and ProcessType configuration.
-  SERVICE_BIN="${APP_PATH}/Contents/MacOS/service"
-  if [ -x "$SERVICE_BIN" ] && [ ! -L "$SERVICE_BIN" ]; then
-    log "writing launchd plists via ${SERVICE_BIN} --write-plists"
-    if ! "$SERVICE_BIN" --write-plists >/dev/null 2>&1; then
-      log "warning: ${SERVICE_BIN} --write-plists failed"
+  # Write/refresh Phase 2 LaunchDaemon, headless LaunchAgent, and tray helper plists.
+  PLIST_WRITER=""
+  if [ -x "${APP_PATH}/Contents/MacOS/kapidesk-daemon" ] && [ ! -L "${APP_PATH}/Contents/MacOS/kapidesk-daemon" ]; then
+    PLIST_WRITER="${APP_PATH}/Contents/MacOS/kapidesk-daemon"
+  elif [ -x "${APP_PATH}/Contents/MacOS/service" ] && [ ! -L "${APP_PATH}/Contents/MacOS/service" ]; then
+    PLIST_WRITER="${APP_PATH}/Contents/MacOS/service"
+  fi
+  if [ -n "$PLIST_WRITER" ]; then
+    log "writing launchd plists via ${PLIST_WRITER} --write-plists"
+    if ! "$PLIST_WRITER" --write-plists >/dev/null 2>&1; then
+      log "warning: ${PLIST_WRITER} --write-plists failed"
     fi
   fi
 
@@ -115,23 +121,34 @@ else
       /bin/launchctl kickstart "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1 || true
     fi
 
-    # Wait briefly for LaunchAgent running state (and IPC readiness when /tmp is writable)
-    # before opening GUI.
+    # Wait briefly for headless LaunchAgent running state (MachServices/XPC is
+    # immediately ready once running; do not block if /tmp is read-only/full).
     k=0
-    while [ "$k" -lt 80 ]; do
+    while [ "$k" -lt 60 ]; do
       INFO="$(/bin/launchctl print "gui/${CONSOLE_UID}/${AGENT_LABEL}" 2>/dev/null || true)"
       AGENT_PID="$(printf '%s\n' "$INFO" | /usr/bin/awk '/^[[:space:]]*pid = / { print $3; exit }')"
       if printf '%s\n' "$INFO" | /usr/bin/grep -Eq '^[[:space:]]*state = running' \
-         && [ -n "$AGENT_PID" ] \
-         && [ -S "/tmp/RustDesk-${CONSOLE_UID}/ipc" ] \
-         && [ -f "/tmp/RustDesk-${CONSOLE_UID}/ipc.pid" ] \
-         && [ ! -L "/tmp/RustDesk-${CONSOLE_UID}/ipc.pid" ] \
-         && [ "$(/bin/cat "/tmp/RustDesk-${CONSOLE_UID}/ipc.pid" 2>/dev/null || true)" = "$AGENT_PID" ]; then
+         && [ -n "$AGENT_PID" ]; then
         break
       fi
       /bin/sleep 0.1
       k=$((k + 1))
     done
+
+    # Enable and start isolated lightweight tray helper in Aqua session.
+    if [ -f "$SYSTEM_TRAY_PLIST" ] && [ ! -L "$SYSTEM_TRAY_PLIST" ]; then
+      log "starting gui/${CONSOLE_UID}/${TRAY_LABEL}"
+      /bin/launchctl enable "gui/${CONSOLE_UID}/${TRAY_LABEL}" >/dev/null 2>&1 || true
+      if /bin/launchctl print "gui/${CONSOLE_UID}/${TRAY_LABEL}" >/dev/null 2>&1; then
+        /bin/launchctl kickstart -k "gui/${CONSOLE_UID}/${TRAY_LABEL}" >/dev/null 2>&1 || true
+      else
+        if ! /bin/launchctl bootstrap "gui/${CONSOLE_UID}" "$SYSTEM_TRAY_PLIST" >/dev/null 2>&1; then
+          /bin/sleep 0.5
+          /bin/launchctl bootstrap "gui/${CONSOLE_UID}" "$SYSTEM_TRAY_PLIST" >/dev/null 2>&1 || true
+        fi
+        /bin/launchctl kickstart "gui/${CONSOLE_UID}/${TRAY_LABEL}" >/dev/null 2>&1 || true
+      fi
+    fi
     /bin/sleep 0.5
   fi
 fi
@@ -148,7 +165,10 @@ if [ "${COMMAND_LINE_INSTALL:-0}" != "1" ] && [ -n "$CONSOLE_UID" ] && [ -d "$AP
     if (substr($0, 1, length(pfx)) != pfx) next
     rest = substr($0, length(pfx) + 1)
     if (rest == "service" || index(rest, "service ") == 1) next
-    if (rest ~ /(^|[[:space:]])--(server|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next
+    if (rest == "kapidesk-daemon" || index(rest, "kapidesk-daemon ") == 1) next
+    if (rest == "kapidesk-agent" || index(rest, "kapidesk-agent ") == 1) next
+    if (rest == "kapidesk-tray" || index(rest, "kapidesk-tray ") == 1) next
+    if (rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next
     print pid
     exit
   }' || true)"

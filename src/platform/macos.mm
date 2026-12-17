@@ -2922,6 +2922,50 @@ extern "C" void MacDisableAppNapAndTermination() {
     });
 }
 
+static std::atomic<bool> g_kapiMediaWorkerStopRequested{false};
+
+extern "C" void MacPrepareMainRunLoop() {
+    g_kapiMediaWorkerStopRequested.store(false, std::memory_order_release);
+}
+
+extern "C" void MacRunMainRunLoop() {
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        // Accessory: zero Dock icon, zero menu bar, zero Cmd-Tab presence,
+        // while legally supporting NSWindow overlays (KapiPrivacyWallpaperWindow)
+        // and keeping main-queue dispatch alive.
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        if (g_kapiMediaWorkerStopRequested.load(std::memory_order_acquire)) {
+            return;
+        }
+        [app run];
+    }
+}
+
+extern "C" void MacStopMainRunLoop() {
+    g_kapiMediaWorkerStopRequested.store(true, std::memory_order_release);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            if (NSApp != nil) {
+                [NSApp stop:nil];
+                NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                                   location:NSZeroPoint
+                                              modifierFlags:0
+                                                  timestamp:0.0
+                                               windowNumber:0
+                                                    context:nil
+                                                    subtype:0
+                                                      data1:0
+                                                      data2:0];
+                if (wake != nil) {
+                    [NSApp postEvent:wake atStart:YES];
+                }
+            }
+            CFRunLoopStop(CFRunLoopGetMain());
+        }
+    });
+}
+
 extern "C" uint32_t MacCreateIdleSleepAssertion(const char *reason) {
     @autoreleasepool {
         CFStringRef cfReason = NULL;

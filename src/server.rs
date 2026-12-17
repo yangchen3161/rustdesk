@@ -93,6 +93,15 @@ pub struct ConnectionMeta {
     pub control_permissions: Option<ControlPermissions>,
     pub controlled_context: Option<ControlledContext>,
     pub is_kcp: bool,
+    /// When a macOS session is delegated from the pure-headless `kapidesk-agent`
+    /// over an XPC-handed-off loopback TCP pair to the on-demand `--media-worker`,
+    /// carries the real WebRTC local DTLS certificate fingerprint so
+    /// `identity_handshake` binds and signs the exact same WebRTC DTLS identity.
+    pub delegated_webrtc_dtls_fingerprint: Option<String>,
+    /// Set to `true` after `identity_handshake` verifies the controller's `PublicKey`
+    /// on a delegated WebRTC transport (where DTLS already encrypts the DataChannel
+    /// so loopback frames stay plaintext without double secretbox encryption).
+    pub delegated_webrtc_secured: bool,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -229,14 +238,20 @@ pub async fn create_tcp_connection(
     let Some(unauthorized) = admit_unauthorized(id, addr.ip()) else {
         bail!("too many unauthenticated connections from {}", addr.ip());
     };
+    let mut meta = meta;
     // Before the handshake, so its read is bounded too; lifted again at authorization.
     stream.set_max_packet_length(MAX_UNAUTHORIZED_MESSAGE);
-    tokio::select! {
-        handshake = identity_handshake(&mut stream, secure) => handshake?,
+    let delegated_webrtc_secured = tokio::select! {
+        handshake = identity_handshake(
+            &mut stream,
+            secure,
+            meta.delegated_webrtc_dtls_fingerprint.as_deref(),
+        ) => handshake?,
         _ = unauthorized.evicted() => {
             bail!("evicted to make room for a newer unauthenticated connection");
         }
-    }
+    };
+    meta.delegated_webrtc_secured = delegated_webrtc_secured;
 
     #[cfg(target_os = "macos")]
     {
@@ -269,7 +284,14 @@ pub async fn create_tcp_connection(
 
 /// Our signed identity goes out and, when `secure`, the controller's reply keys `stream`.
 /// Separate so it can be raced against the connection's eviction.
-async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()> {
+/// Returns `Ok(true)` when a delegated WebRTC stream completed peer verification
+/// (DTLS-encrypted in `kapidesk-agent`, no application-layer secretbox on the local pipe).
+async fn identity_handshake(
+    stream: &mut Stream,
+    secure: bool,
+    delegated_webrtc_dtls_fingerprint: Option<&str>,
+) -> ResultType<bool> {
+    let mut delegated_webrtc_secured = false;
     let (sk, pk) = Config::get_key_pair();
     if secure && pk.len() == sign::PUBLICKEYBYTES && sk.len() == sign::SECRETKEYBYTES {
         let mut sk_ = [0u8; sign::SECRETKEYBYTES];
@@ -277,19 +299,19 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
         let sk = sign::SecretKey(sk_);
         let mut msg_out = Message::new();
         let (our_pk_b, our_sk_b) = box_::gen_keypair();
-        // On a WebRTC transport, bind our DTLS certificate fingerprint to our signed identity so
-        // the controller can verify the DTLS channel it negotiated actually terminates at us
-        // (not a rendezvous/relay that swapped the SDP fingerprint). Empty on other transports.
-        // Fail immediately on WebRTC if the local fingerprint is unavailable: signing "" would
-        // only make the client fail-closed after a wasted round-trip.
-        let dtls_fingerprint = stream.dtls_fingerprint(true).await.unwrap_or_default();
-        if stream.is_webrtc() && dtls_fingerprint.is_empty() {
+        // On a WebRTC transport (direct or delegated from headless `kapidesk-agent`),
+        // bind our DTLS certificate fingerprint to our signed identity so the
+        // controller can verify the DTLS channel terminates at us.
+        let is_delegated_webrtc = delegated_webrtc_dtls_fingerprint.is_some();
+        let is_webrtc = stream.is_webrtc() || is_delegated_webrtc;
+        let dtls_fingerprint = match delegated_webrtc_dtls_fingerprint {
+            Some(fp) => fp.to_owned(),
+            None => stream.dtls_fingerprint(true).await.unwrap_or_default(),
+        };
+        if is_webrtc && dtls_fingerprint.is_empty() {
             bail!("WebRTC local DTLS fingerprint unavailable");
         }
-        // A WebRTC stream is encrypted by DTLS and takes no stream key of its own, split or
-        // not, so what it advertises is what it runs: 0. Saying 1 there would have a future
-        // controller that splits keys on WebRTC agree on a version this side never applies.
-        let advertised = if stream.is_webrtc() {
+        let advertised = if is_webrtc {
             0
         } else {
             tcp::KX_VERSION_LATEST
@@ -329,16 +351,23 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                                     advertised
                                 );
                             }
-                            stream.set_negotiated_key(
-                                key,
-                                false,
-                                &tcp::KxTranscript {
-                                    initiator_pk: &pk.asymmetric_value,
-                                    responder_pk: &our_pk_b.0,
-                                    advertised,
-                                    picked: pk.kx_version,
-                                },
-                            )?;
+                            if is_delegated_webrtc {
+                                // Match `WebRTCStream::set_key`: DTLS already secures the
+                                // DataChannel end-to-end; never secretbox-encrypt the local
+                                // XPC-bridged loopback pipe.
+                                delegated_webrtc_secured = true;
+                            } else {
+                                stream.set_negotiated_key(
+                                    key,
+                                    false,
+                                    &tcp::KxTranscript {
+                                        initiator_pk: &pk.asymmetric_value,
+                                        responder_pk: &our_pk_b.0,
+                                        advertised,
+                                        picked: pk.kx_version,
+                                    },
+                                )?;
+                            }
                         } else if pk.asymmetric_value.is_empty() {
                             Config::set_key_confirmed(false);
                             log::info!("Force to update pk");
@@ -358,7 +387,7 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
         }
     }
 
-    Ok(())
+    Ok(delegated_webrtc_secured)
 }
 
 pub(crate) async fn accept_connection(
@@ -1051,6 +1080,282 @@ pub async fn stop_main_window_process() {
             log::error!("kill failed: {}", e);
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn start_macos_media_worker() {
+    use hbb_common::{
+        base64::{engine::general_purpose::STANDARD as BASE64, Engine as _},
+        password_security,
+        tokio::net::TcpStream,
+    };
+    use kapidesk_xpc::{
+        active_agent_mach_service, send_rpc, send_rpc_with_fd, XpcRpcRequest, XpcRpcResponse,
+    };
+    use std::os::unix::io::{FromRawFd, IntoRawFd};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    struct StopMainRunLoopGuard;
+    impl Drop for StopMainRunLoopGuard {
+        fn drop(&mut self) {
+            crate::platform::macos::stop_macos_main_runloop();
+        }
+    }
+
+    // Reap `/usr/bin/caffeinate` and other child processes spawned in `CHILD_PROCESS`,
+    // keep modifier-key release timeouts active, and initialize trusted-device storage.
+    check_zombie();
+    input_service::fix_key_down_timeout_loop();
+    allow_err!(crate::trusted_devices::initialize());
+
+    let idle_exit_secs: u64 = std::env::var("KAPIDESK_MEDIA_WORKER_IDLE_EXIT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+
+    let worker_pid = std::process::id();
+    let svc_name = active_agent_mach_service();
+    log::info!(
+        "[media-worker] starting on-demand TCC-inheriting worker pid={} mach_service='{}' idle_exit={}s",
+        worker_pid,
+        svc_name,
+        idle_exit_secs
+    );
+
+    crate::platform::macos::prepare_macos_main_runloop();
+
+    let worker_thread = std::thread::Builder::new()
+        .name("media-worker-rt".to_owned())
+        .spawn(move || {
+            let _stop_guard = StopMainRunLoopGuard;
+            let _ = send_rpc(&svc_name, false, &XpcRpcRequest::WorkerHello { worker_pid }, 2000);
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build media-worker tokio runtime");
+
+            rt.block_on(async move {
+                let server = new();
+                let active = Arc::new(AtomicUsize::new(0));
+                let mut idle_since: Option<Instant> = None;
+                let mut consecutive_rpc_errors: u32 = 0;
+
+                loop {
+                    let svc = svc_name.clone();
+                    let pull_res = tokio::task::spawn_blocking(move || {
+                        send_rpc_with_fd(
+                            &svc,
+                            false,
+                            &XpcRpcRequest::WorkerPullSession {
+                                worker_pid,
+                                wait_ms: 2_000,
+                            },
+                            5_000,
+                        )
+                    })
+                    .await;
+
+                    match pull_res {
+                        Ok(Ok((XpcRpcResponse::SessionHandoff(Some(desc)), maybe_fd))) => {
+                            consecutive_rpc_errors = 0;
+                            idle_since = None;
+
+                            let Some(owned_fd) = maybe_fd else {
+                                log::warn!(
+                                    "[media-worker] session {} handoff missing XPC socket fd",
+                                    desc.session_id
+                                );
+                                continue;
+                            };
+
+                            if let Some(ref cfg_json) = desc.sync_config_json {
+                                if let Ok((cfg, cfg2)) =
+                                    serde_json::from_str::<(Config, Config2)>(cfg_json)
+                                {
+                                    if let Err(err) = crate::trusted_devices::config::sync_config(
+                                        cfg.clone(),
+                                        cfg2.clone(),
+                                    ) {
+                                        log::warn!(
+                                            "[media-worker] sync_config fell back to in-memory update ({err:#})"
+                                        );
+                                        Config::set(cfg);
+                                        Config2::set(cfg2);
+                                    }
+                                }
+                            }
+
+                            if let Some(ref temp_pw) = desc.temporary_password {
+                                if !temp_pw.is_empty() {
+                                    if let Ok(mut guard) =
+                                        password_security::TEMPORARY_PASSWORD.write()
+                                    {
+                                        *guard = temp_pw.clone();
+                                    }
+                                }
+                            }
+
+                            let Ok(peer_addr) = desc.peer_addr.parse::<SocketAddr>() else {
+                                log::warn!(
+                                    "[media-worker] invalid peer_addr '{}' for session {}",
+                                    desc.peer_addr,
+                                    desc.session_id
+                                );
+                                continue;
+                            };
+                            let control_permissions = desc
+                                .control_permissions_b64
+                                .as_deref()
+                                .and_then(|b| BASE64.decode(b).ok())
+                                .and_then(|raw| ControlPermissions::parse_from_bytes(&raw).ok());
+                            let controlled_context = desc
+                                .controlled_context_b64
+                                .as_deref()
+                                .and_then(|b| BASE64.decode(b).ok())
+                                .and_then(|raw| ControlledContext::parse_from_bytes(&raw).ok());
+
+                            let meta = ConnectionMeta {
+                                control_permissions,
+                                controlled_context,
+                                is_kcp: desc.is_kcp,
+                                delegated_webrtc_dtls_fingerprint: desc
+                                    .webrtc_dtls_fingerprint
+                                    .clone(),
+                                delegated_webrtc_secured: false,
+                            };
+
+                            let std_tcp = unsafe {
+                                std::net::TcpStream::from_raw_fd(owned_fd.into_raw_fd())
+                            };
+                            if let Err(err) = std_tcp.set_nonblocking(true) {
+                                log::warn!(
+                                    "[media-worker] failed set_nonblocking for session {}: {}",
+                                    desc.session_id,
+                                    err
+                                );
+                                continue;
+                            }
+                            let _ = std_tcp.set_nodelay(true);
+                            let tcp = match TcpStream::from_std(std_tcp) {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    log::warn!(
+                                        "[media-worker] TcpStream::from_std failed for session {}: {}",
+                                        desc.session_id,
+                                        err
+                                    );
+                                    continue;
+                                }
+                            };
+                            let Ok(local_addr) = tcp.local_addr() else {
+                                log::warn!(
+                                    "[media-worker] failed local_addr for session {}",
+                                    desc.session_id
+                                );
+                                continue;
+                            };
+
+                            let srv = server.clone();
+                            let active_c = active.clone();
+                            let svc_report = svc_name.clone();
+                            tokio::spawn(async move {
+                                let stream = Stream::from(tcp, local_addr);
+                                let cur = active_c.fetch_add(1, Ordering::AcqRel) + 1;
+                                let svc_r1 = svc_report.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = send_rpc(
+                                        &svc_r1,
+                                        false,
+                                        &XpcRpcRequest::WorkerSessionCount {
+                                            worker_pid,
+                                            active_sessions: cur,
+                                        },
+                                        1000,
+                                    );
+                                })
+                                .await;
+
+                                log::info!(
+                                    "[media-worker] serving handed-off session {} from {}",
+                                    desc.session_id,
+                                    peer_addr
+                                );
+                                if let Err(err) = create_tcp_connection(
+                                    srv,
+                                    stream,
+                                    peer_addr,
+                                    desc.secure,
+                                    meta,
+                                )
+                                .await
+                                {
+                                    log::info!(
+                                        "[media-worker] session {} ended: {}",
+                                        desc.session_id,
+                                        err
+                                    );
+                                }
+                                let left =
+                                    active_c.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = send_rpc(
+                                        &svc_report,
+                                        false,
+                                        &XpcRpcRequest::WorkerSessionCount {
+                                            worker_pid,
+                                            active_sessions: left,
+                                        },
+                                        1000,
+                                    );
+                                })
+                                .await;
+                            });
+                        }
+                        Ok(Ok(_)) => {
+                            consecutive_rpc_errors = 0;
+                            if active.load(Ordering::Acquire) == 0 {
+                                let since = *idle_since.get_or_insert_with(Instant::now);
+                                if idle_exit_secs > 0
+                                    && since.elapsed() >= Duration::from_secs(idle_exit_secs)
+                                {
+                                    log::info!(
+                                        "[media-worker] idle for {}s with 0 active sessions; exiting cleanly to reclaim memory",
+                                        idle_exit_secs
+                                    );
+                                    break;
+                                }
+                            } else {
+                                idle_since = None;
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            consecutive_rpc_errors += 1;
+                            log::warn!(
+                                "[media-worker] XPC pull failed (count={}): {}",
+                                consecutive_rpc_errors,
+                                err
+                            );
+                            if active.load(Ordering::Acquire) == 0 && consecutive_rpc_errors >= 5 {
+                                log::warn!(
+                                    "[media-worker] headless agent unreachable with 0 active sessions; exiting"
+                                );
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        })
+        .expect("failed to spawn media-worker-rt thread");
+
+    // Pump macOS main thread AppKit / CFRunLoop so `dispatch_sync(dispatch_get_main_queue())`
+    // (ScreenCaptureKit, PrivacyMode wallpaper overlays, CGDisplay callbacks) never deadlocks.
+    crate::platform::macos::run_macos_main_runloop();
+    let _ = worker_thread.join();
 }
 
 #[cfg(all(test, windows))]

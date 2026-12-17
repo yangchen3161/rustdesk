@@ -77,7 +77,7 @@ fn macos_service_ipc_allows_gui_and_service_binaries(
     current_exe: &Path,
     postfix: &str,
 ) -> bool {
-    if postfix != crate::POSTFIX_SERVICE {
+    if postfix != crate::POSTFIX_SERVICE && !postfix.is_empty() {
         return false;
     }
     let Some(peer_dir) = peer_exe.parent() else {
@@ -90,12 +90,18 @@ fn macos_service_ipc_allows_gui_and_service_binaries(
         return false;
     }
 
-    // On installed macOS builds, `_service` is listened by the `service` binary while the GUI
-    // process connects from the app executable within the same app bundle.
+    // On installed macOS builds, Phase 1 uses `service` + `<AppName>` and Phase 2 splits
+    // into `kapidesk-daemon`, `kapidesk-agent`, `kapidesk-tray`, and `<AppName>` within
+    // the exact same signed `.app/Contents/MacOS/` directory.
     let gui_exe_name = std::ffi::OsString::from(crate::get_app_name());
     let gui_exe = gui_exe_name.as_os_str();
-    let service_exe = std::ffi::OsStr::new("service");
-    let allowed_exe = [Some(gui_exe), Some(service_exe)];
+    let allowed_exe = [
+        Some(gui_exe),
+        Some(std::ffi::OsStr::new("service")),
+        Some(std::ffi::OsStr::new("kapidesk-daemon")),
+        Some(std::ffi::OsStr::new("kapidesk-agent")),
+        Some(std::ffi::OsStr::new("kapidesk-tray")),
+    ];
     let peer_name = peer_exe.file_name();
     let current_name = current_exe.file_name();
     allowed_exe
@@ -648,13 +654,15 @@ pub(crate) fn authorize_user_server_process(
     let Ok(peer_exe) = peer_exe_canonical_path_by_pid(peer_pid) else {
         return false;
     };
-    let expected_path = crate::platform::macos::active_installed_app_bundle()
-        .join("Contents/MacOS")
-        .join(crate::get_app_name());
-    let Ok(expected_path) = fs::canonicalize(expected_path) else {
-        return false;
-    };
-    paths_refer_to_same_file(&peer_exe, &expected_path)
+    let macos_dir = crate::platform::macos::active_installed_app_bundle().join("Contents/MacOS");
+    for candidate in [crate::get_app_name(), "kapidesk-agent".to_owned()] {
+        if let Ok(expected_path) = fs::canonicalize(macos_dir.join(candidate)) {
+            if paths_refer_to_same_file(&peer_exe, &expected_path) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(windows)]

@@ -13,8 +13,10 @@ fi
 APP_PATH="/Applications/KapiDesk.app"
 DAEMON_LABEL="com.carriez.RustDesk_service"
 AGENT_LABEL="com.carriez.RustDesk_server"
+TRAY_LABEL="work.kapi.kapidesk.tray"
 DAEMON_PLIST="/Library/LaunchDaemons/${DAEMON_LABEL}.plist"
 SYSTEM_AGENT_PLIST="/Library/LaunchAgents/${AGENT_LABEL}.plist"
+SYSTEM_TRAY_PLIST="/Library/LaunchAgents/${TRAY_LABEL}.plist"
 STATE_DIR="/private/var/run/kapidesk-pkg-install"
 STATE_FILE="${STATE_DIR}/state"
 
@@ -59,7 +61,10 @@ UI_PIDS="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$PREFIX" '{
   if (substr($0, 1, length(pfx)) != pfx) next
   rest = substr($0, length(pfx) + 1)
   if (rest == "service" || index(rest, "service ") == 1) next
-  if (rest ~ /(^|[[:space:]])--(server|tray|cm)([[:space:]]|$)/) next
+  if (rest == "kapidesk-daemon" || index(rest, "kapidesk-daemon ") == 1) next
+  if (rest == "kapidesk-agent" || index(rest, "kapidesk-agent ") == 1) next
+  if (rest == "kapidesk-tray" || index(rest, "kapidesk-tray ") == 1) next
+  if (rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm)([[:space:]]|$)/) next
   print pid
 }' || true)"
 if [ -n "$UI_PIDS" ]; then
@@ -70,7 +75,11 @@ if [ -n "$UI_PIDS" ]; then
   fi
 fi
 
-# Stop LaunchAgent if loaded (never use `unload -w` which permanently disables).
+# Stop LaunchAgent(s) if loaded (never use `unload -w` which permanently disables).
+if [ -n "$CONSOLE_UID" ] && /bin/launchctl print "gui/${CONSOLE_UID}/${TRAY_LABEL}" >/dev/null 2>&1; then
+  log "stopping gui/${CONSOLE_UID}/${TRAY_LABEL}"
+  /bin/launchctl bootout "gui/${CONSOLE_UID}/${TRAY_LABEL}" >/dev/null 2>&1 || true
+fi
 AGENT_WAS=0
 if [ -n "$CONSOLE_UID" ] && /bin/launchctl print "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1; then
   AGENT_WAS=1

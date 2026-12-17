@@ -68,7 +68,7 @@ const PRIVILEGED_UPDATE_BODY: &str = r#"
 	    set expected_bundle_id_q to quoted form of expected_bundle_id
 
 	    set check_source to "if [ -n " & expected_sha256_q & " ]; then test -f " & source_path_q & "; else test -d " & source_path_q & "; fi;"
-	    set kill_others to "pids=$(pgrep -x '" & app_name & "' | grep -vx " & cur_pid & " || true); if [ -n \"$pids\" ]; then echo \"$pids\" | xargs kill -9 || true; fi;"
+	    set kill_others to "pids=$( (pgrep -x '" & app_name & "' || true; pgrep -x 'kapidesk-agent' || true; pgrep -x 'kapidesk-tray' || true; pgrep -x 'kapidesk-daemon' || true) | grep -vx " & cur_pid & " | sort -u || true); if [ -n \"$pids\" ]; then echo \"$pids\" | xargs kill -9 || true; fi;"
 	    -- Rehash the root-owned copy in a clean environment before staging bytes.
 	    set prepare_verified to "verified_dir=$(/usr/bin/mktemp -d /tmp/.rustdeskupdate-verified.XXXXXX); /bin/chmod 0700 \"$verified_dir\"; verified_app=\"$verified_dir/" & app_name & ".app\"; dmg_attached=0; if [ -n " & expected_sha256_q & " ]; then verified_dmg=\"$verified_dir/update.dmg\"; /bin/cp " & source_path_q & " \"$verified_dmg\"; /usr/sbin/chown root:wheel \"$verified_dmg\"; /bin/chmod 0400 \"$verified_dmg\"; actual_sha256=$(/usr/bin/env -i /usr/bin/shasum -a 256 \"$verified_dmg\"); actual_sha256=${actual_sha256%% *}; if [ \"$actual_sha256\" != " & expected_sha256_q & " ]; then echo 'Update DMG SHA256 mismatch' >&2; exit 1; fi; dmg_mount=\"$verified_dir/mount\"; /bin/mkdir \"$dmg_mount\"; dmg_attached=1; /usr/bin/hdiutil attach -readonly -nobrowse -mountpoint \"$dmg_mount\" \"$verified_dmg\" >/dev/null; /usr/bin/ditto \"$dmg_mount/" & app_name & ".app\" \"$verified_app\"; /usr/bin/hdiutil detach \"$dmg_mount\" -force >/dev/null; dmg_attached=0; /bin/rm -f \"$verified_dmg\"; else /usr/bin/ditto " & source_path_q & " \"$verified_app\"; fi; /usr/sbin/chown -R root:wheel \"$verified_app\"; /bin/chmod -R go-w \"$verified_app\";"
 	    set validate_verified_app to "candidate_bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$verified_app/Contents/Info.plist\"); if [ -z " & expected_bundle_id_q & " ] || [ \"$candidate_bundle_id\" != " & expected_bundle_id_q & " ]; then echo 'Update app bundle identifier mismatch' >&2; exit 1; fi; if [ -e " & app_bundle_q & " ]; then installed_bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' " & installed_info_q & "); if [ \"$installed_bundle_id\" != " & expected_bundle_id_q & " ]; then echo 'Installed app bundle identifier mismatch' >&2; exit 1; fi; fi;"
@@ -123,6 +123,9 @@ extern "C" {
     fn MacActivateProcessByPid(pid: i32);
     fn MacIsScreenLocked() -> bool;
     fn MacDisableAppNapAndTermination();
+    fn MacPrepareMainRunLoop();
+    fn MacRunMainRunLoop();
+    fn MacStopMainRunLoop();
     fn MacCreateIdleSleepAssertion(reason: *const hbb_common::libc::c_char) -> u32;
     fn MacReleasePowerAssertion(assertion_id: u32);
     fn MacIsOnACPower() -> bool;
@@ -438,16 +441,26 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
         return false;
     };
 
+    let tray_plist_body = PRIVILEGES_SCRIPTS_DIR
+        .get_file("tray.plist")
+        .and_then(|f| f.contents_utf8())
+        .map(render_plist_for_current_app)
+        .unwrap_or_default();
+    let tray_plist_file = "/Library/LaunchAgents/work.kapi.kapidesk.tray.plist".to_owned();
+    let tray_label = "work.kapi.kapidesk.tray".to_owned();
+
     let agent_label = format!("{}_server", crate::get_full_name());
     std::thread::spawn(move || {
-        match std::process::Command::new("osascript")
-            .arg("-e")
+        let mut cmd = std::process::Command::new("osascript");
+        cmd.arg("-e")
             .arg(install_script_body)
             .arg(daemon_plist_body)
             .arg(agent_plist_body)
-            .arg(&get_active_username())
-            .status()
-        {
+            .arg(&get_active_username());
+        if !tray_plist_body.is_empty() {
+            cmd.arg(tray_plist_body);
+        }
+        match cmd.status() {
             Err(e) => {
                 log::error!("run osascript failed: {}", e);
             }
@@ -498,6 +511,23 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
                                 .args(["load", "-w", &agent_plist_file])
                                 .status()
                                 .ok();
+                        }
+                        if std::path::Path::new(&tray_plist_file).exists() {
+                            let tray_target = format!("{}/{}", gui_domain, tray_label);
+                            std::process::Command::new("launchctl")
+                                .args(["bootout", &tray_target])
+                                .status()
+                                .ok();
+                            let tray_bootstrapped = std::process::Command::new("launchctl")
+                                .args(["bootstrap", &gui_domain, &tray_plist_file])
+                                .status()
+                                .is_ok_and(|s| s.success());
+                            if !tray_bootstrapped {
+                                std::process::Command::new("launchctl")
+                                    .args(["load", "-w", &tray_plist_file])
+                                    .status()
+                                    .ok();
+                            }
                         }
                     } else {
                         std::process::Command::new("launchctl")
@@ -679,9 +709,15 @@ pub fn write_plists() -> ResultType<()> {
     else {
         bail!("Failed to read agent.plist");
     };
+    let tray_plist_path = "/Library/LaunchAgents/work.kapi.kapidesk.tray.plist";
     write_plist_atomically(&daemon_plist_path, &daemon_plist_body)?;
     write_plist_atomically(&agent_plist_path, &agent_plist_body)?;
-    log::info!("[write-plists] Wrote daemon and agent plists");
+    if let Some(tray_plist) = PRIVILEGES_SCRIPTS_DIR.get_file("tray.plist") {
+        if let Some(tray_plist_body) = tray_plist.contents_utf8().map(render_plist_for_current_app) {
+            write_plist_atomically(tray_plist_path, &tray_plist_body)?;
+        }
+    }
+    log::info!("[write-plists] Wrote daemon, agent, and tray plists");
     Ok(())
 }
 
@@ -728,8 +764,19 @@ pub fn uninstall_service(show_new_window: bool, sync: bool) -> bool {
                     }
                     crate::ipc::set_option("stop-service", "Y");
                     hbb_common::config::Config::set_option("stop-service".into(), "Y".into());
+                    let _ = kapidesk_xpc::send_rpc(
+                        &kapidesk_xpc::active_agent_mach_service(),
+                        false,
+                        &kapidesk_xpc::XpcRpcRequest::StopService,
+                        1000,
+                    );
                     let label = format!("{}_server", crate::get_full_name());
                     let uid = unsafe { hbb_common::libc::getuid() };
+                    if uid != 0 {
+                        let _ = std::process::Command::new("/bin/launchctl")
+                            .args(["bootout", &format!("gui/{}/work.kapi.kapidesk.tray", uid)])
+                            .status();
+                    }
                     let booted_out = if uid != 0 {
                         let target = format!("gui/{}/{}", uid, label);
                         std::process::Command::new("/bin/launchctl")
@@ -1169,15 +1216,44 @@ pub(crate) fn should_hold_idle_sleep_assertion(option_val: &str, on_ac_power: bo
     on_ac_power
 }
 
+/// Disables macOS App Nap, Sudden Termination, and Automatic Termination without
+/// acquiring a separate idle-system-sleep assertion (used by on-demand `--media-worker`).
+pub fn disable_macos_app_nap_and_termination() {
+    unsafe {
+        MacDisableAppNapAndTermination();
+    }
+}
+
+/// Resets the main-runloop stop flag before spawning the `--media-worker` background thread.
+pub fn prepare_macos_main_runloop() {
+    unsafe {
+        MacPrepareMainRunLoop();
+    }
+}
+
+/// Pumps the macOS main thread AppKit / CFRunLoop in `NSApplicationActivationPolicyProhibited`
+/// mode so `dispatch_sync(dispatch_get_main_queue())` (ScreenCaptureKit, PrivacyMode overlays,
+/// CGDisplay callbacks) never deadlocks during `--media-worker` sessions.
+pub fn run_macos_main_runloop() {
+    unsafe {
+        MacRunMainRunLoop();
+    }
+}
+
+/// Signals `run_macos_main_runloop()` to exit cleanly from any thread.
+pub fn stop_macos_main_runloop() {
+    unsafe {
+        MacStopMainRunLoop();
+    }
+}
+
 /// Disables macOS App Nap / Sudden Termination / Automatic Termination for the
 /// background `--server` process and holds a configurable
 /// `kIOPMAssertionTypePreventUserIdleSystemSleep` assertion (default enabled on
 /// AC power) so unattended macOS hosts stay reachable during idle periods.
 /// Decoupled from active-session `PreventUserIdleDisplaySleep` in `connection.rs`.
 pub fn start_macos_server_power_management() {
-    unsafe {
-        MacDisableAppNapAndTermination();
-    }
+    disable_macos_app_nap_and_termination();
     static POWER_GUARD_STARTED: std::sync::Once = std::sync::Once::new();
     POWER_GUARD_STARTED.call_once(|| {
         if let Err(err) = std::thread::Builder::new()
@@ -1973,18 +2049,30 @@ pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> Result
     // Backup current plists before overwriting — needed for restore on reload failure
     let daemon_plist_bak = format!("{}/daemon_plist.bak", tmp_dir);
     let agent_plist_bak = format!("{}/agent_plist.bak", tmp_dir);
+    let tray_plist = "/Library/LaunchAgents/work.kapi.kapidesk.tray.plist";
+    let tray_plist_bak = format!("{}/tray_plist.bak", tmp_dir);
+    let tray_label = "work.kapi.kapidesk.tray";
     // Backups are part of the update transaction. Do not allow the new
     // service binary to overwrite either live plist unless both installed
     // definitions have been captured successfully.
     backup_update_plist(&daemon_plist, &daemon_plist_bak)?;
     backup_update_plist(&agent_plist, &agent_plist_bak)?;
+    let tray_plist_existed = std::path::Path::new(tray_plist).exists();
+    if tray_plist_existed {
+        backup_update_plist(tray_plist, &tray_plist_bak)?;
+    }
 
-    // Ensure the staged release contains the service executable before we
-    // proceed. Plist generation itself is done in this already-root process;
-    // launching a freshly extracted service binary from /tmp is not required.
+    // Ensure the staged release contains the daemon/service executable before we
+    // proceed. Plist generation itself is done after the bundle is moved into place.
+    let new_daemon = format!("{}/Contents/MacOS/kapidesk-daemon", src_app);
     let new_service = format!("{}/Contents/MacOS/service", src_app);
-    if !std::path::Path::new(&new_service).is_file() {
-        bail!("[root-update] staged service binary is missing: {}", new_service);
+    if !std::path::Path::new(&new_daemon).is_file() && !std::path::Path::new(&new_service).is_file()
+    {
+        bail!(
+            "[root-update] staged daemon/service binary is missing: {} / {}",
+            new_daemon,
+            new_service
+        );
     }
     // The new binary writes its own plist definitions after the bundle is
     // moved into its final root-owned location.  This avoids executing code
@@ -2027,7 +2115,11 @@ bootstrap_agent() {{
     if [ "$agent_uid" != "0" ]; then
         launchctl bootstrap gui/"$agent_uid" "{agent_plist}" 2>/dev/null || \
             launchctl bootstrap user/"$agent_uid" "{agent_plist}" 2>/dev/null || \
-            launchctl load -w "{agent_plist}" 2>/dev/null
+            launchctl load -w "{agent_plist}" 2>/dev/null || return 1
+        if [ -f "{tray_plist}" ]; then
+            launchctl bootstrap gui/"$agent_uid" "{tray_plist}" 2>/dev/null || \
+                launchctl load -w "{tray_plist}" 2>/dev/null || true
+        fi
     else
         # At the login window there is no gui/0 domain.  launchctl load uses
         # the plist's LoginWindow/Aqua session policy instead.
@@ -2055,6 +2147,7 @@ bootout_agents() {{
     stopping_loginwindow_asid=""
     for agent_uid in {uid_list}; do
         if [ "$agent_uid" != "0" ]; then
+            launchctl bootout gui/"$agent_uid"/{tray_label} 2>/dev/null || true
             launchctl bootout gui/"$agent_uid"/{agent_label} 2>/dev/null || true
             launchctl bootout user/"$agent_uid"/{agent_label} 2>/dev/null || true
         else
@@ -2073,15 +2166,27 @@ bootout_agents() {{
         fi
     done
 }}
+agent_process_matches() {{
+    agent_uid="$1"
+    agent_pid="$2"
+    process_uid=$(ps -p "$agent_pid" -o uid= 2>/dev/null | tr -d '[:space:]')
+    process_args=$(ps -p "$agent_pid" -o args= 2>/dev/null || true)
+    [ "$process_uid" = "$agent_uid" ] || return 1
+    if printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/Contents/MacOS/kapidesk-agent" >/dev/null; then
+        return 0
+    fi
+    printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/Contents/MacOS/{app_name}" >/dev/null && \
+        printf '%s\n' "$process_args" | grep -E '(^|[[:space:]])--server([[:space:]]|$)' >/dev/null
+}}
 find_agent_pid() {{
     agent_uid="$1"
-    for candidate_pid in $(pgrep -u "$agent_uid" -x {app_name} 2>/dev/null || true); do
-        process_args=$(ps -p "$candidate_pid" -o args= 2>/dev/null || true)
-        if printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/Contents/MacOS/{app_name}" >/dev/null && \
-           printf '%s\n' "$process_args" | grep -E '(^|[[:space:]])--server([[:space:]]|$)' >/dev/null; then
-            printf '%s\n' "$candidate_pid"
-            return 0
-        fi
+    for proc_name in kapidesk-agent {app_name}; do
+        for candidate_pid in $(pgrep -u "$agent_uid" -x "$proc_name" 2>/dev/null || true); do
+            if agent_process_matches "$agent_uid" "$candidate_pid"; then
+                printf '%s\n' "$candidate_pid"
+                return 0
+            fi
+        done
     done
     return 1
 }}
@@ -2101,57 +2206,56 @@ agent_pid_for_uid() {{
     agent_uid="$1"
     if [ "$agent_uid" = "0" ]; then
         # LoginWindow agents have no ordinary gui/0 bootstrap domain. Locate
-        # the root-owned --server process and validate it below instead.
+        # the root-owned agent process and validate it below instead.
         find_agent_pid "$agent_uid"
     else
         launchd_agent_pid "$agent_uid"
     fi
 }}
-agent_process_matches() {{
-    agent_uid="$1"
-    agent_pid="$2"
-    process_uid=$(ps -p "$agent_pid" -o uid= 2>/dev/null | tr -d '[:space:]')
-    process_args=$(ps -p "$agent_pid" -o args= 2>/dev/null || true)
-    [ "$process_uid" = "$agent_uid" ] && \
-        printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/Contents/MacOS/{app_name}" >/dev/null && \
-        printf '%s\n' "$process_args" | grep -E '(^|[[:space:]])--server([[:space:]]|$)' >/dev/null
-}}
 capture_stopping_agent_pids() {{
     stopping_agent_pids=""
     for agent_uid in {uid_list}; do
-        for candidate_pid in $(pgrep -u "$agent_uid" -x {app_name} 2>/dev/null || true); do
-            if agent_process_matches "$agent_uid" "$candidate_pid"; then
-                stopping_agent_pids="$stopping_agent_pids $candidate_pid"
-            fi
+        for proc_name in kapidesk-agent {app_name}; do
+            for candidate_pid in $(pgrep -u "$agent_uid" -x "$proc_name" 2>/dev/null || true); do
+                if agent_process_matches "$agent_uid" "$candidate_pid"; then
+                    stopping_agent_pids="$stopping_agent_pids $candidate_pid"
+                fi
+            done
         done
     done
 }}
 terminate_agent_processes() {{
     for agent_uid in {uid_list}; do
-        for candidate_pid in $(pgrep -u "$agent_uid" -x {app_name} 2>/dev/null || true); do
-            if agent_process_matches "$agent_uid" "$candidate_pid"; then
-                kill -KILL "$candidate_pid" 2>/dev/null || true
-            fi
+        for proc_name in kapidesk-agent kapidesk-tray {app_name}; do
+            for candidate_pid in $(pgrep -u "$agent_uid" -x "$proc_name" 2>/dev/null || true); do
+                if [ "$proc_name" = "kapidesk-tray" ] || agent_process_matches "$agent_uid" "$candidate_pid"; then
+                    kill -KILL "$candidate_pid" 2>/dev/null || true
+                fi
+            done
         done
     done
 }}
 terminate_user_bundle_processes() {{
     for agent_uid in {uid_list}; do
-        for candidate_pid in $(pgrep -u "$agent_uid" -x {app_name} 2>/dev/null || true); do
-            process_args=$(ps -p "$candidate_pid" -o args= 2>/dev/null || true)
-            if printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/" >/dev/null; then
-                kill -KILL "$candidate_pid" 2>/dev/null || true
-            fi
+        for proc_name in {app_name} kapidesk-agent kapidesk-daemon kapidesk-tray service; do
+            for candidate_pid in $(pgrep -u "$agent_uid" -x "$proc_name" 2>/dev/null || true); do
+                process_args=$(ps -p "$candidate_pid" -o args= 2>/dev/null || true)
+                if printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/" >/dev/null; then
+                    kill -KILL "$candidate_pid" 2>/dev/null || true
+                fi
+            done
         done
     done
 }}
 user_bundle_processes_absent() {{
     for agent_uid in {uid_list}; do
-        for candidate_pid in $(pgrep -u "$agent_uid" -x {app_name} 2>/dev/null || true); do
-            process_args=$(ps -p "$candidate_pid" -o args= 2>/dev/null || true)
-            if printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/" >/dev/null; then
-                return 1
-            fi
+        for proc_name in {app_name} kapidesk-agent kapidesk-daemon kapidesk-tray service; do
+            for candidate_pid in $(pgrep -u "$agent_uid" -x "$proc_name" 2>/dev/null || true); do
+                process_args=$(ps -p "$candidate_pid" -o args= 2>/dev/null || true)
+                if printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/" >/dev/null; then
+                    return 1
+                fi
+            done
         done
     done
     return 0
@@ -2216,7 +2320,6 @@ capture_agent_snapshot() {{
     for agent_uid in {uid_list}; do
         agent_pid=$(agent_pid_for_uid "$agent_uid" || true)
         [ -n "$agent_pid" ] || return 1
-        [ -S "/tmp/{app_name}-$agent_uid/ipc" ] || return 1
         kill -0 "$agent_pid" 2>/dev/null || return 1
         agent_process_matches "$agent_uid" "$agent_pid" || return 1
         agent_pids="$agent_pids $agent_uid:$agent_pid"
@@ -2229,7 +2332,6 @@ agent_snapshot_stable() {{
         expected_pid=$(printf '%s\n' "$agent_entry" | cut -d: -f2)
         current_pid=$(agent_pid_for_uid "$agent_uid" || true)
         [ -n "$current_pid" ] && [ "$current_pid" = "$expected_pid" ] || return 1
-        [ -S "/tmp/{app_name}-$agent_uid/ipc" ] || return 1
         kill -0 "$current_pid" 2>/dev/null || return 1
         agent_process_matches "$agent_uid" "$current_pid" || return 1
     done
@@ -2251,7 +2353,6 @@ daemon_snapshot_stable() {{
     [ -n "$daemon_pid" ] && \
         [ "$stable_daemon_pid" = "$daemon_pid" ] && \
         printf '%s\n' "$stable_daemon_info" | grep -E '^[[:space:]]*state = running[[:space:]]*$' >/dev/null && \
-        [ -S "/tmp/{app_name}-service/ipc_service" ] && \
         kill -0 "$daemon_pid" 2>/dev/null
 }}
 daemon_ready() {{
@@ -2261,7 +2362,6 @@ daemon_ready() {{
         daemon_pid=$(printf '%s\n' "$daemon_info" | awk '/^[[:space:]]*pid = / {{print $3; exit}}')
         if [ -n "$daemon_pid" ] && \
            printf '%s\n' "$daemon_info" | grep -E '^[[:space:]]*state = running[[:space:]]*$' >/dev/null && \
-           [ -S "/tmp/{app_name}-service/ipc_service" ] && \
            kill -0 "$daemon_pid" 2>/dev/null; then
             sleep 2
             daemon_snapshot_stable && return 0
@@ -2296,7 +2396,9 @@ stop_daemon() {{
     return 1
 }}
 write_new_plists() {{
-    /Applications/{app_name}.app/Contents/MacOS/service --write-plists \
+    plist_helper="/Applications/{app_name}.app/Contents/MacOS/kapidesk-daemon"
+    [ -x "$plist_helper" ] || plist_helper="/Applications/{app_name}.app/Contents/MacOS/service"
+    "$plist_helper" --write-plists \
         >"{tmp_dir}/write-plists.log" 2>&1 &
     write_pid=$!
     for _ in $(/usr/bin/seq 1 60); do
@@ -2348,6 +2450,11 @@ rollback_transaction() {{
     restore_old_bundle || restore_failed=1
     cp "{daemon_plist_bak}" "{daemon_plist}" || restore_failed=1
     cp "{agent_plist_bak}" "{agent_plist}" || restore_failed=1
+    if [ "{tray_plist_existed}" = "1" ]; then
+        cp "{tray_plist_bak}" "{tray_plist}" || restore_failed=1
+    else
+        rm -f "{tray_plist}" || restore_failed=1
+    fi
     touch /var/root/.rustdeskupdate_failed || restore_failed=1
     if ! launchctl load -w "{daemon_plist}" 2>/dev/null && \
        ! launchctl bootstrap system "{daemon_plist}" 2>/dev/null; then
@@ -2372,7 +2479,7 @@ for agent_uid in {uid_list}; do
     for pid in $(pgrep -u "$agent_uid" -x {app_name} || true); do
         process_args=$(ps -p "$pid" -o args= 2>/dev/null || true)
         if printf '%s\n' "$process_args" | grep -F "/Applications/{app_name}.app/" >/dev/null && \
-           ! printf '%s\n' "$process_args" | grep -E "(^|[[:space:]])(--server|--service|--update)([[:space:]]|$)" >/dev/null; then
+           ! printf '%s\n' "$process_args" | grep -E "(^|[[:space:]])(--server|--service|--update|--media-worker|--cm|--tray)([[:space:]]|$)" >/dev/null; then
             gui_uids="$gui_uids $agent_uid"
             break
         fi
@@ -2441,13 +2548,20 @@ if ! chown root:wheel {app_bundle} || \
    ! chmod 755 {app_bundle}/Contents || \
    ! chown root:wheel {app_bundle}/Contents/MacOS || \
    ! chmod 755 {app_bundle}/Contents/MacOS || \
-   ! chown root:wheel {app_bundle}/Contents/MacOS/service || \
-   ! chmod 755 {app_bundle}/Contents/MacOS/service || \
    ! chown root:wheel {app_bundle}/Contents/MacOS/{app_name} || \
    ! chmod 755 {app_bundle}/Contents/MacOS/{app_name}; then
     echo "[root-update] hardening failed, restoring backup" >> {tmp_dir}/rustdesk_root_update.log
     exit 1
 fi
+for helper_bin in service kapidesk-daemon kapidesk-agent kapidesk-tray; do
+    if [ -e "{app_bundle}/Contents/MacOS/$helper_bin" ]; then
+        if ! chown root:wheel "{app_bundle}/Contents/MacOS/$helper_bin" || \
+           ! chmod 755 "{app_bundle}/Contents/MacOS/$helper_bin"; then
+            echo "[root-update] hardening failed for $helper_bin, restoring backup" >> {tmp_dir}/rustdesk_root_update.log
+            exit 1
+        fi
+    fi
+done
 # Generate launchd definitions from the new, final-location binary.  The
 # subprocess is bounded and its output is retained for diagnosis; failure
 # causes the existing bundle/plists to be restored by the EXIT trap.
@@ -2503,6 +2617,10 @@ rm -rf {tmp_dir}
         agent_label = agent_label,
         daemon_plist_bak = daemon_plist_bak,
         agent_plist_bak = agent_plist_bak,
+        tray_plist = tray_plist,
+        tray_plist_bak = tray_plist_bak,
+        tray_label = tray_label,
+        tray_plist_existed = if tray_plist_existed { "1" } else { "0" },
     );
 
     {
@@ -2619,6 +2737,7 @@ pub fn is_macos_background_helper_arg(arg: &str) -> bool {
     matches!(
         arg,
         "--server"
+            | "--media-worker"
             | "--cm"
             | "--tray"
             | "--service"
@@ -3075,28 +3194,28 @@ mod update_tests {
         assert!(daemon_kapi.contains("<string>com.carriez.RustDesk_service</string>"));
         assert!(daemon_kapi.contains("<string>work.kapi.kapidesk</string>"));
         assert!(
-            daemon_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/service</string>")
+            daemon_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/kapidesk-daemon</string>")
         );
         assert!(daemon_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/</string>"));
         assert!(!daemon_kapi.contains("/Applications/RustDesk.app"));
         assert_eq!(
             extract_plist_executable_from_xml(&daemon_kapi),
             Some(PathBuf::from(
-                "/Applications/KapiDesk.app/Contents/MacOS/service"
+                "/Applications/KapiDesk.app/Contents/MacOS/kapidesk-daemon"
             ))
         );
 
         assert!(agent_kapi.contains("<string>com.carriez.RustDesk_server</string>"));
         assert!(agent_kapi.contains("<string>work.kapi.kapidesk</string>"));
         assert!(
-            agent_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/RustDesk</string>")
+            agent_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/kapidesk-agent</string>")
         );
         assert!(agent_kapi.contains("<string>/Applications/KapiDesk.app/Contents/MacOS/</string>"));
         assert!(!agent_kapi.contains("/Applications/RustDesk.app"));
         assert_eq!(
             extract_plist_executable_from_xml(&agent_kapi),
             Some(PathBuf::from(
-                "/Applications/KapiDesk.app/Contents/MacOS/RustDesk"
+                "/Applications/KapiDesk.app/Contents/MacOS/kapidesk-agent"
             ))
         );
 
@@ -3113,7 +3232,7 @@ mod update_tests {
         assert_eq!(
             extract_plist_executable_from_xml(&daemon_rd),
             Some(PathBuf::from(
-                "/Applications/RustDesk.app/Contents/MacOS/service"
+                "/Applications/RustDesk.app/Contents/MacOS/kapidesk-daemon"
             ))
         );
     }
@@ -3266,6 +3385,7 @@ mod update_tests {
         assert!(rendered.contains("/var/root/Library/Preferences/com.carriez.RustDesk"));
         assert!(rendered.contains("/Library/LaunchDaemons/com.carriez.RustDesk_service.plist"));
         assert!(rendered.contains("/Library/LaunchAgents/com.carriez.RustDesk_server.plist"));
+        assert!(rendered.contains("/Library/LaunchAgents/work.kapi.kapidesk.tray.plist"));
         assert!(rendered.contains("launchctl print system/com.carriez.RustDesk_service"));
         assert!(rendered.contains("launchctl bootstrap system /Library/LaunchDaemons/com.carriez.RustDesk_service.plist"));
     }
@@ -3274,6 +3394,7 @@ mod update_tests {
     fn macos_background_helper_arg_classification() {
         for flag in [
             "--server",
+            "--media-worker",
             "--cm",
             "--tray",
             "--service",
@@ -3327,7 +3448,8 @@ mod update_tests {
         assert!(rendered_agent.contains("<key>KeepAlive</key>\n        <true/>"));
         assert!(!rendered_agent.contains("SuccessfulExit"));
         assert!(rendered_agent.contains("<key>ProcessType</key>\n        <string>Interactive</string>"));
-        assert!(rendered_agent.contains("/Applications/KapiDesk.app/Contents/MacOS/RustDesk"));
+        assert!(rendered_agent.contains("/Applications/KapiDesk.app/Contents/MacOS/kapidesk-agent"));
+        assert!(rendered_agent.contains("<key>work.kapi.kapidesk.agent</key>"));
 
         let daemon = PRIVILEGES_SCRIPTS_DIR
             .get_file("daemon.plist")
@@ -3343,6 +3465,23 @@ mod update_tests {
         assert!(rendered_daemon.contains("<key>ProcessType</key>\n        <string>Interactive</string>"));
         assert!(rendered_daemon.contains("<string>/dev/null</string>"));
         assert!(!rendered_daemon.contains("/var/log/rustdesk_service."));
+        assert!(rendered_daemon.contains("/Applications/KapiDesk.app/Contents/MacOS/kapidesk-daemon"));
+        assert!(rendered_daemon.contains("<key>work.kapi.kapidesk.daemon</key>"));
+
+        let tray = PRIVILEGES_SCRIPTS_DIR
+            .get_file("tray.plist")
+            .unwrap()
+            .contents_utf8()
+            .unwrap();
+        let rendered_tray = render_plist_for_app_bundle(
+            tray,
+            "RustDesk",
+            Some("work.kapi.kapidesk"),
+            Path::new("/Applications/KapiDesk.app"),
+        );
+        assert!(rendered_tray.contains("/Applications/KapiDesk.app/Contents/MacOS/kapidesk-tray"));
+        assert!(rendered_tray.contains("<key>KeepAlive</key>\n        <true/>"));
+        assert!(!rendered_tray.contains("LoginWindow"));
 
         let uninstall = PRIVILEGES_SCRIPTS_DIR
             .get_file("uninstall.scpt")

@@ -382,6 +382,8 @@ pub struct Connection<'a> {
     inner: ConnInner,
     display_idx: usize,
     stream: &'a mut Stream,
+    delegated_webrtc: bool,
+    delegated_webrtc_secured: bool,
     server: super::ServerPtrWeak,
     hash: Hash,
     read_jobs: Vec<fs::TransferJob>,
@@ -600,7 +602,10 @@ impl Connection<'_> {
             control_permissions,
             controlled_context,
             is_kcp,
+            delegated_webrtc_dtls_fingerprint,
+            delegated_webrtc_secured,
         } = meta;
+        let delegated_webrtc = delegated_webrtc_dtls_fingerprint.is_some();
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
         let control_permissions = None;
@@ -649,6 +654,8 @@ impl Connection<'_> {
             // with the primary index returned with the refreshed display snapshot.
             display_idx: 0,
             stream,
+            delegated_webrtc,
+            delegated_webrtc_secured,
             server,
             hash,
             read_jobs: Vec::new(),
@@ -1613,7 +1620,12 @@ impl Connection<'_> {
         }
         log::info!("#{} connection loop exited", id);
         let close_timeout = if conn.sent_final_message {
-            peer_close_timeout(conn.stream, is_kcp, manual_disconnect, conn.authorized)
+            peer_close_timeout(
+                conn.stream,
+                is_kcp || conn.delegated_webrtc,
+                manual_disconnect,
+                conn.authorized,
+            )
         } else {
             None
         };
@@ -3569,11 +3581,16 @@ impl Connection<'_> {
         true
     }
 
+    #[inline]
+    pub(super) fn is_stream_secured(&self) -> bool {
+        self.stream.is_secured() || self.delegated_webrtc_secured
+    }
+
     /// Sends current lock-screen & Keychain auto-unlock status exclusively to authenticated,
     /// E2E-encrypted same-account `owner` remote desktop sessions on supported hosts (macOS).
     async fn send_kapi_remote_auto_unlock_state(&mut self, allow_prompt: bool) {
         if !crate::kapi_privacy_guard::is_remote_auto_unlock_supported_platform()
-            || !self.stream.is_secured()
+            || !self.is_stream_secured()
             || !self.is_authed_remote_conn()
             || self.kapi_ticket_scope.as_deref() != Some("owner")
             || !self.peer_keyboard_enabled()
@@ -3665,7 +3682,7 @@ impl Connection<'_> {
         // spawning external OS subprocesses (`is_prelogin`).
         if let Err(err_code) = crate::kapi_privacy_guard::evaluate_remote_auto_unlock_access(
             crate::kapi_privacy_guard::is_remote_auto_unlock_supported_platform(),
-            self.stream.is_secured(),
+            self.is_stream_secured(),
             self.is_authed_remote_conn(),
             self.kapi_ticket_scope.as_deref(),
             self.peer_keyboard_enabled(),
