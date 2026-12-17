@@ -287,24 +287,27 @@ void main() {
         },
       );
 
-      // 1. Collapse to capsule (268x52)
+      final capsuleWindowSize = resolveKapiCmCapsuleWindowSize();
+      final edgeEarWindowSize = resolveKapiCmEdgeEarWindowSize();
+
+      // 1. Collapse to platform-aware capsule outer window (284x60 on Windows, 268x52 elsewhere)
       await ctrl.setCollapsed(
         true,
         canCollapseNow: () => !chatOpen,
         isChatOpenNow: () => chatOpen,
       );
-      expect(sizes, [kKapiCmCapsuleWindowSize]);
+      expect(sizes, [capsuleWindowSize]);
       expect(ctrl.collapsed, isTrue);
       expect(ctrl.edgeHidden, isFalse);
 
-      // 2. Auto-hide to right-edge ear (48x52) while chat opens mid-flight
+      // 2. Auto-hide to platform-aware right-edge ear outer window (64x60 on Windows, 48x52 elsewhere) while chat opens mid-flight
       final edgeFuture = ctrl.setEdgeHidden(
         true,
         canCollapseNow: () => !chatOpen,
         isChatOpenNow: () => chatOpen,
       );
       await Future<void>.delayed(Duration.zero);
-      expect(sizes, [kKapiCmCapsuleWindowSize, kKapiCmEdgeEarWindowSize]);
+      expect(sizes, [capsuleWindowSize, edgeEarWindowSize]);
 
       chatOpen = true;
       gate.complete();
@@ -314,8 +317,8 @@ void main() {
       expect(
         sizes,
         [
-          kKapiCmCapsuleWindowSize,
-          kKapiCmEdgeEarWindowSize,
+          capsuleWindowSize,
+          edgeEarWindowSize,
           kConnectionManagerWindowSizeOpenChat,
         ],
       );
