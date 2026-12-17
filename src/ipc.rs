@@ -382,6 +382,17 @@ pub enum Data {
         by_name: String,
         by_platform: String,
         by_owner: bool,
+        same_account: bool,
+    },
+    KapiPeerJoined {
+        by_conn_id: i32,
+        by_name: String,
+        by_platform: String,
+        by_actor_name: String,
+        by_owner: bool,
+        same_account: bool,
+        view_only: bool,
+        active_count: usize,
     },
     KapiRemoteDisconnect,
     #[cfg(windows)]

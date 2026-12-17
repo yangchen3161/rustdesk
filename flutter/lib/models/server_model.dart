@@ -484,7 +484,7 @@ class ServerModel with ChangeNotifier {
     WakelockManager.disable(_wakelockKey);
   }
 
-  fetchID() async {
+  Future<void> fetchID() async {
     final id = await bind.mainGetMyId();
     if (id != _serverId.id) {
       _serverId.id = id;

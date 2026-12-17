@@ -548,24 +548,37 @@ pub(crate) fn transfer_privacy_from_displaced_kapi_takeover_remote(
     }
 }
 
-/// Atomically evaluates KapiDesk cross-device takeover, transfers `PRIVACY_MODE` &
-/// `AUTO_UNLOCKED_CONN_IDS` ownership from displaced older remote connections, and
-/// returns `(decision, displaced_senders, privacy_transferred)` — all under the
-/// canonical lock order `PRIVACY_MODE -> AUTHED_CONNS -> AUTO_UNLOCKED_CONN_IDS`.
+/// Result of atomically evaluating and committing a KapiDesk remote admission under
+/// the canonical lock order `PRIVACY_MODE -> AUTHED_CONNS -> PRIVACY_CO_OWNERS -> AUTO_UNLOCKED_CONN_IDS`.
 ///
-/// Only inserts `candidate_conn` into `AUTHED_CONNS` when the decision is
-/// `AllowNormal` or `AllowTakeover`.
+/// `candidate_conn` is inserted into `AUTHED_CONNS` only when `decision` is
+/// `AllowNormal`, `AllowCoConnect`, or `AllowTakeover`.
 #[cfg(not(target_os = "ios"))]
+pub(crate) struct KapiRemoteAdmissionResult {
+    pub decision: crate::kapi_takeover::TakeoverDecision,
+    pub displaced_senders: Vec<(
+        i32,
+        Option<String>,
+        hbb_common::tokio::sync::mpsc::UnboundedSender<crate::ipc::Data>,
+    )>,
+    pub co_connect_notify_senders: Vec<(
+        i32,
+        Option<String>,
+        hbb_common::tokio::sync::mpsc::UnboundedSender<crate::ipc::Data>,
+    )>,
+    pub active_remote_count: usize,
+    pub privacy_transferred: bool,
+    pub privacy_shared: bool,
+}
+
+#[cfg(not(target_os = "ios"))]
+#[allow(dead_code)]
 pub(crate) fn admit_and_commit_kapi_remote_takeover(
     candidate_conn: crate::server::AuthedConn,
     incoming_actor_id: &str,
     incoming_scope: &str,
     incoming_force_takeover: bool,
-) -> (
-    crate::kapi_takeover::TakeoverDecision,
-    Vec<(i32, hbb_common::tokio::sync::mpsc::UnboundedSender<crate::ipc::Data>)>,
-    bool,
-) {
+) -> KapiRemoteAdmissionResult {
     admit_and_commit_kapi_remote_takeover_with_mode(
         candidate_conn,
         incoming_actor_id,
@@ -577,22 +590,20 @@ pub(crate) fn admit_and_commit_kapi_remote_takeover(
 
 #[cfg(not(target_os = "ios"))]
 pub(crate) fn admit_and_commit_kapi_remote_takeover_with_mode(
-    candidate_conn: crate::server::AuthedConn,
+    mut candidate_conn: crate::server::AuthedConn,
     incoming_actor_id: &str,
     incoming_scope: &str,
     incoming_force_takeover: bool,
     join_mode: crate::kapi_takeover::JoinMode,
-) -> (
-    crate::kapi_takeover::TakeoverDecision,
-    Vec<(i32, hbb_common::tokio::sync::mpsc::UnboundedSender<crate::ipc::Data>)>,
-    bool,
-) {
+) -> KapiRemoteAdmissionResult {
     use crate::kapi_takeover::{
-        evaluate_remote_takeover_with_mode, ActiveRemoteSnapshot, TakeoverDecision,
+        evaluate_remote_takeover_for_peer, ActiveRemoteSnapshot, TakeoverDecision,
     };
     use crate::server::{AuthConnType, AUTHED_CONNS};
 
     let new_conn_id = candidate_conn.conn_id;
+    let incoming_peer_id = candidate_conn.controller_peer_id.clone();
+    let incoming_session_key = candidate_conn.session_key.clone();
     let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
     let privacy_owner_id = privacy_mode_lock
         .as_ref()
@@ -610,15 +621,18 @@ pub(crate) fn admit_and_commit_kapi_remote_takeover_with_mode(
             actor_username: c.kapi_actor_username.clone(),
             actor_name: c.kapi_actor_name.clone(),
             actor_scope: c.kapi_actor_scope.clone(),
+            controller_peer_id: c.controller_peer_id.clone(),
             controller_name: c.controller_name.clone(),
             controller_platform: c.controller_platform.clone(),
+            is_same_session: c.session_key == incoming_session_key,
         })
         .collect();
 
-    let decision = evaluate_remote_takeover_with_mode(
+    let decision = evaluate_remote_takeover_for_peer(
         new_conn_id,
         incoming_actor_id,
         incoming_scope,
+        &incoming_peer_id,
         incoming_force_takeover,
         join_mode,
         &live_remotes,
@@ -628,22 +642,105 @@ pub(crate) fn admit_and_commit_kapi_remote_takeover_with_mode(
     match &decision {
         TakeoverDecision::AllowNormal => {
             authed_conns.push(candidate_conn);
-            (decision, Vec::new(), false)
+            KapiRemoteAdmissionResult {
+                decision,
+                displaced_senders: Vec::new(),
+                co_connect_notify_senders: Vec::new(),
+                active_remote_count: 1,
+                privacy_transferred: false,
+                privacy_shared: false,
+            }
         }
-        TakeoverDecision::AllowCoConnect { share_privacy } => {
+        TakeoverDecision::AllowCoConnect {
+            share_privacy,
+            replaced_same_device_ids,
+            notify_peers,
+        } => {
             let share_privacy = *share_privacy;
+            let notify_peers = *notify_peers;
+            let displaced_senders: Vec<_> = if replaced_same_device_ids.is_empty() {
+                Vec::new()
+            } else {
+                authed_conns
+                    .iter()
+                    .filter(|c| {
+                        c.conn_type == AuthConnType::Remote
+                            && replaced_same_device_ids.contains(&c.conn_id)
+                    })
+                    .map(|c| (c.conn_id, c.kapi_actor_user_id.clone(), c.sender.clone()))
+                    .collect()
+            };
+            let co_connect_notify_senders: Vec<_> = if notify_peers {
+                authed_conns
+                    .iter()
+                    .filter(|c| {
+                        c.conn_type == AuthConnType::Remote
+                            && c.conn_id != new_conn_id
+                            && c.session_key != incoming_session_key
+                            && !replaced_same_device_ids.contains(&c.conn_id)
+                    })
+                    .map(|c| (c.conn_id, c.kapi_actor_user_id.clone(), c.sender.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // Any connection admitted via AllowCoConnect (including a primary controller
+            // auto-reconnecting while a co-connected peer is live) must record
+            // kapi_co_connect = true so it never falsely supersedes the live co-connected peer.
+            candidate_conn.kapi_co_connect = true;
             authed_conns.push(candidate_conn);
-            if share_privacy {
-                PRIVACY_CO_OWNERS.lock().unwrap().insert(new_conn_id);
-                if let Some(owner_id) = privacy_owner_id {
+            let active_remote_count = authed_conns
+                .iter()
+                .filter(|c| {
+                    c.conn_type == AuthConnType::Remote
+                        && !replaced_same_device_ids.contains(&c.conn_id)
+                })
+                .count();
+            let mut co_owners = PRIVACY_CO_OWNERS.lock().unwrap();
+            let mut privacy_transferred = false;
+            if let Some(owner_id) = privacy_owner_id {
+                if replaced_same_device_ids.contains(&owner_id) {
+                    if let Some(mode) = privacy_mode_lock.as_mut() {
+                        if mode.transfer_conn_id(owner_id, new_conn_id) {
+                            privacy_transferred = true;
+                        }
+                    }
                     crate::kapi_privacy_guard::propagate_session_auto_unlocked(
                         owner_id,
                         new_conn_id,
                         false,
                     );
+                } else if share_privacy {
+                    co_owners.insert(new_conn_id);
+                    // Non-destructive copy: keep `owner_id` marked in AUTO_UNLOCKED_CONN_IDS
+                    // so lock-before-lift security and subsequent co-connects remain intact.
+                    let _ = crate::kapi_privacy_guard::copy_session_auto_unlocked(
+                        owner_id,
+                        new_conn_id,
+                    );
                 }
             }
-            (decision, Vec::new(), share_privacy)
+            for &old_id in replaced_same_device_ids {
+                co_owners.remove(&old_id);
+                if Some(old_id) != privacy_owner_id {
+                    crate::kapi_privacy_guard::propagate_session_auto_unlocked(
+                        old_id,
+                        new_conn_id,
+                        false,
+                    );
+                }
+            }
+            if privacy_transferred {
+                co_owners.remove(&new_conn_id);
+            }
+            KapiRemoteAdmissionResult {
+                decision,
+                displaced_senders,
+                co_connect_notify_senders,
+                active_remote_count,
+                privacy_transferred,
+                privacy_shared: share_privacy && !privacy_transferred,
+            }
         }
         TakeoverDecision::AllowTakeover {
             displaced_conn_ids, ..
@@ -674,92 +771,241 @@ pub(crate) fn admit_and_commit_kapi_remote_takeover_with_mode(
                 .filter(|c| {
                     c.conn_type == AuthConnType::Remote && displaced_conn_ids.contains(&c.conn_id)
                 })
-                .map(|c| (c.conn_id, c.sender.clone()))
+                .map(|c| (c.conn_id, c.kapi_actor_user_id.clone(), c.sender.clone()))
                 .collect();
-            (decision, displaced_senders, privacy_transferred)
+            KapiRemoteAdmissionResult {
+                decision,
+                displaced_senders,
+                co_connect_notify_senders: Vec::new(),
+                active_remote_count: 1,
+                privacy_transferred,
+                privacy_shared: false,
+            }
         }
         TakeoverDecision::SupersededByNewer
         | TakeoverDecision::RequireOwnerConfirm { .. }
-        | TakeoverDecision::RejectOccupiedByOther { .. } => (decision, Vec::new(), false),
+        | TakeoverDecision::RejectOccupiedByOther { .. } => KapiRemoteAdmissionResult {
+            decision,
+            displaced_senders: Vec::new(),
+            co_connect_notify_senders: Vec::new(),
+            active_remote_count: live_remotes.len(),
+            privacy_transferred: false,
+            privacy_shared: false,
+        },
     }
 }
 
-/// Atomically admits an authenticated password/trusted-device remote session (without an
+/// Atomically admits an authenticated password/trusted-device/click remote session (without an
 /// Ed25519 account ticket) under `PRIVACY_MODE -> AUTHED_CONNS -> PRIVACY_CO_OWNERS -> AUTO_UNLOCKED_CONN_IDS`:
-/// - In `CoConnect`/`ViewOnly` mode: joins concurrently and shares any active Privacy Mode shield.
-/// - In `Takeover` mode when Privacy Mode is active or `incoming_force_takeover` is set:
-///   displaces existing remote sessions and seamlessly transfers the Privacy Mode shield
-///   without lifting the screen shield or failing with "Someone turns on privacy mode, exit".
-/// Returns `(displaced_senders, privacy_transferred, privacy_shared)`.
+/// - When no other remote session exists: admits normally (`AllowNormal`).
+/// - When physically authorized at the host (`from_host_authorize_or_switch`, non-privacy): joins
+///   concurrently without kicking existing sessions and notifies live peers via `KapiPeerJoined`.
+/// - When a verified `owner` Ed25519 session is active and not host-authorized: fails closed
+///   with `RejectOccupiedByOther` so password peers cannot hijack owner sessions or Privacy Guard.
+/// - Against other password/legacy sessions: auto-resumes same-session reconnects, supports
+///   explicit `CoConnect`/`ViewOnly` or `force_takeover`, and prompts `RequireOwnerConfirm` otherwise.
 #[cfg(not(target_os = "ios"))]
 pub(crate) fn admit_and_commit_password_remote(
-    candidate_conn: crate::server::AuthedConn,
+    mut candidate_conn: crate::server::AuthedConn,
     incoming_force_takeover: bool,
     join_mode: crate::kapi_takeover::JoinMode,
-) -> (
-    Vec<(i32, hbb_common::tokio::sync::mpsc::UnboundedSender<crate::ipc::Data>)>,
-    bool,
-    bool,
-) {
+    from_host_authorize_or_switch: bool,
+) -> KapiRemoteAdmissionResult {
+    use crate::kapi_takeover::{
+        evaluate_password_remote_join, ActiveRemoteSnapshot, TakeoverDecision,
+    };
     use crate::server::{AuthConnType, AUTHED_CONNS};
 
     let new_conn_id = candidate_conn.conn_id;
+    let incoming_session_key = candidate_conn.session_key.clone();
     let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
     let privacy_owner_id = privacy_mode_lock
         .as_ref()
         .map(|m| m.pre_conn_id())
         .filter(|&id| id != INVALID_PRIVACY_MODE_CONN_ID);
+    let privacy_active = privacy_owner_id.is_some();
 
     let mut authed_conns = AUTHED_CONNS.lock().unwrap();
-    if join_mode.is_co_connect() {
-        authed_conns.push(candidate_conn);
-        if let Some(owner_id) = privacy_owner_id {
-            PRIVACY_CO_OWNERS.lock().unwrap().insert(new_conn_id);
-            crate::kapi_privacy_guard::propagate_session_auto_unlocked(
-                owner_id,
-                new_conn_id,
-                false,
-            );
-            return (Vec::new(), false, true);
-        }
-        return (Vec::new(), false, false);
-    }
-
-    let should_displace = privacy_owner_id.is_some() || incoming_force_takeover;
-    if !should_displace {
-        authed_conns.push(candidate_conn);
-        return (Vec::new(), false, false);
-    }
-
-    let displaced_ids: Vec<i32> = authed_conns
+    let live_remotes: Vec<ActiveRemoteSnapshot> = authed_conns
         .iter()
         .filter(|c| c.conn_type == AuthConnType::Remote && c.conn_id != new_conn_id)
-        .map(|c| c.conn_id)
+        .map(|c| ActiveRemoteSnapshot {
+            conn_id: c.conn_id,
+            actor_user_id: c.kapi_actor_user_id.clone(),
+            actor_username: c.kapi_actor_username.clone(),
+            actor_name: c.kapi_actor_name.clone(),
+            actor_scope: c.kapi_actor_scope.clone(),
+            controller_peer_id: c.controller_peer_id.clone(),
+            controller_name: c.controller_name.clone(),
+            controller_platform: c.controller_platform.clone(),
+            is_same_session: c.session_key == incoming_session_key,
+        })
         .collect();
-    authed_conns.push(candidate_conn);
 
-    let mut co_owners = PRIVACY_CO_OWNERS.lock().unwrap();
-    let mut privacy_transferred = false;
-    if let Some(owner_id) = privacy_owner_id {
-        if let Some(mode) = privacy_mode_lock.as_mut() {
-            if mode.transfer_conn_id(owner_id, new_conn_id) {
-                privacy_transferred = true;
+    let decision = evaluate_password_remote_join(
+        new_conn_id,
+        incoming_force_takeover,
+        join_mode,
+        from_host_authorize_or_switch,
+        &live_remotes,
+        privacy_active,
+    );
+
+    match &decision {
+        TakeoverDecision::AllowNormal => {
+            authed_conns.push(candidate_conn);
+            KapiRemoteAdmissionResult {
+                decision,
+                displaced_senders: Vec::new(),
+                co_connect_notify_senders: Vec::new(),
+                active_remote_count: 1,
+                privacy_transferred: false,
+                privacy_shared: false,
             }
         }
-        crate::kapi_privacy_guard::propagate_session_auto_unlocked(owner_id, new_conn_id, false);
+        TakeoverDecision::AllowCoConnect {
+            share_privacy,
+            replaced_same_device_ids,
+            notify_peers,
+        } => {
+            let share_privacy = *share_privacy;
+            let notify_peers = *notify_peers;
+            let displaced_senders: Vec<_> = if replaced_same_device_ids.is_empty() {
+                Vec::new()
+            } else {
+                authed_conns
+                    .iter()
+                    .filter(|c| {
+                        c.conn_type == AuthConnType::Remote
+                            && replaced_same_device_ids.contains(&c.conn_id)
+                    })
+                    .map(|c| (c.conn_id, c.kapi_actor_user_id.clone(), c.sender.clone()))
+                    .collect()
+            };
+            let co_connect_notify_senders: Vec<_> = if notify_peers {
+                authed_conns
+                    .iter()
+                    .filter(|c| {
+                        c.conn_type == AuthConnType::Remote
+                            && c.conn_id != new_conn_id
+                            && c.session_key != incoming_session_key
+                            && !replaced_same_device_ids.contains(&c.conn_id)
+                    })
+                    .map(|c| (c.conn_id, c.kapi_actor_user_id.clone(), c.sender.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // Any connection admitted via AllowCoConnect (including a primary controller
+            // auto-reconnecting while a co-connected peer is live) must record
+            // kapi_co_connect = true so it never falsely supersedes the live co-connected peer.
+            candidate_conn.kapi_co_connect = true;
+            authed_conns.push(candidate_conn);
+            let active_remote_count = authed_conns
+                .iter()
+                .filter(|c| {
+                    c.conn_type == AuthConnType::Remote
+                        && !replaced_same_device_ids.contains(&c.conn_id)
+                })
+                .count();
+            let mut co_owners = PRIVACY_CO_OWNERS.lock().unwrap();
+            let mut privacy_transferred = false;
+            if let Some(owner_id) = privacy_owner_id {
+                if replaced_same_device_ids.contains(&owner_id) {
+                    if let Some(mode) = privacy_mode_lock.as_mut() {
+                        if mode.transfer_conn_id(owner_id, new_conn_id) {
+                            privacy_transferred = true;
+                        }
+                    }
+                    crate::kapi_privacy_guard::propagate_session_auto_unlocked(
+                        owner_id,
+                        new_conn_id,
+                        false,
+                    );
+                } else if share_privacy {
+                    co_owners.insert(new_conn_id);
+                    let _ = crate::kapi_privacy_guard::copy_session_auto_unlocked(
+                        owner_id,
+                        new_conn_id,
+                    );
+                }
+            }
+            for &old_id in replaced_same_device_ids {
+                co_owners.remove(&old_id);
+                if Some(old_id) != privacy_owner_id {
+                    crate::kapi_privacy_guard::propagate_session_auto_unlocked(
+                        old_id,
+                        new_conn_id,
+                        false,
+                    );
+                }
+            }
+            if privacy_transferred {
+                co_owners.remove(&new_conn_id);
+            }
+            KapiRemoteAdmissionResult {
+                decision,
+                displaced_senders,
+                co_connect_notify_senders,
+                active_remote_count,
+                privacy_transferred,
+                privacy_shared: share_privacy && !privacy_transferred,
+            }
+        }
+        TakeoverDecision::AllowTakeover {
+            displaced_conn_ids, ..
+        } => {
+            authed_conns.push(candidate_conn);
+            let mut co_owners = PRIVACY_CO_OWNERS.lock().unwrap();
+            let mut privacy_transferred = false;
+            if let Some(owner_id) = privacy_owner_id {
+                if let Some(mode) = privacy_mode_lock.as_mut() {
+                    if mode.transfer_conn_id(owner_id, new_conn_id) {
+                        privacy_transferred = true;
+                    }
+                }
+                crate::kapi_privacy_guard::propagate_session_auto_unlocked(
+                    owner_id,
+                    new_conn_id,
+                    false,
+                );
+            }
+            for &old_id in displaced_conn_ids {
+                co_owners.remove(&old_id);
+                crate::kapi_privacy_guard::propagate_session_auto_unlocked(
+                    old_id,
+                    new_conn_id,
+                    false,
+                );
+            }
+            co_owners.remove(&new_conn_id);
+            let displaced_senders = authed_conns
+                .iter()
+                .filter(|c| {
+                    c.conn_type == AuthConnType::Remote && displaced_conn_ids.contains(&c.conn_id)
+                })
+                .map(|c| (c.conn_id, c.kapi_actor_user_id.clone(), c.sender.clone()))
+                .collect();
+            KapiRemoteAdmissionResult {
+                decision,
+                displaced_senders,
+                co_connect_notify_senders: Vec::new(),
+                active_remote_count: 1,
+                privacy_transferred,
+                privacy_shared: false,
+            }
+        }
+        TakeoverDecision::SupersededByNewer
+        | TakeoverDecision::RequireOwnerConfirm { .. }
+        | TakeoverDecision::RejectOccupiedByOther { .. } => KapiRemoteAdmissionResult {
+            decision,
+            displaced_senders: Vec::new(),
+            co_connect_notify_senders: Vec::new(),
+            active_remote_count: live_remotes.len(),
+            privacy_transferred: false,
+            privacy_shared: false,
+        },
     }
-    for &old_id in &displaced_ids {
-        co_owners.remove(&old_id);
-        crate::kapi_privacy_guard::propagate_session_auto_unlocked(old_id, new_conn_id, false);
-    }
-    co_owners.remove(&new_conn_id);
-
-    let displaced_senders = authed_conns
-        .iter()
-        .filter(|c| c.conn_type == AuthConnType::Remote && displaced_ids.contains(&c.conn_id))
-        .map(|c| (c.conn_id, c.sender.clone()))
-        .collect();
-    (displaced_senders, privacy_transferred, false)
 }
 
 /// If Privacy Mode is currently owned by another connection (`owner != conn_id`), atomically
@@ -878,22 +1124,34 @@ pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) {
     if primary_id != owner_id && !co_owners.contains(&owner_id) {
         return;
     }
-    let owner_actor_id = authed_conns
+    let primary_conn = authed_conns
         .iter()
-        .find(|c| c.conn_id == primary_id && c.conn_type == AuthConnType::Remote)
+        .find(|c| c.conn_id == primary_id && c.conn_type == AuthConnType::Remote);
+    let owner_actor_id = primary_conn
         .and_then(|c| c.kapi_actor_user_id.as_deref())
         .map(|s| s.to_owned());
+    let primary_is_co_connect = primary_conn.map_or(false, |c| c.kapi_co_connect);
 
     for connection in authed_conns.iter() {
         if connection.conn_type != AuthConnType::Remote || connection.conn_id == primary_id {
             continue;
         }
-        // Preserve already-admitted privacy co-owners and same-account co-connected peers.
+        // Preserve already-admitted privacy co-owners, same-account co-connected peers, and
+        // (for password-only hosts with no verified account owner) co-connected password peers
+        // including the original primary session when a co-connected peer arms privacy mode.
         if co_owners.contains(&connection.conn_id) {
             continue;
         }
-        if owner_actor_id.is_some() && connection.kapi_actor_user_id == owner_actor_id {
+        if (owner_actor_id.is_some() && connection.kapi_actor_user_id == owner_actor_id)
+            || (owner_actor_id.is_none()
+                && (primary_is_co_connect || connection.kapi_co_connect)
+                && connection.kapi_actor_scope.is_none())
+        {
             co_owners.insert(connection.conn_id);
+            let _ = crate::kapi_privacy_guard::copy_session_auto_unlocked(
+                primary_id,
+                connection.conn_id,
+            );
             continue;
         }
         if let Err(err) = connection.sender.send(crate::ipc::Data::Close) {
@@ -903,6 +1161,75 @@ pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) {
                 err
             );
         }
+    }
+}
+
+/// If another live `AuthConnType::Remote` connection (other than `exclude_conn_id`) remains in
+/// `AUTHED_CONNS`, transfers `exclude_conn_id`'s auto-unlocked mark to that live remote under
+/// `AUTHED_CONNS -> AUTO_UNLOCKED_CONN_IDS` and returns `true` so a co-connected peer's
+/// disconnect never locks the host screen out from under an active controller.
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn transfer_auto_unlocked_to_any_other_live_remote(
+    exclude_conn_id: i32,
+    auto_unlocked: bool,
+) -> bool {
+    use crate::server::{AuthConnType, AUTHED_CONNS};
+
+    let authed_conns = AUTHED_CONNS.lock().unwrap();
+    let other_live_id = authed_conns
+        .iter()
+        .filter(|c| c.conn_type == AuthConnType::Remote && c.conn_id != exclude_conn_id)
+        .map(|c| c.conn_id)
+        .max();
+    if let Some(target_id) = other_live_id {
+        crate::kapi_privacy_guard::propagate_session_auto_unlocked(
+            exclude_conn_id,
+            target_id,
+            auto_unlocked,
+        );
+        return true;
+    }
+    false
+}
+
+/// Atomically turns off privacy mode and returns the list of OTHER participant conn_ids
+/// (excluding `conn_id`) that were cleared from `PRIVACY_CO_OWNERS` / primary ownership,
+/// eliminating the TOCTOU window where a concurrent co-connect joins between reading
+/// participants and turning privacy off.
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn turn_off_privacy_returning_participants(
+    conn_id: i32,
+    state: Option<PrivacyModeState>,
+) -> (Option<ResultType<()>>, Vec<i32>) {
+    let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
+    let Some(mode) = privacy_mode_lock.as_mut() else {
+        return (None, Vec::new());
+    };
+    let primary_id = mode.pre_conn_id();
+    let mut co_owners = PRIVACY_CO_OWNERS.lock().unwrap();
+    let effective_conn_id = if primary_id != INVALID_PRIVACY_MODE_CONN_ID
+        && primary_id != conn_id
+        && co_owners.contains(&conn_id)
+    {
+        primary_id
+    } else {
+        conn_id
+    };
+    let mut other_participants = Vec::new();
+    if primary_id != INVALID_PRIVACY_MODE_CONN_ID && primary_id != conn_id {
+        other_participants.push(primary_id);
+    }
+    for &cid in co_owners.iter() {
+        if cid != conn_id && !other_participants.contains(&cid) {
+            other_participants.push(cid);
+        }
+    }
+    let res = mode.turn_off_privacy(effective_conn_id, state);
+    if res.is_ok() {
+        co_owners.clear();
+        (Some(res), other_participants)
+    } else {
+        (Some(res), Vec::new())
     }
 }
 

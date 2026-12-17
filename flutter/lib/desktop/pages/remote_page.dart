@@ -655,8 +655,8 @@ class _RemotePageState extends State<RemotePage>
 
   Future<void> _maybeAutoFitLocalResolution() async {
     if (!mounted || _ffi.connType != ConnType.defaultConn) return;
-    if (widget.kapiJoinMode == 'view_only' ||
-        widget.kapiJoinMode == 'co_connect') {
+    final activeJoinMode = _ffi.ffiModel.kapiJoinMode ?? widget.kapiJoinMode;
+    if (activeJoinMode == 'view_only' || activeJoinMode == 'co_connect') {
       return;
     }
     if (!_ffi.ffiModel.keyboard || _ffi.ffiModel.viewOnly) return;

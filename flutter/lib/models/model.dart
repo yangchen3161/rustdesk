@@ -287,9 +287,26 @@ class FfiModel with ChangeNotifier {
 
   bool get keyboard => _permissions['keyboard'] != false;
 
+  String? _kapiJoinMode;
+  String? get kapiJoinMode => _kapiJoinMode;
+  set kapiJoinMode(String? value) {
+    final trimmed = value?.trim();
+    _kapiJoinMode = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+  }
+
+  String? _kapiConnectPassword;
+  bool? _kapiConnectIsSharedPassword;
+  void setKapiConnectCredentials({String? password, bool? isSharedPassword}) {
+    _kapiConnectPassword = password;
+    _kapiConnectIsSharedPassword = isSharedPassword;
+  }
+
   clear() {
     _pi = PeerInfo();
     lastUserDisplay = null;
+    _kapiJoinMode = null;
+    _kapiConnectPassword = null;
+    _kapiConnectIsSharedPassword = null;
     _cancelPendingMonitorRestore();
     _secure = null;
     _direct = null;
@@ -1072,8 +1089,30 @@ class FfiModel with ChangeNotifier {
 
     if (type == 'kapi-toast') {
       final isZh = translate('Login') == '登录';
+      final rawToast = text?.toString() ?? '';
+      if (rawToast.startsWith(kKapiPeerJoinedPrefix)) {
+        final info = KapiPeerJoinedInfo.parse(rawToast);
+        showKapiPeerJoinedBanner(info: info, isZh: isZh);
+        if (!isDesktop || desktopType == DesktopType.main) {
+          unawaited(KapiActiveSessionStore.instance.refresh(force: true));
+        } else {
+          // Notify Main window so Home cards & Detail pane reflect the newly
+          // joined peer immediately instead of waiting for the 6s poll cycle.
+          unawaited(() async {
+            try {
+              await rustDeskWinManager
+                  .call(WindowType.Main, kWindowEventKapiTakenOver, {
+                'peer_id': peerId,
+                'payload': '',
+                'show_banner': false,
+              });
+            } catch (_) {}
+          }());
+        }
+        return;
+      }
       final msg = formatKapiRemoteToastMessage(
-        text?.toString() ?? '',
+        rawToast,
         isZh: isZh,
       );
       if (msg.isNotEmpty) {
@@ -1544,15 +1583,26 @@ class FfiModel with ChangeNotifier {
       unawaited(KapiActiveSessionStore.instance.refresh(force: true));
     }
 
+    final savedPassword = _kapiConnectPassword;
+    final savedIsSharedPassword = _kapiConnectIsSharedPassword;
     void triggerTakeBack() {
       final ctx = globalKey.currentContext;
       if (ctx != null) {
-        connect(ctx, peerId);
+        connect(
+          ctx,
+          peerId,
+          password: savedPassword,
+          isSharedPassword: savedIsSharedPassword,
+          kapiJoinMode: KapiJoinMode.takeover.wireValue,
+          kapiForceTakeover: true,
+        );
       }
     }
 
-    final onTakeBack =
-        (!info.byOwner && peerId.isNotEmpty) ? triggerTakeBack : null;
+    final allowTakeBack = !info.byOwner &&
+        peerId.isNotEmpty &&
+        (info.sameAccount || savedIsSharedPassword != true);
+    final onTakeBack = allowTakeBack ? triggerTakeBack : null;
 
     if (isMobile) {
       final ffi = parent.target;
@@ -1652,46 +1702,57 @@ class FfiModel with ChangeNotifier {
         closeConnection(id: peerId);
       }
 
-      if (isDesktop && shouldUseKapiMacDesktopUi()) {
-        Future<void> reconnectAs({
-          required KapiJoinMode mode,
-          required bool forceTakeover,
-          required String loadingText,
-        }) async {
-          close();
-          await bind.sessionSetCommon(
-            sessionId: sessionId,
-            key: kSessionCommonKeyKapiJoinMode,
-            value: mode.wireValue,
-          );
-          await bind.sessionSetCommon(
-            sessionId: sessionId,
-            key: kSessionCommonKeyKapiForceTakeover,
-            value: forceTakeover ? 'Y' : '',
-          );
-          final ffi = parent.target;
-          if (ffi == null || ffi.closed) return;
-          clearSilentResumeReconnect();
-          ffi.inputModel.setRelativeMouseMode(false);
-          _cancelPendingMonitorRestore();
-          waitForImageTimer?.cancel();
-          waitForImageTimer = null;
-          waitForFirstImage.value = true;
-          waitForImageDialogShow.value = true;
-          isRefreshing = false;
-          ffi.imageModel.clearImage();
-          clearPermissions();
-          if (isMobile) {
-            _peerCloseGuard.clearEstablished(currentMobileCloseGeneration);
-          }
-          bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
-          dialogManager.dismissAll();
+      Future<void> reconnectAs({
+        required KapiJoinMode mode,
+        required bool forceTakeover,
+        required String loadingText,
+      }) async {
+        final initialFfi = parent.target;
+        final startEpoch = initialFfi?.mobileStartEpoch;
+        close();
+        kapiJoinMode = mode.wireValue;
+        await bind.sessionSetCommon(
+          sessionId: sessionId,
+          key: kSessionCommonKeyKapiJoinMode,
+          value: mode.wireValue,
+        );
+        await bind.sessionSetCommon(
+          sessionId: sessionId,
+          key: kSessionCommonKeyKapiForceTakeover,
+          value: forceTakeover ? 'Y' : '',
+        );
+        final ffi = parent.target;
+        if (ffi == null ||
+            ffi.closed ||
+            (isMobile &&
+                startEpoch != null &&
+                ffi.mobileStartEpoch != startEpoch)) {
+          return;
+        }
+        clearSilentResumeReconnect();
+        ffi.inputModel.setRelativeMouseMode(false);
+        _cancelPendingMonitorRestore();
+        waitForImageTimer?.cancel();
+        waitForImageTimer = null;
+        waitForFirstImage.value = true;
+        waitForImageDialogShow.value = true;
+        isRefreshing = false;
+        ffi.imageModel.clearImage();
+        clearPermissions();
+        if (isMobile) {
+          _peerCloseGuard.clearEstablished(currentMobileCloseGeneration);
+        }
+        bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
+        dialogManager.dismissAll();
+        try {
           dialogManager.showLoading(
             loadingText,
             onCancel: () => closeConnection(id: peerId),
           );
-        }
+        } catch (_) {}
+      }
 
+      if (isDesktop && shouldUseKapiMacDesktopUi()) {
         return CustomAlertDialog(
           content: const SizedBox.shrink(),
           onCancel: cancelTakeover,
@@ -1702,24 +1763,36 @@ class FfiModel with ChangeNotifier {
             message: info.message(isZh: isZh),
             actions: [
               KapiStatusDialogAction(
+                key: const Key('kapi_owner_takeover_cancel_btn'),
                 label: isZh ? '取消' : 'Cancel',
                 onPressed: cancelTakeover,
               ),
               KapiStatusDialogAction(
+                key: const Key('kapi_owner_takeover_view_only_btn'),
+                label: isZh ? '仅观看' : 'View Only',
+                onPressed: () => unawaited(reconnectAs(
+                  mode: KapiJoinMode.viewOnly,
+                  forceTakeover: false,
+                  loadingText: isZh ? '正在进入观看模式…' : 'Joining view-only...',
+                )),
+              ),
+              KapiStatusDialogAction(
+                key: const Key('kapi_owner_takeover_co_connect_btn'),
                 label: isZh ? '同时接入' : 'Co-Connect',
                 onPressed: () => unawaited(reconnectAs(
                   mode: KapiJoinMode.coConnect,
                   forceTakeover: false,
-                  loadingText: isZh ? '正在接入…' : 'Connecting...',
+                  loadingText: isZh ? '正在多设备同时接入…' : 'Connecting...',
                 )),
               ),
               KapiStatusDialogAction(
+                key: const Key('kapi_owner_takeover_confirm_btn'),
                 label: isZh ? '接管控制' : 'Take Over',
                 primary: true,
                 onPressed: () => unawaited(reconnectAs(
                   mode: KapiJoinMode.takeover,
                   forceTakeover: true,
-                  loadingText: isZh ? '正在接管…' : 'Connecting...',
+                  loadingText: isZh ? '正在接管控制…' : 'Connecting...',
                 )),
               ),
             ],
@@ -1728,94 +1801,29 @@ class FfiModel with ChangeNotifier {
       }
 
       return CustomAlertDialog(
-        title: Text(isZh ? '设备正在被使用' : 'Device In Use'),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: Text(info.message(isZh: isZh)),
-        ),
+        content: const SizedBox.shrink(),
         onCancel: cancelTakeover,
-        actions: [
-          dialogButton(
-            isZh ? '取消' : 'Cancel',
-            onPressed: cancelTakeover,
-            isOutline: true,
-          ),
-          dialogButton(
-            isZh ? '多设备同时接入' : 'Co-Connect',
-            isOutline: true,
-            onPressed: () async {
-              close();
-              await bind.sessionSetCommon(
-                sessionId: sessionId,
-                key: kSessionCommonKeyKapiJoinMode,
-                value: KapiJoinMode.coConnect.wireValue,
-              );
-              await bind.sessionSetCommon(
-                sessionId: sessionId,
-                key: kSessionCommonKeyKapiForceTakeover,
-                value: '',
-              );
-              final ffi = parent.target;
-              if (ffi == null || ffi.closed) return;
-              clearSilentResumeReconnect();
-              ffi.inputModel.setRelativeMouseMode(false);
-              _cancelPendingMonitorRestore();
-              waitForImageTimer?.cancel();
-              waitForImageTimer = null;
-              waitForFirstImage.value = true;
-              waitForImageDialogShow.value = true;
-              isRefreshing = false;
-              ffi.imageModel.clearImage();
-              clearPermissions();
-              if (isMobile) {
-                _peerCloseGuard.clearEstablished(currentMobileCloseGeneration);
-              }
-              bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
-              dialogManager.dismissAll();
-              dialogManager.showLoading(
-                isZh ? '正在多设备同时接入…' : 'Connecting...',
-                onCancel: () => closeConnection(id: peerId),
-              );
-            },
-          ),
-          dialogButton(
-            isZh ? '接管控制' : 'Take Over',
-            onPressed: () async {
-              close();
-              await bind.sessionSetCommon(
-                sessionId: sessionId,
-                key: kSessionCommonKeyKapiJoinMode,
-                value: KapiJoinMode.takeover.wireValue,
-              );
-              await bind.sessionSetCommon(
-                sessionId: sessionId,
-                key: kSessionCommonKeyKapiForceTakeover,
-                value: 'Y',
-              );
-              final ffi = parent.target;
-              if (ffi == null || ffi.closed) return;
-              clearSilentResumeReconnect();
-              ffi.inputModel.setRelativeMouseMode(false);
-              _cancelPendingMonitorRestore();
-              waitForImageTimer?.cancel();
-              waitForImageTimer = null;
-              waitForFirstImage.value = true;
-              waitForImageDialogShow.value = true;
-              isRefreshing = false;
-              ffi.imageModel.clearImage();
-              clearPermissions();
-              if (isMobile) {
-                _peerCloseGuard.clearEstablished(currentMobileCloseGeneration);
-              }
-              bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
-              dialogManager.dismissAll();
-              dialogManager.showLoading(
-                isZh ? '正在接管控制…' : 'Connecting...',
-                onCancel: () => closeConnection(id: peerId),
-              );
-            },
-          ),
-        ],
+        customDialog: KapiOwnerTakeoverConfirmDialog(
+          title: isZh ? '设备正在被使用' : 'Device In Use',
+          message: info.message(isZh: isZh),
+          isZh: isZh,
+          onCancel: cancelTakeover,
+          onTakeOver: () => unawaited(reconnectAs(
+            mode: KapiJoinMode.takeover,
+            forceTakeover: true,
+            loadingText: isZh ? '正在接管控制…' : 'Connecting...',
+          )),
+          onCoConnect: () => unawaited(reconnectAs(
+            mode: KapiJoinMode.coConnect,
+            forceTakeover: false,
+            loadingText: isZh ? '正在多设备同时接入…' : 'Connecting...',
+          )),
+          onViewOnly: () => unawaited(reconnectAs(
+            mode: KapiJoinMode.viewOnly,
+            forceTakeover: false,
+            loadingText: isZh ? '正在进入观看模式…' : 'Joining view-only...',
+          )),
+        ),
       );
     }, backDismiss: false, clickMaskDismiss: false);
   }
@@ -5654,6 +5662,11 @@ class FFI {
     }
     closed = false;
     if (isMobile) mobileReset();
+    ffiModel.kapiJoinMode = kapiJoinMode;
+    ffiModel.setKapiConnectCredentials(
+      password: password,
+      isSharedPassword: isSharedPassword,
+    );
     assert(
         (!(isPortForward && isViewCamera)) &&
             (!(isViewCamera && isPortForward)) &&
@@ -5797,8 +5810,10 @@ class FFI {
           }
         }
 
-        return Stream<void>.fromFuture(applyKapiMode())
-            .asyncExpand((_) => launchNativeSession());
+        return Stream<void>.fromFuture(applyKapiMode()).asyncExpand((_) {
+          if (attemptClosed()) return const Stream<EventToUI>.empty();
+          return launchNativeSession();
+        });
       }
       return launchNativeSession();
     }

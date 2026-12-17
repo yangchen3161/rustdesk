@@ -1104,7 +1104,9 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
           if (value == null) return;
           await bind.sessionToggleOption(
               sessionId: ffi.sessionId, value: kOptionToggleViewOnly);
-          ffiModel.setViewOnly(id, value);
+          final effective = bind.sessionGetToggleOptionSync(
+              sessionId: ffi.sessionId, arg: kOptionToggleViewOnly);
+          ffiModel.setViewOnly(id, effective);
         },
         child: Text(translate('View Mode'))));
   }

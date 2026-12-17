@@ -3757,8 +3757,9 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
     final sessions = _sessionsFor(entry.peer.id);
     final sessionCount = sessions.length;
     final anyPrivacy = sessions.any((s) => s.privacyActive);
-    final isLocalOnlyControlled = sessionCount == 1 &&
-        sessions.first.isControlledByLocalPeer(_effectiveMyPeerId);
+    final hasLocalSession =
+        sessions.any((s) => s.isControlledByLocalPeer(_effectiveMyPeerId));
+    final isLocalOnlyControlled = sessionCount == 1 && hasLocalSession;
     final thumbMeta = widget.thumbnailForPeer?.call(entry.peer.id);
     final canDisconnectAll =
         entry.sharedAbName == null && widget.onDisconnectPeerSession != null;
@@ -4212,7 +4213,19 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
       );
     }
 
-    if (isLocalOnlyControlled) {
+    final hasLocalSession =
+        sessions.any((s) => s.isControlledByLocalPeer(_effectiveMyPeerId));
+    final canJoinOccupiedPeer = canShowKapiMultiSessionChooser(
+      activeSessions: sessions,
+      myPeerId: _effectiveMyPeerId,
+      isSharedPeer: entry.sharedAbName != null,
+      ownedByMe: entry.peer.ownedByMe,
+    );
+
+    if (isLocalOnlyControlled || hasLocalSession) {
+      final otherCount = sessions
+          .where((s) => !s.isControlledByLocalPeer(_effectiveMyPeerId))
+          .length;
       return Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -4223,7 +4236,11 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
           ),
           const SizedBox(height: 10),
           Text(
-            isZh ? '已建立远程连接' : 'Remote Session Connected',
+            otherCount > 0
+                ? (isZh
+                    ? '本机与其他 $otherCount 台设备正在接入'
+                    : 'Connected alongside $otherCount other device(s)')
+                : (isZh ? '已建立远程连接' : 'Remote Session Connected'),
             style: const TextStyle(
               fontSize: 14,
               fontWeight: FontWeight.w600,
@@ -4254,6 +4271,39 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                 fontSize: 13.5,
                 fontWeight: FontWeight.w600,
               ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    if (sessions.isNotEmpty && !canJoinOccupiedPeer) {
+      final blocking = sessions.firstWhere(
+        (s) => !s.isSelfAccount,
+        orElse: () => sessions.first,
+      );
+      final who = blocking.sessionRowTitle(
+        isZh: isZh,
+        myPeerId: _effectiveMyPeerId,
+      );
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.person_outline_rounded,
+            size: 36,
+            color: Colors.white.withOpacity(0.9),
+          ),
+          const SizedBox(height: 9),
+          Text(
+            isZh
+                ? '$who 正在控制此电脑，请稍后再试'
+                : '$who is currently controlling this device',
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w600,
+              color: Colors.white,
             ),
           ),
         ],

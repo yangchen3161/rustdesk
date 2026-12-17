@@ -1147,6 +1147,7 @@ class MobileHomeSectionsList extends StatefulWidget {
   final void Function(String peerId)? onThumbnailBroken;
   final DateTime? nowForThumbnailAge;
   final KapiActiveSessionInfo? Function(String peerId)? activeSessionLookup;
+  final int Function(String peerId)? activeSessionCountLookup;
   final String myPeerId;
   final Map<MobilePeerTabKind, List<String>>? customOrderByTab;
   final void Function(MobilePeerTabKind tab, List<String> newOrderIds)?
@@ -1178,6 +1179,7 @@ class MobileHomeSectionsList extends StatefulWidget {
     this.onThumbnailBroken,
     this.nowForThumbnailAge,
     this.activeSessionLookup,
+    this.activeSessionCountLookup,
     this.myPeerId = '',
     this.customOrderByTab,
     this.onReorderPeers,
@@ -1801,6 +1803,8 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
         peer.ownedByMe || peer.passwordlessScope == 'shared';
     final thumbnail = widget.thumbnailLookup?.call(peer.id);
     final activeSession = widget.activeSessionLookup?.call(peer.id);
+    final activeSessionCount =
+        widget.activeSessionCountLookup?.call(peer.id) ?? 1;
     final isSelfOtherDevice = activeSession != null &&
         activeSession.isSelfAccount &&
         !activeSession.isControlledByLocalPeer(widget.myPeerId);
@@ -1889,6 +1893,7 @@ class _MobileHomeSectionsListState extends State<MobileHomeSectionsList> {
                                   myPeerId: widget.myPeerId,
                                   isZh: isZh,
                                   compact: true,
+                                  sessionCount: activeSessionCount,
                                 ),
                               ),
                             if (showSharedOwner && activeSession == null) ...[
@@ -3792,19 +3797,67 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
         gFFI.abModel.hasLoadedCacheForCurrentSession;
   }
 
+  bool _busyJoinDialogOpen = false;
+
   Future<void> _handleTapPeer(MobileHomePeerEntry entry, String sessionKey,
       {bool isFileTransfer = false}) async {
+    if (!_canUseEntry(entry, sessionKey)) return;
+    KapiJoinMode? chosenMode;
+    bool forceTakeover = false;
+    if (!isFileTransfer) {
+      final activeSessions =
+          KapiActiveSessionStore.instance.sessionsFor(entry.peer.id);
+      final shouldPrompt = canShowKapiMultiSessionChooser(
+        activeSessions: activeSessions,
+        myPeerId: _myId,
+        isSharedPeer: entry.isShared,
+        ownedByMe: entry.peer.ownedByMe,
+      );
+      if (shouldPrompt && mounted) {
+        if (_busyJoinDialogOpen) return;
+        _busyJoinDialogOpen = true;
+        KapiJoinMode? chosen;
+        try {
+          chosen = await showKapiMultiSessionJoinDialog(
+            context,
+            deviceTitle: resolveMobilePeerDisplayName(entry.peer),
+            activeSessions: activeSessions,
+            myPeerId: _myId,
+            isZh: _useChineseLabels(context),
+          );
+        } finally {
+          _busyJoinDialogOpen = false;
+        }
+        if (chosen == null || !_canUseEntry(entry, sessionKey)) return;
+        chosenMode = chosen;
+        forceTakeover = chosen == KapiJoinMode.takeover;
+      }
+    }
     if (entry.isShared || entry.isSyncedPersonal) {
-      return _accountPeerConnect(entry, sessionKey)(
-          isFileTransfer: isFileTransfer);
+      return _accountPeerConnect(
+        entry,
+        sessionKey,
+        kapiJoinMode: chosenMode?.wireValue,
+        kapiForceTakeover: forceTakeover,
+      )(isFileTransfer: isFileTransfer);
     }
     if (!_canUseEntry(entry, sessionKey)) return;
-    connectInPeerTab(context, entry.peer, entry.sourceTab,
-        isFileTransfer: isFileTransfer);
+    connectInPeerTab(
+      context,
+      entry.peer,
+      entry.sourceTab,
+      isFileTransfer: isFileTransfer,
+      kapiJoinMode: chosenMode?.wireValue,
+      kapiForceTakeover: forceTakeover,
+    );
   }
 
   PeerCardConnect _accountPeerConnect(
-      MobileHomePeerEntry entry, String sessionKey) {
+    MobileHomePeerEntry entry,
+    String sessionKey, {
+    String? kapiJoinMode,
+    bool kapiForceTakeover = false,
+  }) {
     return ({
       bool isFileTransfer = false,
       bool isViewCamera = false,
@@ -3823,16 +3876,21 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
       }
       if (!_canUseEntry(entry, sessionKey)) return;
       if (isTerminalRunAsAdmin) setEnvTerminalAdmin();
-      connect(context, peer.id,
-          password: entry.isShared ? entry.sharedPassword : null,
-          isSharedPassword:
-              entry.isShared ? entry.sharedPassword.isNotEmpty : null,
-          isFileTransfer: isFileTransfer,
-          isViewCamera: isViewCamera,
-          isTcpTunneling: isTcpTunneling,
-          isRDP: isRDP,
-          isTerminal: isTerminal,
-          loginMethod: loginMethod);
+      connect(
+        context,
+        peer.id,
+        password: entry.isShared ? entry.sharedPassword : null,
+        isSharedPassword:
+            entry.isShared ? entry.sharedPassword.isNotEmpty : null,
+        isFileTransfer: isFileTransfer,
+        isViewCamera: isViewCamera,
+        isTcpTunneling: isTcpTunneling,
+        isRDP: isRDP,
+        isTerminal: isTerminal,
+        loginMethod: loginMethod,
+        kapiJoinMode: isFileTransfer ? null : kapiJoinMode,
+        kapiForceTakeover: isFileTransfer ? false : kapiForceTakeover,
+      );
     };
   }
 
@@ -4138,6 +4196,8 @@ class _MobileHomePeersBodyState extends State<MobileHomePeersBody>
         onThumbnailBroken: (id) =>
             unawaited(KapiPeerThumbnailStore.instance.deleteThumbnail(id)),
         activeSessionLookup: KapiActiveSessionStore.instance.sessionFor,
+        activeSessionCountLookup:
+            KapiActiveSessionStore.instance.sessionCountFor,
         myPeerId: _myPeerId,
         customOrderByTab: _peerOrdersByTab,
         onReorderPeers: _handleReorderPeers,

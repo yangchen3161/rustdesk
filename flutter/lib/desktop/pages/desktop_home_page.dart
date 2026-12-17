@@ -875,6 +875,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           isTcpTunneling: call.arguments['isTcpTunneling'],
           isRDP: call.arguments['isRDP'],
           password: call.arguments['password'],
+          isSharedPassword: call.arguments['isSharedPassword'] as bool?,
           forceRelay: call.arguments['forceRelay'],
           connToken: call.arguments['connToken'],
           loginMethod: call.arguments['loginMethod'] ?? '',
@@ -992,11 +993,18 @@ class _DesktopHomePageState extends State<DesktopHomePage>
               showKapiTakenOverBanner(
                 info: info,
                 isZh: isZh,
-                onTakeBack: (!info.byOwner && takenPeerId.isNotEmpty)
+                onTakeBack: (!info.byOwner &&
+                        takenPeerId.isNotEmpty &&
+                        info.sameAccount)
                     ? () {
                         final ctx = globalKey.currentContext;
                         if (ctx != null) {
-                          connect(ctx, takenPeerId);
+                          connect(
+                            ctx,
+                            takenPeerId,
+                            kapiJoinMode: KapiJoinMode.takeover.wireValue,
+                            kapiForceTakeover: true,
+                          );
                         }
                       }
                     : null,

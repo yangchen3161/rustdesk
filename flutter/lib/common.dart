@@ -4143,12 +4143,12 @@ get windowResizeEdgeSize =>
 // So we use `setResizable()` instead of `windowManager.setResizable()`.
 //
 // We can only call `windowManager.setResizable(false)` if we need the default size on Linux.
-setResizable(bool resizable) {
+Future<void> setResizable(bool resizable) async {
   if (isLinux) {
     _linuxWindowResizable = resizable;
     stateGlobal.refreshResizeEdgeSize();
   } else {
-    windowManager.setResizable(resizable);
+    await windowManager.setResizable(resizable);
   }
 }
 

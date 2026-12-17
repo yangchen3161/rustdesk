@@ -2721,7 +2721,11 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         let was_connected = self.is_connected;
-                        self.handler.lc.write().unwrap().peer_info = Some(pi.clone());
+                        {
+                            let mut lc = self.handler.lc.write().unwrap();
+                            lc.peer_info = Some(pi.clone());
+                            lc.kapi_force_takeover = false;
+                        }
                         self.is_connected = true;
                         self.handler
                             .connection_round_state
@@ -3896,6 +3900,7 @@ impl<T: InvokeUiSession> Remote<T> {
             back_notification::PrivacyModeState::PrvStateUnknown => {
                 if details == crate::kapi_privacy_guard::KAPI_AUTO_UNLOCK_FAILED_DETAILS
                     || details == crate::kapi_privacy_guard::KAPI_AUTO_UNLOCK_COOLDOWN_DETAILS
+                    || details.starts_with(crate::kapi_takeover::KAPI_PEER_JOINED_PREFIX)
                 {
                     self.handler.msgbox("kapi-toast", "", &details, "");
                 }

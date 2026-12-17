@@ -8,6 +8,7 @@ const String kKapiTakenOverPrefix = '__kapi_taken_over__:';
 const String kKapiOccupiedOwnerConfirmPrefix =
     '__kapi_occupied_owner_confirm__:';
 const String kKapiOccupiedByOtherPrefix = '__kapi_occupied_by_other__:';
+const String kKapiPeerJoinedPrefix = '__kapi_peer_joined__:';
 const String kSessionCommonKeyKapiForceTakeover = 'kapi_force_takeover';
 const String kSessionCommonKeyKapiJoinMode = 'kapi_join_mode';
 
@@ -33,11 +34,13 @@ class KapiTakenOverInfo {
   final String byName;
   final String byPlatform;
   final bool byOwner;
+  final bool sameAccount;
 
   const KapiTakenOverInfo({
     this.byName = '',
     this.byPlatform = '',
     this.byOwner = false,
+    this.sameAccount = true,
   });
 
   static KapiTakenOverInfo parse(String raw) {
@@ -52,6 +55,7 @@ class KapiTakenOverInfo {
           byName: (decoded['by_name'] ?? '').toString().trim(),
           byPlatform: (decoded['by_platform'] ?? '').toString().trim(),
           byOwner: decoded['by_owner'] == true,
+          sameAccount: decoded['same_account'] != false,
         );
       }
     } catch (_) {}
@@ -76,6 +80,11 @@ class KapiTakenOverInfo {
           : 'The device owner has taken over this remote session';
     }
     final dev = _deviceLabel(isZh: isZh);
+    if (!sameAccount) {
+      return isZh
+          ? '当前远控已被 $dev 接管'
+          : 'Remote control was taken over by $dev';
+    }
     return isZh
         ? '当前远控已被你的 $dev 接管'
         : 'Remote control was taken over by your $dev';
@@ -90,6 +99,8 @@ class KapiOccupiedOwnerConfirmInfo {
   final String controllerPlatform;
   final bool privacyActive;
   final bool isLegacy;
+  final bool sameAccount;
+  final int sessionCount;
 
   const KapiOccupiedOwnerConfirmInfo({
     this.actorName = '',
@@ -98,6 +109,8 @@ class KapiOccupiedOwnerConfirmInfo {
     this.controllerPlatform = '',
     this.privacyActive = false,
     this.isLegacy = false,
+    this.sameAccount = false,
+    this.sessionCount = 1,
   });
 
   static KapiOccupiedOwnerConfirmInfo parse(String raw) {
@@ -108,6 +121,10 @@ class KapiOccupiedOwnerConfirmInfo {
     try {
       final decoded = jsonDecode(jsonBody);
       if (decoded is Map) {
+        final rawCount = decoded['session_count'];
+        final count = rawCount is int
+            ? rawCount
+            : (int.tryParse(rawCount?.toString() ?? '') ?? 1);
         return KapiOccupiedOwnerConfirmInfo(
           actorName: (decoded['actor_name'] ?? '').toString().trim(),
           actorUsername: (decoded['actor_username'] ?? '').toString().trim(),
@@ -116,20 +133,57 @@ class KapiOccupiedOwnerConfirmInfo {
               (decoded['controller_platform'] ?? '').toString().trim(),
           privacyActive: decoded['privacy_active'] == true,
           isLegacy: decoded['is_legacy'] == true,
+          sameAccount: decoded['same_account'] == true,
+          sessionCount: count > 0 ? count : 1,
         );
       }
     } catch (_) {}
     return const KapiOccupiedOwnerConfirmInfo();
   }
 
+  String _deviceLabel({required bool isZh}) {
+    if (controllerName.isNotEmpty) return controllerName;
+    final p = controllerPlatform.toLowerCase();
+    if (p.contains('ios')) return 'iPhone / iPad';
+    if (p.contains('android')) return isZh ? '安卓手机' : 'Android';
+    if (p.contains('mac')) return 'Mac';
+    if (p.contains('win')) return 'Windows';
+    if (p.contains('linux')) return 'Linux';
+    return isZh ? '另一台设备' : 'another device';
+  }
+
   String message({required bool isZh}) {
-    if (isLegacy) {
-      final dev = controllerName.isNotEmpty
-          ? controllerName
-          : (isZh ? '另一台设备' : 'another device');
+    if (sessionCount > 1) {
+      if (privacyActive) {
+        return isZh
+            ? '当前已有 $sessionCount 台设备正在隐私远控这台设备，请选择接入方式'
+            : '$sessionCount devices are controlling this device in privacy mode. Choose how to join.';
+      }
       return isZh
-          ? '$dev 正在控制这台设备，是否立即接管控制？'
-          : '$dev is currently controlling this device. Take over control now?';
+          ? '当前已有 $sessionCount 台设备正在控制这台设备，请选择接入方式'
+          : '$sessionCount devices are currently controlling this device. Choose how to join.';
+    }
+    if (sameAccount) {
+      final dev = _deviceLabel(isZh: isZh);
+      if (privacyActive) {
+        return isZh
+            ? '你的 $dev 正在隐私远控这台设备，请选择接入方式'
+            : 'Your $dev is controlling this device in privacy mode. Choose how to join.';
+      }
+      return isZh
+          ? '你的 $dev 正在控制这台设备，请选择接入方式'
+          : 'Your $dev is currently controlling this device. Choose how to join.';
+    }
+    if (isLegacy) {
+      final dev = _deviceLabel(isZh: isZh);
+      if (privacyActive) {
+        return isZh
+            ? '$dev 正在隐私远控这台设备，请选择接入方式'
+            : '$dev is controlling this device in privacy mode. Choose how to join.';
+      }
+      return isZh
+          ? '$dev 正在控制这台设备，请选择接入方式'
+          : '$dev is currently controlling this device. Choose how to join.';
     }
     final who = actorName.isNotEmpty
         ? actorName
@@ -138,12 +192,107 @@ class KapiOccupiedOwnerConfirmInfo {
             : (isZh ? '其他同事' : 'Another colleague'));
     if (privacyActive) {
       return isZh
-          ? '同事 $who 正在隐私远控这台设备，是否立即接管控制？'
-          : '$who is controlling this device in privacy mode. Take over control now?';
+          ? '同事 $who 正在隐私远控这台设备，请选择接入方式'
+          : '$who is controlling this device in privacy mode. Choose how to join.';
     }
     return isZh
-        ? '同事 $who 正在控制这台设备，是否立即接管控制？'
-        : '$who is currently controlling this device. Take over control now?';
+        ? '同事 $who 正在控制这台设备，请选择接入方式'
+        : '$who is currently controlling this device. Choose how to join.';
+  }
+}
+
+@immutable
+class KapiPeerJoinedInfo {
+  final String byName;
+  final String byPlatform;
+  final String byActorName;
+  final bool byOwner;
+  final bool sameAccount;
+  final bool viewOnly;
+  final int activeCount;
+
+  const KapiPeerJoinedInfo({
+    this.byName = '',
+    this.byPlatform = '',
+    this.byActorName = '',
+    this.byOwner = false,
+    this.sameAccount = false,
+    this.viewOnly = false,
+    this.activeCount = 2,
+  });
+
+  static KapiPeerJoinedInfo parse(String raw) {
+    final trimmed = raw.trim();
+    final jsonBody = trimmed.startsWith(kKapiPeerJoinedPrefix)
+        ? trimmed.substring(kKapiPeerJoinedPrefix.length)
+        : trimmed;
+    try {
+      final decoded = jsonDecode(jsonBody);
+      if (decoded is Map) {
+        final rawCount = decoded['active_count'];
+        final count = rawCount is int
+            ? rawCount
+            : (int.tryParse(rawCount?.toString() ?? '') ?? 2);
+        return KapiPeerJoinedInfo(
+          byName: (decoded['by_name'] ?? '').toString().trim(),
+          byPlatform: (decoded['by_platform'] ?? '').toString().trim(),
+          byActorName: (decoded['by_actor_name'] ?? '').toString().trim(),
+          byOwner: decoded['by_owner'] == true,
+          sameAccount: decoded['same_account'] == true,
+          viewOnly: decoded['view_only'] == true,
+          activeCount: count > 0 ? count : 2,
+        );
+      }
+    } catch (_) {}
+    return const KapiPeerJoinedInfo();
+  }
+
+  String _deviceLabel({required bool isZh}) {
+    if (byName.isNotEmpty) return byName;
+    final p = byPlatform.toLowerCase();
+    if (p.contains('ios')) return 'iPhone / iPad';
+    if (p.contains('android')) return isZh ? '安卓手机' : 'Android';
+    if (p.contains('mac')) return 'Mac';
+    if (p.contains('win')) return 'Windows';
+    if (p.contains('linux')) return 'Linux';
+    return isZh ? '另一台设备' : 'another device';
+  }
+
+  String message({required bool isZh}) {
+    final dev = _deviceLabel(isZh: isZh);
+    if (sameAccount) {
+      final hasSpecificDev = byName.isNotEmpty || byPlatform.isNotEmpty;
+      final enSubject = hasSpecificDev ? 'Your $dev' : 'Another of your devices';
+      return viewOnly
+          ? (isZh
+              ? '你的 $dev 已以仅观看模式接入'
+              : '$enSubject joined in view-only mode')
+          : (isZh
+              ? '你的 $dev 已同时接入控制'
+              : '$enSubject joined to co-control');
+    }
+    if (byOwner) {
+      return viewOnly
+          ? (isZh
+              ? '设备所有者（$dev）已以仅观看模式接入'
+              : 'Device owner ($dev) joined in view-only mode')
+          : (isZh
+              ? '设备所有者（$dev）已同时接入控制'
+              : 'Device owner ($dev) joined to co-control');
+    }
+    final who = byActorName.isNotEmpty && byActorName != dev
+        ? (isZh ? '$byActorName（$dev）' : '$byActorName ($dev)')
+        : (isZh
+            ? dev
+            : (dev.isNotEmpty ? '${dev[0].toUpperCase()}${dev.substring(1)}' : dev));
+    final zhSep = who.endsWith('）') ? '' : ' ';
+    return viewOnly
+        ? (isZh
+            ? '$who$zhSep已以仅观看模式接入当前设备'
+            : '$who joined in view-only mode')
+        : (isZh
+            ? '$who$zhSep已同时接入控制当前设备'
+            : '$who joined to co-control this device');
   }
 }
 
@@ -285,6 +434,98 @@ void showKapiTakenOverBanner({
   );
 }
 
+CancelFunc? _activePeerJoinedToastCancel;
+
+/// Real-time floating alert shown on an active controller (A) whenever another
+/// device (B) joins the same controlled host in co-connect or view-only mode.
+void showKapiPeerJoinedBanner({
+  required KapiPeerJoinedInfo info,
+  required bool isZh,
+}) {
+  final msg = info.message(isZh: isZh);
+  final countSuffix = info.activeCount > 1
+      ? (isZh ? '（当前 ${info.activeCount} 台在线）' : ' (${info.activeCount} connected)')
+      : '';
+  final accentColor = info.viewOnly
+      ? const Color(0xFF38BDF8)
+      : const Color(0xFFF59E0B);
+  // Replace only a previous peer-joined notice without cancelling an active
+  // taken-over banner (and its Take Back button) from another remote tab.
+  _activePeerJoinedToastCancel?.call();
+  CancelFunc? handle;
+  handle = BotToast.showCustomNotification(
+    duration: const Duration(seconds: 6),
+    align: const Alignment(0, -0.84),
+    onlyOne: false,
+    onClose: () {
+      if (identical(_activePeerJoinedToastCancel, handle)) {
+        _activePeerJoinedToastCancel = null;
+      }
+    },
+    dismissDirections: const [DismissDirection.horizontal, DismissDirection.up],
+    toastBuilder: (cancelFunc) {
+      return SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Material(
+            color: const Color(0xFF1F2430),
+            elevation: 8,
+            borderRadius: BorderRadius.circular(12),
+            child: Container(
+              key: const Key('kapi_peer_joined_banner'),
+              constraints: const BoxConstraints(maxWidth: 460),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: accentColor.withOpacity(0.5),
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    info.viewOnly
+                        ? Icons.visibility_outlined
+                        : Icons.group_add_rounded,
+                    color: accentColor,
+                    size: 19,
+                  ),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: Text(
+                      '$msg$countSuffix',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  InkWell(
+                    onTap: cancelFunc,
+                    borderRadius: BorderRadius.circular(6),
+                    child: const Padding(
+                      padding: EdgeInsets.all(4),
+                      child: Icon(
+                        Icons.close_rounded,
+                        size: 16,
+                        color: Color(0xFF94A3B8),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+  _activePeerJoinedToastCancel = handle;
+}
+
 /// Compact pill badge shown on Home peer cards when the device currently has an
 /// active remote-control session.
 class KapiActiveSessionBadge extends StatelessWidget {
@@ -386,6 +627,33 @@ class KapiActiveSessionBadge extends StatelessWidget {
   }
 }
 
+/// Whether Home should present the pre-connect 3-way join chooser before opening
+/// a remote connection:
+/// - Returns `false` when no active sessions exist.
+/// - Returns `false` when THIS local device already holds an active session on
+///   the host (tapping should focus/switch back to the open remote tab instead
+///   of showing a chooser whose mode cannot replace an already-open local tab).
+/// - Returns `false` when the peer is a non-owned shared device occupied solely
+///   by another user (server enforces fail-closed `RejectOccupiedByOther` for
+///   all join modes, so offering Takeover/CoConnect/ViewOnly is misleading).
+bool canShowKapiMultiSessionChooser({
+  required List<KapiActiveSessionInfo> activeSessions,
+  required String myPeerId,
+  required bool isSharedPeer,
+  required bool ownedByMe,
+}) {
+  if (activeSessions.isEmpty) return false;
+  if (activeSessions.any((s) => s.isControlledByLocalPeer(myPeerId))) {
+    return false;
+  }
+  if (isSharedPeer &&
+      !ownedByMe &&
+      activeSessions.any((s) => !s.isSelfAccount)) {
+    return false;
+  }
+  return true;
+}
+
 /// Clean UU-style multi-device join chooser presented when connecting to a
 /// host that currently has one or more active remote sessions.
 Future<KapiJoinMode?> showKapiMultiSessionJoinDialog(
@@ -485,10 +753,11 @@ Future<KapiJoinMode?> showKapiMultiSessionJoinDialog(
               ),
             ],
           ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
               Row(
                 children: [
                   Expanded(
@@ -612,10 +881,200 @@ Future<KapiJoinMode?> showKapiMultiSessionJoinDialog(
                 primary: false,
                 mode: KapiJoinMode.viewOnly,
               ),
-            ],
+              ],
+            ),
           ),
         ),
       );
     },
   );
+}
+
+/// Clean mobile-friendly vertical chooser for server-authoritative
+/// `RequireOwnerConfirm` prompts (avoids 4 identical stacked TextButtons on
+/// narrow portrait viewports while staying scrollable on landscape/large text).
+class KapiOwnerTakeoverConfirmDialog extends StatelessWidget {
+  final String title;
+  final String message;
+  final bool isZh;
+  final VoidCallback onTakeOver;
+  final VoidCallback onCoConnect;
+  final VoidCallback onViewOnly;
+  final VoidCallback onCancel;
+
+  const KapiOwnerTakeoverConfirmDialog({
+    super.key,
+    required this.title,
+    required this.message,
+    required this.isZh,
+    required this.onTakeOver,
+    required this.onCoConnect,
+    required this.onViewOnly,
+    required this.onCancel,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final surface = isDark ? const Color(0xFF1F232B) : Colors.white;
+    final border = isDark ? const Color(0xFF2F3542) : const Color(0xFFE5E9F0);
+    final textPrimary =
+        isDark ? const Color(0xFFF3F6FB) : const Color(0xFF1E293B);
+    final textSecondary =
+        isDark ? const Color(0xFF9AA4B2) : const Color(0xFF64748B);
+    final accent = isDark ? const Color(0xFF3B82F6) : const Color(0xFF2563EB);
+
+    Widget actionCard({
+      required Key key,
+      required IconData icon,
+      required String label,
+      required bool primary,
+      required VoidCallback onTap,
+    }) {
+      return Material(
+        color: primary
+            ? accent
+            : (isDark ? const Color(0xFF272C37) : const Color(0xFFF8FAFC)),
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
+          key: key,
+          borderRadius: BorderRadius.circular(10),
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: primary ? accent : border,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(icon, size: 17, color: primary ? Colors.white : accent),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      color: primary ? Colors.white : textPrimary,
+                    ),
+                  ),
+                ),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: 17,
+                  color: primary ? Colors.white.withOpacity(0.85) : textSecondary,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Dialog(
+      key: const Key('kapi_owner_takeover_confirm_dialog'),
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 344),
+        padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
+        decoration: BoxDecoration(
+          color: surface,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: border),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withOpacity(0.22),
+              blurRadius: 28,
+              offset: const Offset(0, 12),
+            ),
+          ],
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      title,
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                        color: textPrimary,
+                      ),
+                    ),
+                  ),
+                  InkWell(
+                    key: const Key('kapi_owner_takeover_cancel_btn'),
+                    onTap: onCancel,
+                    borderRadius: BorderRadius.circular(6),
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Icon(
+                        Icons.close_rounded,
+                        size: 18,
+                        color: textSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                message,
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.4,
+                  color: textSecondary,
+                ),
+              ),
+              const SizedBox(height: 14),
+              actionCard(
+                key: const Key('kapi_owner_takeover_confirm_btn'),
+                icon: Icons.bolt_rounded,
+                label: isZh ? '接管控制' : 'Take Over',
+                primary: true,
+                onTap: onTakeOver,
+              ),
+              const SizedBox(height: 8),
+              actionCard(
+                key: const Key('kapi_owner_takeover_co_connect_btn'),
+                icon: Icons.group_add_rounded,
+                label: isZh ? '多设备同时接入' : 'Connect Alongside',
+                primary: false,
+                onTap: onCoConnect,
+              ),
+              const SizedBox(height: 8),
+              actionCard(
+                key: const Key('kapi_owner_takeover_view_only_btn'),
+                icon: Icons.visibility_outlined,
+                label: isZh ? '仅观看模式' : 'Join View-Only',
+                primary: false,
+                onTap: onViewOnly,
+              ),
+              const SizedBox(height: 6),
+              TextButton(
+                onPressed: onCancel,
+                style: TextButton.styleFrom(
+                  foregroundColor: textSecondary,
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                ),
+                child: Text(
+                  isZh ? '取消' : 'Cancel',
+                  style: const TextStyle(fontSize: 13),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }

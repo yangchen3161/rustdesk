@@ -5241,6 +5241,11 @@ impl LoginConfigHandler {
         } else if name == "allow_swap_key" {
             config.allow_swap_key.v = !config.allow_swap_key.v;
         } else if name == "view-only" {
+            // When joined via KapiJoinMode::ViewOnly, view-only is enforced for this session
+            // by the host server: never invert or persist `config.view_only.v` to disk.
+            if crate::kapi_takeover::JoinMode::parse(&self.kapi_join_mode).is_view_only() {
+                return None;
+            }
             config.view_only.v = !config.view_only.v;
             let f = |b: bool| {
                 if b {
@@ -5453,6 +5458,7 @@ impl LoginConfigHandler {
             self.config.allow_swap_key.v
         } else if name == "view-only" {
             self.config.view_only.v
+                || crate::kapi_takeover::JoinMode::parse(&self.kapi_join_mode).is_view_only()
         } else if name == "show-my-cursor" {
             self.config.show_my_cursor.v
         } else if name == "follow-remote-cursor" {
@@ -7150,12 +7156,12 @@ async fn send_login_with_ticket(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
+    // Preserve `kapi_force_takeover` across unauthenticated empty-password probes and wrong-password
+    // retries; it is cleared once `LoginResponse::PeerInfo` succeeds or when the server returns an
+    // explicit occupancy response (`RequireOwnerConfirm` / `RejectOccupiedByOther`).
     let (force_takeover, join_mode) = {
-        let mut guard = lc.write().unwrap();
-        let v = guard.kapi_force_takeover;
-        guard.kapi_force_takeover = false;
-        let jm = guard.kapi_join_mode.clone();
-        (v, jm)
+        let guard = lc.read().unwrap();
+        (guard.kapi_force_takeover, guard.kapi_join_mode.clone())
     };
     let mut msg_out = lc
         .read()
@@ -7175,6 +7181,7 @@ async fn send_login_with_ticket(
             opt.disable_keyboard = BoolOption::Yes.into();
             opt.disable_clipboard = BoolOption::Yes.into();
             opt.enable_file_transfer = BoolOption::No.into();
+            opt.show_remote_cursor = BoolOption::Yes.into();
         }
     }
     let msg_out = trust.login(msg_out).await?;

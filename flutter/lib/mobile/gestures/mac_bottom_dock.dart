@@ -871,6 +871,7 @@ class MacActionDrawerSessionState {
   final bool supportsPrivacyMode;
   final bool isPrivacyModeOn;
   final bool isViewOnly;
+  final bool isViewOnlyLocked;
   final bool isClipboardDisabled;
   final bool canRestartRemote;
   final bool canSendCtrlAltDel;
@@ -888,6 +889,7 @@ class MacActionDrawerSessionState {
     this.supportsPrivacyMode = false,
     this.isPrivacyModeOn = false,
     this.isViewOnly = false,
+    this.isViewOnlyLocked = false,
     this.isClipboardDisabled = false,
     this.canRestartRemote = true,
     this.canSendCtrlAltDel = false,
@@ -1927,12 +1929,16 @@ Future<void> showMacActionDrawer({
                       _switchTile(
                         switchKey: const ValueKey('switch-view-only'),
                         title: '仅观看模式',
-                        subtitle: '禁用远程键鼠输入防误触',
+                        subtitle: sessionState.isViewOnlyLocked
+                            ? '当前会话已锁定为仅观看模式'
+                            : '禁用远程键鼠输入防误触',
                         value: currentViewOnly(),
-                        onChanged: (v) {
-                          setSheetState(() => localViewOnly = v);
-                          onSetViewOnly?.call(v);
-                        },
+                        onChanged: sessionState.isViewOnlyLocked
+                            ? null
+                            : (v) {
+                                setSheetState(() => localViewOnly = v);
+                                onSetViewOnly?.call(v);
+                              },
                       ),
                     ],
                   ),

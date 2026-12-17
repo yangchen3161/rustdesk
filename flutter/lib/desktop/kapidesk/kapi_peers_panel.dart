@@ -1026,6 +1026,8 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     }
   }
 
+  bool _busyJoinDialogOpen = false;
+
   Future<void> _connectEntry(
     KapiPeerEntry entry, {
     bool isFileTransfer = false,
@@ -1040,16 +1042,27 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     if (!isFileTransfer && effectiveJoinMode == null && promptIfBusy) {
       final activeSessions =
           KapiActiveSessionStore.instance.sessionsFor(peer.id);
-      final isLocalOnly = activeSessions.length == 1 &&
-          activeSessions.first.isControlledByLocalPeer(_myPeerId);
-      if (activeSessions.isNotEmpty && !isLocalOnly && mounted) {
-        final chosen = await showKapiMultiSessionJoinDialog(
-          context,
-          deviceTitle: entry.displayTitle,
-          activeSessions: activeSessions,
-          myPeerId: _myPeerId,
-          isZh: _isZhUi,
-        );
+      final shouldPrompt = canShowKapiMultiSessionChooser(
+        activeSessions: activeSessions,
+        myPeerId: _myPeerId,
+        isSharedPeer: entry.sharedAbName != null,
+        ownedByMe: peer.ownedByMe,
+      );
+      if (shouldPrompt && mounted) {
+        if (_busyJoinDialogOpen) return;
+        _busyJoinDialogOpen = true;
+        KapiJoinMode? chosen;
+        try {
+          chosen = await showKapiMultiSessionJoinDialog(
+            context,
+            deviceTitle: entry.displayTitle,
+            activeSessions: activeSessions,
+            myPeerId: _myPeerId,
+            isZh: _isZhUi,
+          );
+        } finally {
+          _busyJoinDialogOpen = false;
+        }
         if (chosen == null || !mounted) return;
         effectiveJoinMode = chosen;
         effectiveForceTakeover = chosen == KapiJoinMode.takeover;

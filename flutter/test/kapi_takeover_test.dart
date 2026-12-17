@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart' show isTest;
 import 'package:flutter_hbb/common/widgets/kapi_takeover_ui.dart';
@@ -247,10 +248,17 @@ void main() {
       );
       expect(taken.byName, 'MacBook Pro');
       expect(taken.byOwner, isFalse);
+      expect(taken.sameAccount, isTrue);
       expect(taken.message(isZh: true), '当前远控已被你的 MacBook Pro 接管');
 
+      final takenByOtherDevice = KapiTakenOverInfo.parse(
+        '$kKapiTakenOverPrefix{"by_name":"Win-PC","by_platform":"Windows","by_owner":false,"same_account":false}',
+      );
+      expect(takenByOtherDevice.sameAccount, isFalse);
+      expect(takenByOtherDevice.message(isZh: true), '当前远控已被 Win-PC 接管');
+
       final byOwner = KapiTakenOverInfo.parse(
-        '{"by_name":"Owner Mac","by_platform":"macOS","by_owner":true}',
+        '{"by_name":"Owner Mac","by_platform":"macOS","by_owner":true,"same_account":false}',
       );
       expect(byOwner.message(isZh: true), '设备所有者已接管当前远控');
 
@@ -259,6 +267,20 @@ void main() {
       );
       expect(confirm.message(isZh: true), contains('张三'));
       expect(confirm.message(isZh: true), contains('隐私远控'));
+
+      final sameAccountConfirm = KapiOccupiedOwnerConfirmInfo.parse(
+        '$kKapiOccupiedOwnerConfirmPrefix{"controller_name":"iPhone 16","controller_platform":"iOS","privacy_active":false,"is_legacy":false,"same_account":true,"session_count":1}',
+      );
+      expect(sameAccountConfirm.sameAccount, isTrue);
+      expect(sameAccountConfirm.sessionCount, 1);
+      expect(sameAccountConfirm.message(isZh: true), contains('你的 iPhone 16'));
+
+      final multiConfirm = KapiOccupiedOwnerConfirmInfo.parse(
+        '$kKapiOccupiedOwnerConfirmPrefix{"controller_name":"iPhone 16","privacy_active":true,"same_account":true,"session_count":2}',
+      );
+      expect(multiConfirm.sessionCount, 2);
+      expect(multiConfirm.message(isZh: true), contains('2 台设备'));
+      expect(multiConfirm.message(isZh: true), contains('隐私远控'));
 
       final legacyConfirm = KapiOccupiedOwnerConfirmInfo.parse(
         '{"controller_name":"Win-PC","is_legacy":true}',
@@ -269,6 +291,106 @@ void main() {
         '$kKapiOccupiedByOtherPrefix{"actor_name":"李四","is_owner_controlled":false}',
       );
       expect(other.message(isZh: true), contains('李四'));
+
+      final peerJoinedSelf = KapiPeerJoinedInfo.parse(
+        '$kKapiPeerJoinedPrefix{"by_name":"iPhone 16","by_platform":"iOS","same_account":true,"view_only":false,"active_count":2}',
+      );
+      expect(peerJoinedSelf.sameAccount, isTrue);
+      expect(peerJoinedSelf.viewOnly, isFalse);
+      expect(peerJoinedSelf.activeCount, 2);
+      expect(peerJoinedSelf.message(isZh: true), '你的 iPhone 16 已同时接入控制');
+
+      final peerJoinedViewOnly = KapiPeerJoinedInfo.parse(
+        '$kKapiPeerJoinedPrefix{"by_name":"MacBook Air","by_platform":"macOS","by_actor_name":"张三","by_owner":false,"same_account":false,"view_only":true,"active_count":3}',
+      );
+      expect(peerJoinedViewOnly.viewOnly, isTrue);
+      expect(peerJoinedViewOnly.activeCount, 3);
+      expect(
+        peerJoinedViewOnly.message(isZh: true),
+        '张三（MacBook Air）已以仅观看模式接入当前设备',
+      );
+      expect(
+        const KapiPeerJoinedInfo(
+          byName: '',
+          byPlatform: '',
+          sameAccount: true,
+          viewOnly: false,
+        ).message(isZh: false),
+        'Another of your devices joined to co-control',
+      );
+
+      // canShowKapiMultiSessionChooser hides chooser when local device already holds
+      // a live session alongside another device, or when a shared colleague lacks
+      // permission to displace/join another user's session.
+      final otherSelfSession = const KapiActiveSessionInfo(
+        isSelfAccount: true,
+        isOwnerControlled: true,
+        controllerPeerId: '888888',
+        controllerName: 'iPhone',
+      );
+      final localSelfSession = const KapiActiveSessionInfo(
+        isSelfAccount: true,
+        isOwnerControlled: true,
+        controllerPeerId: '777777',
+        controllerName: 'My Mac',
+      );
+      final ownerSession = const KapiActiveSessionInfo(
+        isSelfAccount: false,
+        isOwnerControlled: true,
+        controllerPeerId: '999999',
+        controllerName: 'Owner Mac',
+      );
+      expect(
+        canShowKapiMultiSessionChooser(
+          activeSessions: [otherSelfSession],
+          myPeerId: '777777',
+          isSharedPeer: false,
+          ownedByMe: true,
+        ),
+        isTrue,
+      );
+      expect(
+        canShowKapiMultiSessionChooser(
+          activeSessions: [localSelfSession, otherSelfSession],
+          myPeerId: '777777',
+          isSharedPeer: false,
+          ownedByMe: true,
+        ),
+        isFalse,
+      );
+      expect(
+        canShowKapiMultiSessionChooser(
+          activeSessions: [ownerSession],
+          myPeerId: '777777',
+          isSharedPeer: true,
+          ownedByMe: false,
+        ),
+        isFalse,
+      );
+      // Mixed [self, owner] on a non-owned shared device also rejects on server: hide chooser.
+      expect(
+        canShowKapiMultiSessionChooser(
+          activeSessions: [otherSelfSession, ownerSession],
+          myPeerId: '777777',
+          isSharedPeer: true,
+          ownedByMe: false,
+        ),
+        isFalse,
+      );
+      expect(
+        canShowKapiMultiSessionChooser(
+          activeSessions: [ownerSession],
+          myPeerId: '777777',
+          isSharedPeer: true,
+          ownedByMe: true,
+        ),
+        isTrue,
+      );
+
+      final peerJoinedOwner = KapiPeerJoinedInfo.parse(
+        '$kKapiPeerJoinedPrefix{"by_name":"Owner Mac","by_owner":true,"same_account":false,"view_only":false,"active_count":2}',
+      );
+      expect(peerJoinedOwner.message(isZh: true), '设备所有者（Owner Mac）已同时接入控制');
     });
 
     test('isNonRetryableResumeError blocks silent resume on all takeover events',
@@ -570,6 +692,77 @@ void main() {
       await tester.tap(find.byKey(const Key('kapi_join_mode_takeover_btn')));
       await tester.pumpAndSettle();
       expect(chosen, KapiJoinMode.takeover);
+    });
+
+    testWidgets('showKapiPeerJoinedBanner displays real-time peer joined notice and dismisses',
+        (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: BotToastInit(),
+          navigatorObservers: [BotToastNavigatorObserver()],
+          home: Scaffold(
+            body: ElevatedButton(
+              onPressed: () {
+                showKapiPeerJoinedBanner(
+                  info: const KapiPeerJoinedInfo(
+                    byName: 'iPhone 16',
+                    byPlatform: 'iOS',
+                    sameAccount: true,
+                    viewOnly: true,
+                    activeCount: 2,
+                  ),
+                  isZh: true,
+                );
+              },
+              child: const Text('Notify'),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Notify'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byKey(const Key('kapi_peer_joined_banner')), findsOneWidget);
+      expect(
+        find.text('你的 iPhone 16 已以仅观看模式接入（当前 2 台在线）'),
+        findsOneWidget,
+      );
+      await tester.tap(find.byIcon(Icons.close_rounded));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('kapi_peer_joined_banner')), findsNothing);
+    });
+
+    testWidgets('KapiOwnerTakeoverConfirmDialog renders 4 clean actions without overflow on narrow mobile',
+        (tester) async {
+      String? picked;
+      await tester.binding.setSurfaceSize(const Size(375, 667));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: KapiOwnerTakeoverConfirmDialog(
+              title: '设备正在被使用',
+              message: '你的 MacBook Pro 正在控制这台设备，请选择接入方式',
+              isZh: true,
+              onTakeOver: () => picked = 'takeover',
+              onCoConnect: () => picked = 'co_connect',
+              onViewOnly: () => picked = 'view_only',
+              onCancel: () => picked = 'cancel',
+            ),
+          ),
+        ),
+      );
+
+      expect(find.byKey(const Key('kapi_owner_takeover_confirm_dialog')),
+          findsOneWidget);
+      await tester.tap(find.byKey(const Key('kapi_owner_takeover_view_only_btn')));
+      expect(picked, 'view_only');
+      await tester.tap(find.byKey(const Key('kapi_owner_takeover_co_connect_btn')));
+      expect(picked, 'co_connect');
+      await tester.tap(find.byKey(const Key('kapi_owner_takeover_confirm_btn')));
+      expect(picked, 'takeover');
     });
   });
 

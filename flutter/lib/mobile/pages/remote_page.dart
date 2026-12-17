@@ -7,6 +7,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/kapi_remote_auto_unlock_dialog.dart';
+import 'package:flutter_hbb/common/widgets/kapi_takeover_ui.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/kapi_peer_thumbnail_store.dart';
@@ -615,6 +616,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         final expectedStartEpoch = _startEpoch;
         final reconnectForceRelay =
             _keepaliveReconnectForceRelayOverride ?? widget.forceRelay;
+        // Capture active join mode synchronously BEFORE nav.replace triggers
+        // dispose -> closeAttempt -> ffiModel.clear() (which resets kapiJoinMode).
+        final reconnectJoinMode =
+            gFFI.ffiModel.kapiJoinMode ?? widget.kapiJoinMode;
         nav.replace<void>(
           oldRoute: route,
           newRoute: PageRouteBuilder<void>(
@@ -629,6 +634,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 password: widget.password,
                 isSharedPassword: widget.isSharedPassword,
                 forceRelay: reconnectForceRelay,
+                kapiJoinMode: reconnectJoinMode,
               ),
               onCancel: closeConnection,
               onAborted: () {
@@ -2250,6 +2256,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         supportsPrivacyMode: privacyMenus.isNotEmpty,
         isPrivacyModeOn: privacyModeState.isNotEmpty,
         isViewOnly: gFFI.ffiModel.viewOnly,
+        isViewOnlyLocked: !gFFI.ffiModel.keyboard ||
+            (gFFI.ffiModel.kapiJoinMode ?? widget.kapiJoinMode) ==
+                KapiJoinMode.viewOnly.wireValue,
         isClipboardDisabled: disableClipboard,
         canRestartRemote: canRestart,
         canSendCtrlAltDel: canSendCtrlAltDel,
@@ -2302,11 +2311,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             : currentMenus.first;
         target.onChanged?.call(!isOn);
       },
-      onSetViewOnly: (v) {
+      onSetViewOnly: (_) {
+        if (!gFFI.ffiModel.keyboard ||
+            (gFFI.ffiModel.kapiJoinMode ?? widget.kapiJoinMode) ==
+                KapiJoinMode.viewOnly.wireValue) {
+          return;
+        }
         unawaited(() async {
           await bind.sessionToggleOption(
               sessionId: sessionId, value: kOptionToggleViewOnly);
-          gFFI.ffiModel.setViewOnly(widget.id, v);
+          final effective = bind.sessionGetToggleOptionSync(
+              sessionId: sessionId, arg: kOptionToggleViewOnly);
+          gFFI.ffiModel.setViewOnly(widget.id, effective);
         }());
       },
       onSendClipboardKeystrokes: () {

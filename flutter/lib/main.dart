@@ -144,7 +144,14 @@ void runMainApp(bool startService) async {
   if (startService) {
     gFFI.serverModel.startService();
   }
-  await Future.wait([gFFI.abModel.loadCache(), gFFI.groupModel.loadCache()]);
+  await Future.wait([
+    gFFI.abModel.loadCache(),
+    gFFI.groupModel.loadCache(),
+    gFFI.serverModel
+        .fetchID()
+        .catchError((_) {})
+        .timeout(const Duration(milliseconds: 300), onTimeout: () {}),
+  ]);
   gFFI.userModel.refreshCurrentUser();
   runApp(App());
 
@@ -158,14 +165,26 @@ void runMainApp(bool startService) async {
   WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
       isMainWindow: true, alwaysOnTop: alwaysOnTop);
   windowManager.waitUntilReadyToShow(windowOptions, () async {
-    // Restore the location of the main window before window hide or show.
+    // Restore the location and chrome of the main window before showing it so
+    // Windows does not flash through style/opacity/size transitions while visible.
     await restoreWindowPosition(WindowType.Main);
+    await windowManager.setTitle(getWindowName());
+    // Do not use `windowManager.setResizable()` here.
+    await setResizable(!bind.isIncomingOnly());
     // Check the startup argument, if we successfully handle the argument, we keep the main window hidden.
     final handledByUniLinks = await initUniLinks();
     debugPrint("handled by uni links: $handledByUniLinks");
     if (handledByUniLinks || handleUriLink(cmdArgs: kBootArgs)) {
       windowManager.hide();
     } else {
+      if (isWindows) {
+        // Give Flutter a brief opportunity to rasterize a frame at the restored
+        // window size before revealing the HWND, avoiding an unpainted white
+        // flash (especially in Dark Mode).
+        WidgetsBinding.instance.scheduleFrame();
+        await WidgetsBinding.instance.endOfFrame
+            .timeout(const Duration(milliseconds: 250), onTimeout: () {});
+      }
       await windowManager.show();
       await windowManager.focus();
       if (isMacOS) {
@@ -174,10 +193,12 @@ void runMainApp(bool startService) async {
       // Move registration of active main window here to prevent from async visible check.
       rustDeskWinManager.registerActiveWindow(kWindowMainId);
     }
-    windowManager.setOpacity(1);
-    windowManager.setTitle(getWindowName());
-    // Do not use `windowManager.setResizable()` here.
-    setResizable(!bind.isIncomingOnly());
+    // On Windows, calling `setOpacity(1)` on the main window (which was never
+    // hidden via opacity 0) injects `WS_EX_LAYERED` after `show()` and triggers
+    // an extra DWM composition flash.
+    if (!isWindows) {
+      windowManager.setOpacity(1);
+    }
   });
 }
 
@@ -459,7 +480,8 @@ WindowOptions getHiddenTitleBarWindowOptions(
   return WindowOptions(
     size: size,
     center: center,
-    backgroundColor: (isMacOS && isMainWindow) ? null : Colors.transparent,
+    backgroundColor:
+        ((isMacOS || isWindows) && isMainWindow) ? null : Colors.transparent,
     skipTaskbar: false,
     titleBarStyle: defaultTitleBarStyle,
     alwaysOnTop: alwaysOnTop,

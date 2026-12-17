@@ -746,6 +746,21 @@ pub fn propagate_session_auto_unlocked(old_conn_id: i32, new_conn_id: i32, force
     }
 }
 
+/// Non-destructively copies `from_conn_id`'s auto-unlocked mark to `to_conn_id` (used when
+/// a co-connecting device shares an active Privacy Mode shield without displacing the owner).
+pub fn copy_session_auto_unlocked(from_conn_id: i32, to_conn_id: i32) -> bool {
+    let mut guard = AUTO_UNLOCKED_CONN_IDS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let set = guard.get_or_insert_with(HashSet::new);
+    if set.contains(&from_conn_id) {
+        set.insert(to_conn_id);
+        true
+    } else {
+        false
+    }
+}
+
 pub fn begin_epoch_auto_unlock(epoch: u64) {
     if epoch == 0 {
         return;
@@ -941,9 +956,13 @@ fn exit_macos_privacy_mode_safely(
     // from Lock Screen, exiting privacy mode (whether via local hotkey or native error shutdown)
     // MUST confirm the screen is locked BEFORE lifting the shield so bystanders never gain
     // unlocked desktop access, regardless of concurrent same-session conn_id handovers.
+    let any_participant_auto_unlocked = is_session_auto_unlocked(initial_conn_id)
+        || crate::privacy_mode::active_privacy_participant_conn_ids()
+            .into_iter()
+            .any(is_session_auto_unlocked);
     if is_epoch_auto_unlocked(epoch)
         || epoch_has_submitted_auto_unlock(epoch)
-        || is_session_auto_unlocked(initial_conn_id)
+        || any_participant_auto_unlocked
     {
         if !lock_screen_native() {
             log::error!(
@@ -1003,9 +1022,13 @@ fn exit_macos_privacy_mode_safely(
         );
         return false;
     };
+    let any_current_participant_auto_unlocked = is_session_auto_unlocked(current_conn_id)
+        || crate::privacy_mode::active_privacy_participant_conn_ids()
+            .into_iter()
+            .any(is_session_auto_unlocked);
     if (is_epoch_auto_unlocked(epoch)
         || epoch_has_submitted_auto_unlock(epoch)
-        || is_session_auto_unlocked(current_conn_id))
+        || any_current_participant_auto_unlocked)
         && !is_screen_locked_fast()
     {
         log::error!(
