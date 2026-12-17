@@ -249,6 +249,72 @@ async fn wait_for_peer_close(stream: &mut Stream, timeout: Duration) {
     .await;
 }
 
+fn contains_os_error_code(lower: &str, code: &str) -> bool {
+    let needle = format!("os error {code}");
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(&needle) {
+        let end = start + pos + needle.len();
+        let next_is_digit = lower
+            .as_bytes()
+            .get(end)
+            .map_or(false, |b| b.is_ascii_digit());
+        if !next_is_digit {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+fn is_disk_pressure_cm_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no space left")
+        || lower.contains("disk full")
+        || lower.contains("not enough space")
+        || lower.contains("read-only file system")
+        || contains_os_error_code(&lower, "28")
+        || contains_os_error_code(&lower, "30")
+        || contains_os_error_code(&lower, "39")
+        || contains_os_error_code(&lower, "112")
+        || lower.contains("enospc")
+        || lower.contains("error_disk_full")
+}
+
+fn should_ignore_cm_err(authorized: bool, err: &str, host_disk_critically_low: bool) -> bool {
+    if err == "expected" {
+        return true;
+    }
+    // Never bypass click-to-accept for unauthorized sessions.
+    // Once a session is already authorized (e.g. unattended password or SSO ticket),
+    // a connection-manager crash caused by a full disk must not kick the remote
+    // administrator who is connecting to free disk space.
+    authorized && (host_disk_critically_low || is_disk_pressure_cm_err(err))
+}
+
+async fn should_ignore_cm_err_async(authorized: bool, err: &str) -> bool {
+    if err == "expected" {
+        return true;
+    }
+    if !authorized {
+        return false;
+    }
+    if is_disk_pressure_cm_err(err) {
+        return true;
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let disk_low = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(crate::kapi_disk_log::is_host_disk_critically_low),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(false);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let disk_low = false;
+    should_ignore_cm_err(authorized, err, disk_low)
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn should_use_terminal_os_login_scope(is_terminal: bool, os_login_username: &str) -> bool {
     cfg!(target_os = "windows") && is_terminal && !os_login_username.trim().is_empty()
@@ -898,7 +964,14 @@ impl Connection<'_> {
                             break;
                         }
                         ipc::Data::CmErr(e) => {
-                            if e != "expected" {
+                            if should_ignore_cm_err_async(conn.authorized, &e).await {
+                                if e != "expected" {
+                                    log::warn!(
+                                        "Ignoring connection manager error for already-authorized session under disk pressure: {}",
+                                        e
+                                    );
+                                }
+                            } else {
                                 // cm closed before connection
                                 conn.on_close(&format!("connection manager error: {}", e), false).await;
                                 break;
@@ -1741,8 +1814,16 @@ impl Connection<'_> {
                                 bail!("Connection manager window closed");
                             }
                             ipc::Data::CmErr(e) => {
-                                log::error!("Connection manager error: {e}");
-                                bail!("{e}");
+                                if should_ignore_cm_err_async(self.authorized, &e).await {
+                                    if e != "expected" {
+                                        log::warn!(
+                                            "Ignoring connection manager error for authorized port-forward session under disk pressure: {e}"
+                                        );
+                                    }
+                                } else {
+                                    log::error!("Connection manager error: {e}");
+                                    bail!("{e}");
+                                }
                             }
                             _ => {}
                         }
@@ -10072,6 +10153,22 @@ mod test {
         assert!(entries
             .iter()
             .any(|x| IpCidr::from_str(x).map_or(false, |y| y.contains(ip))));
+    }
+
+    #[test]
+    fn cm_err_keeps_authorized_session_alive_under_disk_pressure_only() {
+        assert!(should_ignore_cm_err(false, "expected", false));
+        // Unauthorized sessions must always remain fail-closed even when disk is full.
+        assert!(!should_ignore_cm_err(false, "No space left on device (os error 28)", true));
+        assert!(!should_ignore_cm_err(false, "There is not enough space on the disk. (os error 112)", true));
+        // Already-authorized sessions survive disk-full / critically-low-disk --cm crashes.
+        assert!(should_ignore_cm_err(true, "No space left on device (os error 28)", false));
+        assert!(should_ignore_cm_err(true, "There is not enough space on the disk. (os error 112)", false));
+        assert!(should_ignore_cm_err(true, "cm ipc closed unexpectedly", true));
+        // Normal non-disk cm errors and prefix-colliding error codes still close as before.
+        assert!(!should_ignore_cm_err(true, "cm process terminated", false));
+        assert!(!should_ignore_cm_err(true, "unexpected failure (os error 1120)", false));
+        assert!(!should_ignore_cm_err(true, "unexpected failure (os error 288)", false));
     }
 
     #[test]

@@ -86,8 +86,9 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        // core_main's init_log does not work for flutter since it is only applied to its load_library in main.c
-        hbb_common::init_log(false, "flutter_ffi");
+        // core_main's init_log does not work for flutter since it is only applied to its load_library in main.c.
+        // Use bounded, ENOSPC-aware logger so full disks never stall or bloat RSS in desktop GUI/cm processes.
+        crate::kapi_disk_log::init_bounded_disk_log("flutter_ffi");
     }
 }
 

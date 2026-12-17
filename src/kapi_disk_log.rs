@@ -43,6 +43,7 @@ const LOW_DISK_TRIM_INTERVAL: Duration = Duration::from_secs(300);
 const DEFAULT_LOG_SPEC: &str = "debug,reqwest=warn,hyper_util=warn,rustls=warn,webrtc-sctp=warn,webrtc=warn,webrtc_ice::agent::agent_internal=error,webrtc::peer_connection=error,smithay_client_toolkit=warn";
 
 static DISK_LOGGER_HANDLE: OnceLock<Mutex<Option<LoggerHandle>>> = OnceLock::new();
+static DISK_LOGGER_INIT_STARTED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn should_shed_disk_writes(free_bytes: Option<u64>, currently_shedding: bool) -> bool {
     match free_bytes {
@@ -105,11 +106,81 @@ pub(crate) fn available_disk_bytes(path: &Path) -> Option<u64> {
         };
         Some((vfs.f_bavail as u64).saturating_mul(frag))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+
+        // Walk up to the nearest existing directory so GetDiskFreeSpaceExW works
+        // for both regular files (e.g. `Config::file()`) and not-yet-created subdirectories.
+        let mut probe = path;
+        while !probe.is_dir() {
+            match probe.parent() {
+                Some(p) if !p.as_os_str().is_empty() => probe = p,
+                _ => break,
+            }
+        }
+        if !probe.is_dir() {
+            return None;
+        }
+        let mut wide: Vec<u16> = probe.as_os_str().encode_wide().collect();
+        if wide.is_empty() {
+            return None;
+        }
+        // Win32 GetDiskFreeSpaceExW requires a trailing backslash for UNC share roots
+        // (e.g. `\\server\share\`) and avoids CWD-relative drive paths (`C:` -> `C:\`).
+        if wide.last() != Some(&(b'\\' as u16)) && wide.last() != Some(&(b'/' as u16)) {
+            wide.push(b'\\' as u16);
+        }
+        wide.push(0);
+        let mut free_bytes: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_bytes as *mut u64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            Some(free_bytes)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         None
     }
+}
+
+/// Returns `true` when the filesystem backing KapiDesk's config or log directory
+/// has dropped below `LOW_DISK_SHED_BYTES` (100 MiB).
+pub(crate) fn is_host_disk_critically_low() -> bool {
+    if let Some(free) = available_disk_bytes(&Config::file()) {
+        if free < LOW_DISK_SHED_BYTES {
+            return true;
+        }
+    }
+    // On Linux `Config::log_path()` invokes `create_dir_all`, so skip it during
+    // a read-only free-space probe (`Config::file()` already probes the user volume).
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if let Some(free) = available_disk_bytes(&Config::log_path()) {
+        if free < LOW_DISK_SHED_BYTES {
+            return true;
+        }
+    }
+    false
 }
 
 /// Removes oldest regular `.log` files in `dir` (skipping symlinks, directories,
@@ -372,7 +443,12 @@ fn run_writer_loop(
 
 /// Initializes a process-lifetime bounded, non-blocking, ENOSPC-safe logger in
 /// release builds (in debug builds falls back to `hbb_common::init_log`).
+/// Idempotent across `core_main`, `flutter_ffi`, and multi-window sub-engines:
+/// subsequent calls return immediately without spawning duplicate writer threads.
 pub fn init_bounded_disk_log(log_name: &str) {
+    if DISK_LOGGER_INIT_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
     #[cfg(debug_assertions)]
     {
         let _ = hbb_common::init_log(false, log_name);
@@ -465,5 +541,23 @@ mod tests {
                 hbb_common::libc::EADDRINUSE
             )));
         }
+    }
+
+    #[test]
+    fn available_disk_bytes_probes_nonexistent_child_and_existing_regular_file() {
+        let missing_child = std::env::temp_dir().join("kapi-nonexistent-subdir-probe-test");
+        let free_missing = available_disk_bytes(&missing_child);
+        #[cfg(any(unix, windows))]
+        assert!(free_missing.is_some());
+
+        let reg_file = std::env::temp_dir().join(format!(
+            "kapi-disk-probe-regular-file-{}.toml",
+            std::process::id()
+        ));
+        fs::write(&reg_file, b"id = '123'\n").unwrap();
+        let free_file = available_disk_bytes(&reg_file);
+        let _ = fs::remove_file(&reg_file);
+        #[cfg(any(unix, windows))]
+        assert!(free_file.is_some());
     }
 }

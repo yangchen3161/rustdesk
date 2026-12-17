@@ -181,9 +181,12 @@ pub fn core_main() -> Option<CoreMainAction> {
             log_name = name;
         }
     }
-    if cfg!(target_os = "macos") && matches!(log_name.as_str(), "server" | "media-worker") {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
         crate::kapi_disk_log::init_bounded_disk_log(&log_name);
-    } else {
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
         let _ = hbb_common::init_log(false, &log_name);
     }
 
