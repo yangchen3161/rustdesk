@@ -390,6 +390,43 @@ class KapiDesktopHomeView extends StatefulWidget {
   State<KapiDesktopHomeView> createState() => _KapiDesktopHomeViewState();
 }
 
+/// Resolves the effective [SvcStatus] displayed in the KapiDesk desktop header
+/// and sidebar, preventing cold-start / post-resume flashes of red "Not Ready"
+/// before the background daemon IPC poll has settled.
+SvcStatus resolveEffectiveKapiHomeServiceStatus({
+  required SvcStatus rawStatus,
+  required bool connectStatusPolled,
+  required bool inStartupOrResumeGrace,
+}) {
+  if (rawStatus == SvcStatus.notReady &&
+      (!connectStatusPolled || inStartupOrResumeGrace)) {
+    return SvcStatus.connecting;
+  }
+  return rawStatus;
+}
+
+String _cachedKapiResolvedFullVersion = '';
+String _cachedKapiResolvedBuildDate = '';
+
+/// Pre-warms version metadata before `runApp()` so the sidebar footer renders
+/// the exact Kapi release version on Frame 1 without jumping after mount.
+Future<void> prewarmKapiDesktopVersionMetadata() async {
+  try {
+    final kapiVer = (await resolveCurrentKapiVersion()).trim();
+    final rawVer = (await bind.mainGetVersion()).trim();
+    final buildDate = (await bind.mainGetBuildDate()).trim();
+    final resolved = kapiVer.isNotEmpty ? kapiVer : rawVer;
+    if (resolved.isNotEmpty) {
+      _cachedKapiResolvedFullVersion = resolved;
+    }
+    if (buildDate.isNotEmpty) {
+      _cachedKapiResolvedBuildDate = buildDate;
+    }
+  } catch (_) {
+    // Safe no-op in tests or early startup.
+  }
+}
+
 class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     with WindowListener {
   final IDTextEditingController _idController = IDTextEditingController();
@@ -408,6 +445,12 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   bool _showPassword = false;
   bool _permanentPasswordSet = false;
   Timer? _statusTimer;
+  Timer? _graceExpiryTimer;
+  bool _statusTimerInFlight = false;
+  bool _windowFocused = true;
+  DateTime? _lastBlurAt;
+  DateTime? _resumeGraceUntil;
+  DateTime? _lastPermanentPasswordRefreshAt;
   bool _registeredIdController = false;
   bool _registeredTextController = false;
   String _lastIncomingOnlySignature = '';
@@ -422,8 +465,8 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   bool _permissionsDialogOpen = false;
   BuildContext? _permissionsDialogContext;
   String _lastAppliedMacTitle = '';
-  String _resolvedFullVersion = '';
-  String _resolvedBuildDate = '';
+  String _resolvedFullVersion = _cachedKapiResolvedFullVersion;
+  String _resolvedBuildDate = _cachedKapiResolvedBuildDate;
   final DateTime _viewStartedAt = DateTime.now();
 
   String get _effectiveFullVersion {
@@ -468,6 +511,12 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
       final rawVer = (await bind.mainGetVersion()).trim();
       final buildDate = (await bind.mainGetBuildDate()).trim();
       final resolved = kapiVer.isNotEmpty ? kapiVer : rawVer;
+      if (resolved.isNotEmpty) {
+        _cachedKapiResolvedFullVersion = resolved;
+      }
+      if (buildDate.isNotEmpty) {
+        _cachedKapiResolvedBuildDate = buildDate;
+      }
       if (!mounted) return;
       if (resolved != _resolvedFullVersion || buildDate != _resolvedBuildDate) {
         setState(() {
@@ -500,7 +549,15 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
       KapiAppUpdateController.instance.addListener(_onKapiUpdateChanged);
       KapiAppUpdateController.instance.ensureStarted();
     }
-    unawaited(_loadVersionMetadata());
+    if (stateGlobal.svcStatus.value == SvcStatus.ready) {
+      _connectStatusPolled = true;
+    }
+    _armGraceExpiryTimer(
+      _viewStartedAt.add(const Duration(milliseconds: 2550)),
+    );
+    if (_resolvedFullVersion.isEmpty || _resolvedBuildDate.isEmpty) {
+      unawaited(_loadVersionMetadata());
+    }
     _refreshPermissions(forceAll: true, notify: false);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await _applyMacWindowTitle();
@@ -524,12 +581,46 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
       }
     });
     _statusTimer = periodic_immediate(const Duration(seconds: 1), () async {
-      if (KapiAppUpdateController.instance.isInstalling) {
+      if (_statusTimerInFlight || KapiAppUpdateController.instance.isInstalling) {
         return;
       }
-      await _pollConnectStatus();
-      await _refreshPermanentPasswordState();
-      _refreshPermissions(forceAll: false, notify: true);
+      _statusTimerInFlight = true;
+      try {
+        if (_windowFocused) {
+          await _pollConnectStatus();
+          final now = DateTime.now();
+          if (_lastPermanentPasswordRefreshAt == null ||
+              now.difference(_lastPermanentPasswordRefreshAt!) >=
+                  const Duration(seconds: 15)) {
+            _lastPermanentPasswordRefreshAt = now;
+            await _refreshPermanentPasswordState();
+          }
+          _refreshPermissions(forceAll: false, notify: true);
+        } else if (isMacOS &&
+            (_permissionsDialogOpen ||
+                !_canScreenRecording ||
+                !_isProcessTrusted ||
+                !_canInputMonitoring ||
+                !_daemonInstalled)) {
+          // Keep macOS permission modal & post-grant daemon kickstart live
+          // while System Settings is focused side-by-side.
+          _refreshPermissions(forceAll: false, notify: true);
+        }
+      } finally {
+        _statusTimerInFlight = false;
+      }
+    });
+  }
+
+  void _armGraceExpiryTimer(DateTime expiry) {
+    _graceExpiryTimer?.cancel();
+    final delay = expiry.difference(DateTime.now());
+    if (delay <= Duration.zero) {
+      if (mounted) setState(() {});
+      return;
+    }
+    _graceExpiryTimer = Timer(delay, () {
+      if (mounted) setState(() {});
     });
   }
 
@@ -571,6 +662,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   @override
   void dispose() {
     _statusTimer?.cancel();
+    _graceExpiryTimer?.cancel();
     windowManager.removeListener(this);
     if (identical(KapiDesktopEmbeddedSettingsRouter.onOpenEmbedded,
         _handleEmbeddedSettingsRequest)) {
@@ -608,9 +700,27 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
   }
 
   @override
+  void onWindowBlur() {
+    super.onWindowBlur();
+    _windowFocused = false;
+    _lastBlurAt = DateTime.now();
+  }
+
+  @override
   void onWindowFocus() {
     super.onWindowFocus();
+    _windowFocused = true;
+    final now = DateTime.now();
+    if (_lastBlurAt != null &&
+        now.difference(_lastBlurAt!) >= const Duration(seconds: 30)) {
+      _resumeGraceUntil = now.add(const Duration(milliseconds: 2500));
+      _armGraceExpiryTimer(
+        _resumeGraceUntil!.add(const Duration(milliseconds: 50)),
+      );
+    }
+    _lastPermanentPasswordRefreshAt = now;
     unawaited(_applyMacWindowTitle());
+    unawaited(_pollConnectStatus());
     unawaited(_refreshPermanentPasswordState());
     _refreshPermissions(forceAll: true, notify: true);
     _maybeRefreshAccountTrustOnFocus();
@@ -832,7 +942,11 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
       if (videoCount is int) {
         stateGlobal.videoConnCount.value = videoCount;
       }
+      final wasPolled = _connectStatusPolled;
       _connectStatusPolled = true;
+      if (!wasPolled && mounted) {
+        setState(() {});
+      }
     } catch (_) {
       // Ignore transient status decode failures during startup/teardown.
     }
@@ -958,15 +1072,22 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
 
           return Obx(() {
             final svcStopped = widget.svcStopped.value;
-            final svcStatus = stateGlobal.svcStatus.value;
+            final now = DateTime.now();
+            final inStartupGrace =
+                now.difference(_viewStartedAt) < const Duration(milliseconds: 2500);
+            final inResumeGrace =
+                _resumeGraceUntil != null && now.isBefore(_resumeGraceUntil!);
+            final svcStatus = resolveEffectiveKapiHomeServiceStatus(
+              rawStatus: stateGlobal.svcStatus.value,
+              connectStatusPolled: _connectStatusPolled,
+              inStartupOrResumeGrace: inStartupGrace || inResumeGrace,
+            );
             final updateNotice = _buildUpdateNotice();
             final systemPermissions = _collectPermissions(isOutgoingOnly);
             final isLoggedIn = gFFI.userModel.isLogin;
             final userDisplayName = gFFI.userModel.displayNameOrUserName;
             final showPasswordlessQuickEntry =
                 !isOutgoingOnly && !disableSettings;
-            final inStartupGrace = DateTime.now().difference(_viewStartedAt) <
-                const Duration(milliseconds: 2500);
             final sameAccountPasswordless = showPasswordlessQuickEntry &&
                 (inStartupGrace || isKapiSameAccountConnectEnabled());
             final privacyGuardEnabled = showPasswordlessQuickEntry &&
@@ -1279,6 +1400,7 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
   late KapiDesktopNavSection _activeSection;
   late SettingsTabKey _activeSettingsTab;
   String? _selectedPeerId;
+  bool _userSelectedPeer = false;
   bool _userPickedAllDevices = false;
   bool _myDevicesExpanded = true;
   bool _sharedDevicesExpanded = true;
@@ -1348,12 +1470,34 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
     final all = _allSidebarDevices;
     if (all.isEmpty) {
       _selectedPeerId = null;
+      _userSelectedPeer = false;
       return;
     }
     if (_userPickedAllDevices) return;
-    if (_selectedPeerId != null &&
-        all.any((e) => trimID(e.peer.id) == _selectedPeerId)) {
-      return;
+    if (_selectedPeerId != null) {
+      KapiPeerEntry? current;
+      for (final e in all) {
+        if (trimID(e.peer.id) == _selectedPeerId) {
+          current = e;
+          break;
+        }
+      }
+      if (current != null) {
+        // If we auto-selected a fallback device while online status was still
+        // probing and it turned out to be confirmed offline while another
+        // personal device is online, promote the first online device once.
+        if (!_userSelectedPeer &&
+            !current.online &&
+            current.onlineStatusKnown) {
+          for (final e in widget.myDevices) {
+            if (e.online && !e.isSelf) {
+              _selectedPeerId = trimID(e.peer.id);
+              return;
+            }
+          }
+        }
+        return;
+      }
     }
     KapiPeerEntry? preferred;
     for (final e in widget.myDevices) {
@@ -2101,6 +2245,7 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
               setState(() {
                 _activeSection = KapiDesktopNavSection.remoteControl;
                 _userPickedAllDevices = false;
+                _userSelectedPeer = true;
                 _selectedPeerId = cleanId;
               });
             },
@@ -2130,7 +2275,7 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                       child: Icon(
                         kapiPlatformIcon(entry.peer.platform),
                         size: 15,
-                        color: entry.online
+                        color: (entry.online || entry.isProbingOnline)
                             ? (selected ? p.accentText : p.accent)
                             : p.textMuted,
                       ),
@@ -2146,7 +2291,7 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                         fontSize: 12.5,
                         fontWeight:
                             selected ? FontWeight.w600 : FontWeight.w500,
-                        color: entry.online
+                        color: (entry.online || entry.isProbingOnline)
                             ? (selected ? p.accentText : p.textPrimary)
                             : p.textMuted,
                       ),
@@ -2636,7 +2781,9 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                   Text(
                     focused.online
                         ? (isZh ? '在线' : 'Online')
-                        : (isZh ? '离线' : 'Offline'),
+                        : (focused.isProbingOnline
+                            ? (isZh ? '检测中' : 'Checking')
+                            : (isZh ? '离线' : 'Offline')),
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
@@ -3951,7 +4098,7 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                         KapiPeerThumbnailPreview(
                           platform: entry.peer.platform,
                           meta: thumbMeta,
-                          online: entry.online,
+                          online: entry.online || entry.isProbingOnline,
                           isDark: isDark,
                           compact: false,
                           showCenterEmblem: false,
@@ -4170,7 +4317,7 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
       );
     }
 
-    if (!entry.online) {
+    if (!entry.online && entry.onlineStatusKnown) {
       return Column(
         mainAxisSize: MainAxisSize.min,
         children: [

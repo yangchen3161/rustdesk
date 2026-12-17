@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io' as io;
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -15,9 +17,14 @@ import 'package:flutter_hbb/models/kapi_privacy_guard.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_bottom_dock.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_guide_sheet.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_ime_input_bridge.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_keyboard_panel.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_macro_pad.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_orientation_controller.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_perf_capsule.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_virtual_mouse_overlay.dart';
+import 'package:flutter_hbb/mobile/pages/file_manager_page.dart';
 import 'package:flutter_hbb/mobile/mobile_background_keepalive.dart';
 import 'package:flutter_hbb/mobile/mobile_clipboard_sync.dart';
 import 'package:flutter_hbb/mobile/mobile_network_readiness.dart';
@@ -168,9 +175,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   late final FfiMacGestureActionSink _macDockSink;
   bool _macKeyboardPanelOpen = false;
   MacKeyboardTab _macKeyboardTab = MacKeyboardTab.ime;
-  MacOrientationLock _orientationLock = MacOrientationLock.system;
-  bool _landscapeHandleOnLeft = false;
+  late final MacOrientationController _orientationController;
+  int _currentCustomFps = kDefaultFps.toInt();
+  String _currentViewStyle = kRemoteViewStyleAdaptive;
+  Timer? _orientationSettleTimer;
+  final Map<int, ({int width, int height})> _mobileOriginalResByDisplay = {};
+  Route<void>? _activeIsolatedFileRoute;
   bool _macLocalDialogInputActive = false;
+
+  bool get _landscapeHandleOnLeft =>
+      MacGestureConfigStore.instance.config.landscapeHandleOnLeft;
   final Stopwatch _connectStopwatch = Stopwatch();
 
   InputModel get inputModel => gFFI.inputModel;
@@ -254,6 +268,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     super.initState();
     _thumbnailSessionStoreGen = KapiPeerThumbnailStore.instance.globalGeneration;
     _thumbnailSessionAuthKey = gFFI.userModel.sessionKey;
+    final initialGestureCfg = MacGestureConfigStore.instance.config;
+    _orientationController = MacOrientationController(
+      initialPolicy: initialGestureCfg.orientationPolicy,
+    )..addListener(_onOrientationStateChanged);
+    unawaited(_orientationController.start());
     _connectStopwatch
       ..reset()
       ..start();
@@ -341,6 +360,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     keepalive.attachSession(
       token: _keepaliveToken,
       sessionId: sessionId.toString(),
+      keepaliveDuration: initialGestureCfg.keepaliveMode.duration,
       getActiveDisplays: currentDisplays,
       getRestoreDisplays: (saved) => resolveMobileRestoreDisplays(
           isPeerInfoSet: supportsCapture(),
@@ -382,6 +402,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         if (_ownsStart && !gFFI.closed) {
           await bind.sessionToggleOption(
               sessionId: sessionId, value: 'disable-audio');
+          final nowMuted = bind.sessionGetToggleOptionSync(
+              sessionId: sessionId, arg: 'disable-audio');
+          unawaited(MobileAudioSessionBridge.setRemoteAudioActive(!nowMuted));
         }
       },
       onTimeoutDisconnect: () async {
@@ -407,6 +430,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         if (!hasAuditDialog) {
           gFFI.dialogManager.dismissAll();
         }
+        await _restoreMobileAutoFitResolutionsIfNeeded();
         gFFI.closed = true;
         await bind.sessionClose(sessionId: sessionId);
         if (!isStillActive()) return;
@@ -607,6 +631,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           if (_openOwnedPopupCount <= 0) {
             return false;
           }
+          final fileRoute = _activeIsolatedFileRoute;
+          if (fileRoute != null && fileRoute.isActive) {
+            nav.removeRoute(fileRoute);
+            _activeIsolatedFileRoute = null;
+          }
           nav.popUntil((r) => identical(r, route) || r is! PopupRoute);
           if (!isStillActive() || !route.isActive || !route.isCurrent) {
             return false;
@@ -640,6 +669,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               onAborted: () {
                 if (gFFI.mobileStartEpoch != expectedStartEpoch) return;
                 if (nav.mounted && nav.canPop()) return;
+                unawaited(SystemChrome.setPreferredOrientations(const []));
                 unawaited(SystemChrome.setEnabledSystemUIMode(
                     SystemUiMode.manual,
                     overlays: SystemUiOverlay.values));
@@ -699,6 +729,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _lockScreenBannerDismissed = false;
       _abortPendingKapiRemoteUnlockRequests();
       _clipboardSync.onSessionTransportReset();
+      gFFI.ffiModel.sessionLiveCustomFps = null;
+      _currentCustomFps = kDefaultFps.toInt();
       gFFI.imageModel.advanceDecodeEpoch();
       _adaptiveP2pUpgrade?.onReconnectStarted();
       if (mounted) setState(() {});
@@ -712,6 +744,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _lockScreenBannerDismissed = false;
       _abortPendingKapiRemoteUnlockRequests();
       _clipboardSync.onSessionTransportReset();
+      gFFI.ffiModel.sessionLiveCustomFps = null;
+      _currentCustomFps = kDefaultFps.toInt();
       if (mounted) setState(() {});
     };
     model.onPeerInfoReceived = () {
@@ -838,7 +872,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         if (!completed || !activeForMigration()) return;
         _audioMigrationComplete = true;
         MobilePowerKeepalive.instance.notifySessionReady(_keepaliveToken);
+        unawaited(MobileAudioSessionBridge.setRemoteAudioActive(!audioMuted()));
       }));
+      unawaited(_syncInitialSessionDisplayMeta());
       // Seed shortcut action callbacks once the session is ready, so that
       // global keyboard shortcuts work even if the user never opens the
       // toolbar menu. The returned list is intentionally discarded — the
@@ -928,8 +964,22 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
     MacGestureConfigStore.instance.removeListener(_onMacGestureConfigChanged);
-    if (mayClose() && _orientationLock != MacOrientationLock.system) {
-      unawaited(applyMacOrientationLock(MacOrientationLock.system));
+    _orientationSettleTimer?.cancel();
+    _orientationSettleTimer = null;
+    _orientationController.removeListener(_onOrientationStateChanged);
+    final oriDispose = _orientationController.stopAndDispose(
+      restoreSystemOrientations:
+          mayClose() && _keepaliveHandoffCompleter == null,
+    );
+    final shouldRestoreAutoFit = mayClose() &&
+        _mobileOriginalResByDisplay.isNotEmpty &&
+        !gFFI.closed &&
+        !gFFI.ffiModel.viewOnly;
+    final pendingAutoFitRestore = shouldRestoreAutoFit
+        ? _restoreMobileAutoFitResolutionsIfNeeded(allowWhenClosing: true)
+        : null;
+    if (mayClose()) {
+      unawaited(MobileAudioSessionBridge.setRemoteAudioActive(false));
     }
     final ownsNativeSession = gFFI.isNativeAttemptRegistered(_attemptToken);
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
@@ -945,8 +995,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (ownsNativeSession) {
       unawaited(gFFI.closeRegisteredNativeSession(_attemptToken, () async {
         if (restore != null) await restore;
+        if (pendingAutoFitRestore != null) await pendingAutoFitRestore;
         await native.sessionClose(sessionId: sid);
       }));
+    } else if (pendingAutoFitRestore != null) {
+      unawaited(pendingAutoFitRestore);
     }
     // https://github.com/flutter/flutter/issues/64935
     super.dispose();
@@ -1015,6 +1068,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     gFFI.chatModel.onVoiceCallClosed("End connection");
     final iosRelease = _iosKeepaliveReleaseFuture;
     _iosKeepaliveReleaseFuture = null;
+    await oriDispose;
     final iosReleased = iosRelease == null ? true : await iosRelease;
     if (!mayClose() || !iosReleased) {
       _completeKeepaliveHandoff(false);
@@ -1091,7 +1145,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       // Re-run vertical avoidance once Android's IME animation expands
       // viewInsets.bottom to its final height.
       gFFI.canvasModel.mobileFocusCanvasCursor(
-        extraBottomInset: MacKeyboardPanel.headerHeightFor(orientation),
+        extraBottomInset: MacKeyboardPanel.imePanelHeightFor(
+          orientation,
+          showShortcutBar: true,
+        ),
         skipIfUserChanged: true,
         delay: const Duration(milliseconds: 35),
       );
@@ -1144,14 +1201,37 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   // But for now, the transparent color will cause the canvas to be white.
   // I'm sure that the white color is caused by the Overlay widget in BlockableOverlay.
   // But I don't know why and how to fix it.
-  Widget emptyOverlay(Color bgColor) => BlockableOverlay(
-        /// the Overlay key will be set with _blockableOverlayState in BlockableOverlay
-        /// see override build() in [BlockableOverlay]
-        state: _blockableOverlayState,
-        underlying: Container(
-          color: bgColor,
-        ),
-      );
+  Widget emptyOverlay(Color bgColor) {
+    final thumbMeta = !isWeb
+        ? KapiPeerThumbnailStore.instance.thumbnailFor(widget.id)
+        : null;
+    final hasThumb = thumbMeta != null && thumbMeta.filePath.isNotEmpty;
+    return BlockableOverlay(
+      /// the Overlay key will be set with _blockableOverlayState in BlockableOverlay
+      /// see override build() in [BlockableOverlay]
+      state: _blockableOverlayState,
+      underlying: Container(
+        color: bgColor,
+        child: hasThumb
+            ? Stack(
+                fit: StackFit.expand,
+                children: [
+                  ImageFiltered(
+                    imageFilter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                    child: Image.file(
+                      io.File(thumbMeta.filePath),
+                      fit: BoxFit.cover,
+                      gaplessPlayback: true,
+                      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                    ),
+                  ),
+                  Container(color: Colors.black.withOpacity(0.45)),
+                ],
+              )
+            : null,
+      ),
+    );
+  }
 
   void onSoftKeyboardChanged(bool visible) {
     // While a local Flutter modal dialog (e.g. OS password input) owns the IME,
@@ -1177,6 +1257,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           _showEdit) {
         _macKeyboardPanelOpen = false;
         _showEdit = false;
+        _macKeyboardController.clearModifiers(notify: false);
         gFFI.canvasModel.setMobileBottomOverscroll(0.0, clampNow: true);
         gFFI.canvasModel.restoreMobileOffsetAfterSoftKeyboard();
       }
@@ -1225,7 +1306,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         final orientation = MediaQuery.orientationOf(context);
         _syncMobileKeyboardOverscroll(orientation: orientation);
         gFFI.canvasModel.mobileFocusCanvasCursor(
-          extraBottomInset: MacKeyboardPanel.headerHeightFor(orientation),
+          extraBottomInset: MacKeyboardPanel.imePanelHeightFor(
+            orientation,
+            showShortcutBar: true,
+          ),
           skipIfUserChanged: true,
         );
       }
@@ -1252,6 +1336,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       shift: modifiers.shift,
       command: modifiers.command,
     );
+    if (modifiers.alt || modifiers.ctrl || modifiers.shift || modifiers.command) {
+      inputModel.consumeVirtualKeyboardModifiers?.call();
+    }
   }
 
   Future<void> _sendImeStringAsync(String text) async {
@@ -1312,9 +1399,202 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   void _onMacGestureConfigChanged() {
+    if (!mounted) return;
+    final cfg = MacGestureConfigStore.instance.config;
+    if (_orientationController.policy != cfg.orientationPolicy) {
+      unawaited(_orientationController.setPolicy(cfg.orientationPolicy));
+    }
+    if (gFFI.ffiModel.pi.isSet.isTrue && !gFFI.closed) {
+      final currentSwap = bind.sessionGetToggleOptionSync(
+          sessionId: sessionId, arg: 'allow_swap_key');
+      if (currentSwap != cfg.swapCtrlCmd) {
+        unawaited(bind.sessionToggleOption(
+            sessionId: sessionId, value: 'allow_swap_key'));
+      }
+    }
+    setState(() {});
+  }
+
+  void _onOrientationStateChanged() {
     if (mounted) {
       setState(() {});
     }
+  }
+
+  Future<void> _syncInitialSessionDisplayMeta() async {
+    if (!mounted || gFFI.closed) return;
+    try {
+      final quality =
+          await bind.sessionGetImageQuality(sessionId: sessionId) ??
+              kRemoteImageQualityBalanced;
+      final fpsStr =
+          await bind.sessionGetOption(sessionId: sessionId, arg: 'custom-fps');
+      final effectiveFps = resolveEffectiveSessionFps(
+        imageQuality: quality,
+        customFpsOption: fpsStr,
+        liveSessionFps: gFFI.ffiModel.sessionLiveCustomFps,
+      );
+      final style = await bind.sessionGetViewStyle(sessionId: sessionId);
+      final cfg = MacGestureConfigStore.instance.config;
+      final currentSwap = bind.sessionGetToggleOptionSync(
+          sessionId: sessionId, arg: 'allow_swap_key');
+      if (currentSwap != cfg.swapCtrlCmd && !gFFI.closed) {
+        unawaited(bind.sessionToggleOption(
+            sessionId: sessionId, value: 'allow_swap_key'));
+      }
+      if (!mounted) return;
+      setState(() {
+        _currentCustomFps = effectiveFps;
+        if (style != null && style.isNotEmpty) {
+          _currentViewStyle = style;
+        }
+      });
+      _maybeApplyMobileAutoFitResolution(MediaQuery.orientationOf(context));
+    } catch (_) {}
+  }
+
+  Future<void> _restoreMobileAutoFitResolutionsIfNeeded({
+    bool allowWhenClosing = false,
+  }) async {
+    if (_mobileOriginalResByDisplay.isEmpty) return;
+    if ((!allowWhenClosing && gFFI.closed) || gFFI.ffiModel.viewOnly) {
+      _mobileOriginalResByDisplay.clear();
+      return;
+    }
+    final entries = _mobileOriginalResByDisplay.entries.toList(growable: false);
+    _mobileOriginalResByDisplay.clear();
+    var restoredAny = false;
+    for (final entry in entries) {
+      try {
+        await bind.sessionChangeResolution(
+          sessionId: sessionId,
+          display: entry.key,
+          width: entry.value.width,
+          height: entry.value.height,
+        );
+        restoredAny = true;
+      } catch (_) {}
+    }
+    if (restoredAny) {
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+    }
+  }
+
+  void _maybeApplyMobileAutoFitResolution(Orientation orientation) {
+    if (!mounted ||
+        gFFI.closed ||
+        gFFI.ffiModel.viewOnly ||
+        !gFFI.ffiModel.keyboard) {
+      return;
+    }
+    final cfg = MacGestureConfigStore.instance.config;
+    if (!cfg.autoFitRemoteResolution) return;
+    if (orientation != Orientation.landscape) return;
+    final pi = gFFI.ffiModel.pi;
+    final joinMode = gFFI.ffiModel.kapiJoinMode ?? widget.kapiJoinMode;
+    if (joinMode == KapiJoinMode.viewOnly.wireValue ||
+        joinMode == KapiJoinMode.coConnect.wireValue) {
+      return;
+    }
+    final dispIdx = pi.currentDisplay;
+    if (dispIdx == kAllDisplayValue ||
+        dispIdx < 0 ||
+        dispIdx >= pi.displays.length ||
+        pi.resolutions.isEmpty) {
+      return;
+    }
+    final disp = pi.displays[dispIdx];
+    final mq = MediaQuery.of(context);
+    final target = computeMobileAutoFitResolution(
+      logicalScreenSize: mq.size,
+      devicePixelRatio: mq.devicePixelRatio,
+      candidates: pi.resolutions,
+      peerIsMacOS: pi.platform == kPeerPlatformMacOS,
+      isVirtualDisplay: disp.isVirtualDisplayResolution,
+      hostScale: disp.scale,
+    );
+    if (target == null) return;
+    if (disp.width == target.width && disp.height == target.height) {
+      return;
+    }
+    if (disp.originalWidth > 0 && disp.originalHeight > 0) {
+      _mobileOriginalResByDisplay.putIfAbsent(
+        dispIdx,
+        () => (width: disp.originalWidth, height: disp.originalHeight),
+      );
+    }
+    unawaited(bind.sessionChangeResolution(
+      sessionId: sessionId,
+      display: dispIdx,
+      width: target.width,
+      height: target.height,
+    ));
+  }
+
+  void _openInSessionFileTransfer() {
+    if (!mounted || gFFI.closed || _activeIsolatedFileRoute != null) return;
+    if (gFFI.ffiModel.permissions['file'] == false) {
+      showToast('当前连接未开启文件传输权限');
+      return;
+    }
+    if (_macKeyboardPanelOpen) {
+      _closeMacKeyboardPanel();
+    }
+    final connToken = bind.sessionGetConnToken(sessionId: sessionId);
+    final route = MaterialPageRoute<void>(
+      builder: (_) => FileManagerPage(
+        id: widget.id,
+        loginMethod: widget.loginMethod,
+        password: widget.password,
+        isSharedPassword: widget.isSharedPassword,
+        connToken:
+            connToken != null && connToken.isNotEmpty ? connToken : null,
+        forceRelay: widget.forceRelay,
+        isolatedSession: true,
+      ),
+    );
+    _activeIsolatedFileRoute = route;
+    _openOwnedPopupCount++;
+    unawaited(SystemChrome.setEnabledSystemUIMode(
+      SystemUiMode.manual,
+      overlays: SystemUiOverlay.values,
+    ));
+    unawaited(() async {
+      try {
+        await Navigator.of(context).push(route);
+      } finally {
+        if (identical(_activeIsolatedFileRoute, route)) {
+          _activeIsolatedFileRoute = null;
+        }
+        _openOwnedPopupCount--;
+        if (mounted && _ownsStart) {
+          if (gFFI.closed &&
+              !gFFI.dialogManager.existing(connEndAuditDialogTag(sessionId))) {
+            _keepaliveResumeReconnect?.onKeepaliveTimedOut();
+          } else if (!gFFI.closed && !_showEdit) {
+            unawaited(SystemChrome.setEnabledSystemUIMode(
+              SystemUiMode.manual,
+              overlays: [],
+            ));
+          }
+        }
+      }
+    }());
+  }
+
+  void _applyCustomFps(int fps) {
+    final clamped = fps.clamp(kMinFps.toInt(), kMaxFps.toInt());
+    gFFI.ffiModel.sessionLiveCustomFps = clamped;
+    setState(() => _currentCustomFps = clamped);
+    unawaited(bind.sessionSetCustomFps(sessionId: sessionId, fps: clamped));
+    showToast('目标帧率已切换为 ${clamped}fps');
+  }
+
+  void _applyViewStyle(String style) {
+    setState(() => _currentViewStyle = style);
+    unawaited(bind
+        .sessionSetViewStyle(sessionId: sessionId, value: style)
+        .then((_) => gFFI.canvasModel.updateViewStyle()));
   }
 
   bool _isMacGestureActive() {
@@ -1331,7 +1611,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _useMacUnifiedChrome() {
     if (!isMobile ||
         gFFI.ffiModel.isPeerAndroid ||
-        inputModel.isPhysicalMouse.value ||
         gFFI.ffiModel.pi.isSet.isFalse ||
         gFFI.ffiModel.waitForFirstImage.isTrue) {
       return false;
@@ -1397,7 +1676,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (targetTab == MacKeyboardTab.ime) {
       openKeyboard();
       gFFI.canvasModel.mobileFocusCanvasCursor(
-        extraBottomInset: MacKeyboardPanel.headerHeightFor(orientation),
+        extraBottomInset: MacKeyboardPanel.imePanelHeightFor(
+          orientation,
+          showShortcutBar: true,
+        ),
         skipIfUserChanged: true,
       );
     } else {
@@ -1435,20 +1717,25 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   void _toggleForcedRotation() {
     final current = MediaQuery.orientationOf(context);
-    final next = nextForcedOrientationLock(current);
-    setState(() => _orientationLock = next);
-    unawaited(applyMacOrientationLock(next));
+    unawaited(_orientationController.triggerManualRotate(current).then((nextPolicy) {
+      final cfg = MacGestureConfigStore.instance.config;
+      if (cfg.orientationPolicy != nextPolicy) {
+        unawaited(MacGestureConfigStore.instance
+            .update(cfg.copyWith(orientationPolicy: nextPolicy)));
+      }
+      if (mounted) setState(() {});
+    }));
   }
 
   MacActionDrawerMonitorSnapshot _readMonitorSnapshot() {
     final pi = gFFI.ffiModel.pi;
     final privacyModeState = PrivacyModeState.find(widget.id);
     final canSwitchDisplay = pi.displays.length > 1 &&
-        pi.currentDisplay != kAllDisplayValue &&
         (privacyModeState.isEmpty ||
             allowDisplaySwitchInPrivacyMode(pi, privacyModeState.value));
-    final canChangeResolution =
-        gFFI.ffiModel.keyboard && !gFFI.ffiModel.viewOnly;
+    final canChangeResolution = pi.currentDisplay != kAllDisplayValue &&
+        gFFI.ffiModel.keyboard &&
+        !gFFI.ffiModel.viewOnly;
     return MacActionDrawerMonitorSnapshot(
       displays: [
         for (var i = 0; i < pi.displays.length; i++)
@@ -2163,7 +2450,38 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             kRemoteImageQualityBalanced;
     final viewStyle = await bind.sessionGetViewStyle(sessionId: sessionId) ??
         kRemoteViewStyleAdaptive;
+    final fpsStr =
+        await bind.sessionGetOption(sessionId: sessionId, arg: 'custom-fps');
+    final effectiveFps = resolveEffectiveSessionFps(
+      imageQuality: imageQuality,
+      customFpsOption: fpsStr,
+      liveSessionFps: gFFI.ffiModel.sessionLiveCustomFps,
+    );
+    final codecPref = await bind.sessionGetOption(
+            sessionId: sessionId, arg: kOptionCodecPreference) ??
+        '';
+    final supportedCodecs = <String>[];
+    try {
+      final rawCodecs =
+          await bind.sessionAlternativeCodecs(sessionId: sessionId);
+      final decoded = jsonDecode(rawCodecs);
+      if (decoded is Map) {
+        final vp8 = decoded['vp8'] == true;
+        final av1 = decoded['av1'] == true;
+        final h264 = decoded['h264'] == true;
+        final h265 = decoded['h265'] == true;
+        if (vp8 || av1 || h264 || h265) {
+          if (h264) supportedCodecs.add('h264');
+          if (h265) supportedCodecs.add('h265');
+          if (av1) supportedCodecs.add('av1');
+          supportedCodecs.add('vp9');
+        }
+      }
+    } catch (_) {}
     if (!mounted) return;
+    if (_currentCustomFps != effectiveFps) {
+      setState(() => _currentCustomFps = effectiveFps);
+    }
 
     final pi = gFFI.ffiModel.pi;
     final perms = gFFI.ffiModel.permissions;
@@ -2175,6 +2493,36 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         sessionId: sessionId, arg: 'follow-remote-cursor');
     final disableClipboard = bind.sessionGetToggleOptionSync(
         sessionId: sessionId, arg: 'disable-clipboard');
+    final isI444 =
+        bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: 'i444');
+    final activeCodec =
+        (gFFI.qualityMonitorModel.data.codecFormat ?? '').toUpperCase();
+    final supportsI444 = versionCmp(pi.version, '1.2.4') >= 0 &&
+        (activeCodec == 'AV1' ||
+            activeCodec == 'VP9' ||
+            codecPref.toLowerCase() == 'av1' ||
+            codecPref.toLowerCase() == 'vp9');
+    final blockInputState = BlockInputState.find(widget.id);
+    final isBlockInput = blockInputState.value;
+    final canBlockInput = pi.platform == kPeerPlatformWindows &&
+        gFFI.ffiModel.keyboard &&
+        !gFFI.ffiModel.viewOnly &&
+        perms['block_input'] != false;
+    final isVoiceActive =
+        gFFI.chatModel.voiceCallStatus.value != VoiceCallStatus.notStarted;
+    final canVoiceCall = perms['audio'] != false;
+    final supportsVirtualDisplay = pi.platform == kPeerPlatformWindows &&
+        !gFFI.ffiModel.viewOnly &&
+        gFFI.ffiModel.keyboard &&
+        showVirtualDisplayMenu(gFFI);
+    bool readLiveVirtualDisplayOn() => gFFI.ffiModel.pi.isRustDeskIdd
+        ? gFFI.ffiModel.pi.RustDeskVirtualDisplays.isNotEmpty
+        : gFFI.ffiModel.pi.amyuniVirtualDisplayCount > 0;
+    final isVirtualDisplayOn = readLiveVirtualDisplayOn();
+    // Mobile renders a single display texture/image surface; multi-display
+    // tiled "All Displays" rendering is desktop-only.
+    const supportsAllDisplays = false;
+    final canOpenFileTransfer = perms['file'] != false;
     final privacyModeState = PrivacyModeState.find(widget.id);
     final privacyMenus =
         (pi.features.privacyMode && gFFI.ffiModel.keyboard) ||
@@ -2193,6 +2541,20 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final privacySub = privacyModeState.listen((val) {
       privacyNotifier.value = val.isNotEmpty;
     });
+    final blockInputNotifier = ValueNotifier<bool>(blockInputState.value);
+    final blockInputSub = blockInputState.listen((val) {
+      blockInputNotifier.value = val;
+    });
+    final voiceCallNotifier = ValueNotifier<bool>(isVoiceActive);
+    final voiceCallSub = gFFI.chatModel.voiceCallStatus.listen((status) {
+      voiceCallNotifier.value = status != VoiceCallStatus.notStarted;
+    });
+    final drawerLiveListenable = Listenable.merge([
+      privacyNotifier,
+      blockInputNotifier,
+      voiceCallNotifier,
+      _orientationController,
+    ]);
 
     if (gFFI.ffiModel.kapiRemoteAutoUnlockState?.supported == true ||
         pi.platform == kPeerPlatformMacOS) {
@@ -2211,7 +2573,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       initialPage: initialPage,
       monitorListenable: gFFI.ffiModel,
       readMonitorSnapshot: _readMonitorSnapshot,
-      privacyListenable: privacyNotifier,
+      privacyListenable: drawerLiveListenable,
       readPrivacyModeOn: () => privacyModeState.isNotEmpty,
       readSupportsPrivacyMode: () =>
           (gFFI.ffiModel.pi.features.privacyMode &&
@@ -2223,6 +2585,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           gFFI.ffiModel.keyboard &&
           gFFI.ffiModel.permissions['privacy_mode'] != false,
       readViewOnly: () => gFFI.ffiModel.viewOnly,
+      readBlockInputOn: () => blockInputState.value,
+      readVirtualDisplayOn: readLiveVirtualDisplayOn,
+      readVoiceCallActive: () =>
+          gFFI.chatModel.voiceCallStatus.value != VoiceCallStatus.notStarted,
+      readTemporaryOrientationLabel: () =>
+          _orientationController.temporaryOverrideLabel,
       readRemoteAutoUnlockState: () => gFFI.ffiModel.kapiRemoteAutoUnlockState,
       onOpenRemoteAutoUnlock: () {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -2236,6 +2604,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         showToast('已切换到显示器 ${i + 1}');
       },
       onChangeResolution: (displayIdx, w, h) {
+        _mobileOriginalResByDisplay.remove(displayIdx);
         unawaited(bind.sessionChangeResolution(
           sessionId: sessionId,
           display: displayIdx,
@@ -2262,27 +2631,123 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         isClipboardDisabled: disableClipboard,
         canRestartRemote: canRestart,
         canSendCtrlAltDel: canSendCtrlAltDel,
+        customFps: effectiveFps,
+        codecFormat: codecPref == 'auto' ? '' : codecPref,
+        supportedCodecs: supportedCodecs,
+        isI444: isI444,
+        isVoiceCallActive: isVoiceActive,
+        isBlockInputOn: isBlockInput,
+        supportsVirtualDisplay: supportsVirtualDisplay,
+        isVirtualDisplayOn: isVirtualDisplayOn,
+        supportsAllDisplays: supportsAllDisplays,
         monitors: _readMonitorSnapshot(),
       ),
       onToggleMute: () {
-        unawaited(bind.sessionToggleOption(
-            sessionId: sessionId, value: 'disable-audio'));
+        unawaited(() async {
+          await bind.sessionToggleOption(
+              sessionId: sessionId, value: 'disable-audio');
+          final nowMuted = bind.sessionGetToggleOptionSync(
+              sessionId: sessionId, arg: 'disable-audio');
+          await MobileAudioSessionBridge.setRemoteAudioActive(!nowMuted);
+        }());
       },
       onToggleLandscapeHandleSide: () {
-        setState(() => _landscapeHandleOnLeft = !_landscapeHandleOnLeft);
+        final cfg = MacGestureConfigStore.instance.config;
+        unawaited(MacGestureConfigStore.instance.update(
+            cfg.copyWith(landscapeHandleOnLeft: !cfg.landscapeHandleOnLeft)));
+      },
+      onSetCustomFps: _applyCustomFps,
+      onSetCodecFormat: (codec) {
+        unawaited(() async {
+          await bind.sessionPeerOption(
+            sessionId: sessionId,
+            name: kOptionCodecPreference,
+            value: codec.isEmpty ? 'auto' : codec,
+          );
+          bind.sessionChangePreferCodec(sessionId: sessionId);
+        }());
+      },
+      onSetI444: supportsI444
+          ? (_) {
+              unawaited(() async {
+                await bind.sessionToggleOption(
+                    sessionId: sessionId, value: 'i444');
+                bind.sessionChangePreferCodec(sessionId: sessionId);
+              }());
+            }
+          : null,
+      onToggleVoiceCall: canVoiceCall
+          ? () {
+              if (gFFI.chatModel.voiceCallStatus.value !=
+                  VoiceCallStatus.notStarted) {
+                bind.sessionCloseVoiceCall(sessionId: sessionId);
+              } else {
+                bind.sessionRequestVoiceCall(sessionId: sessionId);
+              }
+            }
+          : null,
+      onSetBlockInput: canBlockInput
+          ? (enabled) {
+              blockInputState.value = enabled;
+              unawaited(bind.sessionToggleOption(
+                sessionId: sessionId,
+                value: enabled ? 'block-input' : 'unblock-input',
+              ));
+            }
+          : null,
+      onToggleVirtualDisplay: (enabled) {
+        if (privacyModeState.isNotEmpty) return;
+        final vdIndex = enabled
+            ? (gFFI.ffiModel.pi.isRustDeskIdd ? 1 : 0)
+            : -1;
+        unawaited(bind.sessionToggleVirtualDisplay(
+          sessionId: sessionId,
+          index: vdIndex,
+          on: enabled,
+        ));
+      },
+      onSelectAllDisplays: null,
+      onOpenFileTransfer: canOpenFileTransfer ? _openInSessionFileTransfer : null,
+      onTakeScreenshot: null,
+      onOpenGestureGuide: () {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          unawaited(showMacGestureGuideSheet(context));
+        });
+      },
+      onSetOrientationPolicy: (policy) {
+        unawaited(_orientationController.setPolicy(policy));
+      },
+      onSetKeepaliveMode: (mode) {
+        MobilePowerKeepalive.instance
+            .updateSessionKeepaliveDuration(_keepaliveToken, mode.duration);
+      },
+      onSetAutoFitResolution: (enabled) {
+        if (enabled && mounted) {
+          _maybeApplyMobileAutoFitResolution(MediaQuery.orientationOf(context));
+        } else if (!enabled) {
+          unawaited(_restoreMobileAutoFitResolutionsIfNeeded());
+        }
+      },
+      temporaryOrientationLabel: _orientationController.temporaryOverrideLabel,
+      onClearTemporaryOrientation: () {
+        unawaited(_orientationController.clearTemporaryOverride());
       },
       onSetImageQuality: (value) {
         unawaited(
             bind.sessionSetImageQuality(sessionId: sessionId, value: value));
         if (value == kRemoteImageQualityCustom) {
+          gFFI.ffiModel.sessionLiveCustomFps = null;
           customImageQualityDialog(sessionId, widget.id, gFFI);
+        } else {
+          final defaultFps = kDefaultFps.toInt();
+          gFFI.ffiModel.sessionLiveCustomFps = defaultFps;
+          if (mounted) {
+            setState(() => _currentCustomFps = defaultFps);
+          }
         }
       },
-      onSetViewStyle: (value) {
-        unawaited(bind
-            .sessionSetViewStyle(sessionId: sessionId, value: value)
-            .then((_) => gFFI.canvasModel.updateViewStyle()));
-      },
+      onSetViewStyle: _applyViewStyle,
       onToggleQualityMonitor: () {
         unawaited(() async {
           await bind.sessionToggleOption(
@@ -2326,13 +2791,31 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         }());
       },
       onSendClipboardKeystrokes: () {
-        unawaited(() async {
+        Future<void> sendText() async {
           final data = await Clipboard.getData(Clipboard.kTextPlain);
           final text = data?.text;
           if (text != null && text.isNotEmpty) {
             await bind.sessionInputString(sessionId: sessionId, value: text);
           }
-        }());
+        }
+
+        final allowWaylandKeyboard = mainGetPeerBoolOptionSync(
+            widget.id, kPeerOptionAllowWaylandKeyboard);
+        if (shouldShowWaylandKeyboardPrompt(
+          connectionId: sessionId.toString(),
+          isWaylandPeer: _shouldGateKeyboardForWayland(),
+          allowWaylandKeyboardRemembered: allowWaylandKeyboard,
+        )) {
+          inputModel.keyboardInputAllowed = false;
+          showWaylandKeyboardInputWarningDialog(
+            id: widget.id,
+            connectionId: sessionId.toString(),
+            ffi: gFFI,
+            onEnable: sendText,
+          );
+          return;
+        }
+        unawaited(sendText());
       },
       onRefreshVideo: () {
         sessionRefreshVideo(sessionId, pi);
@@ -2354,7 +2837,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
     } finally {
       await privacySub.cancel();
+      await blockInputSub.cancel();
+      await voiceCallSub.cancel();
       privacyNotifier.dispose();
+      blockInputNotifier.dispose();
+      voiceCallNotifier.dispose();
       _openOwnedPopupCount--;
     }
   }
@@ -2380,6 +2867,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           peerPlatform: gFFI.ffiModel.pi.platform,
           isKeyboardOpen: _macKeyboardPanelOpen,
           onDisconnect: () => unawaited(_closeRemoteSessionWithThumbnail()),
+          onOpenFileTransfer: gFFI.ffiModel.permissions['file'] != false
+              ? _openInSessionFileTransfer
+              : null,
           onToggleRotation: _toggleForcedRotation,
           onToggleKeyboard: _toggleMacKeyboardPanel,
           onOpenActions: _openMacActionDrawer,
@@ -2517,8 +3007,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                 child: isWebDesktop
                                     ? getBodyForDesktopWithListener()
                                     : SafeArea(
-                                        bottom: !(unifiedNow &&
-                                            _macKeyboardPanelOpen),
+                                        top: orientation !=
+                                            Orientation.landscape,
+                                        bottom: orientation !=
+                                                Orientation.landscape &&
+                                            !(unifiedNow &&
+                                                _macKeyboardPanelOpen),
                                         child: buildMobileCanvasViewport(
                                             canvas: gFFI.canvasModel,
                                             isKeyboardPanelOpen: () =>
@@ -2538,13 +3032,22 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                                 clampNow: false,
                                               );
                                             }
-                                            Timer(
-                                                const Duration(
-                                                    milliseconds: 200), () {
+                                            WidgetsBinding.instance
+                                                .addPostFrameCallback((_) {
                                               if (!mounted) return;
                                               gFFI.dialogManager
                                                   .resetMobileActionsOverlay(
                                                       ffi: gFFI);
+                                              gFFI.canvasModel
+                                                  .updateViewStyle();
+                                              _maybeApplyMobileAutoFitResolution(
+                                                  currentOri);
+                                            });
+                                            _orientationSettleTimer?.cancel();
+                                            _orientationSettleTimer = Timer(
+                                                const Duration(
+                                                    milliseconds: 120), () {
+                                              if (!mounted) return;
                                               gFFI.canvasModel
                                                   .updateViewStyle();
                                             });
@@ -2552,14 +3055,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                           return Container(
                                             color: MyTheme.canvasColor,
                                             child: withKeyHelpTools(
-                                              inputModel.isPhysicalMouse.value
+                                              Obx(() => inputModel
+                                                      .isPhysicalMouse.value
                                                   ? getBodyForMobile()
                                                   : RawTouchGestureDetectorRegion(
                                                       child: getBodyForMobile(),
                                                       ffi: gFFI,
                                                       onRemoteTap:
                                                           _handleRemoteCanvasTap,
-                                                    ),
+                                                    )),
                                             ),
                                           );
                                         }),
@@ -2569,6 +3073,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                           ],
                         )),
                         if (unifiedNow &&
+                            !inputModel.isPhysicalMouse.value &&
                             gFFI.ffiModel.pi.isSet.isTrue &&
                             gFFI.ffiModel.waitForFirstImage.isFalse &&
                             !gFFI.ffiModel.viewOnly)
@@ -2580,6 +3085,76 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               silentResume: gFFI.ffiModel.silentResumeReconnecting,
                             ),
                           ),
+                        if (unifiedNow &&
+                            gFFI.ffiModel.pi.isSet.isTrue &&
+                            gFFI.ffiModel.waitForFirstImage.isFalse &&
+                            MacGestureConfigStore.instance.config.showPerfCapsule)
+                          SafeArea(
+                            bottom: false,
+                            child: ListenableBuilder(
+                              listenable: Listenable.merge([
+                                gFFI.qualityMonitorModel,
+                                _orientationController,
+                              ]),
+                              builder: (_, __) {
+                                if (gFFI.qualityMonitorModel.show) {
+                                  return const SizedBox.shrink();
+                                }
+                                return MacPerfCapsule(
+                                  metrics: MacPerfCapsuleMetrics
+                                      .fromQualityMonitor(
+                                    gFFI.qualityMonitorModel,
+                                    targetFps: _currentCustomFps,
+                                    viewStyle: _currentViewStyle,
+                                  ),
+                                  orientationController: _orientationController,
+                                  sink: _macDockSink,
+                                  topOffset: _shouldShowMobileLockScreenBanner
+                                      ? 58.0
+                                      : 8.0,
+                                  onSelectFps: _applyCustomFps,
+                                  onSelectViewStyle: _applyViewStyle,
+                                  detailedMonitorVisible:
+                                      gFFI.qualityMonitorModel.show,
+                                  onToggleDetailedMonitor: () {
+                                    unawaited(() async {
+                                      await bind.sessionToggleOption(
+                                        sessionId: sessionId,
+                                        value: 'show-quality-monitor',
+                                      );
+                                      gFFI.qualityMonitorModel
+                                          .checkShowQualityMonitor(sessionId);
+                                    }());
+                                  },
+                                );
+                              },
+                            ),
+                          ),
+                        if (unifiedNow &&
+                            MacGestureConfigStore
+                                .instance.config.showFloatingMacros &&
+                            !_macKeyboardPanelOpen &&
+                            gFFI.ffiModel.pi.isSet.isTrue &&
+                            gFFI.ffiModel.waitForFirstImage.isFalse &&
+                            !gFFI.ffiModel.viewOnly)
+                          SafeArea(
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                MacFloatingMacroPad(
+                                  sink: _macDockSink,
+                                  peerPlatform: gFFI.ffiModel.pi.platform,
+                                  onDismiss: () {
+                                    final cfg =
+                                        MacGestureConfigStore.instance.config;
+                                    unawaited(MacGestureConfigStore.instance
+                                        .update(cfg.copyWith(
+                                            showFloatingMacros: false)));
+                                  },
+                                ),
+                              ],
+                            ),
+                          ),
                         if (showLandscapeHandle)
                           SafeArea(
                             child: Stack(
@@ -2589,13 +3164,35 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                   sink: _macDockSink,
                                   peerPlatform: gFFI.ffiModel.pi.platform,
                                   dockOnLeft: _landscapeHandleOnLeft,
+                                  verticalRatio: MacGestureConfigStore.instance
+                                      .config.landscapeHandleVerticalRatio,
+                                  onVerticalRatioChanged: (ratio) {
+                                    final cfg =
+                                        MacGestureConfigStore.instance.config;
+                                    unawaited(MacGestureConfigStore.instance
+                                        .update(cfg.copyWith(
+                                            landscapeHandleVerticalRatio:
+                                                ratio)));
+                                  },
+                                  onDockSideChanged: (onLeft) {
+                                    final cfg =
+                                        MacGestureConfigStore.instance.config;
+                                    unawaited(MacGestureConfigStore.instance
+                                        .update(cfg.copyWith(
+                                            landscapeHandleOnLeft: onLeft)));
+                                  },
                                   onToggleKeyboard: _toggleMacKeyboardPanel,
                                   onOpenActions: _openMacActionDrawer,
                                   onOpenMonitors: () => _openMacActionDrawer(
                                     initialPage: MacActionDrawerPage.monitors,
                                   ),
+                                  onOpenFileTransfer:
+                                      gFFI.ffiModel.permissions['file'] != false
+                                          ? _openInSessionFileTransfer
+                                          : null,
                                   onToggleRotation: _toggleForcedRotation,
-                                  onDisconnect: () => unawaited(_closeRemoteSessionWithThumbnail()),
+                                  onDisconnect: () => unawaited(
+                                      _closeRemoteSessionWithThumbnail()),
                                 ),
                               ],
                             ),
@@ -2634,6 +3231,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     bottomSafeInset: outerBottomSafeInset,
                     sink: _macDockSink,
                     peerPlatform: gFFI.ffiModel.pi.platform,
+                    showImeShortcutBar: true,
                     onSelectTab: (tab) => _openMacKeyboardPanel(tab: tab),
                     onClose: _closeMacKeyboardPanel,
                   ),
@@ -2774,8 +3372,19 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   (_showEdit || chatKeyboardRequested),
               showGestureHelp: _showGestureHelp);
         }),
-        if (showCursorPaint && !_shouldHideLegacyCursorPaint())
-          RepaintBoundary(child: CursorPaint(widget.id)),
+        Obx(() {
+          // Always read both Rx observables unconditionally so GetX Obx never
+          // throws when short-circuiting on Android peers or cursorEmbedded.
+          final isRelativeMouse = gFFI.inputModel.relativeMouseMode.value;
+          final isPhysicalMouse = inputModel.isPhysicalMouse.value;
+          final canShowCursor = !gFFI.ffiModel.isPeerAndroid &&
+              !gFFI.canvasModel.cursorEmbedded &&
+              !isRelativeMouse &&
+              (isPhysicalMouse || !_shouldHideLegacyCursorPaint());
+          return canShowCursor
+              ? RepaintBoundary(child: CursorPaint(widget.id))
+              : const SizedBox.shrink();
+        }),
         if (gFFI.ffiModel.touchMode)
           FloatingMouse(
             ffi: gFFI,

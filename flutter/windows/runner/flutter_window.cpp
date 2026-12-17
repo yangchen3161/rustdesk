@@ -1,5 +1,6 @@
 #include "flutter_window.h"
 
+#include <desktop_drop/desktop_drop_plugin.h>
 #include <desktop_multi_window/desktop_multi_window_plugin.h>
 #include <texture_rgba_renderer/texture_rgba_renderer_plugin_c_api.h>
 #include <flutter_gpu_texture_renderer/flutter_gpu_texture_renderer_plugin_c_api.h>
@@ -89,6 +90,94 @@ bool ForceChildRefresh(HWND child) {
   return true;
 }
 
+HWND ResolveTopLevelWindow(HWND fallback_hwnd, flutter::FlutterView* view) {
+  if (fallback_hwnd != nullptr && IsWindow(fallback_hwnd)) {
+    return fallback_hwnd;
+  }
+  if (view == nullptr) {
+    return nullptr;
+  }
+  HWND child = view->GetNativeWindow();
+  if (child == nullptr) {
+    return nullptr;
+  }
+  HWND root = GetAncestor(child, GA_ROOT);
+  return root != nullptr ? root : child;
+}
+
+void RegisterHostMethodChannel(flutter::BinaryMessenger* messenger,
+                               HWND target_hwnd) {
+  if (!messenger) {
+    return;
+  }
+  flutter::MethodChannel<> channel(
+      messenger, "org.rustdesk.rustdesk/host",
+      &flutter::StandardMethodCodec::GetInstance());
+
+  channel.SetMethodCallHandler(
+      [target_hwnd](const flutter::MethodCall<>& call,
+                    std::unique_ptr<flutter::MethodResult<>> result) {
+        if (call.method_name() == "bumpMouse") {
+          const auto* arguments = call.arguments();
+          int dx = 0;
+          int dy = 0;
+          if (arguments != nullptr) {
+            if (std::holds_alternative<flutter::EncodableMap>(*arguments)) {
+              const auto& argsMap = std::get<flutter::EncodableMap>(*arguments);
+              auto dxIt = argsMap.find(flutter::EncodableValue("dx"));
+              auto dyIt = argsMap.find(flutter::EncodableValue("dy"));
+              if ((dxIt != argsMap.end()) &&
+                  std::holds_alternative<int>(dxIt->second)) {
+                dx = std::get<int>(dxIt->second);
+              }
+              if ((dyIt != argsMap.end()) &&
+                  std::holds_alternative<int>(dyIt->second)) {
+                dy = std::get<int>(dyIt->second);
+              }
+            } else if (std::holds_alternative<flutter::EncodableList>(
+                           *arguments)) {
+              const auto& argsList =
+                  std::get<flutter::EncodableList>(*arguments);
+              if ((argsList.size() >= 1) &&
+                  std::holds_alternative<int>(argsList[0])) {
+                dx = std::get<int>(argsList[0]);
+              }
+              if ((argsList.size() >= 2) &&
+                  std::holds_alternative<int>(argsList[1])) {
+                dy = std::get<int>(argsList[1]);
+              }
+            }
+          }
+          bool succeeded = Win32Desktop::BumpMouse(dx, dy);
+          result->Success(flutter::EncodableValue(succeeded));
+          return;
+        }
+        if (call.method_name() == "setAlwaysOnTop") {
+          bool enabled = false;
+          const auto* arguments = call.arguments();
+          if (arguments != nullptr &&
+              std::holds_alternative<flutter::EncodableMap>(*arguments)) {
+            const auto& argsMap = std::get<flutter::EncodableMap>(*arguments);
+            auto it = argsMap.find(flutter::EncodableValue("enabled"));
+            if (it != argsMap.end() &&
+                std::holds_alternative<bool>(it->second)) {
+              enabled = std::get<bool>(it->second);
+            }
+          }
+          if (!target_hwnd || !IsWindow(target_hwnd)) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          BOOL ok = SetWindowPos(
+              target_hwnd, enabled ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+          result->Success(flutter::EncodableValue(ok != FALSE));
+          return;
+        }
+        result->NotImplemented();
+      });
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -149,55 +238,28 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
 
-  flutter::MethodChannel<> channel(
-    flutter_controller_->engine()->messenger(),
-    "org.rustdesk.rustdesk/host",
-    &flutter::StandardMethodCodec::GetInstance());
-
-  channel.SetMethodCallHandler(
-    [](const flutter::MethodCall<>& call, std::unique_ptr<flutter::MethodResult<>> result) {
-      if (call.method_name() == "bumpMouse") {
-        auto arguments = call.arguments();
-
-        int dx = 0, dy = 0;
-
-        if (std::holds_alternative<flutter::EncodableMap>(*arguments)) {
-          auto argsMap = std::get<flutter::EncodableMap>(*arguments);
-
-          auto dxIt = argsMap.find(flutter::EncodableValue("dx"));
-          auto dyIt = argsMap.find(flutter::EncodableValue("dy"));
-
-          if ((dxIt != argsMap.end()) && std::holds_alternative<int>(dxIt->second)) {
-            dx = std::get<int>(dxIt->second);
-          }
-          if ((dyIt != argsMap.end()) && std::holds_alternative<int>(dyIt->second)) {
-            dy = std::get<int>(dyIt->second);
-          }
-        } else if (std::holds_alternative<flutter::EncodableList>(*arguments)) {
-          auto argsList = std::get<flutter::EncodableList>(*arguments);
-
-          if ((argsList.size() >= 1) && std::holds_alternative<int>(argsList[0])) {
-            dx = std::get<int>(argsList[0]);
-          }
-          if ((argsList.size() >= 2) && std::holds_alternative<int>(argsList[1])) {
-            dy = std::get<int>(argsList[1]);
-          }
-        }
-
-        bool succeeded = Win32Desktop::BumpMouse(dx, dy);
-
-        result->Success(succeeded);
-      }
-    });
+  RegisterHostMethodChannel(flutter_controller_->engine()->messenger(),
+                            GetHandle());
 
   DesktopMultiWindowSetWindowCreatedCallback([](void *controller) {
     auto *flutter_view_controller =
         reinterpret_cast<flutter::FlutterViewController *>(controller);
+    if (!flutter_view_controller) {
+      return;
+    }
     auto *registry = flutter_view_controller->engine();
+    if (!registry) {
+      return;
+    }
+    DesktopDropPluginRegisterWithRegistrar(
+        registry->GetRegistrarForPlugin("DesktopDropPlugin"));
     TextureRgbaRendererPluginCApiRegisterWithRegistrar(
         registry->GetRegistrarForPlugin("TextureRgbaRendererPlugin"));
     FlutterGpuTextureRendererPluginCApiRegisterWithRegistrar(
         registry->GetRegistrarForPlugin("FlutterGpuTextureRendererPluginCApi"));
+    HWND subwindow_hwnd =
+        ResolveTopLevelWindow(nullptr, flutter_view_controller->view());
+    RegisterHostMethodChannel(registry->messenger(), subwindow_hwnd);
   });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 

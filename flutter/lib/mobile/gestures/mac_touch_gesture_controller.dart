@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' show Size;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -96,6 +97,8 @@ class MacTouchGestureController {
   final String Function()? peerPlatformProvider;
   final MacTouchFeedbackBus? feedback;
   final VoidCallback? onSingleTap;
+  final Size Function()? viewportSizeProvider;
+  final bool Function()? isCanvasZoomedProvider;
   final Duration clickPulseDuration;
   final Duration autoCopyDelay;
 
@@ -166,6 +169,8 @@ class MacTouchGestureController {
   Offset? _recentSelectionMidpoint;
   Duration? _recentSelectionEndedAt;
   Timer? _autoCopyTimer;
+  Timer? _edgeAutoPanTimer;
+  Offset? _edgeAutoPanTouchPos;
 
   MacTouchGestureController({
     required this.sink,
@@ -174,6 +179,8 @@ class MacTouchGestureController {
     this.peerPlatformProvider,
     this.feedback,
     this.onSingleTap,
+    this.viewportSizeProvider,
+    this.isCanvasZoomedProvider,
     this.clickPulseDuration = kDefaultClickPulse,
     this.autoCopyDelay = kAutoCopyAfterReleaseDelay,
   });
@@ -328,6 +335,7 @@ class MacTouchGestureController {
     _cancelHoldTimers();
     _cancelDwellSelectTimer();
     _cancelAutoCopyTimer();
+    _stopEdgeAutoPan();
     _clearRecentSelection();
     _invalidateLocatingDirectMoves();
     feedback?.clearHold();
@@ -360,6 +368,7 @@ class MacTouchGestureController {
     _cancelHoldTimers();
     _cancelDwellSelectTimer();
     _cancelAutoCopyTimer();
+    _stopEdgeAutoPan();
     _clearRecentSelection();
     _invalidateLocatingDirectMoves();
     _leftButtonHeld = false;
@@ -841,8 +850,12 @@ class MacTouchGestureController {
               anchorLocalPos: track.position,
               isDirectTouch: true,
             ));
+            _updateEdgeAutoPan(track.position);
+          } else {
+            _stopEdgeAutoPan();
           }
         } else {
+          _stopEdgeAutoPan();
           _dragMaxExtent += delta.distance;
           feedback?.showReticle(sticky: true);
           _moveCursorAccelerated(
@@ -902,6 +915,7 @@ class MacTouchGestureController {
           anchorLocalPos: track.position,
           isDirectTouch: true,
         ));
+        _updateEdgeAutoPan(track.position);
       }
     } else {
       feedback?.clearMagnifier();
@@ -933,6 +947,7 @@ class MacTouchGestureController {
   void _onSingleFingerUp(_ActivePointer track, PointerUpEvent event) {
     _cancelHoldTimers();
     _cancelDwellSelectTimer();
+    _stopEdgeAutoPan();
     if (_effectivePreset == MacGesturePreset.directTouchScroll) {
       _invalidateLocatingDirectMoves();
     }
@@ -1002,6 +1017,18 @@ class MacTouchGestureController {
           break;
         }
         final pos = event.localPosition;
+        if (_config.pureHoverOnMagnifierRelease) {
+          if (_effectivePreset == MacGesturePreset.directTouchScroll) {
+            if (sink.isInRemoteRect(pos)) {
+              unawaited(_moveDirectCursor(pos));
+              sink.showStatusHint('已悬停定位');
+            }
+          } else {
+            feedback?.showReticle(sticky: false);
+            sink.showStatusHint('已悬停定位');
+          }
+          break;
+        }
         if (_effectivePreset == MacGesturePreset.directTouchScroll) {
           if (sink.isInRemoteRect(pos)) {
             feedback?.emitRipple(pos, kind: MacTouchRippleKind.leftTap);
@@ -1120,6 +1147,7 @@ class MacTouchGestureController {
     _auxSelectPointerId = null;
     _cancelHoldTimers();
     _cancelDwellSelectTimer();
+    _stopEdgeAutoPan();
     _invalidateLocatingDirectMoves();
     _releaseLeftButtonIfHeld(interrupted: true);
     feedback?.clearHold();
@@ -1206,7 +1234,20 @@ class MacTouchGestureController {
     switch (_phase) {
       case MacGesturePhase.twoFingerCanvas:
         if (!sink.isCanvasLocked) {
-          if (_twoFingerLastSpan > 1.0 && span > 1.0) {
+          if (_config.simultaneousPinchPan) {
+            // Anchor scale at _twoFingerLastFocal BEFORE panning by focalDelta
+            // so the remote point under F1 lands cleanly under F2 with zero
+            // affine slip, and emit all non-zero focal deltas cleanly at 120-240Hz.
+            if (_twoFingerLastSpan > 1.0 && span > 1.0) {
+              final factor = span / _twoFingerLastSpan;
+              if ((factor - 1.0).abs() > 0.0005) {
+                sink.scaleCanvas(factor, _twoFingerLastFocal);
+              }
+            }
+            if (focalDelta != Offset.zero) {
+              sink.panCanvas(focalDelta);
+            }
+          } else if (_twoFingerLastSpan > 1.0 && span > 1.0) {
             final factor = span / _twoFingerLastSpan;
             if ((factor - 1.0).abs() > 0.0005) {
               // Lock anchor to initial midpoint and never call panCanvas so
@@ -1288,6 +1329,7 @@ class MacTouchGestureController {
     _cancelHoldTimers();
     _cancelDwellSelectTimer();
     _cancelAutoCopyTimer();
+    _stopEdgeAutoPan();
     _clearRecentSelection();
     _invalidateLocatingDirectMoves();
     feedback?.clearHold();
@@ -1656,9 +1698,77 @@ class MacTouchGestureController {
     _resetGestureCycle();
   }
 
+  void _updateEdgeAutoPan(Offset pos) {
+    final viewport = viewportSizeProvider?.call();
+    final isZoomed = isCanvasZoomedProvider?.call() ?? false;
+    if (viewport == null ||
+        viewport.isEmpty ||
+        !isZoomed ||
+        sink.isCanvasLocked) {
+      _stopEdgeAutoPan();
+      return;
+    }
+    const edgeMargin = 38.0;
+    final nearEdge = pos.dx < edgeMargin ||
+        pos.dx > viewport.width - edgeMargin ||
+        pos.dy < edgeMargin ||
+        pos.dy > viewport.height - edgeMargin;
+    if (!nearEdge) {
+      _stopEdgeAutoPan();
+      return;
+    }
+    _edgeAutoPanTouchPos = pos;
+    _edgeAutoPanTimer ??= Timer.periodic(kFlingFrameDuration, (_) {
+      final p = _edgeAutoPanTouchPos;
+      final vp = viewportSizeProvider?.call();
+      if (p == null ||
+          vp == null ||
+          vp.isEmpty ||
+          _phase != MacGesturePhase.dragging ||
+          !_leftHold.canvasDragHeld ||
+          sink.isCanvasLocked ||
+          !(isCanvasZoomedProvider?.call() ?? false)) {
+        _stopEdgeAutoPan();
+        return;
+      }
+      const maxSpeed = 10.0;
+      double dx = 0;
+      double dy = 0;
+      if (p.dx < edgeMargin) {
+        dx = maxSpeed * ((edgeMargin - p.dx) / edgeMargin).clamp(0.15, 1.0);
+      } else if (p.dx > vp.width - edgeMargin) {
+        dx = -maxSpeed *
+            ((p.dx - (vp.width - edgeMargin)) / edgeMargin).clamp(0.15, 1.0);
+      }
+      if (p.dy < edgeMargin) {
+        dy = maxSpeed * ((edgeMargin - p.dy) / edgeMargin).clamp(0.15, 1.0);
+      } else if (p.dy > vp.height - edgeMargin) {
+        dy = -maxSpeed *
+            ((p.dy - (vp.height - edgeMargin)) / edgeMargin).clamp(0.15, 1.0);
+      }
+      if (dx == 0 && dy == 0) {
+        _stopEdgeAutoPan();
+        return;
+      }
+      final panDelta = Offset(dx, dy);
+      sink.panCanvas(panDelta);
+      _dragMaxExtent += panDelta.distance;
+      if (sink.isInRemoteRect(p)) {
+        _leftHold.moveHeldCursorToLocal(sink, p);
+      }
+    });
+  }
+
+  void _stopEdgeAutoPan() {
+    _edgeAutoPanTimer?.cancel();
+    _edgeAutoPanTimer = null;
+    _edgeAutoPanTouchPos = null;
+  }
+
   void _resetGestureCycle() {
     _cancelHoldTimers();
     _cancelDwellSelectTimer();
+    _stopEdgeAutoPan();
     _invalidateLocatingDirectMoves();
     _releaseLeftButtonIfHeld();
     feedback?.clearHold();

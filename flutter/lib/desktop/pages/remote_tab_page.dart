@@ -11,6 +11,7 @@ import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_remote_control_center.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_remote_pip.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_remote_top_bar.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
 import 'package:flutter_hbb/desktop/widgets/kapi_remote_tab_drag.dart';
@@ -56,6 +57,132 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
   final RxBool _dropHighlight = false.obs;
   final RxInt _otherRemoteWindowsCount = 0.obs;
   List<RemoteWindowTabBarTarget> _cachedOtherTargets = const [];
+  bool _pipActive = false;
+  bool _pipTransitioning = false;
+  bool _suppressWindowFrameSave = false;
+  Rect? _prePipFrame;
+  Worker? _fullscreenPipWorker;
+
+  Future<void> _exitPipIfActive({bool restoreFrame = false}) async {
+    if (!_pipActive) return;
+    final savedFrame = _prePipFrame;
+    _prePipFrame = null;
+    if (mounted) {
+      setState(() => _pipActive = false);
+    } else {
+      _pipActive = false;
+    }
+    await KapiDesktopHostWindowBridge.setAlwaysOnTop(
+      false,
+      hideTitleBarButtons: false,
+    );
+    if (isMacOS) {
+      try {
+        await WindowController.fromWindowId(windowId()).setMovable(false);
+      } catch (_) {}
+    }
+    if (restoreFrame) {
+      if (savedFrame != null) {
+        try {
+          await WindowController.fromWindowId(windowId()).setFrame(savedFrame);
+        } catch (_) {}
+      }
+      if (mounted) {
+        setState(() => _suppressWindowFrameSave = false);
+      } else {
+        _suppressWindowFrameSave = false;
+      }
+    }
+  }
+
+  Future<void> _togglePipMode() async {
+    if (_pipTransitioning) return;
+    _pipTransitioning = true;
+    try {
+      if (_pipActive) {
+        await _exitPipIfActive(restoreFrame: true);
+        return;
+      }
+      final wc = WindowController.fromWindowId(windowId());
+      final wasFullScreen =
+          stateGlobal.fullscreen.isTrue || (isMacOS && await wc.isFullScreen());
+      if (wasFullScreen) {
+        await wc.setFullscreen(false);
+        stateGlobal.setFullscreen(false, procWnd: false);
+        if (isMacOS) {
+          for (var i = 0; i < 30; i++) {
+            if (!mounted) return;
+            try {
+              if (!await wc.isFullScreen()) break;
+            } catch (_) {
+              break;
+            }
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+          }
+        }
+      }
+      if (!mounted) return;
+      Rect? currentFrame;
+      try {
+        currentFrame = await wc.getFrame();
+      } catch (_) {}
+      _prePipFrame = currentFrame;
+      _dropHighlight.value = false;
+      final dpr = isWindows ? MediaQuery.devicePixelRatioOf(context) : 1.0;
+      final chromeInset = (isWindows && !kUseCompatibleUiMode)
+          ? const Size(16.0, 8.0)
+          : Size.zero;
+      final pipFrame = KapiDesktopHostWindowBridge.computePipWindowFrame(
+        currentFrame,
+        devicePixelRatio: dpr,
+        chromeInset: chromeInset,
+      );
+      if (mounted) {
+        setState(() {
+          _suppressWindowFrameSave = true;
+          _pipActive = true;
+        });
+      } else {
+        _suppressWindowFrameSave = true;
+        _pipActive = true;
+      }
+      await KapiDesktopHostWindowBridge.setAlwaysOnTop(
+        true,
+        hideTitleBarButtons: true,
+      );
+      try {
+        await wc.setFrame(pipFrame);
+      } catch (_) {}
+    } finally {
+      _pipTransitioning = false;
+    }
+  }
+
+  RemotePage? _selectedRemotePage() {
+    final tabs = tabController.state.value.tabs;
+    if (tabs.isEmpty) return null;
+    final idx = tabController.state.value.selected.clamp(0, tabs.length - 1);
+    final page = tabs[idx].page;
+    return page is RemotePage ? page : null;
+  }
+
+  @override
+  void dispose() {
+    _fullscreenPipWorker?.dispose();
+    _fullscreenPipWorker = null;
+    if (_pipActive) {
+      _pipActive = false;
+      _prePipFrame = null;
+      unawaited(KapiDesktopHostWindowBridge.setAlwaysOnTop(
+        false,
+        hideTitleBarButtons: false,
+      ));
+      if (isMacOS) {
+        disableWindowMovable(windowId());
+      }
+    }
+    super.dispose();
+  }
 
   DateTime _sessionStartTimeFor(String id) {
     final page = tabController.widget(id);
@@ -64,6 +191,9 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
   }
 
   void _clearAllTabs() {
+    if (_pipActive) {
+      unawaited(_exitPipIfActive(restoreFrame: false));
+    }
     for (final tab in List<TabInfo>.from(tabController.state.value.tabs)) {
       KapiRemoteDisplayTabsRegistry.remove(tab.key);
     }
@@ -136,6 +266,17 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
   @override
   void initState() {
     super.initState();
+    _fullscreenPipWorker = ever<bool>(stateGlobal.fullscreen, (isFs) {
+      if (isFs && _pipActive) {
+        unawaited(_exitPipIfActive(restoreFrame: false));
+      } else if (!isFs && !_pipActive && _suppressWindowFrameSave) {
+        if (mounted) {
+          setState(() => _suppressWindowFrameSave = false);
+        } else {
+          _suppressWindowFrameSave = false;
+        }
+      }
+    });
 
     unawaited(_refreshOtherRemoteTargets());
 
@@ -256,27 +397,31 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
 
   @override
   Widget build(BuildContext context) {
-    final child = Scaffold(
-      backgroundColor: Theme.of(context).colorScheme.background,
-      body: DesktopTab(
-        controller: tabController,
-        onWindowCloseButton: handleWindowCloseButton,
-        remoteTabDragHandler: _remoteTabDragHandler,
-        dropHighlight: _dropHighlight,
-        customBarHeight:
-            shouldUseKapiMacDesktopUi() ? kKapiRemoteTabBarHeight : null,
-        customBarBuilder: shouldUseKapiMacDesktopUi()
-            ? (_) => KapiRemoteTopBar(
-                  tabController: tabController,
-                  remoteTabDragHandler: _remoteTabDragHandler,
-                  otherRemoteWindowsCount: _otherRemoteWindowsCount,
-                  getCachedOtherTargets: () => _cachedOtherTargets,
-                  onMergeTabToWindow: _mergeTabToWindow,
-                  onMergeAllRemoteTabsHere: _mergeAllRemoteTabsHere,
-                  onWindowCloseButton: handleWindowCloseButton,
-                  getSessionStartTime: _sessionStartTimeFor,
-                )
-            : null,
+    final useKapiUi = shouldUseKapiMacDesktopUi();
+    final isZh = translate('Login') == '登录';
+
+    final desktopTab = DesktopTab(
+      controller: tabController,
+      onWindowCloseButton: handleWindowCloseButton,
+      remoteTabDragHandler: _remoteTabDragHandler,
+      dropHighlight: _dropHighlight,
+      hideTabBar: _pipActive && useKapiUi,
+      suppressSaveFrame: _pipActive || _suppressWindowFrameSave,
+      customBarHeight: useKapiUi ? kKapiRemoteTabBarHeight : null,
+      customBarBuilder: useKapiUi
+          ? (_) => KapiRemoteTopBar(
+                tabController: tabController,
+                remoteTabDragHandler: _remoteTabDragHandler,
+                otherRemoteWindowsCount: _otherRemoteWindowsCount,
+                getCachedOtherTargets: () => _cachedOtherTargets,
+                onMergeTabToWindow: _mergeTabToWindow,
+                onMergeAllRemoteTabsHere: _mergeAllRemoteTabsHere,
+                onWindowCloseButton: handleWindowCloseButton,
+                getSessionStartTime: _sessionStartTimeFor,
+                isPipActive: _pipActive,
+                onTogglePip: () => unawaited(_togglePipMode()),
+              )
+          : null,
         tail: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -371,6 +516,126 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
             );
           }
         }),
+      );
+    void handlePipToggleMute() {
+      final ffi = _selectedRemotePage()?.ffiOrNull;
+      if (ffi == null || ffi.closed) return;
+      unawaited(bind
+          .sessionToggleOption(
+              sessionId: ffi.sessionId, value: 'disable-audio')
+          .then((_) {
+        if (mounted) setState(() {});
+      }));
+    }
+
+    Future<void> handlePipClose() async {
+      // When closing multiple tabs with confirmation enabled, restore the
+      // pre-PiP frame first so the confirm dialog is readable and cancelling
+      // leaves a normal restorable window with frame saving re-enabled.
+      final needsMultiTabConfirm = tabController.length > 1 &&
+          option2bool(
+            kOptionEnableConfirmClosingTabs,
+            bind.mainGetLocalOption(key: kOptionEnableConfirmClosingTabs),
+          );
+      if (needsMultiTabConfirm) {
+        await _exitPipIfActive(restoreFrame: true);
+        if (await handleWindowCloseButton()) {
+          await WindowController.fromWindowId(windowId()).close();
+        }
+        return;
+      }
+      // For single-tab or unconfirmed close, validate close BEFORE exiting PiP
+      // so cancelling an audit dialog never traps the window at 380x236 with
+      // `_prePipFrame == null` and `_suppressWindowFrameSave == true`.
+      if (await handleWindowCloseButton()) {
+        await _exitPipIfActive(restoreFrame: false);
+        await WindowController.fromWindowId(windowId()).close();
+      }
+    }
+
+    void handlePipStartDrag() {
+      unawaited(WindowController.fromWindowId(windowId()).startDragging());
+    }
+
+    void handlePipEndDrag() {
+      if (isMacOS) {
+        disableWindowMovable(windowId());
+      }
+    }
+
+    Widget buildLivePipHoverBar(BuildContext context, bool hovered) {
+      return Obx(() {
+        final activePage = _selectedRemotePage();
+        final activeFfi = activePage?.ffiOrNull;
+        final pipTitle = activePage != null
+            ? (() {
+                try {
+                  final alias = bind.mainGetPeerOptionSync(
+                      id: activePage.id, key: 'alias');
+                  return getDesktopTabLabel(activePage.id, alias);
+                } catch (_) {
+                  return activePage.id;
+                }
+              })()
+            : '';
+
+        Widget buildBar() {
+          final pipMuted = activeFfi != null && !activeFfi.closed
+              ? bind.sessionGetToggleOptionSync(
+                  sessionId: activeFfi.sessionId,
+                  arg: 'disable-audio',
+                )
+              : false;
+          final showMuteBtn = activeFfi != null &&
+              !activeFfi.closed &&
+              activeFfi.ffiModel.permissions['audio'] != false;
+          final pipDelayMs = activeFfi != null
+              ? parseKapiDelayMs(activeFfi.qualityMonitorModel.data.delay)
+              : null;
+          return KapiRemotePipHoverBar(
+            hovered: hovered,
+            title: pipTitle,
+            rttLabel: pipDelayMs != null ? '${pipDelayMs}ms' : null,
+            isMuted: pipMuted,
+            showMuteButton: showMuteBtn,
+            isZh: isZh,
+            onToggleMute: handlePipToggleMute,
+            onExitPip: () => unawaited(_exitPipIfActive(restoreFrame: true)),
+            onClose: () => unawaited(handlePipClose()),
+            onStartWindowDrag: handlePipStartDrag,
+            onEndWindowDrag: handlePipEndDrag,
+          );
+        }
+
+        if (activeFfi == null) {
+          return buildBar();
+        }
+        return ListenableBuilder(
+          listenable: Listenable.merge([
+            activeFfi.ffiModel,
+            activeFfi.qualityMonitorModel,
+          ]),
+          builder: (_, __) => buildBar(),
+        );
+      });
+    }
+
+    // Keep `KapiRemotePipOverlay` permanently mounted around `desktopTab` at an
+    // invariant tree depth so toggling `_pipActive` never unmounts `DesktopTab`
+    // or kills active `RemotePage` FFI sessions.
+    final child = Scaffold(
+      backgroundColor: Theme.of(context).colorScheme.background,
+      body: KapiRemotePipOverlay(
+        active: _pipActive && useKapiUi,
+        title: '',
+        isZh: isZh,
+        onToggleMute: handlePipToggleMute,
+        onExitPip: () => unawaited(_exitPipIfActive(restoreFrame: true)),
+        onClose: () => unawaited(handlePipClose()),
+        onStartWindowDrag: handlePipStartDrag,
+        onEndWindowDrag: handlePipEndDrag,
+        hoverBarBuilder: buildLivePipHoverBar,
+        child: desktopTab,
       ),
     );
     final tabWidget = isLinux
@@ -539,6 +804,12 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
 
   void onRemoveId(String id) async {
     if (tabController.state.value.tabs.isEmpty) {
+      // Clear PiP z-order / macOS traffic lights BEFORE hiding pooled window
+      // (while keeping `_suppressWindowFrameSave = true` so the 380×236 PiP
+      // frame never overwrites persisted window bounds on close).
+      if (_pipActive) {
+        await _exitPipIfActive(restoreFrame: false);
+      }
       // Keep calling until the window status is hidden.
       //
       // Workaround for Windows:
@@ -618,14 +889,25 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       final skipWindowResize = args['skip_window_resize'] == true;
       final screenRect = parseParamScreenRect(args);
       final prePeerCount = tabController.length;
+      final wasInPip = _pipActive;
       Future.delayed(Duration.zero, () async {
+        if (_pipActive) {
+          await _exitPipIfActive(restoreFrame: false);
+        }
         if (stateGlobal.fullscreen.isTrue) {
           await WindowController.fromWindowId(windowId()).setFullscreen(false);
           stateGlobal.setFullscreen(false, procWnd: false);
         }
-        if (!(skipWindowResize && prePeerCount > 0)) {
+        if (!(skipWindowResize && prePeerCount > 0) || wasInPip) {
           await setNewConnectWindowFrame(windowId(), id!, prePeerCount,
               WindowType.RemoteDesktop, display, screenRect);
+        }
+        if (!_pipActive && _suppressWindowFrameSave) {
+          if (mounted) {
+            setState(() => _suppressWindowFrameSave = false);
+          } else {
+            _suppressWindowFrameSave = false;
+          }
         }
         Future.delayed(Duration(milliseconds: isWindows ? 100 : 0), () async {
           await windowOnTop(windowId());
@@ -742,9 +1024,13 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         }
       }
     } else if (call.method == kWindowEventSetFullscreen) {
-      stateGlobal.setFullscreen(call.arguments == 'true');
+      final enteringFs = call.arguments == 'true';
+      if (enteringFs && _pipActive) {
+        unawaited(_exitPipIfActive(restoreFrame: false));
+      }
+      stateGlobal.setFullscreen(enteringFs);
     } else if (call.method == kWindowEventSetTabDropHighlight) {
-      _dropHighlight.value = call.arguments.toString() == '1';
+      _dropHighlight.value = !_pipActive && call.arguments.toString() == '1';
     } else if (call.method == kWindowEventRemoteWindowCountChanged) {
       final total = int.tryParse(call.arguments.toString()) ?? 1;
       _otherRemoteWindowsCount.value = total > 1 ? total - 1 : 0;

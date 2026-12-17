@@ -17,10 +17,16 @@ import android.content.ServiceConnection
 import android.content.ClipboardManager
 import android.os.Bundle
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.hardware.SensorManager
 import android.util.Log
 import android.view.KeyEvent
+import android.view.OrientationEventListener
+import android.view.Surface
 import android.view.WindowManager
+import android.content.res.Configuration
 import android.media.MediaCodecInfo
 import android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
 import android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
@@ -84,6 +90,14 @@ class MainActivity : FlutterActivity() {
     private val audioRecordHandle = AudioRecordHandle(this, { false }, { isAudioStart })
     private var videoTextureManager: LumeVideoTextureManager? = null
     private var networkPathMonitor: NetworkPathMonitor? = null
+    private var deviceOrientationChannel: MethodChannel? = null
+    private var deviceOrientationListener: OrientationEventListener? = null
+    private val orientationHandler = Handler(Looper.getMainLooper())
+    private var orientationMonitoringRequested = false
+    private var isActivityResumed = false
+    private var orientationLastConfirmed: String? = null
+    private var orientationPendingCandidate: String? = null
+    private var orientationDebounceRunnable: Runnable? = null
     private var pendingClientClipboardSync = false
     private var pendingClientClipboardSyncForce = false
 
@@ -151,6 +165,7 @@ class MainActivity : FlutterActivity() {
             applicationContext,
             flutterEngine.dartExecutor.binaryMessenger
         ).also { it.start() }
+        attachDeviceOrientationChannel(flutterEngine)
         thread {
             try {
                 setCodecInfo()
@@ -161,6 +176,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        stopDeviceOrientationMonitoring()
+        deviceOrientationChannel?.setMethodCallHandler(null)
+        deviceOrientationChannel = null
         outgoingKeepaliveEnginePrefix?.let { OutgoingSessionService.endByPrefix(applicationContext, it) }
         outgoingKeepaliveEnginePrefix = null
         outgoingSessionChannel?.setMethodCallHandler(null)
@@ -170,6 +188,10 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
+        if (orientationMonitoringRequested) {
+            resumeDeviceOrientationListener()
+        }
         val inputPer = InputService.isOpen
         activity.runOnUiThread {
             flutterMethodChannel?.invokeMethod(
@@ -180,6 +202,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onPause() {
+        isActivityResumed = false
+        pauseDeviceOrientationListener()
         pendingClientClipboardSync = false
         pendingClientClipboardSyncForce = false
         super.onPause()
@@ -359,6 +383,9 @@ class MainActivity : FlutterActivity() {
         videoTextureManager = null
         networkPathMonitor?.dispose()
         networkPathMonitor = null
+        stopDeviceOrientationMonitoring()
+        deviceOrientationChannel?.setMethodCallHandler(null)
+        deviceOrientationChannel = null
         Log.e(logTag, "onDestroy")
         // The process can outlive the UI whenever something keeps it alive:
         // MainService, or the accessibility InputService on its own. Only the
@@ -1147,5 +1174,124 @@ class MainActivity : FlutterActivity() {
     override fun onStart() {
         super.onStart()
         stopService(Intent(this, FloatingWindowService::class.java))
+    }
+
+    private fun attachDeviceOrientationChannel(flutterEngine: FlutterEngine) {
+        deviceOrientationChannel?.setMethodCallHandler(null)
+        deviceOrientationChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.orbilume.lumedesk/device_orientation"
+        ).apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "start" -> {
+                        orientationMonitoringRequested = true
+                        val available = if (isActivityResumed) {
+                            resumeDeviceOrientationListener()
+                        } else {
+                            deviceOrientationListener?.canDetectOrientation() ?: true
+                        }
+                        result.success(available)
+                    }
+                    "stop" -> {
+                        stopDeviceOrientationMonitoring()
+                        result.success(null)
+                    }
+                    "getLastOrientation" -> {
+                        result.success(orientationLastConfirmed)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+    }
+
+    private fun isNaturalLandscapeDevice(): Boolean {
+        val rotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.rotation
+        }
+        val configOri = resources.configuration.orientation
+        return ((rotation == Surface.ROTATION_0 || rotation == Surface.ROTATION_180) &&
+            configOri == Configuration.ORIENTATION_LANDSCAPE) ||
+            ((rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) &&
+                configOri == Configuration.ORIENTATION_PORTRAIT)
+    }
+
+    private fun classifyAndroidSensorDegrees(orientation: Int): String? {
+        if (orientation == OrientationEventListener.ORIENTATION_UNKNOWN) {
+            return null
+        }
+        // Normalize landscape-default tablets (where natural 0° is landscapeLeft)
+        // into portrait-relative degrees so 0° = portrait, 270° = landscapeLeft,
+        // 90° = landscapeRight across both phones and tablets.
+        val offset = if (isNaturalLandscapeDevice()) 270 else 0
+        val deg = ((orientation + offset) % 360 + 360) % 360
+        return when {
+            deg >= 330 || deg <= 30 -> "portrait"
+            deg in 60..120 -> "landscapeRight"
+            deg in 240..300 -> "landscapeLeft"
+            else -> null
+        }
+    }
+
+    private fun resumeDeviceOrientationListener(): Boolean {
+        val listener = deviceOrientationListener ?: object : OrientationEventListener(
+            applicationContext,
+            SensorManager.SENSOR_DELAY_NORMAL
+        ) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (!orientationMonitoringRequested) return
+                val candidate = classifyAndroidSensorDegrees(orientation)
+                if (candidate == null || candidate == orientationLastConfirmed) {
+                    orientationDebounceRunnable?.let { orientationHandler.removeCallbacks(it) }
+                    orientationDebounceRunnable = null
+                    orientationPendingCandidate = null
+                    return
+                }
+                if (candidate == orientationPendingCandidate) {
+                    return
+                }
+                orientationPendingCandidate = candidate
+                orientationDebounceRunnable?.let { orientationHandler.removeCallbacks(it) }
+                val runnable = Runnable {
+                    if (!orientationMonitoringRequested || orientationPendingCandidate != candidate) {
+                        return@Runnable
+                    }
+                    orientationPendingCandidate = null
+                    orientationDebounceRunnable = null
+                    orientationLastConfirmed = candidate
+                    deviceOrientationChannel?.invokeMethod(
+                        "onOrientationChanged",
+                        mapOf("orientation" to candidate)
+                    )
+                }
+                orientationDebounceRunnable = runnable
+                orientationHandler.postDelayed(runnable, 260L)
+            }
+        }.also { deviceOrientationListener = it }
+
+        return if (listener.canDetectOrientation()) {
+            listener.enable()
+            true
+        } else {
+            false
+        }
+    }
+
+    private fun pauseDeviceOrientationListener() {
+        orientationDebounceRunnable?.let { orientationHandler.removeCallbacks(it) }
+        orientationDebounceRunnable = null
+        orientationPendingCandidate = null
+        deviceOrientationListener?.disable()
+    }
+
+    private fun stopDeviceOrientationMonitoring() {
+        orientationMonitoringRequested = false
+        orientationLastConfirmed = null
+        pauseDeviceOrientationListener()
+        deviceOrientationListener = null
     }
 }

@@ -366,4 +366,20 @@ class OutgoingSessionServiceTest {
         assertTrue(shadowOf(service).isStoppedBySelf)
         assertFalse(service.isWifiLockHeldForTest)
     }
+
+    @Test fun extendedBackgroundTimeoutHonorsMinutes3UpToContinuousCap() {
+        OutgoingSessionService.beginSession(app, "e1:ext") { assertTrue(it) }
+        deliverNextCommand()
+
+        // 3 minutes (MobileKeepaliveMode.minutes3) must stay alive past 30s and expire at 180s.
+        OutgoingSessionService.setAppBackgrounded(app, "e1:", true, 180_000L)
+        ShadowLooper.idleMainLooper(179, TimeUnit.SECONDS)
+        assertFalse(shadowOf(service).isStoppedBySelf)
+        assertTrue(service.isWifiLockHeldForTest)
+        assertTrue(OutgoingSessionService.consumeExpiredSessions("e1:").isEmpty())
+
+        ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS)
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertEquals(listOf("ext"), OutgoingSessionService.consumeExpiredSessions("e1:"))
+    }
 }

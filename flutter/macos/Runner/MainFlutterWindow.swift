@@ -40,24 +40,46 @@ class MainFlutterWindow: NSWindow {
         keyOptions: [.weakMemory, .objectPointerPersonality],
         valueOptions: .strongMemory
     )
+    private static func setTrafficLightButtonsHidden(_ window: NSWindow, hidden: Bool) {
+        for buttonType in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            window.standardWindowButton(buttonType)?.isHidden = hidden
+        }
+    }
+
     private static let fullscreenObserver = NotificationCenter.default.addObserver(
         forName: NSWindow.willEnterFullScreenNotification,
         object: nil,
         queue: .main
     ) { notification in
-        guard let window = notification.object as? NSWindow,
-              let screen = window.screen else {
+        guard let window = notification.object as? NSWindow else {
             return
         }
-        fullscreenWorkAreaSizes.setObject(
-            NSValue(size: screen.visibleFrame.size),
-            forKey: window
-        )
+        window.level = .normal
+        setTrafficLightButtonsHidden(window, hidden: false)
+        if let screen = window.screen {
+            fullscreenWorkAreaSizes.setObject(
+                NSValue(size: screen.visibleFrame.size),
+                forKey: window
+            )
+        }
+    }
+
+    private static let closeObserver = NotificationCenter.default.addObserver(
+        forName: NSWindow.willCloseNotification,
+        object: nil,
+        queue: .main
+    ) { notification in
+        guard let window = notification.object as? NSWindow else {
+            return
+        }
+        window.level = .normal
+        setTrafficLightButtonsHidden(window, hidden: false)
     }
 
     override func awakeFromNib() {
         rustdesk_core_main();
         _ = MainFlutterWindow.fullscreenObserver
+        _ = MainFlutterWindow.closeObserver
         let flutterViewController = FlutterViewController.init()
         let windowFrame = self.frame
         self.contentViewController = flutterViewController
@@ -299,6 +321,21 @@ class MainFlutterWindow: NSWindow {
 
                 case "disableNativeRelativeMouseMode":
                     self.disableNativeRelativeMouseMode()
+                    result(true)
+
+                case "setAlwaysOnTop":
+                    let arg = call.arguments as? [String: Any]
+                    let enabled = arg?["enabled"] as? Bool ?? false
+                    let hideButtons = arg?["hideTitleBarButtons"] as? Bool ?? enabled
+                    guard let window = registrar.view?.window else {
+                        result(false)
+                        break
+                    }
+                    window.level = enabled ? .floating : .normal
+                    MainFlutterWindow.setTrafficLightButtonsHidden(
+                        window,
+                        hidden: enabled && hideButtons
+                    )
                     result(true)
 
                 case "getMacOSWorkAreaSize":

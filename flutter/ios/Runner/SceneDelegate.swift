@@ -21,9 +21,11 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
   func sceneDidEnterBackground(_ scene: UIScene) {
     LumeBackgroundKeepaliveManager.shared.handleDidEnterBackground()
+    LumeDeviceOrientationMonitor.shared.handleDidEnterBackground()
   }
 
   func sceneWillEnterForeground(_ scene: UIScene) {
     LumeBackgroundKeepaliveManager.shared.handleWillEnterForeground()
+    LumeDeviceOrientationMonitor.shared.handleWillEnterForeground()
   }
 }

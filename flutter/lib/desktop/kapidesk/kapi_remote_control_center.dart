@@ -10,6 +10,7 @@ import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_remote_pip.dart';
 import 'package:flutter_hbb/desktop/widgets/kb_layout_type_chooser.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
@@ -765,6 +766,7 @@ class _KapiControlCenterSnapshot {
   final bool hideRecordingButton;
   final ScreenAdjustor? screenAdjustor;
   final bool canAdjustWindow;
+  final int customFps;
 
   const _KapiControlCenterSnapshot({
     this.viewStyles = const [],
@@ -786,6 +788,7 @@ class _KapiControlCenterSnapshot {
     this.hideRecordingButton = false,
     this.screenAdjustor,
     this.canAdjustWindow = false,
+    this.customFps = 30,
   });
 }
 
@@ -959,12 +962,22 @@ class _KapiControlCenterOverlayState extends State<_KapiControlCenterOverlay> {
         bind.sessionGetScrollStyle(sessionId: ffi.sessionId),
         getSessionCustomScalePercent(ffi.sessionId),
         adjustor.isWindowCanBeAdjusted(context),
+        bind.sessionGetOption(sessionId: ffi.sessionId, arg: 'custom-fps'),
       ]);
       if (!mounted || ffi.closed || seq != _loadSeq) return;
+      final imageQualities = results[1] as List<TRadioMenu<String>>;
       final viewStyle = (results[6] as String?) ?? '';
       final scrollStyle = (results[7] as String?) ?? '';
       final customScalePercent = results[8] as int;
       final canAdjustWindow = results[9] == true;
+      final activeImageQuality = imageQualities.isNotEmpty
+          ? imageQualities.first.groupValue
+          : kRemoteImageQualityBalanced;
+      final customFps = resolveEffectiveSessionFps(
+        imageQuality: activeImageQuality,
+        customFpsOption: results[10] as String?,
+        liveSessionFps: ffi.ffiModel.sessionLiveCustomFps,
+      );
       final showScrollStyle = viewStyle == kRemoteViewStyleOriginal ||
           viewStyle == kRemoteViewStyleCustom ||
           viewStyle == kRemoteViewStyleFill;
@@ -1033,6 +1046,7 @@ class _KapiControlCenterOverlayState extends State<_KapiControlCenterOverlay> {
           hideRecordingButton: hideRecordingButton,
           screenAdjustor: adjustor,
           canAdjustWindow: canAdjustWindow,
+          customFps: customFps,
         );
         _loaded = true;
       });
@@ -1396,7 +1410,14 @@ class _KapiControlCenterOverlayState extends State<_KapiControlCenterOverlay> {
             isRadio: true,
             checked: q.value == q.groupValue,
             enabled: q.onChanged != null,
-            onTap: () => q.onChanged?.call(q.value),
+            onTap: () {
+              if (q.value == kRemoteImageQualityCustom) {
+                widget.ffi.ffiModel.sessionLiveCustomFps = null;
+              } else {
+                widget.ffi.ffiModel.sessionLiveCustomFps = kDefaultFps.toInt();
+              }
+              q.onChanged?.call(q.value);
+            },
           ));
         }
         if (_snapshot.codecs.isNotEmpty) {
@@ -1905,6 +1926,24 @@ class _KapiControlCenterOverlayState extends State<_KapiControlCenterOverlay> {
             onTap: pasteKeystrokes.onPressed,
           ));
         }
+        if (ffiModel.keyboard && !ffiModel.viewOnly) {
+          final quickShortcuts = buildKapiCrossOsQuickShortcuts(
+            peerPlatform: pi.platform,
+            isZh: isZh,
+            sasEnabled: pi.sasEnabled,
+          );
+          if (quickShortcuts.isNotEmpty) {
+            items.add(const KapiMenuActionItem.divider());
+            for (final spec in quickShortcuts) {
+              items.add(KapiMenuActionItem(
+                label: spec.label,
+                subtitle: spec.shortcutHint,
+                icon: spec.icon,
+                onTap: () => unawaited(dispatchKapiCrossOsShortcut(ffi, spec)),
+              ));
+            }
+          }
+        }
         return items;
     }
   }
@@ -2002,6 +2041,7 @@ class _KapiControlCenterOverlayState extends State<_KapiControlCenterOverlay> {
             '');
     final showCustomScaleRow = _activeCategory == KapiControlCategory.window &&
         _snapshot.viewStyle == kRemoteViewStyleCustom;
+    final showQuickFpsRow = _activeCategory == KapiControlCategory.quality;
 
     return FocusScope(
       node: _focusScopeNode,
@@ -2160,6 +2200,27 @@ class _KapiControlCenterOverlayState extends State<_KapiControlCenterOverlay> {
                           ),
                         )
                       else ...[
+                        if (showQuickFpsRow) ...[
+                          _KapiQuickFpsSelector(
+                            currentFps: _snapshot.customFps,
+                            isZh: isZh,
+                            palette: p,
+                            onSelectFps: (fps) {
+                              if (ffi.closed) return;
+                              final clamped =
+                                  fps.clamp(kMinFps.toInt(), kMaxFps.toInt());
+                              ffi.ffiModel.sessionLiveCustomFps = clamped;
+                              unawaited(() async {
+                                await bind.sessionSetCustomFps(
+                                  sessionId: ffi.sessionId,
+                                  fps: clamped,
+                                );
+                                await _loadSnapshot();
+                              }());
+                            },
+                          ),
+                          Divider(height: 9, thickness: 0.7, color: p.border),
+                        ],
                         for (final item in submenuItems)
                           if (item.isDivider)
                             Divider(height: 9, thickness: 0.7, color: p.border)
@@ -2193,6 +2254,83 @@ class _KapiControlCenterOverlayState extends State<_KapiControlCenterOverlay> {
               ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _KapiQuickFpsSelector extends StatelessWidget {
+  final int currentFps;
+  final bool isZh;
+  final KapiDesktopPalette palette;
+  final ValueChanged<int> onSelectFps;
+
+  const _KapiQuickFpsSelector({
+    required this.currentFps,
+    required this.isZh,
+    required this.palette,
+    required this.onSelectFps,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final p = palette;
+    return Padding(
+      key: const Key('kapi_desktop_quick_fps_row'),
+      padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            isZh ? '帧率上限' : 'Target FPS',
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w500,
+              color: p.textMuted,
+            ),
+          ),
+          const SizedBox(height: 5),
+          Row(
+            children: [
+              for (final fps in kDesktopQuickFpsPresets)
+                Expanded(
+                  child: Padding(
+                    padding: EdgeInsets.only(
+                      right: fps == kDesktopQuickFpsPresets.last ? 0 : 4,
+                    ),
+                    child: Material(
+                      color: currentFps == fps ? p.accent : p.subtle,
+                      borderRadius: BorderRadius.circular(5),
+                      child: InkWell(
+                        key: Key('kapi_desktop_fps_$fps'),
+                        borderRadius: BorderRadius.circular(5),
+                        onTap: () => onSelectFps(fps),
+                        child: Container(
+                          height: 24,
+                          alignment: Alignment.center,
+                          child: Text(
+                            '$fps',
+                            maxLines: 1,
+                            softWrap: false,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: currentFps == fps
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                              color: currentFps == fps
+                                  ? Colors.white
+                                  : p.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ],
       ),
     );
   }

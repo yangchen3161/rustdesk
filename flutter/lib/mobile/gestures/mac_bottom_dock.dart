@@ -64,6 +64,7 @@ class MacPortraitBottomDock extends StatefulWidget {
   final VoidCallback onToggleRotation;
   final VoidCallback onToggleKeyboard;
   final VoidCallback onOpenActions;
+  final VoidCallback? onOpenFileTransfer;
 
   const MacPortraitBottomDock({
     super.key,
@@ -75,6 +76,7 @@ class MacPortraitBottomDock extends StatefulWidget {
     required this.onToggleRotation,
     required this.onToggleKeyboard,
     required this.onOpenActions,
+    this.onOpenFileTransfer,
   });
 
   @override
@@ -313,6 +315,12 @@ class _MacPortraitBottomDockState extends State<MacPortraitBottomDock> {
                   label: '退出远控',
                   onTap: widget.onDisconnect,
                 ),
+                if (widget.onOpenFileTransfer != null)
+                  _dockButton(
+                    icon: Icons.folder_open_rounded,
+                    label: '传文件',
+                    onTap: widget.onOpenFileTransfer!,
+                  ),
                 _dockButton(
                   icon: Icons.screen_rotation_rounded,
                   label: '旋转屏幕',
@@ -386,9 +394,13 @@ class MacLandscapeEdgeHandle extends StatefulWidget {
   final MacGestureConfigStore? configStore;
   final String peerPlatform;
   final bool dockOnLeft;
+  final double verticalRatio;
+  final ValueChanged<double>? onVerticalRatioChanged;
+  final ValueChanged<bool>? onDockSideChanged;
   final VoidCallback onToggleKeyboard;
   final VoidCallback onOpenActions;
   final VoidCallback? onOpenMonitors;
+  final VoidCallback? onOpenFileTransfer;
   final VoidCallback onToggleRotation;
   final VoidCallback? onDisconnect;
 
@@ -398,9 +410,13 @@ class MacLandscapeEdgeHandle extends StatefulWidget {
     this.configStore,
     this.peerPlatform = kPeerPlatformMacOS,
     this.dockOnLeft = false,
+    this.verticalRatio = 0.5,
+    this.onVerticalRatioChanged,
+    this.onDockSideChanged,
     required this.onToggleKeyboard,
     required this.onOpenActions,
     this.onOpenMonitors,
+    this.onOpenFileTransfer,
     required this.onToggleRotation,
     this.onDisconnect,
   });
@@ -416,7 +432,10 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
 
   bool _expanded = false;
   bool _trackpadMode = false;
+  bool _repositioning = false;
   bool _idleDimmed = false;
+  late double _localVerticalRatio;
+  late bool _localDockOnLeft;
   CapsuleSwipeDirection _previewDir = CapsuleSwipeDirection.none;
   String? _badge;
 
@@ -427,6 +446,9 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
   Offset? _lastDragPos;
   bool _movedBeyondTap = false;
 
+  bool get _supportsDragReposition =>
+      widget.onVerticalRatioChanged != null || widget.onDockSideChanged != null;
+
   MacGestureConfigStore get _store =>
       widget.configStore ?? MacGestureConfigStore.instance;
 
@@ -436,7 +458,22 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
   @override
   void initState() {
     super.initState();
+    _localVerticalRatio = widget.verticalRatio.clamp(0.15, 0.85).toDouble();
+    _localDockOnLeft = widget.dockOnLeft;
     _scheduleIdleDim();
+  }
+
+  @override
+  void didUpdateWidget(covariant MacLandscapeEdgeHandle oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_repositioning) {
+      if (oldWidget.verticalRatio != widget.verticalRatio) {
+        _localVerticalRatio = widget.verticalRatio.clamp(0.15, 0.85).toDouble();
+      }
+      if (oldWidget.dockOnLeft != widget.dockOnLeft) {
+        _localDockOnLeft = widget.dockOnLeft;
+      }
+    }
   }
 
   @override
@@ -511,6 +548,27 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
     if (total.distance > 10.0) {
       _movedBeyondTap = true;
       _longPressTimer?.cancel();
+      if (_supportsDragReposition) {
+        final mediaSize = MediaQuery.sizeOf(context);
+        if (mediaSize.height > 0 && mediaSize.width > 0) {
+          final nextRatio =
+              (event.position.dy / mediaSize.height).clamp(0.15, 0.85).toDouble();
+          final nextLeft = event.position.dx < mediaSize.width * 0.5;
+          setState(() {
+            _repositioning = true;
+            _expanded = false;
+            _localVerticalRatio = nextRatio;
+            if (widget.onDockSideChanged != null) {
+              _localDockOnLeft = nextLeft;
+            }
+          });
+        }
+        return;
+      }
+    }
+
+    if (_repositioning) {
+      return;
     }
 
     final dir = classifyCapsuleSwipe(total, threshold: _kSwipeThreshold);
@@ -530,6 +588,20 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
           .hideReticle(delay: const Duration(milliseconds: 220));
       _showBadge(null);
       _resetDrag();
+      _scheduleIdleDim();
+      return;
+    }
+
+    if (_repositioning) {
+      final finalRatio = _localVerticalRatio;
+      final finalLeft = _localDockOnLeft;
+      setState(() => _repositioning = false);
+      _resetDrag();
+      widget.sink.triggerHaptic(MacHapticType.selection);
+      widget.onVerticalRatioChanged?.call(finalRatio);
+      if (finalLeft != widget.dockOnLeft) {
+        widget.onDockSideChanged?.call(finalLeft);
+      }
       _scheduleIdleDim();
       return;
     }
@@ -565,6 +637,13 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
 
   void _onPointerCancel(PointerCancelEvent event) {
     _longPressTimer?.cancel();
+    if (_repositioning) {
+      setState(() {
+        _repositioning = false;
+        _localVerticalRatio = widget.verticalRatio.clamp(0.15, 0.85).toDouble();
+        _localDockOnLeft = widget.dockOnLeft;
+      });
+    }
     if (_trackpadMode) {
       setState(() => _trackpadMode = false);
       MacTouchFeedbackBus.instance.hideReticle();
@@ -585,105 +664,126 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
 
   @override
   Widget build(BuildContext context) {
-    final align =
-        widget.dockOnLeft ? Alignment.centerLeft : Alignment.centerRight;
+    final onLeft = _localDockOnLeft;
+    final alignY = (_localVerticalRatio * 2.0 - 1.0).clamp(-0.70, 0.70).toDouble();
+    final align = Alignment(onLeft ? -1.0 : 1.0, alignY);
 
     return Positioned.fill(
-      child: Align(
-        alignment: align,
-        child: Padding(
-          padding: EdgeInsets.only(
-            left: widget.dockOnLeft ? 4 : 0,
-            right: widget.dockOnLeft ? 0 : 4,
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (!widget.dockOnLeft && _expanded) _buildQuickRail(),
-              Column(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (_expanded)
+            Positioned.fill(
+              child: GestureDetector(
+                key: const ValueKey('landscape-edge-dismiss-scrim'),
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  setState(() => _expanded = false);
+                  _scheduleIdleDim();
+                },
+              ),
+            ),
+          Align(
+            alignment: align,
+            child: Padding(
+              padding: EdgeInsets.only(
+                left: onLeft ? 4 : 0,
+                right: onLeft ? 0 : 4,
+              ),
+              child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (_badge != null)
-                    Container(
-                      margin: const EdgeInsets.only(bottom: 6),
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withOpacity(0.8),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Text(
-                        _badge!,
-                        style:
-                            const TextStyle(color: Colors.white, fontSize: 10),
-                      ),
-                    ),
-                  AnimatedOpacity(
-                    duration: const Duration(milliseconds: 220),
-                    opacity: _idleDimmed && !_expanded && !_trackpadMode
-                        ? 0.36
-                        : 0.92,
-                    child: Listener(
-                      behavior: HitTestBehavior.opaque,
-                      onPointerDown: _onPointerDown,
-                      onPointerMove: _onPointerMove,
-                      onPointerUp: _onPointerUp,
-                      onPointerCancel: _onPointerCancel,
-                      child: Container(
-                        width: 26,
-                        height: 68,
-                        decoration: BoxDecoration(
-                          color: _trackpadMode
-                              ? Colors.blueAccent.withOpacity(0.9)
-                              : const Color(0xFF14161D).withOpacity(0.82),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: _trackpadMode
-                                ? Colors.white.withOpacity(0.75)
-                                : Colors.white.withOpacity(0.2),
-                            width: 0.9,
+                  if (!onLeft && _expanded) _buildQuickRail(),
+                  Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_badge != null)
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 6),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withOpacity(0.8),
+                            borderRadius: BorderRadius.circular(10),
                           ),
-                          boxShadow: const [
-                            BoxShadow(
-                              color: Colors.black38,
-                              blurRadius: 6,
-                            ),
-                          ],
+                          child: Text(
+                            _badge!,
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 10),
+                          ),
                         ),
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(
-                              _trackpadMode
-                                  ? Icons.control_camera
-                                  : (_expanded
-                                      ? Icons.close
-                                      : (widget.dockOnLeft
-                                          ? Icons.chevron_right
-                                          : Icons.chevron_left)),
-                              color: Colors.white,
-                              size: 16,
-                            ),
-                            const SizedBox(height: 3),
-                            Container(
-                              width: 3,
-                              height: 16,
-                              decoration: BoxDecoration(
-                                color: Colors.white.withOpacity(0.45),
-                                borderRadius: BorderRadius.circular(2),
+                      AnimatedOpacity(
+                        duration: const Duration(milliseconds: 220),
+                        opacity: _idleDimmed &&
+                                !_expanded &&
+                                !_trackpadMode &&
+                                !_repositioning
+                            ? 0.36
+                            : 0.92,
+                        child: Listener(
+                          behavior: HitTestBehavior.opaque,
+                          onPointerDown: _onPointerDown,
+                          onPointerMove: _onPointerMove,
+                          onPointerUp: _onPointerUp,
+                          onPointerCancel: _onPointerCancel,
+                          child: Container(
+                            key: const ValueKey('landscape-edge-handle-pill'),
+                            width: 26,
+                            height: 68,
+                            decoration: BoxDecoration(
+                              color: (_trackpadMode || _repositioning)
+                                  ? Colors.blueAccent.withOpacity(0.9)
+                                  : const Color(0xFF14161D).withOpacity(0.82),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: (_trackpadMode || _repositioning)
+                                    ? Colors.white.withOpacity(0.75)
+                                    : Colors.white.withOpacity(0.2),
+                                width: 0.9,
                               ),
+                              boxShadow: const [
+                                BoxShadow(
+                                  color: Colors.black38,
+                                  blurRadius: 6,
+                                ),
+                              ],
                             ),
-                          ],
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(
+                                  _trackpadMode
+                                      ? Icons.control_camera
+                                      : (_expanded
+                                          ? Icons.close
+                                          : (onLeft
+                                              ? Icons.chevron_right
+                                              : Icons.chevron_left)),
+                                  color: Colors.white,
+                                  size: 16,
+                                ),
+                                const SizedBox(height: 3),
+                                Container(
+                                  width: 3,
+                                  height: 16,
+                                  decoration: BoxDecoration(
+                                    color: Colors.white.withOpacity(0.45),
+                                    borderRadius: BorderRadius.circular(2),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                         ),
                       ),
-                    ),
+                    ],
                   ),
+                  if (onLeft && _expanded) _buildQuickRail(),
                 ],
               ),
-              if (widget.dockOnLeft && _expanded) _buildQuickRail(),
-            ],
+            ),
           ),
-        ),
+        ],
       ),
     );
   }
@@ -727,6 +827,17 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
               (widget.onOpenMonitors ?? widget.onOpenActions)();
             },
           ),
+          if (widget.onOpenFileTransfer != null)
+            _railAction(
+              key: const ValueKey('landscape-edge-file-btn'),
+              icon: Icons.folder_open_rounded,
+              label: '传文件',
+              onTap: () {
+                setState(() => _expanded = false);
+                _scheduleIdleDim();
+                widget.onOpenFileTransfer!();
+              },
+            ),
           _railAction(
             icon: Icons.screen_rotation_outlined,
             label: '旋转',
@@ -875,6 +986,15 @@ class MacActionDrawerSessionState {
   final bool isClipboardDisabled;
   final bool canRestartRemote;
   final bool canSendCtrlAltDel;
+  final int customFps;
+  final String codecFormat;
+  final List<String> supportedCodecs;
+  final bool isI444;
+  final bool isVoiceCallActive;
+  final bool isBlockInputOn;
+  final bool supportsVirtualDisplay;
+  final bool isVirtualDisplayOn;
+  final bool supportsAllDisplays;
   final MacActionDrawerMonitorSnapshot monitors;
 
   const MacActionDrawerSessionState({
@@ -893,6 +1013,15 @@ class MacActionDrawerSessionState {
     this.isClipboardDisabled = false,
     this.canRestartRemote = true,
     this.canSendCtrlAltDel = false,
+    this.customFps = 30,
+    this.codecFormat = '',
+    this.supportedCodecs = const ['h264', 'h265', 'av1', 'vp9'],
+    this.isI444 = false,
+    this.isVoiceCallActive = false,
+    this.isBlockInputOn = false,
+    this.supportsVirtualDisplay = false,
+    this.isVirtualDisplayOn = false,
+    this.supportsAllDisplays = false,
     this.monitors = const MacActionDrawerMonitorSnapshot(),
   });
 }
@@ -917,6 +1046,10 @@ Future<void> showMacActionDrawer({
   bool Function()? readSupportsPrivacyMode,
   bool Function()? readCanTogglePrivacyMode,
   bool Function()? readViewOnly,
+  bool Function()? readBlockInputOn,
+  bool Function()? readVirtualDisplayOn,
+  bool Function()? readVoiceCallActive,
+  String? Function()? readTemporaryOrientationLabel,
   KapiRemoteAutoUnlockState? Function()? readRemoteAutoUnlockState,
   VoidCallback? onOpenRemoteAutoUnlock,
   ValueChanged<int>? onSwitchDisplay,
@@ -934,6 +1067,21 @@ Future<void> showMacActionDrawer({
   VoidCallback? onRestartRemote,
   VoidCallback? onToggleDisableClipboard,
   VoidCallback? onDisconnect,
+  ValueChanged<int>? onSetCustomFps,
+  ValueChanged<String>? onSetCodecFormat,
+  ValueChanged<bool>? onSetI444,
+  VoidCallback? onToggleVoiceCall,
+  ValueChanged<bool>? onSetBlockInput,
+  ValueChanged<bool>? onToggleVirtualDisplay,
+  VoidCallback? onSelectAllDisplays,
+  VoidCallback? onOpenFileTransfer,
+  VoidCallback? onTakeScreenshot,
+  VoidCallback? onOpenGestureGuide,
+  ValueChanged<MacOrientationPolicy>? onSetOrientationPolicy,
+  ValueChanged<MobileKeepaliveMode>? onSetKeepaliveMode,
+  ValueChanged<bool>? onSetAutoFitResolution,
+  String? temporaryOrientationLabel,
+  VoidCallback? onClearTemporaryOrientation,
   MacGestureConfigStore? configStore,
 }) {
   final store = configStore ?? MacGestureConfigStore.instance;
@@ -964,6 +1112,13 @@ Future<void> showMacActionDrawer({
   var localViewOnly = sessionState.isViewOnly;
   var localDisableClipboard = sessionState.isClipboardDisabled;
   var localCurrentDisplay = sessionState.monitors.currentDisplay;
+  var localCustomFps = sessionState.customFps;
+  var localCodec = sessionState.codecFormat;
+  var localI444 = sessionState.isI444;
+  var localVoiceCall = sessionState.isVoiceCallActive;
+  var localBlockInput = sessionState.isBlockInputOn;
+  var localVirtualDisplay = sessionState.isVirtualDisplayOn;
+  var localTempOrientationLabel = temporaryOrientationLabel;
   String? pendingResolutionKey;
 
   Widget buildDrawerRouteBody(
@@ -1671,8 +1826,10 @@ Future<void> showMacActionDrawer({
                       label: '最佳画质',
                       selected: localQuality == kRemoteImageQualityBest,
                       onTap: () {
-                        setSheetState(
-                            () => localQuality = kRemoteImageQualityBest);
+                        setSheetState(() {
+                          localQuality = kRemoteImageQualityBest;
+                          localCustomFps = kDefaultFps.toInt();
+                        });
                         onSetImageQuality?.call(kRemoteImageQualityBest);
                       },
                     ),
@@ -1681,8 +1838,10 @@ Future<void> showMacActionDrawer({
                       label: '平衡',
                       selected: localQuality == kRemoteImageQualityBalanced,
                       onTap: () {
-                        setSheetState(
-                            () => localQuality = kRemoteImageQualityBalanced);
+                        setSheetState(() {
+                          localQuality = kRemoteImageQualityBalanced;
+                          localCustomFps = kDefaultFps.toInt();
+                        });
                         onSetImageQuality?.call(kRemoteImageQualityBalanced);
                       },
                     ),
@@ -1691,8 +1850,10 @@ Future<void> showMacActionDrawer({
                       label: '流畅优先',
                       selected: localQuality == kRemoteImageQualityLow,
                       onTap: () {
-                        setSheetState(
-                            () => localQuality = kRemoteImageQualityLow);
+                        setSheetState(() {
+                          localQuality = kRemoteImageQualityLow;
+                          localCustomFps = kDefaultFps.toInt();
+                        });
                         onSetImageQuality?.call(kRemoteImageQualityLow);
                       },
                     ),
@@ -1708,6 +1869,116 @@ Future<void> showMacActionDrawer({
                   ],
                 ),
                 const SizedBox(height: 14),
+                _sectionTitle('屏幕旋转策略'),
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF2A2D36),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    children: [
+                      _segmentTab(
+                        label: '自动重力',
+                        selected: cfg.orientationPolicy ==
+                            MacOrientationPolicy.autoGravity,
+                        onTap: () {
+                          unawaited(store.update(cfg.copyWith(
+                              orientationPolicy:
+                                  MacOrientationPolicy.autoGravity)));
+                          onSetOrientationPolicy
+                              ?.call(MacOrientationPolicy.autoGravity);
+                          setSheetState(() => localTempOrientationLabel = null);
+                        },
+                      ),
+                      _segmentTab(
+                        label: '锁定横屏',
+                        selected: cfg.orientationPolicy ==
+                            MacOrientationPolicy.lockLandscape,
+                        onTap: () {
+                          unawaited(store.update(cfg.copyWith(
+                              orientationPolicy:
+                                  MacOrientationPolicy.lockLandscape)));
+                          onSetOrientationPolicy
+                              ?.call(MacOrientationPolicy.lockLandscape);
+                          setSheetState(() => localTempOrientationLabel = null);
+                        },
+                      ),
+                      _segmentTab(
+                        label: '锁定竖屏',
+                        selected: cfg.orientationPolicy ==
+                            MacOrientationPolicy.lockPortrait,
+                        onTap: () {
+                          unawaited(store.update(cfg.copyWith(
+                              orientationPolicy:
+                                  MacOrientationPolicy.lockPortrait)));
+                          onSetOrientationPolicy
+                              ?.call(MacOrientationPolicy.lockPortrait);
+                          setSheetState(() => localTempOrientationLabel = null);
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                if ((readTemporaryOrientationLabel?.call() ??
+                        localTempOrientationLabel) !=
+                    null) ...[
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '当前处于 ${readTemporaryOrientationLabel?.call() ?? localTempOrientationLabel}（翻转手机自动恢复）',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Color(0xFFFBBF24),
+                            fontSize: 11,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      if (onClearTemporaryOrientation != null)
+                        InkWell(
+                          onTap: () {
+                            onClearTemporaryOrientation();
+                            setSheetState(
+                                () => localTempOrientationLabel = null);
+                          },
+                          child: const Text(
+                            '立即恢复',
+                            style: TextStyle(
+                              color: Color(0xFF60A5FA),
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+                if (onSetCustomFps != null) ...[
+                  const SizedBox(height: 14),
+                  _sectionTitle('目标帧率'),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      for (final fps in const [30, 60, 120]) ...[
+                        if (fps != 30) const SizedBox(width: 6),
+                        _choicePill(
+                          label: '${fps}fps',
+                          selected: localCustomFps == fps,
+                          onTap: () {
+                            setSheetState(() => localCustomFps = fps);
+                            onSetCustomFps(fps);
+                          },
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 14),
                 _sectionTitle('画面适配'),
                 const SizedBox(height: 8),
                 Container(
@@ -1720,11 +1991,21 @@ Future<void> showMacActionDrawer({
                     children: [
                       _segmentTab(
                         label: '自适应屏幕',
-                        selected: localViewStyle != kRemoteViewStyleOriginal,
+                        selected: localViewStyle != kRemoteViewStyleOriginal &&
+                            localViewStyle != kRemoteViewStyleFill,
                         onTap: () {
                           setSheetState(
                               () => localViewStyle = kRemoteViewStyleAdaptive);
                           onSetViewStyle?.call(kRemoteViewStyleAdaptive);
+                        },
+                      ),
+                      _segmentTab(
+                        label: '满屏铺满',
+                        selected: localViewStyle == kRemoteViewStyleFill,
+                        onTap: () {
+                          setSheetState(
+                              () => localViewStyle = kRemoteViewStyleFill);
+                          onSetViewStyle?.call(kRemoteViewStyleFill);
                         },
                       ),
                       _segmentTab(
@@ -1739,6 +2020,37 @@ Future<void> showMacActionDrawer({
                     ],
                   ),
                 ),
+                if (onSetCodecFormat != null &&
+                    sessionState.supportedCodecs.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  _sectionTitle('视频编码'),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      for (final entry in [
+                        ('', '自动'),
+                        if (sessionState.supportedCodecs.contains('h264'))
+                          ('h264', 'H264'),
+                        if (sessionState.supportedCodecs.contains('h265'))
+                          ('h265', 'H265'),
+                        if (sessionState.supportedCodecs.contains('av1'))
+                          ('av1', 'AV1'),
+                        if (sessionState.supportedCodecs.contains('vp9'))
+                          ('vp9', 'VP9'),
+                      ]) ...[
+                        if (entry.$1.isNotEmpty) const SizedBox(width: 5),
+                        _choicePill(
+                          label: entry.$2,
+                          selected: localCodec.toLowerCase() == entry.$1,
+                          onTap: () {
+                            setSheetState(() => localCodec = entry.$1);
+                            onSetCodecFormat(entry.$1);
+                          },
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
                 const SizedBox(height: 14),
                 Container(
                   decoration: BoxDecoration(
@@ -1747,6 +2059,42 @@ Future<void> showMacActionDrawer({
                   ),
                   child: Column(
                     children: [
+                      _switchTile(
+                        switchKey: const ValueKey('switch-perf-capsule'),
+                        title: '顶部精简延迟 / 帧率胶囊',
+                        value: cfg.showPerfCapsule,
+                        onChanged: (v) {
+                          unawaited(store
+                              .update(cfg.copyWith(showPerfCapsule: v)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _divider(),
+                      _switchTile(
+                        switchKey: const ValueKey('switch-auto-fit-res'),
+                        title: '横屏自动适配远端分辨率',
+                        subtitle: '横屏时自动匹配接近屏幕比例的清晰模式',
+                        value: cfg.autoFitRemoteResolution,
+                        onChanged: (v) {
+                          unawaited(store.update(
+                              cfg.copyWith(autoFitRemoteResolution: v)));
+                          onSetAutoFitResolution?.call(v);
+                          setSheetState(() {});
+                        },
+                      ),
+                      if (onSetI444 != null) ...[
+                        _divider(),
+                        _switchTile(
+                          switchKey: const ValueKey('switch-i444-truecolor'),
+                          title: '真彩 4:4:4（无损文字清晰度）',
+                          value: localI444,
+                          onChanged: (v) {
+                            setSheetState(() => localI444 = v);
+                            onSetI444(v);
+                          },
+                        ),
+                      ],
+                      _divider(),
                       _switchTile(
                         title: '连接质量监控浮窗（P2P/Relay）',
                         value: localQualityMonitor,
@@ -1940,9 +2288,50 @@ Future<void> showMacActionDrawer({
                                 onSetViewOnly?.call(v);
                               },
                       ),
+                      if (peerPlatform == kPeerPlatformWindows &&
+                          onSetBlockInput != null) ...[
+                        _divider(),
+                        _switchTile(
+                          switchKey: const ValueKey('switch-block-input'),
+                          title: '锁定被控端键鼠',
+                          subtitle: '防止远端电脑本地误操作干扰',
+                          value: readBlockInputOn?.call() ?? localBlockInput,
+                          onChanged: (v) {
+                            setSheetState(() => localBlockInput = v);
+                            onSetBlockInput(v);
+                          },
+                        ),
+                      ],
                     ],
                   ),
                 ),
+                if (onSetKeepaliveMode != null) ...[
+                  const SizedBox(height: 14),
+                  _sectionTitle('后台切出保活时长'),
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.all(3),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF2A2D36),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Row(
+                      children: [
+                        for (final mode in MobileKeepaliveMode.values)
+                          _segmentTab(
+                            label: mode.label,
+                            selected: cfg.keepaliveMode == mode,
+                            onTap: () {
+                              unawaited(store
+                                  .update(cfg.copyWith(keepaliveMode: mode)));
+                              onSetKeepaliveMode(mode);
+                              setSheetState(() {});
+                            },
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
               ],
             );
           }
@@ -2051,6 +2440,38 @@ Future<void> showMacActionDrawer({
                 _sectionTitle('系统与运维'),
                 const SizedBox(height: 8),
                 _gridButtons([
+                  if (onOpenFileTransfer != null)
+                    _GridBtnSpec(
+                      icon: Icons.folder_open_rounded,
+                      label: '传文件',
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        onOpenFileTransfer();
+                      },
+                    ),
+                  if (onToggleVoiceCall != null)
+                    _GridBtnSpec(
+                      icon: (readVoiceCallActive?.call() ?? localVoiceCall)
+                          ? Icons.mic_rounded
+                          : Icons.mic_none_rounded,
+                      label: (readVoiceCallActive?.call() ?? localVoiceCall)
+                          ? '挂断语音'
+                          : '语音通话',
+                      onTap: () {
+                        setSheetState(() => localVoiceCall =
+                            !(readVoiceCallActive?.call() ?? localVoiceCall));
+                        onToggleVoiceCall();
+                      },
+                    ),
+                  if (onTakeScreenshot != null)
+                    _GridBtnSpec(
+                      icon: Icons.camera_alt_outlined,
+                      label: '远端截图',
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        onTakeScreenshot();
+                      },
+                    ),
                   _GridBtnSpec(
                     icon: Icons.refresh_rounded,
                     label: '刷新画面',
@@ -2157,9 +2578,132 @@ Future<void> showMacActionDrawer({
                           onToggleDisableClipboard?.call();
                         },
                       ),
+                      _divider(),
+                      _switchTile(
+                        switchKey: const ValueKey('switch-pure-hover'),
+                        title: '放大镜纯悬停定位（松手不点击）',
+                        subtitle: '开启后放大镜松手仅移动光标，适合触发悬停菜单',
+                        value: cfg.pureHoverOnMagnifierRelease,
+                        onChanged: (v) {
+                          unawaited(store.update(cfg.copyWith(
+                              pureHoverOnMagnifierRelease: v)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _divider(),
+                      _switchTile(
+                        switchKey: const ValueKey('switch-simul-pinch-pan'),
+                        title: '双指同步缩放与平移',
+                        subtitle: '捏合放大时允许同步移动画面位置',
+                        value: cfg.simultaneousPinchPan,
+                        onChanged: (v) {
+                          unawaited(store
+                              .update(cfg.copyWith(simultaneousPinchPan: v)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _divider(),
+                      _switchTile(
+                        switchKey: const ValueKey('switch-floating-macros'),
+                        title: '自定义悬浮快捷按键',
+                        subtitle: '在画面左下角显示 Esc / 复制 / 粘贴 / 切应用 悬浮键',
+                        value: cfg.showFloatingMacros,
+                        onChanged: (v) {
+                          unawaited(store
+                              .update(cfg.copyWith(showFloatingMacros: v)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _divider(),
+                      _switchTile(
+                        switchKey: const ValueKey('switch-haptics-enabled'),
+                        title: '触觉震动反馈',
+                        value: cfg.hapticsEnabled,
+                        onChanged: (v) {
+                          unawaited(
+                              store.update(cfg.copyWith(hapticsEnabled: v)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _divider(),
+                      _switchTile(
+                        switchKey: const ValueKey('switch-swap-ctrl-cmd'),
+                        title: '物理键盘 Ctrl / Cmd 互换',
+                        value: cfg.swapCtrlCmd,
+                        onChanged: (v) {
+                          unawaited(store.update(cfg.copyWith(swapCtrlCmd: v)));
+                          setSheetState(() {});
+                        },
+                      ),
                     ],
                   ),
                 ),
+                const SizedBox(height: 14),
+                _sectionTitle('指针与滚轮灵敏度'),
+                const SizedBox(height: 8),
+                Container(
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF23262F),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    children: [
+                      _sliderTile(
+                        title: '触控板移动灵敏度',
+                        value: cfg.trackpadSensitivity,
+                        min: 0.4,
+                        max: 3.0,
+                        valueLabel:
+                            '${cfg.trackpadSensitivity.toStringAsFixed(1)}x',
+                        onChanged: (v) {
+                          unawaited(store.update(
+                              cfg.copyWith(trackpadSensitivity: v)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _divider(),
+                      _sliderTile(
+                        title: '双指滚轮灵敏度',
+                        value: cfg.scrollSensitivity,
+                        min: 0.4,
+                        max: 3.0,
+                        valueLabel:
+                            '${cfg.scrollSensitivity.toStringAsFixed(1)}x',
+                        onChanged: (v) {
+                          unawaited(store
+                              .update(cfg.copyWith(scrollSensitivity: v)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _divider(),
+                      _sliderTile(
+                        title: '放大镜微调倍率',
+                        value: cfg.precisionCursorFactor,
+                        min: 0.15,
+                        max: 0.8,
+                        valueLabel:
+                            '${cfg.precisionCursorFactor.toStringAsFixed(2)}x',
+                        onChanged: (v) {
+                          unawaited(store.update(
+                              cfg.copyWith(precisionCursorFactor: v)));
+                          setSheetState(() {});
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                if (onOpenGestureGuide != null) ...[
+                  const SizedBox(height: 12),
+                  _pillButton(
+                    key: const ValueKey('btn-open-gesture-guide'),
+                    icon: Icons.help_outline_rounded,
+                    label: '查看触控与手势指南',
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      onOpenGestureGuide();
+                    },
+                  ),
+                ],
               ],
             );
           }
@@ -2374,7 +2918,9 @@ Future<void> showMacActionDrawer({
                             scale: d.scale,
                             peerPlatform: peerPlatform,
                           );
-                          final selected = i == activeDispIdx;
+                          final isAllDisplays =
+                              monitorSnap.currentDisplay == kAllDisplayValue;
+                          final selected = !isAllDisplays && i == activeDispIdx;
                           return InkWell(
                             key: ValueKey('drawer-monitor-$i'),
                             borderRadius: BorderRadius.circular(10),
@@ -2441,6 +2987,62 @@ Future<void> showMacActionDrawer({
                             ),
                           );
                         }),
+                      if (sessionState.supportsAllDisplays &&
+                          onSelectAllDisplays != null)
+                        InkWell(
+                          key: const ValueKey('drawer-monitor-all'),
+                          borderRadius: BorderRadius.circular(10),
+                          onTap: () {
+                            setSheetState(() {
+                              localCurrentDisplay = kAllDisplayValue;
+                              pendingResolutionKey = null;
+                            });
+                            onSelectAllDisplays();
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 9),
+                            decoration: BoxDecoration(
+                              color: monitorSnap.currentDisplay ==
+                                      kAllDisplayValue
+                                  ? const Color(0xFF3378FF).withOpacity(0.2)
+                                  : const Color(0xFF23262F),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: monitorSnap.currentDisplay ==
+                                        kAllDisplayValue
+                                    ? const Color(0xFF60A5FA)
+                                    : Colors.white.withOpacity(0.1),
+                                width: monitorSnap.currentDisplay ==
+                                        kAllDisplayValue
+                                    ? 1.1
+                                    : 0.8,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.view_carousel_rounded,
+                                  size: 16,
+                                  color: monitorSnap.currentDisplay ==
+                                          kAllDisplayValue
+                                      ? const Color(0xFF60A5FA)
+                                      : Colors.white.withOpacity(0.75),
+                                ),
+                                const SizedBox(width: 6),
+                                const Text(
+                                  '全部屏幕',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
                     ],
                   )
                 else if (effective != null)
@@ -2486,6 +3088,30 @@ Future<void> showMacActionDrawer({
                       ],
                     ),
                   ),
+                if (sessionState.supportsVirtualDisplay &&
+                    onToggleVirtualDisplay != null) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF23262F),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: _switchTile(
+                      switchKey: const ValueKey('switch-virtual-display'),
+                      title: '虚拟扩展屏（超级屏）',
+                      subtitle: (readPrivacyModeOn?.call() ?? localPrivacyMode)
+                          ? '请先退出隐私防窥模式后再开关虚拟屏'
+                          : '无显示器或需独占画面时开启 Windows IDD 虚拟屏',
+                      value: readVirtualDisplayOn?.call() ?? localVirtualDisplay,
+                      onChanged: (readPrivacyModeOn?.call() ?? localPrivacyMode)
+                          ? null
+                          : (v) {
+                              setSheetState(() => localVirtualDisplay = v);
+                              onToggleVirtualDisplay(v);
+                            },
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 14),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -2678,6 +3304,26 @@ Future<void> showMacActionDrawer({
                           children: [
                             if (activePage != MacActionDrawerPage.root)
                               buildBackButton()
+                            else if (onOpenGestureGuide != null)
+                              InkWell(
+                                key: const ValueKey('drawer-help-btn'),
+                                borderRadius: BorderRadius.circular(8),
+                                onTap: () {
+                                  Navigator.of(sheetCtx).pop();
+                                  onOpenGestureGuide();
+                                },
+                                child: SizedBox(
+                                  width: 40,
+                                  height: 30,
+                                  child: Center(
+                                    child: Icon(
+                                      Icons.help_outline_rounded,
+                                      color: Colors.white.withOpacity(0.76),
+                                      size: 18,
+                                    ),
+                                  ),
+                                ),
+                              )
                             else
                               const SizedBox(width: 40),
                             Expanded(
@@ -3642,6 +4288,58 @@ Widget _switchTile({
           value: value,
           activeColor: const Color(0xFF3378FF),
           onChanged: onChanged,
+        ),
+      ],
+    ),
+  );
+}
+
+Widget _sliderTile({
+  required String title,
+  required double value,
+  required double min,
+  required double max,
+  required String valueLabel,
+  required ValueChanged<double> onChanged,
+}) {
+  return Padding(
+    padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                title,
+                style: const TextStyle(color: Colors.white, fontSize: 12.5),
+              ),
+            ),
+            Text(
+              valueLabel,
+              style: const TextStyle(
+                color: Color(0xFF60A5FA),
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+        SliderTheme(
+          data: SliderThemeData(
+            trackHeight: 3,
+            activeTrackColor: const Color(0xFF3378FF),
+            inactiveTrackColor: Colors.white.withOpacity(0.14),
+            thumbColor: const Color(0xFF60A5FA),
+            overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
+            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+          ),
+          child: Slider(
+            value: value.clamp(min, max).toDouble(),
+            min: min,
+            max: max,
+            onChanged: onChanged,
+          ),
         ),
       ],
     ),

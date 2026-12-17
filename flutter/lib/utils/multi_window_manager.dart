@@ -455,8 +455,9 @@ class RustDeskMultiWindowManager {
     String? connToken,
     String? kapiJoinMode,
     bool kapiForceTakeover = false,
+    List<String>? autoSendPaths,
   }) async {
-    var params = {
+    var params = <String, dynamic>{
       "type": type.index,
       "id": remoteId,
       "password": password,
@@ -483,16 +484,21 @@ class RustDeskMultiWindowManager {
     if (kapiForceTakeover) {
       params['kapiForceTakeover'] = true;
     }
+    if (autoSendPaths != null && autoSendPaths.isNotEmpty) {
+      params['autoSendPaths'] = autoSendPaths;
+    }
     final msg = jsonEncode(params);
 
     // separate window for file transfer is not supported
     bool openInTabs = type != WindowType.RemoteDesktop ||
         mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs);
 
-    if (windows.length > 1 || !openInTabs) {
+    if ((autoSendPaths == null || autoSendPaths.isEmpty) &&
+        (windows.length > 1 || !openInTabs)) {
       for (final windowId in windows) {
         if (await DesktopMultiWindow.invokeMethod(
-            windowId, kWindowEventActiveSession, remoteId)) {
+                windowId, kWindowEventActiveSession, remoteId) ==
+            true) {
           return MultiWindowCallResult(windowId, null);
         }
       }
@@ -533,6 +539,7 @@ class RustDeskMultiWindowManager {
     bool? isSharedPassword,
     bool? forceRelay,
     String? connToken,
+    List<String>? autoSendPaths,
   }) async {
     return await newSession(
       WindowType.FileTransfer,
@@ -544,6 +551,7 @@ class RustDeskMultiWindowManager {
       forceRelay: forceRelay,
       isSharedPassword: isSharedPassword,
       connToken: connToken,
+      autoSendPaths: autoSendPaths,
     );
   }
 

@@ -2714,54 +2714,92 @@ pub(super) mod async_tasks {
     use hbb_common::{bail, tokio, ResultType};
     use std::{
         collections::HashMap,
-        sync::{
-            mpsc::{sync_channel, SyncSender},
-            Arc, Mutex,
-        },
+        sync::{Arc, Condvar, Mutex},
     };
 
-    type TxQueryOnlines = SyncSender<Vec<String>>;
+    /// Latest-wins coalescing mailbox for `query_onlines` so newer peer lists
+    /// (for example after address-book/group hydration finishes) supersede stale
+    /// queued requests instead of being dropped while a query is in flight.
+    pub(crate) struct QueryOnlinesSlot {
+        pending: Mutex<(Option<Vec<String>>, bool)>,
+        cv: Condvar,
+    }
+
+    impl QueryOnlinesSlot {
+        pub(crate) fn new() -> Self {
+            Self {
+                pending: Mutex::new((None, false)),
+                cv: Condvar::new(),
+            }
+        }
+
+        pub(crate) fn push(&self, ids: Vec<String>) -> ResultType<()> {
+            let mut guard = self.pending.lock().unwrap();
+            if guard.1 {
+                bail!("query_onlines worker stopped");
+            }
+            guard.0 = Some(ids);
+            self.cv.notify_one();
+            Ok(())
+        }
+
+        pub(crate) fn take_blocking(&self) -> Option<Vec<String>> {
+            let mut guard = self.pending.lock().unwrap();
+            loop {
+                if guard.1 {
+                    return None;
+                }
+                if let Some(ids) = guard.0.take() {
+                    return Some(ids);
+                }
+                guard = self.cv.wait(guard).unwrap();
+            }
+        }
+
+        pub(crate) fn close(&self) {
+            let mut guard = self.pending.lock().unwrap();
+            guard.1 = true;
+            guard.0 = None;
+            self.cv.notify_all();
+        }
+    }
+
     lazy_static::lazy_static! {
-        static ref TX_QUERY_ONLINES: Arc<Mutex<Option<TxQueryOnlines>>> = Default::default();
+        static ref QUERY_ONLINES_SLOT: Mutex<Option<Arc<QueryOnlinesSlot>>> = Default::default();
     }
 
     #[inline]
     pub fn start_flutter_async_runner() {
-        std::thread::spawn(start_flutter_async_runner_);
+        let slot = Arc::new(QueryOnlinesSlot::new());
+        if let Some(prev) = QUERY_ONLINES_SLOT.lock().unwrap().replace(slot.clone()) {
+            prev.close();
+        }
+        std::thread::spawn(move || start_flutter_async_runner_(slot));
     }
 
     #[allow(dead_code)]
     pub fn stop_flutter_async_runner() {
-        let _ = TX_QUERY_ONLINES.lock().unwrap().take();
+        if let Some(slot) = QUERY_ONLINES_SLOT.lock().unwrap().take() {
+            slot.close();
+        }
     }
 
     #[tokio::main(flavor = "current_thread")]
-    async fn start_flutter_async_runner_() {
-        // Only one task is allowed to run at the same time.
-        let (tx_onlines, rx_onlines) = sync_channel::<Vec<String>>(1);
-        TX_QUERY_ONLINES.lock().unwrap().replace(tx_onlines);
-
-        loop {
-            match rx_onlines.recv() {
-                Ok(ids) => {
-                    crate::client::peer_online::query_online_states(ids, handle_query_onlines).await
-                }
-                _ => {
-                    // unreachable!
-                    break;
-                }
-            }
+    async fn start_flutter_async_runner_(slot: Arc<QueryOnlinesSlot>) {
+        // Only one online query runs at a time; newer requests supersede any
+        // waiting request via `QueryOnlinesSlot`.
+        while let Some(ids) = slot.take_blocking() {
+            crate::client::peer_online::query_online_states(ids, handle_query_onlines).await;
         }
     }
 
     pub fn query_onlines(ids: Vec<String>) -> ResultType<()> {
-        if let Some(tx) = TX_QUERY_ONLINES.lock().unwrap().as_ref() {
-            // Ignore if the channel is full.
-            let _ = tx.try_send(ids)?;
+        let slot = QUERY_ONLINES_SLOT.lock().unwrap().clone();
+        if let Some(slot) = slot {
+            slot.push(ids)
         } else {
             bail!("No tx_query_onlines");
         }
-        Ok(())
     }
 
     fn handle_query_onlines(onlines: Vec<String>, offlines: Vec<String>) {
@@ -2839,5 +2877,23 @@ mod rgba_mailbox_tests {
         // Flutter finishes frame 5 with no newer frame staged -> slot goes idle.
         assert!(!slot.release_and_promote());
         assert!(!slot.valid);
+    }
+
+    #[test]
+    fn query_onlines_slot_coalesces_to_latest_ids() {
+        let slot = super::async_tasks::QueryOnlinesSlot::new();
+        slot.push(vec!["111".to_owned()]).unwrap();
+        slot.push(vec!["111".to_owned(), "222".to_owned()]).unwrap();
+        slot.push(vec!["111".to_owned(), "222".to_owned(), "333".to_owned()])
+            .unwrap();
+
+        assert_eq!(
+            slot.take_blocking(),
+            Some(vec!["111".to_owned(), "222".to_owned(), "333".to_owned()])
+        );
+
+        slot.close();
+        assert_eq!(slot.take_blocking(), None);
+        assert!(slot.push(vec!["444".to_owned()]).is_err());
     }
 }

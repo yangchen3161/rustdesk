@@ -164,6 +164,49 @@ enum MacCursorVisibilityMode {
   alwaysVisible,
 }
 
+/// Mobile remote screen rotation policy aligned with UU Remote.
+enum MacOrientationPolicy {
+  /// Follow physical gravity sensor even when OS Portrait Orientation Lock is enabled.
+  autoGravity,
+
+  /// Always hold landscape (supports both left/right landscape sides).
+  lockLandscape,
+
+  /// Always hold portrait.
+  lockPortrait,
+}
+
+/// Configurable mobile background keepalive timeout tier.
+enum MobileKeepaliveMode {
+  seconds30,
+  minutes3,
+  continuous,
+}
+
+extension MobileKeepaliveModeDuration on MobileKeepaliveMode {
+  Duration get duration {
+    switch (this) {
+      case MobileKeepaliveMode.seconds30:
+        return const Duration(seconds: 30);
+      case MobileKeepaliveMode.minutes3:
+        return const Duration(minutes: 3);
+      case MobileKeepaliveMode.continuous:
+        return const Duration(minutes: 30);
+    }
+  }
+
+  String get label {
+    switch (this) {
+      case MobileKeepaliveMode.seconds30:
+        return '30 秒';
+      case MobileKeepaliveMode.minutes3:
+        return '3 分钟';
+      case MobileKeepaliveMode.continuous:
+        return '持续保活';
+    }
+  }
+}
+
 class MacGestureConfig {
   final bool? enabledOverride;
   final MacGesturePreset preset;
@@ -185,6 +228,19 @@ class MacGestureConfig {
   final bool showVirtualMouseButtons;
   // Optional auto-copy (⌘C) right after magnifier drag-select releases on macOS peers (default off).
   final bool autoCopyOnMagnifierSelectMacOs;
+  // UU-aligned mobile experience settings.
+  final MacOrientationPolicy orientationPolicy;
+  final bool hapticsEnabled;
+  final bool showPerfCapsule;
+  final bool showFloatingMacros;
+  final bool swapCtrlCmd;
+  final bool autoFitRemoteResolution;
+  final bool landscapeHandleOnLeft;
+  final double landscapeHandleVerticalRatio;
+  final MobileKeepaliveMode keepaliveMode;
+  final bool gestureGuideSeen;
+  final bool pureHoverOnMagnifierRelease;
+  final bool simultaneousPinchPan;
 
   const MacGestureConfig({
     this.enabledOverride,
@@ -205,6 +261,18 @@ class MacGestureConfig {
     this.enableThreeFingerSwipeDown = false,
     this.showVirtualMouseButtons = false,
     this.autoCopyOnMagnifierSelectMacOs = false,
+    this.orientationPolicy = MacOrientationPolicy.autoGravity,
+    this.hapticsEnabled = true,
+    this.showPerfCapsule = true,
+    this.showFloatingMacros = false,
+    this.swapCtrlCmd = false,
+    this.autoFitRemoteResolution = false,
+    this.landscapeHandleOnLeft = false,
+    this.landscapeHandleVerticalRatio = 0.5,
+    this.keepaliveMode = MobileKeepaliveMode.seconds30,
+    this.gestureGuideSeen = false,
+    this.pureHoverOnMagnifierRelease = false,
+    this.simultaneousPinchPan = false,
   });
 
   /// Human-readable summary of the active control mode for Settings/Drawer UI.
@@ -251,6 +319,18 @@ class MacGestureConfig {
     bool? enableThreeFingerSwipeDown,
     bool? showVirtualMouseButtons,
     bool? autoCopyOnMagnifierSelectMacOs,
+    MacOrientationPolicy? orientationPolicy,
+    bool? hapticsEnabled,
+    bool? showPerfCapsule,
+    bool? showFloatingMacros,
+    bool? swapCtrlCmd,
+    bool? autoFitRemoteResolution,
+    bool? landscapeHandleOnLeft,
+    double? landscapeHandleVerticalRatio,
+    MobileKeepaliveMode? keepaliveMode,
+    bool? gestureGuideSeen,
+    bool? pureHoverOnMagnifierRelease,
+    bool? simultaneousPinchPan,
   }) {
     return MacGestureConfig(
       enabledOverride: clearEnabledOverride
@@ -262,16 +342,12 @@ class MacGestureConfig {
       precisionAutoClickOnRelease:
           precisionAutoClickOnRelease ?? this.precisionAutoClickOnRelease,
       naturalScroll: naturalScroll ?? this.naturalScroll,
-      scrollSensitivity: (scrollSensitivity ?? this.scrollSensitivity)
-          .clamp(0.4, 3.0)
-          .toDouble(),
-      trackpadSensitivity: (trackpadSensitivity ?? this.trackpadSensitivity)
-          .clamp(0.4, 3.0)
-          .toDouble(),
-      precisionCursorFactor:
-          (precisionCursorFactor ?? this.precisionCursorFactor)
-              .clamp(0.15, 0.8)
-              .toDouble(),
+      scrollSensitivity:
+          _toDouble(scrollSensitivity, this.scrollSensitivity, 0.4, 3.0),
+      trackpadSensitivity:
+          _toDouble(trackpadSensitivity, this.trackpadSensitivity, 0.4, 3.0),
+      precisionCursorFactor: _toDouble(
+          precisionCursorFactor, this.precisionCursorFactor, 0.15, 0.8),
       backGestureToMacBack: backGestureToMacBack ?? this.backGestureToMacBack,
       useCmdBracketForNav: useCmdBracketForNav ?? this.useCmdBracketForNav,
       showFloatingCapsule: showFloatingCapsule ?? this.showFloatingCapsule,
@@ -285,6 +361,26 @@ class MacGestureConfig {
           showVirtualMouseButtons ?? this.showVirtualMouseButtons,
       autoCopyOnMagnifierSelectMacOs:
           autoCopyOnMagnifierSelectMacOs ?? this.autoCopyOnMagnifierSelectMacOs,
+      orientationPolicy: orientationPolicy ?? this.orientationPolicy,
+      hapticsEnabled: hapticsEnabled ?? this.hapticsEnabled,
+      showPerfCapsule: showPerfCapsule ?? this.showPerfCapsule,
+      showFloatingMacros: showFloatingMacros ?? this.showFloatingMacros,
+      swapCtrlCmd: swapCtrlCmd ?? this.swapCtrlCmd,
+      autoFitRemoteResolution:
+          autoFitRemoteResolution ?? this.autoFitRemoteResolution,
+      landscapeHandleOnLeft:
+          landscapeHandleOnLeft ?? this.landscapeHandleOnLeft,
+      landscapeHandleVerticalRatio: _toDouble(
+        landscapeHandleVerticalRatio,
+        this.landscapeHandleVerticalRatio,
+        0.15,
+        0.85,
+      ),
+      keepaliveMode: keepaliveMode ?? this.keepaliveMode,
+      gestureGuideSeen: gestureGuideSeen ?? this.gestureGuideSeen,
+      pureHoverOnMagnifierRelease:
+          pureHoverOnMagnifierRelease ?? this.pureHoverOnMagnifierRelease,
+      simultaneousPinchPan: simultaneousPinchPan ?? this.simultaneousPinchPan,
     );
   }
 
@@ -306,6 +402,18 @@ class MacGestureConfig {
         'enableThreeFingerSwipeDown': enableThreeFingerSwipeDown,
         'showVirtualMouseButtons': showVirtualMouseButtons,
         'autoCopyOnMagnifierSelectMacOs': autoCopyOnMagnifierSelectMacOs,
+        'orientationPolicy': orientationPolicy.name,
+        'hapticsEnabled': hapticsEnabled,
+        'showPerfCapsule': showPerfCapsule,
+        'showFloatingMacros': showFloatingMacros,
+        'swapCtrlCmd': swapCtrlCmd,
+        'autoFitRemoteResolution': autoFitRemoteResolution,
+        'landscapeHandleOnLeft': landscapeHandleOnLeft,
+        'landscapeHandleVerticalRatio': landscapeHandleVerticalRatio,
+        'keepaliveMode': keepaliveMode.name,
+        'gestureGuideSeen': gestureGuideSeen,
+        'pureHoverOnMagnifierRelease': pureHoverOnMagnifierRelease,
+        'simultaneousPinchPan': simultaneousPinchPan,
       };
 
   static MacGestureConfig fromJson(Map<String, dynamic> json) {
@@ -323,6 +431,16 @@ class MacGestureConfig {
     final cursorVisibility = MacCursorVisibilityMode.values.firstWhere(
       (e) => e.name == visName,
       orElse: () => MacCursorVisibilityMode.smartAuto,
+    );
+    final policyName = json['orientationPolicy'];
+    final orientationPolicy = MacOrientationPolicy.values.firstWhere(
+      (e) => e.name == policyName,
+      orElse: () => MacOrientationPolicy.autoGravity,
+    );
+    final keepaliveName = json['keepaliveMode'];
+    final keepaliveMode = MobileKeepaliveMode.values.firstWhere(
+      (e) => e.name == keepaliveName,
+      orElse: () => MobileKeepaliveMode.seconds30,
     );
     return MacGestureConfig(
       enabledOverride: json['enabledOverride'] is bool
@@ -367,6 +485,37 @@ class MacGestureConfig {
           json['autoCopyOnMagnifierSelectMacOs'] is bool
               ? json['autoCopyOnMagnifierSelectMacOs'] as bool
               : false,
+      orientationPolicy: orientationPolicy,
+      hapticsEnabled: json['hapticsEnabled'] is bool
+          ? json['hapticsEnabled'] as bool
+          : true,
+      showPerfCapsule: json['showPerfCapsule'] is bool
+          ? json['showPerfCapsule'] as bool
+          : true,
+      showFloatingMacros: json['showFloatingMacros'] is bool
+          ? json['showFloatingMacros'] as bool
+          : false,
+      swapCtrlCmd: json['swapCtrlCmd'] is bool
+          ? json['swapCtrlCmd'] as bool
+          : false,
+      autoFitRemoteResolution: json['autoFitRemoteResolution'] is bool
+          ? json['autoFitRemoteResolution'] as bool
+          : false,
+      landscapeHandleOnLeft: json['landscapeHandleOnLeft'] is bool
+          ? json['landscapeHandleOnLeft'] as bool
+          : false,
+      landscapeHandleVerticalRatio:
+          _toDouble(json['landscapeHandleVerticalRatio'], 0.5, 0.15, 0.85),
+      keepaliveMode: keepaliveMode,
+      gestureGuideSeen: json['gestureGuideSeen'] is bool
+          ? json['gestureGuideSeen'] as bool
+          : false,
+      pureHoverOnMagnifierRelease: json['pureHoverOnMagnifierRelease'] is bool
+          ? json['pureHoverOnMagnifierRelease'] as bool
+          : false,
+      simultaneousPinchPan: json['simultaneousPinchPan'] is bool
+          ? json['simultaneousPinchPan'] as bool
+          : false,
     );
   }
 
@@ -412,11 +561,24 @@ class MacGestureConfig {
             other.enableThreeFingerSwipeDown == enableThreeFingerSwipeDown &&
             other.showVirtualMouseButtons == showVirtualMouseButtons &&
             other.autoCopyOnMagnifierSelectMacOs ==
-                autoCopyOnMagnifierSelectMacOs);
+                autoCopyOnMagnifierSelectMacOs &&
+            other.orientationPolicy == orientationPolicy &&
+            other.hapticsEnabled == hapticsEnabled &&
+            other.showPerfCapsule == showPerfCapsule &&
+            other.showFloatingMacros == showFloatingMacros &&
+            other.swapCtrlCmd == swapCtrlCmd &&
+            other.autoFitRemoteResolution == autoFitRemoteResolution &&
+            other.landscapeHandleOnLeft == landscapeHandleOnLeft &&
+            other.landscapeHandleVerticalRatio ==
+                landscapeHandleVerticalRatio &&
+            other.keepaliveMode == keepaliveMode &&
+            other.gestureGuideSeen == gestureGuideSeen &&
+            other.pureHoverOnMagnifierRelease == pureHoverOnMagnifierRelease &&
+            other.simultaneousPinchPan == simultaneousPinchPan);
   }
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll([
         enabledOverride,
         preset,
         directTouchLayout,
@@ -434,7 +596,19 @@ class MacGestureConfig {
         enableThreeFingerSwipeDown,
         showVirtualMouseButtons,
         autoCopyOnMagnifierSelectMacOs,
-      );
+        orientationPolicy,
+        hapticsEnabled,
+        showPerfCapsule,
+        showFloatingMacros,
+        swapCtrlCmd,
+        autoFitRemoteResolution,
+        landscapeHandleOnLeft,
+        landscapeHandleVerticalRatio,
+        keepaliveMode,
+        gestureGuideSeen,
+        pureHoverOnMagnifierRelease,
+        simultaneousPinchPan,
+      ]);
 }
 
 class MacGestureConfigStore extends ChangeNotifier {

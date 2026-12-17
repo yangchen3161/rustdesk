@@ -26,7 +26,9 @@ class OutgoingSessionService : Service() {
         const val DEFAULT_BACKGROUND_TIMEOUT_MS = 30_000L
         const val SCREEN_OFF_TIMEOUT_MS = 10_000L
         private const val MIN_BACKGROUND_TIMEOUT_MS = 1_000L
-        private const val MAX_BACKGROUND_TIMEOUT_MS = DEFAULT_BACKGROUND_TIMEOUT_MS
+        // Upper bound matches MobileKeepaliveMode.continuous (30 minutes) so
+        // 3-minute and continuous modes are honored natively on Android.
+        private const val MAX_BACKGROUND_TIMEOUT_MS = 30 * 60_000L
 
         private const val ACTION_BEGIN_SESSION = "outgoing.begin"
         private const val ACTION_END_SESSION = "outgoing.end"

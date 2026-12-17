@@ -149,6 +149,7 @@ class KapiPeerEntry {
   final PeerTabIndex sourceTab;
   final String tag;
   final bool? _onlineOverride;
+  final bool onlineStatusKnown;
   final bool isSelf;
   final bool canAddToMyDevices;
   final bool canShare;
@@ -164,6 +165,7 @@ class KapiPeerEntry {
     required this.sourceTab,
     required this.tag,
     bool? online,
+    this.onlineStatusKnown = true,
     this.isSelf = false,
     this.canAddToMyDevices = false,
     this.canShare = false,
@@ -177,12 +179,69 @@ class KapiPeerEntry {
 
   bool get online => _onlineOverride ?? peer.online;
 
+  bool get isProbingOnline => !online && !onlineStatusKnown;
+
   String get displayTitle {
     if (peer.alias.trim().isNotEmpty) return peer.alias.trim();
     if (peer.hostname.trim().isNotEmpty) return peer.hostname.trim();
     if (peer.username.trim().isNotEmpty) return peer.username.trim();
     return formatID(peer.id);
   }
+}
+
+/// Process-lifetime cache seeded during `runMainApp()` startup pre-warming so
+/// [KapiDesktopPeersPanel] can render live online states on Frame 1 instead of
+/// flashing Offline -> Online across the first few seconds after launch.
+class KapiStartupOnlineCache {
+  static final Map<String, bool> _overrides = <String, bool>{};
+  static bool _hasCompletedInitialProbe = false;
+
+  static bool get hasCompletedInitialProbe => _hasCompletedInitialProbe;
+
+  static Map<String, bool> snapshot() => Map<String, bool>.of(_overrides);
+
+  static bool seedFromEvent(Map<String, dynamic> evt) {
+    final changed = applyKapiOnlineEvent(evt, _overrides);
+    if (_overrides.isNotEmpty) {
+      _hasCompletedInitialProbe = true;
+    }
+    return changed;
+  }
+
+  @visibleForTesting
+  static void resetForTest() {
+    _overrides.clear();
+    _hasCompletedInitialProbe = false;
+  }
+}
+
+/// Returns whether a peer's online/offline state has been resolved yet.
+///
+/// During the brief cold-start window before the first `callback_query_onlines`
+/// response arrives, cached peers default to `peer.online == false`; treating
+/// them as "probing" avoids flashing every card and hero panel through
+/// "设备当前离线 / 尝试连接" -> "立即远控".
+bool resolveKapiPeerOnlineStatusKnown({
+  required Peer peer,
+  required bool isSelf,
+  required SvcStatus serviceStatus,
+  required bool initialProbeResolved,
+  Map<String, bool> onlineOverrides = const <String, bool>{},
+}) {
+  if (isSelf && serviceStatus == SvcStatus.ready) {
+    return true;
+  }
+  final cleanId = trimID(peer.id);
+  if (cleanId.isNotEmpty && onlineOverrides.containsKey(cleanId)) {
+    return true;
+  }
+  if (onlineOverrides.containsKey(peer.id)) {
+    return true;
+  }
+  if (peer.online) {
+    return true;
+  }
+  return initialProbeResolved;
 }
 
 /// Parses a `callback_query_onlines` FFI payload into [onlineOverrides] keyed
@@ -483,6 +542,9 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   bool _wasLoggedIn = false;
   Worker? _loginWorker;
   Timer? _onlineTimer;
+  Timer? _initialProbeGraceTimer;
+  bool _initialOnlineProbeResolved = false;
+  bool _pendingSetState = false;
   bool _windowActive = true;
   final Map<String, bool> _onlineOverrides = <String, bool>{};
   final Map<KapiPeerTabKind, List<String>> _customOrders =
@@ -493,6 +555,16 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   @override
   void initState() {
     super.initState();
+    _onlineOverrides.addAll(KapiStartupOnlineCache.snapshot());
+    _initialOnlineProbeResolved =
+        _onlineOverrides.isNotEmpty || KapiStartupOnlineCache.hasCompletedInitialProbe;
+    if (!_initialOnlineProbeResolved) {
+      _initialProbeGraceTimer = Timer(const Duration(seconds: 4), () {
+        if (!mounted || _initialOnlineProbeResolved) return;
+        _initialOnlineProbeResolved = true;
+        _scheduleCoalescedSetState();
+      });
+    }
     windowManager.addListener(this);
     gFFI.recentPeersModel.addListener(_onPeersModelChanged);
     gFFI.lanPeersModel.addListener(_onPeersModelChanged);
@@ -553,12 +625,22 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
       if (!mounted) return;
       _loadTabData(_activeTab, forceCloud: false);
       bind.mainLoadRecentPeers();
-      _queryVisibleOnlines(force: true);
     });
 
     _onlineTimer = Timer.periodic(const Duration(seconds: 6), (_) {
       if (!_windowActive || !mounted) return;
       _queryVisibleOnlines(force: true);
+    });
+  }
+
+  void _scheduleCoalescedSetState() {
+    if (!mounted || _pendingSetState) return;
+    _pendingSetState = true;
+    scheduleMicrotask(() {
+      _pendingSetState = false;
+      if (mounted) {
+        setState(() {});
+      }
     });
   }
 
@@ -574,6 +656,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   @override
   void dispose() {
     _onlineTimer?.cancel();
+    _initialProbeGraceTimer?.cancel();
     _loginWorker?.dispose();
     windowManager.removeListener(this);
     gFFI.recentPeersModel.removeListener(_onPeersModelChanged);
@@ -610,13 +693,11 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   }
 
   void _onActiveSessionsChanged() {
-    if (!mounted) return;
-    setState(() {});
+    _scheduleCoalescedSetState();
   }
 
   void _onThumbnailsChanged() {
-    if (!mounted) return;
-    setState(() {});
+    _scheduleCoalescedSetState();
   }
 
   void _loadCustomOrders() {
@@ -644,20 +725,28 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   }
 
   void _handleOnlineEvent(Map<String, dynamic> evt) {
-    if (applyKapiOnlineEvent(evt, _onlineOverrides) && mounted) {
-      setState(() {});
+    KapiStartupOnlineCache.seedFromEvent(evt);
+    final wasResolved = _initialOnlineProbeResolved;
+    final changed = applyKapiOnlineEvent(evt, _onlineOverrides);
+    if (!wasResolved) {
+      _initialOnlineProbeResolved = true;
+      _initialProbeGraceTimer?.cancel();
+      _initialProbeGraceTimer = null;
+    }
+    if ((changed || !wasResolved) && mounted) {
+      _scheduleCoalescedSetState();
     }
   }
 
   void _onPeersModelChanged() {
     if (!mounted) return;
-    setState(() {});
+    _scheduleCoalescedSetState();
     _queryVisibleOnlines();
   }
 
   void _onCloudPeersUpdated() {
     if (!mounted) return;
-    setState(() {});
+    _scheduleCoalescedSetState();
     _queryVisibleOnlines();
   }
 
@@ -714,9 +803,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
         break;
     }
     _queryVisibleOnlines(force: true);
-    Future.delayed(const Duration(milliseconds: 250), () {
-      if (mounted) _queryVisibleOnlines(force: true);
-    });
   }
 
   Future<void> _pullMyDevices({required bool force}) async {
@@ -838,6 +924,15 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
           onlineOverrides: _onlineOverrides,
         );
 
+    bool isOnlineKnownFor(Peer peer, bool isSelf) =>
+        resolveKapiPeerOnlineStatusKnown(
+          peer: peer,
+          isSelf: isSelf,
+          serviceStatus: svcStatus,
+          initialProbeResolved: _initialOnlineProbeResolved,
+          onlineOverrides: _onlineOverrides,
+        );
+
     switch (tab) {
       case KapiPeerTabKind.myDevices:
         if (personalAb == null) return const [];
@@ -866,6 +961,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             sourceTab: PeerTabIndex.ab,
             tag: tag,
             online: isOnlineFor(peer, isSelf),
+            onlineStatusKnown: isOnlineKnownFor(peer, isSelf),
             isSelf: isSelf,
             canAddToMyDevices: false,
             canShare: isLoggedIn && peer.ownedByMe,
@@ -908,6 +1004,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
               sourceTab: PeerTabIndex.ab,
               tag: tag,
               online: isOnlineFor(peer, false),
+              onlineStatusKnown: isOnlineKnownFor(peer, false),
               isSelf: false,
               canAddToMyDevices: isLoggedIn &&
                   personalAb != null &&
@@ -943,6 +1040,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             sourceTab: PeerTabIndex.group,
             tag: tag,
             online: isOnlineFor(peer, false),
+            onlineStatusKnown: isOnlineKnownFor(peer, false),
             isSelf: false,
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
@@ -977,6 +1075,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             sourceTab: PeerTabIndex.recent,
             tag: '',
             online: isOnlineFor(peer, isSelf),
+            onlineStatusKnown: isOnlineKnownFor(peer, isSelf),
             isSelf: isSelf,
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
@@ -996,6 +1095,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
               sourceTab: PeerTabIndex.lan,
               tag: isZh ? '局域网' : 'LAN',
               online: isOnlineFor(peer, isSelf),
+              onlineStatusKnown: isOnlineKnownFor(peer, isSelf),
               isSelf: isSelf,
               canAddToMyDevices: personalAb != null &&
                   personalAb.canWrite() &&
@@ -1015,6 +1115,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
             sourceTab: PeerTabIndex.lan,
             tag: isZh ? '局域网' : 'LAN',
             online: isOnlineFor(peer, isSelf),
+            onlineStatusKnown: isOnlineKnownFor(peer, isSelf),
             isSelf: isSelf,
             canAddToMyDevices: isLoggedIn &&
                 personalAb != null &&
@@ -2156,7 +2257,7 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                       key: Key('kapi_peer_thumb_${peer.id}'),
                       platform: peer.platform,
                       meta: thumbMeta,
-                      online: entry.online,
+                      online: entry.online || entry.isProbingOnline,
                       isDark: isDark,
                       compact: false,
                     ),
@@ -2204,7 +2305,9 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                           Text(
                             entry.online
                                 ? (isZh ? '在线' : 'Online')
-                                : (isZh ? '离线' : 'Offline'),
+                                : (entry.isProbingOnline
+                                    ? (isZh ? '检测中' : 'Checking')
+                                    : (isZh ? '离线' : 'Offline')),
                             key: Key('kapi_peer_status_label_${peer.id}'),
                             style: TextStyle(
                               fontSize: 10,
@@ -2457,7 +2560,7 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                             key: Key('kapi_peer_thumb_${peer.id}'),
                             platform: peer.platform,
                             meta: thumbMeta,
-                            online: entry.online,
+                            online: entry.online || entry.isProbingOnline,
                             isDark: isDark,
                             compact: true,
                           ),
@@ -2533,7 +2636,9 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                                 Text(
                                   entry.online
                                       ? (isZh ? '在线' : 'Online')
-                                      : (isZh ? '离线' : 'Offline'),
+                                      : (entry.isProbingOnline
+                                          ? (isZh ? '检测中' : 'Checking')
+                                          : (isZh ? '离线' : 'Offline')),
                                   key: Key('kapi_peer_status_label_${peer.id}'),
                                   style: TextStyle(
                                     fontSize: 10.5,
@@ -2918,17 +3023,17 @@ class KapiPeerThumbnailPreview extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (meta != null && meta!.filePath.isNotEmpty) {
-      final file = File(meta!.filePath);
-      if (file.existsSync()) {
-        return Image.file(
-          file,
-          key: ValueKey('thumb_${meta!.peerKey}_${meta!.version}'),
-          fit: BoxFit.cover,
-          gaplessPlayback: true,
-          filterQuality: FilterQuality.medium,
-          errorBuilder: (_, __, ___) => _buildOsFallback(),
-        );
-      }
+      return Image(
+        key: ValueKey('thumb_${meta!.peerKey}'),
+        image: KapiVersionedFileImage(
+          File(meta!.filePath),
+          version: meta!.version,
+        ),
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+        filterQuality: FilterQuality.medium,
+        errorBuilder: (_, __, ___) => _buildOsFallback(),
+      );
     }
     return _buildOsFallback();
   }

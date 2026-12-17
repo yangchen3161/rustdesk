@@ -693,36 +693,95 @@ class BlockableOverlayState extends OverlayKeyState {
   }
 }
 
-class BlockableOverlay extends StatelessWidget {
+class _BlockableOverlayScope extends InheritedWidget {
+  final Widget underlying;
+  final BlockableOverlayState state;
+
+  const _BlockableOverlayScope({
+    required this.underlying,
+    required this.state,
+    required Widget child,
+  }) : super(child: child);
+
+  static _BlockableOverlayScope of(BuildContext context) {
+    final scope =
+        context.dependOnInheritedWidgetOfExactType<_BlockableOverlayScope>();
+    assert(scope != null, '_BlockableOverlayScope not found in context');
+    return scope!;
+  }
+
+  @override
+  bool updateShouldNotify(covariant _BlockableOverlayScope oldWidget) {
+    return !identical(oldWidget.underlying, underlying) ||
+        !identical(oldWidget.state, state);
+  }
+}
+
+class BlockableOverlay extends StatefulWidget {
   final Widget underlying;
   final List<OverlayEntry>? upperLayer;
 
   final BlockableOverlayState state;
 
-  BlockableOverlay(
-      {required this.underlying, required this.state, this.upperLayer});
+  const BlockableOverlay({
+    Key? key,
+    required this.underlying,
+    required this.state,
+    this.upperLayer,
+  }) : super(key: key);
+
+  @override
+  State<BlockableOverlay> createState() => _BlockableOverlayWidgetState();
+}
+
+class _BlockableOverlayWidgetState extends State<BlockableOverlay> {
+  late List<OverlayEntry> _initialEntries = _buildInitialEntries();
+
+  List<OverlayEntry> _buildInitialEntries() => <OverlayEntry>[
+        OverlayEntry(
+          builder: (context) => _BlockableOverlayScope.of(context).underlying,
+        ),
+
+        /// middle layer
+        OverlayEntry(
+          builder: (context) {
+            final overlayState = _BlockableOverlayScope.of(context).state;
+            return Obx(
+              () => Listener(
+                onPointerDown: (_) {
+                  overlayState.onMiddleBlockedClick?.call();
+                },
+                child: Container(
+                  color: overlayState.middleBlocked.value
+                      ? Colors.transparent
+                      : null,
+                ),
+              ),
+            );
+          },
+        ),
+        if (widget.upperLayer != null) ...widget.upperLayer!,
+      ];
+
+  @override
+  void didUpdateWidget(covariant BlockableOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // When `widget.state.key` changes (e.g. `ViewCameraPage` replacing
+    // `BlockableOverlayState`), `Overlay` mounts a brand-new `OverlayState`.
+    // Fresh `OverlayEntry` instances are required because the old entries
+    // remain marked as attached to the departing `OverlayState`.
+    if (oldWidget.state.key != widget.state.key) {
+      _initialEntries = _buildInitialEntries();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final initialEntries = [
-      OverlayEntry(builder: (_) => underlying),
-
-      /// middle layer
-      OverlayEntry(
-          builder: (context) => Obx(() => Listener(
-              onPointerDown: (_) {
-                state.onMiddleBlockedClick?.call();
-              },
-              child: Container(
-                  color:
-                      state.middleBlocked.value ? Colors.transparent : null)))),
-    ];
-
-    if (upperLayer != null) {
-      initialEntries.addAll(upperLayer!);
-    }
-
     /// set key
-    return Overlay(key: state.key, initialEntries: initialEntries);
+    return _BlockableOverlayScope(
+      underlying: widget.underlying,
+      state: widget.state,
+      child: Overlay(key: widget.state.key, initialEntries: _initialEntries),
+    );
   }
 }

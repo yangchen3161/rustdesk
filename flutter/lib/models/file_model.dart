@@ -646,7 +646,7 @@ class FileController {
     final isRemoteToLocal = !isLocal;
 
     final toPath = otherSideData.directory.path;
-    final isWindows = otherSideData.options.isWindows;
+    final otherIsWindows = otherSideData.options.isWindows;
     final showHidden = otherSideData.options.showHidden;
     final transferJobs = <(Entry, int)>[];
     final transferJobIds = <int>[];
@@ -655,7 +655,7 @@ class FileController {
       // Keep this check before PathUtil.join: Rust does not receive the selected
       // root separately, and Web transfers bypass Rust validation.
       if (isRemoteToLocal &&
-          !DownloadPaths.validName(from.name, windows: isWindows)) {
+          !DownloadPaths.validName(from.name, windows: otherIsWindows)) {
         jobController.jobError({
           'id': '$jobID',
           'file_num': '0',
@@ -672,13 +672,13 @@ class FileController {
           sessionId: sessionId,
           actId: jobID,
           path: from.path,
-          to: PathUtil.join(toPath, from.name, isWindows),
+          to: PathUtil.join(toPath, from.name, otherIsWindows),
           fileNum: 0,
           includeHidden: showHidden,
           isRemote: isRemoteToLocal,
           isDir: from.isDirectory);
       debugPrint(
-          "path: ${from.path}, toPath: $toPath, to: ${PathUtil.join(toPath, from.name, isWindows)}");
+          "path: ${from.path}, toPath: $toPath, to: ${PathUtil.join(toPath, from.name, otherIsWindows)}");
     }
 
     if (isWeb ||
@@ -717,9 +717,15 @@ class FileController {
         }
       }
 
+      // Use host `isWindows` (from common.dart, not shadowed by `otherIsWindows`)
+      // when uploading local folders so early auto-send never races `onReady()`.
+      final localIsWin = isLocal ? isWindows : options.value.isWindows;
+      final sourceRoot = item.path.isNotEmpty
+          ? PathUtil.dirname(item.path, localIsWin)
+          : directory.value.path;
       final dirs = paths.map((path) {
-        return PathUtil.getOtherSidePath(directory.value.path, path,
-            options.value.isWindows, toPath, isWindows);
+        return PathUtil.getOtherSidePath(
+            sourceRoot, path, localIsWin, toPath, otherIsWindows);
       });
 
       for (var dir in dirs) {

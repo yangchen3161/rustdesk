@@ -119,6 +119,32 @@ class CachedPeerData {
   }
 }
 
+/// Computes the server-truth effective FPS for the active transport round.
+///
+/// Rust (`src/client.rs:5341-5365`) only sends persisted `custom-fps` during
+/// connect when `image_quality == "custom"`; non-custom presets connect at
+/// [kDefaultFps] (30) and reset to 30 whenever `save_image_quality` switches
+/// to a non-custom preset (`src/ui_session_interface.rs:619-626`).
+int resolveEffectiveSessionFps({
+  required String imageQuality,
+  required String? customFpsOption,
+  required int? liveSessionFps,
+}) {
+  final minFps = kMinFps.toInt();
+  final maxFps = kMaxFps.toInt();
+  final defaultFps = kDefaultFps.toInt();
+  if (liveSessionFps != null) {
+    return liveSessionFps.clamp(minFps, maxFps);
+  }
+  if (imageQuality == kRemoteImageQualityCustom) {
+    final parsed = int.tryParse(customFpsOption?.trim() ?? '');
+    if (parsed != null && parsed >= minFps && parsed <= maxFps) {
+      return parsed;
+    }
+  }
+  return defaultFps;
+}
+
 class FfiModel with ChangeNotifier {
   CachedPeerData cachedPeerData = CachedPeerData();
   PeerInfo _pi = PeerInfo();
@@ -164,7 +190,10 @@ class FfiModel with ChangeNotifier {
   bool isRefreshing = false;
 
   Timer? timerScreenshot;
-  final MobilePeerCloseGuard _peerCloseGuard = MobilePeerCloseGuard.shared;
+  late final MobilePeerCloseGuard _peerCloseGuard =
+      (parent.target == null || parent.target!.sessionId == _constSessionId)
+          ? MobilePeerCloseGuard.shared
+          : MobilePeerCloseGuard();
 
   int beginMobilePeerCloseSession() => _peerCloseGuard.beginSession();
   int get currentMobileCloseGeneration => _peerCloseGuard.activeGeneration;
@@ -172,6 +201,11 @@ class FfiModel with ChangeNotifier {
       _peerCloseGuard.isCurrentGeneration(generation);
   bool isMobileCloseSessionLive(int generation) =>
       _peerCloseGuard.isSessionLive(generation);
+
+  /// Tracks the active FPS applied via `sessionSetCustomFps` during this
+  /// transport round. Cleared on session reset/reconnect because Rust only
+  /// re-sends `custom-fps` on reconnect when `image_quality == "custom"`.
+  int? sessionLiveCustomFps;
 
   Rect? get rect => _rect;
   bool get isOriginalResolutionSet =>
@@ -311,6 +345,7 @@ class FfiModel with ChangeNotifier {
     _secure = null;
     _direct = null;
     _inputBlocked = false;
+    sessionLiveCustomFps = null;
     _timer?.cancel();
     _timer = null;
     _androidDocumentPickerActive = false;
@@ -378,6 +413,7 @@ class FfiModel with ChangeNotifier {
 
   clearPermissions() {
     _inputBlocked = false;
+    sessionLiveCustomFps = null;
     _permissions.clear();
     resetKapiRemoteAutoUnlockState(notify: true);
     onSessionTransportReset?.call();
@@ -1538,6 +1574,10 @@ class FfiModel with ChangeNotifier {
             !_peerCloseGuard.isCurrentGeneration(mobileCloseGeneration)) {
           return;
         }
+        if (dialogManager.onCloseSession != null) {
+          dialogManager.onCloseSession!();
+          return;
+        }
         final context = globalKey.currentContext;
         if (context != null) {
           ffi.chatModel.hideChatOverlay();
@@ -1699,7 +1739,7 @@ class FfiModel with ChangeNotifier {
     dialogManager.show((setState, close, context) {
       void cancelTakeover() {
         close();
-        closeConnection(id: peerId);
+        dialogManager.closeSession(id: peerId);
       }
 
       Future<void> reconnectAs({
@@ -1747,7 +1787,7 @@ class FfiModel with ChangeNotifier {
         try {
           dialogManager.showLoading(
             loadingText,
-            onCancel: () => closeConnection(id: peerId),
+            onCancel: () => dialogManager.closeSession(id: peerId),
           );
         } catch (_) {}
       }
@@ -1929,7 +1969,7 @@ class FfiModel with ChangeNotifier {
       await showConnEndAuditDialogCloseCanceled(
           ffi: ffi, type: type, title: title, text: text);
       if (ffi.mobileStartEpoch == auditEpoch) {
-        closeConnection();
+        dialogManager.closeSession();
       }
     } else {
       VoidCallback? onSubmit;
@@ -1942,7 +1982,7 @@ class FfiModel with ChangeNotifier {
           await showConnEndAuditDialogCloseCanceled(
               ffi: ffi, type: type, title: title, text: text);
           if (ffi.mobileStartEpoch == auditEpoch) {
-            closeConnection();
+            dialogManager.closeSession();
           }
         };
       }
@@ -2000,7 +2040,7 @@ class FfiModel with ChangeNotifier {
     }
     dialogManager.dismissAll();
     dialogManager.showLoading(translate('Connecting...'),
-        onCancel: closeConnection);
+        onCancel: dialogManager.closeSession);
   }
 
   Future<void> showRelayHintDialog(
@@ -2024,13 +2064,13 @@ class FfiModel with ChangeNotifier {
           ffi: parent.target!, type: type, title: title, text: text2)) {
         return;
       }
-      closeConnection();
+      dialogManager.closeSession();
       return;
     }
 
     dialogManager.show(tag: '$sessionId-$type', (setState, close, context) {
       onClose() {
-        closeConnection();
+        dialogManager.closeSession();
         close();
       }
 
@@ -2064,7 +2104,7 @@ class FfiModel with ChangeNotifier {
     if (silentResumeReconnecting.value ||
         _silentResumeRetryPolicy.hasPendingAttempt) return;
     onClose() {
-      closeConnection();
+      dialogManager.closeSession();
     }
 
     if (waitForFirstImage.isFalse ||
@@ -5884,7 +5924,7 @@ class FFI {
       if (closed || attemptToken != _warmupAttemptToken) return;
       if (message is EventToUI_Event) {
         if (shouldDropStaleMobileStreamEvent(
-          guard: MobilePeerCloseGuard.shared,
+          guard: ffiModel._peerCloseGuard,
           generation: mobileCloseGeneration,
         )) {
           return;

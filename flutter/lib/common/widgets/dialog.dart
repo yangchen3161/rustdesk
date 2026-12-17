@@ -1005,7 +1005,7 @@ _connectDialog(
       brandName: bind.mainGetAppNameSync(),
       onCancel: () {
         close();
-        closeConnection();
+        dialogManager.closeSession();
       },
       onSubmit: ({
         required String osUsername,
@@ -1030,7 +1030,7 @@ _connectDialog(
               dialogManager);
         } else {
           dialogManager.showLoading(translate('Logging in...'),
-              onCancel: closeConnection);
+              onCancel: dialogManager.closeSession);
         }
       },
     );
@@ -1602,7 +1602,7 @@ void showWaitAcceptDialog(SessionID sessionId, String type, String title,
   dialogManager.dismissAll();
   dialogManager.show((setState, close, context) {
     onCancel() {
-      closeConnection();
+      dialogManager.closeSession();
     }
 
     return CustomAlertDialog(
@@ -2635,14 +2635,14 @@ void enter2FaDialog(
   dialogManager.show((setState, close, context) {
     cancel() {
       close();
-      closeConnection();
+      dialogManager.closeSession();
     }
 
     submit() {
       gFFI.send2FA(sessionId, controller.text.trim(), trustThisDevice.value);
       close();
       dialogManager.showLoading(translate('Logging in...'),
-          onCancel: closeConnection);
+          onCancel: dialogManager.closeSession);
     }
 
     late Dialog2FaField codeField;

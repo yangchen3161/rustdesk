@@ -796,6 +796,17 @@ class OverlayKeyState {
 }
 
 class OverlayDialogManager {
+  VoidCallback? onCloseSession;
+
+  void closeSession({String? id}) {
+    final custom = onCloseSession;
+    if (custom != null) {
+      custom();
+      return;
+    }
+    closeConnection(id: id);
+  }
+
   final Map<String, Dialog> _dialogs = {};
   var _overlayKeyState = OverlayKeyState();
   int _tagCount = 0;
@@ -1228,7 +1239,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
         value: 'N',
       );
       dialogManager.dismissAll();
-      closeConnection();
+      dialogManager.closeSession();
     }
 
     void continueSession() {
@@ -1282,7 +1293,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     } else {
       // https://github.com/rustdesk/rustdesk/blob/5e9a31340b899822090a3731769ae79c6bf5f3e5/src/ui/common.tis#L263
       if (!type.contains("custom") && desktopType != DesktopType.portForward) {
-        closeConnection();
+        dialogManager.closeSession();
       }
     }
   }
@@ -2608,14 +2619,16 @@ connectMainDesktop(String id,
     bool? isSharedPassword,
     String loginMethod = '',
     String? kapiJoinMode,
-    bool kapiForceTakeover = false}) async {
+    bool kapiForceTakeover = false,
+    List<String>? autoSendPaths}) async {
   if (isFileTransfer) {
     await rustDeskWinManager.newFileTransfer(id,
         loginMethod: loginMethod,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
-        forceRelay: forceRelay);
+        forceRelay: forceRelay,
+        autoSendPaths: autoSendPaths);
   } else if (isViewCamera) {
     await rustDeskWinManager.newViewCamera(id,
         loginMethod: loginMethod,
@@ -2665,7 +2678,8 @@ connect(BuildContext context, String id,
     bool? isSharedPassword,
     String loginMethod = '',
     String? kapiJoinMode,
-    bool kapiForceTakeover = false}) async {
+    bool kapiForceTakeover = false,
+    List<String>? autoSendPaths}) async {
   if (id == '') return;
   if (!isDesktop || desktopType == DesktopType.main) {
     try {
@@ -2701,6 +2715,7 @@ connect(BuildContext context, String id,
         forceRelay: forceRelay,
         kapiJoinMode: kapiJoinMode,
         kapiForceTakeover: kapiForceTakeover,
+        autoSendPaths: autoSendPaths,
       );
     } else {
       await rustDeskWinManager.call(WindowType.Main, kWindowConnect, {
@@ -2718,6 +2733,8 @@ connect(BuildContext context, String id,
         if (kapiJoinMode != null && kapiJoinMode.isNotEmpty)
           'kapiJoinMode': kapiJoinMode,
         if (kapiForceTakeover) 'kapiForceTakeover': true,
+        if (autoSendPaths != null && autoSendPaths.isNotEmpty)
+          'autoSendPaths': autoSendPaths,
       });
     }
   } else {

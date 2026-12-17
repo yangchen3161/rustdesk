@@ -40,6 +40,8 @@ class KapiRemoteTopBar extends StatefulWidget {
   final Future<void> Function() onMergeAllRemoteTabsHere;
   final Future<bool> Function()? onWindowCloseButton;
   final DateTime Function(String peerId) getSessionStartTime;
+  final bool isPipActive;
+  final VoidCallback? onTogglePip;
 
   const KapiRemoteTopBar({
     Key? key,
@@ -51,6 +53,8 @@ class KapiRemoteTopBar extends StatefulWidget {
     required this.getSessionStartTime,
     this.remoteTabDragHandler,
     this.onWindowCloseButton,
+    this.isPipActive = false,
+    this.onTogglePip,
   }) : super(key: key);
 
   @override
@@ -994,6 +998,18 @@ class _KapiRemoteTopBarState extends State<KapiRemoteTopBar> {
               );
             },
           ),
+          if (widget.onTogglePip != null)
+            _TopBarIconBtn(
+              key: const Key('kapi_topbar_pip_btn'),
+              tooltip: widget.isPipActive
+                  ? (isZh ? '退出置顶小窗' : 'Exit Picture-in-Picture')
+                  : (isZh ? '置顶画中画小窗' : 'Picture-in-Picture'),
+              icon: Icons.picture_in_picture_alt_rounded,
+              iconSize: 15,
+              active: widget.isPipActive,
+              palette: p,
+              onTap: widget.onTogglePip,
+            ),
         ],
         const SizedBox(width: 4),
         // UU Control Center button (enabled once session peer info is ready)

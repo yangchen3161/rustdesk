@@ -229,6 +229,12 @@ class MacShortcutDispatcher {
     sink.showStatusHint(_isMac ? '撤销 ⌘Z' : '撤销 Ctrl+Z');
     return sink.sendMacCombo('VK_Z', command: _isMac, ctrl: !_isMac);
   }
+
+  Future<void> selectAll() {
+    sink.triggerHaptic(MacHapticType.selection);
+    sink.showStatusHint(_isMac ? '全选 ⌘A' : '全选 Ctrl+A');
+    return sink.sendMacCombo('VK_A', command: _isMac, ctrl: !_isMac);
+  }
 }
 
 /// A failed native call still releases the next input waiting for its turn.
@@ -542,6 +548,9 @@ class FfiMacGestureActionSink implements MacGestureActionSink {
 
   @override
   void triggerHaptic(MacHapticType type) {
+    if (!MacGestureConfigStore.instance.config.hapticsEnabled) {
+      return;
+    }
     switch (type) {
       case MacHapticType.light:
         unawaited(HapticFeedback.lightImpact());

@@ -58,6 +58,15 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface>
       peerPlatformProvider: () => widget.ffi.ffiModel.pi.platform,
       feedback: _bus,
       onSingleTap: widget.onSingleTap,
+      viewportSizeProvider: () => widget.ffi.canvasModel.liveViewportSize,
+      isCanvasZoomedProvider: () {
+        final canvas = widget.ffi.canvasModel;
+        final vp = canvas.liveViewportSize;
+        if (vp.isEmpty) return false;
+        final w = canvas.getDisplayWidth() * canvas.scale;
+        final h = canvas.getDisplayHeight() * canvas.scale;
+        return w > vp.width + 2.0 || h > vp.height + 2.0;
+      },
     );
   }
 

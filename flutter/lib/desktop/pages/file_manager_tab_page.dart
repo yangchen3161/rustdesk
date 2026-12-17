@@ -59,6 +59,10 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
           tabController: tabController,
           forceRelay: params['forceRelay'],
           connToken: params['connToken'],
+          autoSendPaths: (params['autoSendPaths'] as List?)
+              ?.map((e) => e.toString())
+              .where((e) => e.isNotEmpty)
+              .toList(),
         )));
   }
 
@@ -73,7 +77,23 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
       if (call.method == kWindowEventNewFileTransfer) {
         final args = jsonDecode(call.arguments);
         final id = args['id'];
+        final autoSendPaths = (args['autoSendPaths'] as List?)
+            ?.map((e) => e.toString())
+            .where((e) => e.isNotEmpty)
+            .toList();
         windowOnTop(windowId());
+        final existingIdx = tabController.state.value.tabs
+            .indexWhere((t) => t.key == id);
+        if (existingIdx >= 0) {
+          tabController.jumpTo(existingIdx);
+          final existingPage = tabController.state.value.tabs[existingIdx].page;
+          if (existingPage is FileManagerPage &&
+              autoSendPaths != null &&
+              autoSendPaths.isNotEmpty) {
+            existingPage.enqueueAutoSendPaths(autoSendPaths);
+          }
+          return;
+        }
         tabController.add(TabInfo(
             key: id,
             label: id,
@@ -97,6 +117,7 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
               tabController: tabController,
               forceRelay: args['forceRelay'],
               connToken: args['connToken'],
+              autoSendPaths: autoSendPaths,
             )));
       } else if (call.method == "onDestroy") {
         tabController.clear();

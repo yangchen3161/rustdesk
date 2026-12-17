@@ -7,6 +7,37 @@ import 'package:flutter/painting.dart';
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 
+/// [FileImage] keyed by both file path and monotonic thumbnail [version] so
+/// `Image(key: ValueKey(peerKey), image: ..., gaplessPlayback: true)` reloads
+/// updated JPEGs in place without unmounting `_ImageState` or flashing blank.
+@immutable
+class KapiVersionedFileImage extends FileImage {
+  final int version;
+
+  const KapiVersionedFileImage(
+    File file, {
+    required this.version,
+    double scale = 1.0,
+  }) : super(file, scale: scale);
+
+  @override
+  Future<FileImage> obtainKey(ImageConfiguration configuration) {
+    return SynchronousFuture<FileImage>(this);
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is KapiVersionedFileImage &&
+        other.file.path == file.path &&
+        other.scale == scale &&
+        other.version == version;
+  }
+
+  @override
+  int get hashCode => Object.hash(file.path, scale, version);
+}
+
 const int kKapiThumbnailMaxWidth = 480;
 const int kKapiThumbnailMaxHeight = 320;
 const int kKapiThumbnailJpegQuality = 75;
@@ -264,9 +295,14 @@ class KapiPeerThumbnailStore {
     return file;
   }
 
-  void _evictFileImage(String filePath) {
+  void _evictFileImage(String filePath, {int? version}) {
     try {
-      PaintingBinding.instance.imageCache.evict(FileImage(File(filePath)));
+      final file = File(filePath);
+      PaintingBinding.instance.imageCache.evict(FileImage(file));
+      if (version != null) {
+        PaintingBinding.instance.imageCache
+            .evict(KapiVersionedFileImage(file, version: version));
+      }
     } catch (_) {
       // Safe no-op outside an initialized Flutter binding (e.g. pure Dart tests).
     }
@@ -310,7 +346,7 @@ class KapiPeerThumbnailStore {
           if (prev == null ||
               prev.filePath != entity.path ||
               stat.modified.isAfter(prev.updatedAt)) {
-            _evictFileImage(entity.path);
+            _evictFileImage(entity.path, version: prev?.version);
             _entries[key] = KapiPeerThumbnailMeta(
               peerKey: key,
               filePath: entity.path,
@@ -327,7 +363,7 @@ class KapiPeerThumbnailStore {
       for (final key in removed) {
         final old = _entries.remove(key);
         if (old != null) {
-          _evictFileImage(old.filePath);
+          _evictFileImage(old.filePath, version: old.version);
           changed = true;
         }
       }
@@ -498,7 +534,7 @@ class KapiPeerThumbnailStore {
     }
 
     final prev = _entries[key];
-    _evictFileImage(target.path);
+    _evictFileImage(target.path, version: prev?.version);
     _entries[key] = KapiPeerThumbnailMeta(
       peerKey: key,
       filePath: target.path,
@@ -518,7 +554,7 @@ class KapiPeerThumbnailStore {
     for (var i = 0; i < excess; i++) {
       final victim = sorted[i];
       _entries.remove(victim.peerKey);
-      _evictFileImage(victim.filePath);
+      _evictFileImage(victim.filePath, version: victim.version);
       final file = _fileForKey(dir, victim.peerKey);
       if (file != null) {
         try {
@@ -536,7 +572,7 @@ class KapiPeerThumbnailStore {
     _peerGenerations[key] = targetPeerGen;
     final removed = _entries.remove(key);
     if (removed != null) {
-      _evictFileImage(removed.filePath);
+      _evictFileImage(removed.filePath, version: removed.version);
       revision.value++;
     }
     return _enqueueDiskOp(() async {
@@ -562,7 +598,7 @@ class KapiPeerThumbnailStore {
     _peerGenerations.clear();
     final hadEntries = _entries.isNotEmpty;
     for (final meta in _entries.values) {
-      _evictFileImage(meta.filePath);
+      _evictFileImage(meta.filePath, version: meta.version);
     }
     _entries.clear();
     _initialized = true;

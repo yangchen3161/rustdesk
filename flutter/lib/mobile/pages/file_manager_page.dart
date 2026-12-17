@@ -4,8 +4,10 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_breadcrumb/flutter_breadcrumb.dart';
 import 'package:flutter_hbb/models/file_model.dart';
+import 'package:flutter_hbb/models/model.dart';
 import 'package:get/get.dart';
 import 'package:toggle_switch/toggle_switch.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../common.dart';
 import '../../common/widgets/dialog.dart';
@@ -19,13 +21,19 @@ class FileManagerPage extends StatefulWidget {
       this.loginMethod = '',
       this.password,
       this.isSharedPassword,
-      this.forceRelay})
+      this.connToken,
+      this.forceRelay,
+      this.isolatedSession = false})
       : super(key: key);
   final String id;
   final String loginMethod;
   final String? password;
   final bool? isSharedPassword;
+  final String? connToken;
   final bool? forceRelay;
+  /// When true (opened in-session from an active [RemotePage]), binds its own
+  /// [FFI] session instead of clobbering the global [gFFI] remote desktop link.
+  final bool isolatedSession;
 
   @override
   State<StatefulWidget> createState() => _FileManagerPageState();
@@ -67,7 +75,9 @@ extension SelectModeExt on Rx<SelectMode> {
 }
 
 class _FileManagerPageState extends State<FileManagerPage> {
-  final model = gFFI.fileModel;
+  late final FFI _ffi =
+      widget.isolatedSession ? FFI(const Uuid().v4obj()) : gFFI;
+  late final FileModel model = _ffi.fileModel;
   final selectMode = SelectMode.none.obs;
 
   var showLocal = true;
@@ -80,18 +90,18 @@ class _FileManagerPageState extends State<FileManagerPage> {
   final _uniqueKey = UniqueKey();
 
   Future<T> _runAndroidDocumentPicker<T>(Future<T> Function() action) async {
-    gFFI.ffiModel.beginAndroidDocumentPicker();
+    _ffi.ffiModel.beginAndroidDocumentPicker();
     try {
       return await action();
     } finally {
-      gFFI.ffiModel.endAndroidDocumentPicker();
+      _ffi.ffiModel.endAndroidDocumentPicker();
     }
   }
 
   bool _isDocumentPickerSessionActive(int generation) {
     return mounted &&
-        !gFFI.closed &&
-        gFFI.ffiModel.isMobileCloseSessionLive(generation);
+        !_ffi.closed &&
+        _ffi.ffiModel.isMobileCloseSessionLive(generation);
   }
 
   Future<void> _importFiles() async {
@@ -100,7 +110,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
     final importController = currentFileController;
     final importDirectory = currentDir.path;
     final importIsWindows = currentOptions.isWindows;
-    final sessionGeneration = gFFI.ffiModel.currentMobileCloseGeneration;
+    final sessionGeneration = _ffi.ffiModel.currentMobileCloseGeneration;
     try {
       final selectedFiles = await _runAndroidDocumentPicker(() =>
           gFFI.invokeMethodWithResult<List<dynamic>>(
@@ -201,7 +211,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
     final importController = currentFileController;
     final importDirectory = currentDir.path;
     final importIsWindows = currentOptions.isWindows;
-    final sessionGeneration = gFFI.ffiModel.currentMobileCloseGeneration;
+    final sessionGeneration = _ffi.ffiModel.currentMobileCloseGeneration;
     try {
       final picked = await _runAndroidDocumentPicker(() =>
           gFFI.invokeMethodWithResult<Map<dynamic, dynamic>>(
@@ -300,29 +310,56 @@ class _FileManagerPageState extends State<FileManagerPage> {
     }
   }
 
+  bool _isolatedClosed = false;
+
+  void _closeThisPage() {
+    if (widget.isolatedSession) {
+      if (_isolatedClosed) return;
+      _isolatedClosed = true;
+      _ffi.dialogManager.dismissAll();
+      if (mounted && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
+      return;
+    }
+    clientClose(_ffi.sessionId, _ffi);
+  }
+
   @override
   void initState() {
     super.initState();
-    gFFI.start(widget.id,
+    if (widget.isolatedSession) {
+      _ffi.dialogManager.onCloseSession = _closeThisPage;
+    }
+    _ffi.start(widget.id,
         isFileTransfer: true,
         loginMethod: widget.loginMethod,
         password: widget.password,
         isSharedPassword: widget.isSharedPassword,
+        connToken: widget.connToken,
         forceRelay: widget.forceRelay);
-    _attemptToken = gFFI.warmupAttemptToken;
+    _attemptToken = _ffi.warmupAttemptToken;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      gFFI.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      if (!mounted) return;
+      _ffi.dialogManager.showLoading(
+        translate('Connecting...'),
+        onCancel: widget.isolatedSession ? _closeThisPage : closeConnection,
+      );
     });
-    gFFI.ffiModel.updateEventListener(gFFI.sessionId, widget.id);
+    if (!widget.isolatedSession) {
+      _ffi.ffiModel.updateEventListener(_ffi.sessionId, widget.id);
+    }
     WakelockManager.enable(_uniqueKey);
   }
 
   @override
   void dispose() {
+    if (widget.isolatedSession) {
+      _ffi.dialogManager.onCloseSession = null;
+    }
     model.close().whenComplete(() {
-      gFFI.closeAttempt(attemptToken: _attemptToken);
-      gFFI.dialogManager.dismissAll();
+      _ffi.closeAttempt(attemptToken: _attemptToken);
+      _ffi.dialogManager.dismissAll();
       WakelockManager.disable(_uniqueKey);
     });
     model.jobController.clear();
@@ -335,6 +372,9 @@ class _FileManagerPageState extends State<FileManagerPage> {
         if (selectMode.value != SelectMode.none) {
           selectMode.value = SelectMode.none;
           setState(() {});
+        } else if (widget.isolatedSession &&
+            currentFileController.history.isEmpty) {
+          return true;
         } else {
           currentFileController.goBack();
         }
@@ -345,8 +385,10 @@ class _FileManagerPageState extends State<FileManagerPage> {
         appBar: AppBar(
           leading: Row(children: [
             IconButton(
-                icon: Icon(Icons.close),
-                onPressed: () => clientClose(gFFI.sessionId, gFFI)),
+                icon: Icon(
+                  widget.isolatedSession ? Icons.arrow_back : Icons.close,
+                ),
+                onPressed: _closeThisPage),
           ]),
           centerTitle: true,
           title: ToggleSwitch(
@@ -512,7 +554,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
                   } else if (v == "folder") {
                     final name = TextEditingController();
                     String? errorText;
-                    gFFI.dialogManager.show((setState, close, context) {
+                    _ffi.dialogManager.show((setState, close, context) {
                       name.addListener(() {
                         if (errorText != null) {
                           setState(() {
@@ -569,10 +611,12 @@ class _FileManagerPageState extends State<FileManagerPage> {
             ? FileManagerView(
                 controller: model.localController,
                 selectMode: selectMode,
+                peerVersion: _ffi.ffiModel.pi.version,
               )
             : FileManagerView(
                 controller: model.remoteController,
                 selectMode: selectMode,
+                peerVersion: _ffi.ffiModel.pi.version,
               ),
         bottomSheet: bottomSheet(),
       ));
@@ -743,8 +787,13 @@ class _FileManagerPageState extends State<FileManagerPage> {
 class FileManagerView extends StatefulWidget {
   final FileController controller;
   final Rx<SelectMode> selectMode;
+  final String? peerVersion;
 
-  FileManagerView({required this.controller, required this.selectMode});
+  FileManagerView({
+    required this.controller,
+    required this.selectMode,
+    this.peerVersion,
+  });
 
   @override
   State<StatefulWidget> createState() => _FileManagerViewState();
@@ -849,7 +898,11 @@ class _FileManagerViewState extends State<FileManagerView> {
                                   enabled: false,
                                 ),
                                 if (!entries[index].isDrive &&
-                                    versionCmp(gFFI.ffiModel.pi.version,
+                                    versionCmp(
+                                            (widget.peerVersion?.isNotEmpty ==
+                                                    true)
+                                                ? widget.peerVersion!
+                                                : gFFI.ffiModel.pi.version,
                                             "1.3.0") >=
                                         0)
                                   PopupMenuItem(
