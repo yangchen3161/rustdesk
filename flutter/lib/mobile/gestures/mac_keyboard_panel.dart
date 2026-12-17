@@ -72,11 +72,12 @@ class MacVirtualKeyboardController extends ChangeNotifier {
   }
 
   void clearModifiers({bool notify = true}) {
-    if (!hasAnyModifier) return;
+    if (!hasAnyModifier && !comboMode) return;
     ctrl = false;
     shift = false;
     option = false;
     command = false;
+    comboMode = false;
     if (notify) {
       notifyListeners();
     }
@@ -148,6 +149,7 @@ class MacKeyboardPanel extends StatefulWidget {
   final MacVirtualKeyboardController? controller;
   final String peerPlatform;
   final double? bottomSafeInset;
+  final bool showImeShortcutBar;
 
   const MacKeyboardPanel({
     super.key,
@@ -158,11 +160,24 @@ class MacKeyboardPanel extends StatefulWidget {
     this.controller,
     this.peerPlatform = kPeerPlatformMacOS,
     this.bottomSafeInset,
+    this.showImeShortcutBar = false,
   });
 
   /// Header strip height adapted per orientation (36pt portrait, 32pt landscape).
   static double headerHeightFor(Orientation orientation) {
     return orientation == Orientation.landscape ? 32.0 : kHeaderHeight;
+  }
+
+  /// Height of the scrollable shortcut accessory bar shown above the system IME.
+  static const double kImeShortcutBarHeight = 36.0;
+
+  /// Total height of the IME-mode accessory header (plus optional shortcut bar).
+  static double imePanelHeightFor(
+    Orientation orientation, {
+    bool showShortcutBar = false,
+  }) {
+    return headerHeightFor(orientation) +
+        (showShortcutBar ? kImeShortcutBarHeight : 0.0);
   }
 
   /// Estimated total height occupied by the panel when in [MacKeyboardTab.pcKeyboard]
@@ -270,6 +285,9 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
     super.initState();
     _ownsController = widget.controller == null;
     _ctrl = widget.controller ?? MacVirtualKeyboardController();
+    if (widget.activeTab == MacKeyboardTab.ime && _ctrl.comboMode) {
+      _ctrl.comboMode = false;
+    }
     _ctrl.addListener(_onControllerChanged);
     _pageController = PageController();
   }
@@ -286,11 +304,17 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
       _ctrl = widget.controller ?? MacVirtualKeyboardController();
       _ctrl.addListener(_onControllerChanged);
     }
+    if (widget.activeTab == MacKeyboardTab.ime &&
+        oldWidget.activeTab != MacKeyboardTab.ime &&
+        _ctrl.comboMode) {
+      _ctrl.comboMode = false;
+    }
   }
 
   @override
   void dispose() {
     _ctrl.removeListener(_onControllerChanged);
+    _ctrl.clearModifiers(notify: false);
     if (_ownsController) {
       _ctrl.dispose();
     }
@@ -325,6 +349,12 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
             leftSafe: leftSafe,
             rightSafe: rightSafe,
           ),
+          if (widget.activeTab == MacKeyboardTab.ime &&
+              widget.showImeShortcutBar)
+            _buildImeShortcutBar(
+              leftSafe: leftSafe,
+              rightSafe: rightSafe,
+            ),
           if (widget.activeTab == MacKeyboardTab.pcKeyboard)
             Container(
               width: double.infinity,
@@ -424,6 +454,189 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildImeShortcutBar({
+    required double leftSafe,
+    required double rightSafe,
+  }) {
+    final platform = resolveDesktopPlatform(widget.peerPlatform);
+    final isMac = platform == RemoteDesktopPlatform.macos;
+    final primaryMod = isMac ? '⌘' : 'Ctrl';
+    final altLabel = isMac ? '⌥' : 'Alt';
+    final metaLabel =
+        isMac ? '⌘' : (platform == RemoteDesktopPlatform.windows ? 'Win' : 'Super');
+    final switchAppLabel = isMac ? '⌘Tab' : 'Alt+Tab';
+
+    Future<void> sendPrimaryCombo(String vkName) async {
+      widget.sink.triggerHaptic(MacHapticType.selection);
+      await widget.sink.sendMacCombo(
+        vkName,
+        command: isMac,
+        ctrl: !isMac,
+      );
+    }
+
+    Future<void> sendDirectKey(String vkName, {bool alt = false, bool command = false}) async {
+      if (alt || command) {
+        widget.sink.triggerHaptic(MacHapticType.selection);
+        await widget.sink.sendMacCombo(vkName, alt: alt, command: command);
+        return;
+      }
+      await _ctrl.dispatchKey(widget.sink, vkName);
+    }
+
+    Widget chip(
+      String label, {
+      required VoidCallback onTap,
+      bool active = false,
+      Key? key,
+    }) {
+      return Padding(
+        padding: const EdgeInsets.only(right: 6),
+        child: Material(
+          color: active ? const Color(0xFF3370FF) : const Color(0xFF282D3A),
+          borderRadius: BorderRadius.circular(7),
+          child: InkWell(
+            key: key,
+            onTap: onTap,
+            borderRadius: BorderRadius.circular(7),
+            child: Container(
+              height: 26,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              alignment: Alignment.center,
+              child: Text(
+                label,
+                maxLines: 1,
+                style: TextStyle(
+                  color: active ? Colors.white : Colors.white.withOpacity(0.9),
+                  fontSize: 12,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      key: const ValueKey('mac-ime-shortcut-bar'),
+      width: double.infinity,
+      height: MacKeyboardPanel.kImeShortcutBarHeight,
+      color: const Color(0xFF171A22),
+      foregroundDecoration: BoxDecoration(
+        border: Border(
+          top: BorderSide(color: Colors.white.withOpacity(0.06), width: 0.5),
+        ),
+      ),
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: EdgeInsets.fromLTRB(leftSafe + 8, 5, rightSafe + 8, 5),
+        children: [
+          chip(
+            'Esc',
+            key: const ValueKey('ime-shortcut-esc'),
+            onTap: () => unawaited(sendDirectKey('VK_ESCAPE')),
+          ),
+          chip(
+            'Tab',
+            key: const ValueKey('ime-shortcut-tab'),
+            onTap: () => unawaited(sendDirectKey('VK_TAB')),
+          ),
+          chip(
+            '$primaryMod+C',
+            key: const ValueKey('ime-shortcut-copy'),
+            onTap: () => unawaited(sendPrimaryCombo('VK_C')),
+          ),
+          chip(
+            '$primaryMod+V',
+            key: const ValueKey('ime-shortcut-paste'),
+            onTap: () => unawaited(sendPrimaryCombo('VK_V')),
+          ),
+          chip(
+            '$primaryMod+Z',
+            key: const ValueKey('ime-shortcut-undo'),
+            onTap: () => unawaited(sendPrimaryCombo('VK_Z')),
+          ),
+          chip(
+            '$primaryMod+A',
+            key: const ValueKey('ime-shortcut-select-all'),
+            onTap: () => unawaited(sendPrimaryCombo('VK_A')),
+          ),
+          chip(
+            switchAppLabel,
+            key: const ValueKey('ime-shortcut-switch-app'),
+            onTap: () => unawaited(sendDirectKey(
+              'VK_TAB',
+              command: isMac,
+              alt: !isMac,
+            )),
+          ),
+          chip(
+            '←',
+            key: const ValueKey('ime-shortcut-left'),
+            onTap: () => unawaited(sendDirectKey('VK_LEFT')),
+          ),
+          chip(
+            '↑',
+            key: const ValueKey('ime-shortcut-up'),
+            onTap: () => unawaited(sendDirectKey('VK_UP')),
+          ),
+          chip(
+            '↓',
+            key: const ValueKey('ime-shortcut-down'),
+            onTap: () => unawaited(sendDirectKey('VK_DOWN')),
+          ),
+          chip(
+            '→',
+            key: const ValueKey('ime-shortcut-right'),
+            onTap: () => unawaited(sendDirectKey('VK_RIGHT')),
+          ),
+          chip(
+            'Del',
+            key: const ValueKey('ime-shortcut-del'),
+            onTap: () => unawaited(sendDirectKey('VK_DELETE')),
+          ),
+          chip(
+            metaLabel,
+            key: const ValueKey('ime-shortcut-mod-meta'),
+            active: _ctrl.command,
+            onTap: () {
+              widget.sink.triggerHaptic(MacHapticType.selection);
+              setState(_ctrl.toggleCommand);
+            },
+          ),
+          chip(
+            isMac ? 'Ctrl' : 'Ctrl',
+            key: const ValueKey('ime-shortcut-mod-ctrl'),
+            active: _ctrl.ctrl,
+            onTap: () {
+              widget.sink.triggerHaptic(MacHapticType.selection);
+              setState(_ctrl.toggleCtrl);
+            },
+          ),
+          chip(
+            altLabel,
+            key: const ValueKey('ime-shortcut-mod-alt'),
+            active: _ctrl.option,
+            onTap: () {
+              widget.sink.triggerHaptic(MacHapticType.selection);
+              setState(_ctrl.toggleOption);
+            },
+          ),
+          chip(
+            'Shift',
+            key: const ValueKey('ime-shortcut-mod-shift'),
+            active: _ctrl.shift,
+            onTap: () {
+              widget.sink.triggerHaptic(MacHapticType.selection);
+              setState(_ctrl.toggleShift);
+            },
+          ),
+        ],
       ),
     );
   }

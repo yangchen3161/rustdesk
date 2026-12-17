@@ -202,13 +202,24 @@ class ServerModel with ChangeNotifier {
     }
 
     if (!isTest) {
+      var timerInFlight = false;
+      Future<void> runTick() async {
+        if (timerInFlight) return;
+        timerInFlight = true;
+        try {
+          await timerCallback();
+        } finally {
+          timerInFlight = false;
+        }
+      }
+
       Future.delayed(Duration.zero, () async {
         if (await bind.optionSynced()) {
-          await timerCallback();
+          await runTick();
         }
       });
       Timer.periodic(Duration(milliseconds: 500), (timer) async {
-        await timerCallback();
+        await runTick();
       });
     }
 
@@ -484,7 +495,7 @@ class ServerModel with ChangeNotifier {
     WakelockManager.disable(_wakelockKey);
   }
 
-  fetchID() async {
+  Future<void> fetchID() async {
     final id = await bind.mainGetMyId();
     if (id != _serverId.id) {
       _serverId.id = id;

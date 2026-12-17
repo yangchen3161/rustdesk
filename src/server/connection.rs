@@ -249,6 +249,72 @@ async fn wait_for_peer_close(stream: &mut Stream, timeout: Duration) {
     .await;
 }
 
+fn contains_os_error_code(lower: &str, code: &str) -> bool {
+    let needle = format!("os error {code}");
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(&needle) {
+        let end = start + pos + needle.len();
+        let next_is_digit = lower
+            .as_bytes()
+            .get(end)
+            .map_or(false, |b| b.is_ascii_digit());
+        if !next_is_digit {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+fn is_disk_pressure_cm_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no space left")
+        || lower.contains("disk full")
+        || lower.contains("not enough space")
+        || lower.contains("read-only file system")
+        || contains_os_error_code(&lower, "28")
+        || contains_os_error_code(&lower, "30")
+        || contains_os_error_code(&lower, "39")
+        || contains_os_error_code(&lower, "112")
+        || lower.contains("enospc")
+        || lower.contains("error_disk_full")
+}
+
+fn should_ignore_cm_err(authorized: bool, err: &str, host_disk_critically_low: bool) -> bool {
+    if err == "expected" {
+        return true;
+    }
+    // Never bypass click-to-accept for unauthorized sessions.
+    // Once a session is already authorized (e.g. unattended password or SSO ticket),
+    // a connection-manager crash caused by a full disk must not kick the remote
+    // administrator who is connecting to free disk space.
+    authorized && (host_disk_critically_low || is_disk_pressure_cm_err(err))
+}
+
+async fn should_ignore_cm_err_async(authorized: bool, err: &str) -> bool {
+    if err == "expected" {
+        return true;
+    }
+    if !authorized {
+        return false;
+    }
+    if is_disk_pressure_cm_err(err) {
+        return true;
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let disk_low = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(crate::kapi_disk_log::is_host_disk_critically_low),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(false);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let disk_low = false;
+    should_ignore_cm_err(authorized, err, disk_low)
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn should_use_terminal_os_login_scope(is_terminal: bool, os_login_username: &str) -> bool {
     cfg!(target_os = "windows") && is_terminal && !os_login_username.trim().is_empty()
@@ -382,6 +448,8 @@ pub struct Connection<'a> {
     inner: ConnInner,
     display_idx: usize,
     stream: &'a mut Stream,
+    delegated_webrtc: bool,
+    delegated_webrtc_secured: bool,
     server: super::ServerPtrWeak,
     hash: Hash,
     read_jobs: Vec<fs::TransferJob>,
@@ -418,6 +486,7 @@ pub struct Connection<'a> {
     kapi_actor_name: String,
     kapi_force_takeover: bool,
     kapi_join_mode: crate::kapi_takeover::JoinMode,
+    kapi_host_authorized: bool,
     kapi_takeover_occurred: bool,
     kapi_superseded_by_takeover: bool,
     cm_login_sent_authorized: bool,
@@ -600,7 +669,10 @@ impl Connection<'_> {
             control_permissions,
             controlled_context,
             is_kcp,
+            delegated_webrtc_dtls_fingerprint,
+            delegated_webrtc_secured,
         } = meta;
+        let delegated_webrtc = delegated_webrtc_dtls_fingerprint.is_some();
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
         let control_permissions = None;
@@ -649,6 +721,8 @@ impl Connection<'_> {
             // with the primary index returned with the refreshed display snapshot.
             display_idx: 0,
             stream,
+            delegated_webrtc,
+            delegated_webrtc_secured,
             server,
             hash,
             read_jobs: Vec::new(),
@@ -682,6 +756,7 @@ impl Connection<'_> {
             kapi_actor_name: String::new(),
             kapi_force_takeover: false,
             kapi_join_mode: crate::kapi_takeover::JoinMode::Takeover,
+            kapi_host_authorized: false,
             kapi_takeover_occurred: false,
             kapi_superseded_by_takeover: false,
             cm_login_sent_authorized: false,
@@ -858,7 +933,13 @@ impl Connection<'_> {
                             conn.kapi_actor_username.clear();
                             conn.kapi_actor_name.clear();
                             conn.kapi_force_takeover = false;
-                            conn.kapi_join_mode = crate::kapi_takeover::JoinMode::Takeover;
+                            conn.kapi_host_authorized = true;
+                            // Explicit local host Accept joins alongside any live non-privacy
+                            // session (preserving ViewOnly if the peer requested view-only) and
+                            // notifies live controllers instead of rejecting or kicking them.
+                            if !conn.kapi_join_mode.is_view_only() {
+                                conn.kapi_join_mode = crate::kapi_takeover::JoinMode::CoConnect;
+                            }
                             conn.require_2fa.take();
                             if conn.is_remote() && !conn.check_privacy_mode_on().await {
                                 break;
@@ -891,7 +972,14 @@ impl Connection<'_> {
                             break;
                         }
                         ipc::Data::CmErr(e) => {
-                            if e != "expected" {
+                            if should_ignore_cm_err_async(conn.authorized, &e).await {
+                                if e != "expected" {
+                                    log::warn!(
+                                        "Ignoring connection manager error for already-authorized session under disk pressure: {}",
+                                        e
+                                    );
+                                }
+                            } else {
                                 // cm closed before connection
                                 conn.on_close(&format!("connection manager error: {}", e), false).await;
                                 break;
@@ -914,9 +1002,11 @@ impl Connection<'_> {
                             if (&name == "keyboard" || &name == "clipboard") && !conn.is_remote() {
                                 continue;
                             }
+                            let vo = conn.kapi_join_mode.is_view_only();
                             if &name == "keyboard" {
                                 conn.keyboard = enabled;
-                                conn.send_permission(Permission::Keyboard, enabled).await;
+                                let eff = enabled && !vo;
+                                conn.send_permission(Permission::Keyboard, eff).await;
                                 // Until authorized, only record the value; try_sub_monitor_services subscribes from it.
                                 if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
                                     s.write().unwrap().subscribe(
@@ -930,11 +1020,11 @@ impl Connection<'_> {
                                     );
                                     s.write().unwrap().subscribe(
                                         NAME_CURSOR,
-                                        conn.inner.clone(), enabled || conn.show_remote_cursor);
+                                        conn.inner.clone(), eff || conn.show_remote_cursor);
                                 }
                             } else if &name == "clipboard" {
                                 conn.clipboard = enabled;
-                                conn.send_permission(Permission::Clipboard, enabled).await;
+                                conn.send_permission(Permission::Clipboard, enabled && !vo).await;
                                 if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
                                     s.write().unwrap().subscribe(
                                         super::clipboard_service::NAME,
@@ -960,9 +1050,10 @@ impl Connection<'_> {
                                 }
                             } else if &name == "file" {
                                 conn.file = enabled;
-                                conn.send_permission(Permission::File, enabled).await;
+                                let eff = enabled && !vo;
+                                conn.send_permission(Permission::File, eff).await;
                                 #[cfg(feature = "unix-file-copy-paste")]
-                                if !enabled {
+                                if !eff {
                                     conn.try_empty_file_clipboard();
                                 }
                                 #[cfg(feature = "unix-file-copy-paste")]
@@ -975,13 +1066,13 @@ impl Connection<'_> {
                                 }
                             } else if &name == "restart" {
                                 conn.restart = enabled;
-                                conn.send_permission(Permission::Restart, enabled).await;
+                                conn.send_permission(Permission::Restart, enabled && !vo).await;
                             } else if &name == "recording" {
                                 conn.recording = enabled;
                                 conn.send_permission(Permission::Recording, enabled).await;
                             } else if &name == "block_input" {
                                 conn.block_input = enabled;
-                                conn.send_permission(Permission::BlockInput, enabled).await;
+                                conn.send_permission(Permission::BlockInput, enabled && !vo).await;
                             } else if &name == "privacy_mode" {
                                 // Keep permission state and runtime state consistent:
                                 // when revoking the permission, try to leave client-initiated
@@ -1015,7 +1106,7 @@ impl Connection<'_> {
                                                     // and keep the previous permission value.
                                                     conn.send_to_cm(ipc::Data::SwitchPermission {
                                                         name: "privacy_mode".to_owned(),
-                                                        enabled: conn.privacy_mode,
+                                                        enabled: conn.privacy_mode && !vo,
                                                     });
                                                     continue;
                                                 }
@@ -1024,7 +1115,7 @@ impl Connection<'_> {
                                     }
                                 }
                                 conn.privacy_mode = enabled;
-                                conn.send_permission(Permission::PrivacyMode, enabled).await;
+                                conn.send_permission(Permission::PrivacyMode, enabled && !vo).await;
                             }
                         }
                         ipc::Data::RawMessage(bytes) => {
@@ -1032,7 +1123,10 @@ impl Connection<'_> {
                         }
                         #[cfg(target_os = "windows")]
                         ipc::Data::ClipboardFile(clip) => {
-                            if !conn.is_remote() {
+                            if !conn.is_remote()
+                                || conn.kapi_join_mode.is_view_only()
+                                || !conn.file_transfer_enabled()
+                            {
                                 continue;
                             }
                             // The CM can send MonitorReady before this connection is authorized.
@@ -1305,6 +1399,7 @@ impl Connection<'_> {
                             by_name,
                             by_platform,
                             by_owner,
+                            same_account,
                         } => {
                             // Never ignore a verified KapiTakeoverClose even if this connection
                             // finished arming Privacy Mode after `admit_and_commit`: atomically
@@ -1329,14 +1424,44 @@ impl Connection<'_> {
                             conn.kapi_superseded_by_takeover = true;
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
                             conn.release_pressed_modifiers();
-                            let reason = crate::kapi_takeover::format_taken_over_close_reason(
-                                &by_name,
-                                &by_platform,
-                                by_owner,
-                            );
+                            let reason =
+                                crate::kapi_takeover::format_taken_over_close_reason_with_scope(
+                                    &by_name,
+                                    &by_platform,
+                                    by_owner,
+                                    same_account,
+                                );
                             conn.send_close_reason_no_retry(&reason).await;
                             conn.on_close("kapi takeover", true).await;
                             break;
+                        }
+                        ipc::Data::KapiPeerJoined {
+                            by_conn_id,
+                            by_name,
+                            by_platform,
+                            by_actor_name,
+                            by_owner,
+                            same_account,
+                            view_only,
+                            active_count,
+                        } => {
+                            if by_conn_id != conn.inner.id() && conn.authorized {
+                                let details = crate::kapi_takeover::format_peer_joined_details(
+                                    &by_name,
+                                    &by_platform,
+                                    &by_actor_name,
+                                    by_owner,
+                                    same_account,
+                                    view_only,
+                                    active_count,
+                                );
+                                conn.send(crate::common::make_privacy_mode_msg_with_details(
+                                    back_notification::PrivacyModeState::PrvStateUnknown,
+                                    details,
+                                    String::new(),
+                                ))
+                                .await;
+                            }
                         }
                         ipc::Data::PrivacyModeState((_, state, impl_key)) => {
                             if privacy_mode::is_privacy_participant(conn.inner.id()) {
@@ -1613,7 +1738,12 @@ impl Connection<'_> {
         }
         log::info!("#{} connection loop exited", id);
         let close_timeout = if conn.sent_final_message {
-            peer_close_timeout(conn.stream, is_kcp, manual_disconnect, conn.authorized)
+            peer_close_timeout(
+                conn.stream,
+                is_kcp || conn.delegated_webrtc,
+                manual_disconnect,
+                conn.authorized,
+            )
         } else {
             None
         };
@@ -1729,8 +1859,16 @@ impl Connection<'_> {
                                 bail!("Connection manager window closed");
                             }
                             ipc::Data::CmErr(e) => {
-                                log::error!("Connection manager error: {e}");
-                                bail!("{e}");
+                                if should_ignore_cm_err_async(self.authorized, &e).await {
+                                    if e != "expected" {
+                                        log::warn!(
+                                            "Ignoring connection manager error for authorized port-forward session under disk pressure: {e}"
+                                        );
+                                    }
+                                } else {
+                                    log::error!("Connection manager error: {e}");
+                                    bail!("{e}");
+                                }
                             }
                             _ => {}
                         }
@@ -2530,12 +2668,13 @@ impl Connection<'_> {
                     self.session_key(),
                     self.tx_from_authed.clone(),
                     self.lr.clone(),
+                    self.kapi_join_mode,
                     Some(actor_id.clone()),
                     self.kapi_actor_username.clone(),
                     self.kapi_actor_name.clone(),
                     Some(scope.clone()),
                 );
-                let (decision, displaced_senders, privacy_transferred) =
+                let admission =
                     privacy_mode::admit_and_commit_kapi_remote_takeover_with_mode(
                         candidate,
                         &actor_id,
@@ -2543,31 +2682,84 @@ impl Connection<'_> {
                         self.kapi_force_takeover,
                         self.kapi_join_mode,
                     );
-                match decision {
+                match admission.decision {
                     crate::kapi_takeover::TakeoverDecision::AllowNormal => {
                         self.authed_conn_id = Some(self::raii::AuthedConnID::finalize_admitted(
                             self.inner.id(),
                             auth_conn_type,
                         ));
                     }
-                    crate::kapi_takeover::TakeoverDecision::AllowCoConnect { share_privacy } => {
+                    crate::kapi_takeover::TakeoverDecision::AllowCoConnect {
+                        share_privacy, ..
+                    } => {
+                        if !self.kapi_join_mode.is_view_only() {
+                            self.kapi_join_mode = crate::kapi_takeover::JoinMode::CoConnect;
+                        }
                         self.authed_conn_id = Some(self::raii::AuthedConnID::finalize_admitted(
                             self.inner.id(),
                             auth_conn_type,
                         ));
-                        takeover_privacy_transferred = share_privacy;
-                        if share_privacy
+                        takeover_privacy_transferred =
+                            admission.privacy_transferred || share_privacy;
+                        if (admission.privacy_transferred || share_privacy)
                             && crate::kapi_privacy_guard::is_privacy_guard_enabled()
                         {
                             self.kapi_privacy_guard_active = true;
                         }
+                        if !admission.displaced_senders.is_empty() {
+                            self.kapi_takeover_occurred = true;
+                            self.try_start_cm(
+                                self.lr.my_id.clone(),
+                                self.kapi_cm_peer_name(),
+                                true,
+                            );
+                            let by_conn_id = self.inner.id();
+                            let by_name = self.lr.my_name.clone();
+                            let by_platform = self.lr.my_platform.clone();
+                            for (_old_id, _old_actor_id, sender) in admission.displaced_senders {
+                                let _ = sender.send(ipc::Data::KapiTakeoverClose {
+                                    by_conn_id,
+                                    by_name: by_name.clone(),
+                                    by_platform: by_platform.clone(),
+                                    by_owner: false,
+                                    same_account: true,
+                                });
+                            }
+                        }
                         log::info!(
-                            "#{} KapiDesk co-connect admitted (scope={}, mode={}, share_privacy={})",
+                            "#{} KapiDesk co-connect admitted (scope={}, mode={}, share_privacy={}, notifying={})",
                             self.inner.id(),
                             scope,
                             self.kapi_join_mode.as_str(),
-                            share_privacy
+                            share_privacy,
+                            admission.co_connect_notify_senders.len()
                         );
+                        let by_conn_id = self.inner.id();
+                        let by_name = self.lr.my_name.clone();
+                        let by_platform = self.lr.my_platform.clone();
+                        let by_actor_name = if !self.kapi_actor_name.trim().is_empty() {
+                            self.kapi_actor_name.clone()
+                        } else {
+                            self.kapi_actor_username.clone()
+                        };
+                        let incoming_is_owner =
+                            scope == crate::kapi_account_trust::TICKET_SCOPE_OWNER;
+                        let view_only = self.kapi_join_mode.is_view_only();
+                        let active_count = admission.active_remote_count;
+                        for (_old_id, old_actor_id, sender) in admission.co_connect_notify_senders {
+                            let same_account =
+                                old_actor_id.as_deref() == Some(actor_id.as_str());
+                            let _ = sender.send(ipc::Data::KapiPeerJoined {
+                                by_conn_id,
+                                by_name: by_name.clone(),
+                                by_platform: by_platform.clone(),
+                                by_actor_name: by_actor_name.clone(),
+                                by_owner: !same_account && incoming_is_owner,
+                                same_account,
+                                view_only,
+                                active_count,
+                            });
+                        }
                     }
                     crate::kapi_takeover::TakeoverDecision::AllowTakeover {
                         displaced_conn_ids,
@@ -2578,8 +2770,8 @@ impl Connection<'_> {
                             auth_conn_type,
                         ));
                         self.kapi_takeover_occurred = true;
-                        takeover_privacy_transferred = privacy_transferred;
-                        if privacy_transferred
+                        takeover_privacy_transferred = admission.privacy_transferred;
+                        if admission.privacy_transferred
                             && crate::kapi_privacy_guard::is_privacy_guard_enabled()
                         {
                             self.kapi_privacy_guard_active = true;
@@ -2591,7 +2783,7 @@ impl Connection<'_> {
                             self.inner.id(),
                             scope,
                             by_owner,
-                            privacy_transferred,
+                            admission.privacy_transferred,
                             displaced_conn_ids
                         );
                         // Register the taking-over connection with CM BEFORE displacing the old
@@ -2605,24 +2797,31 @@ impl Connection<'_> {
                         let by_conn_id = self.inner.id();
                         let by_name = self.lr.my_name.clone();
                         let by_platform = self.lr.my_platform.clone();
-                        for (_old_id, sender) in displaced_senders {
+                        for (_old_id, old_actor_id, sender) in admission.displaced_senders {
+                            let same_account =
+                                old_actor_id.as_deref() == Some(actor_id.as_str());
                             let _ = sender.send(ipc::Data::KapiTakeoverClose {
                                 by_conn_id,
                                 by_name: by_name.clone(),
                                 by_platform: by_platform.clone(),
-                                by_owner,
+                                by_owner: !same_account && by_owner,
+                                same_account,
                             });
                         }
                     }
                     crate::kapi_takeover::TakeoverDecision::RequireOwnerConfirm {
                         occupant,
                         privacy_active,
+                        same_account,
+                        session_count,
                     } => {
                         self.authorized = false;
                         self.send_login_error_before_close(
-                            crate::kapi_takeover::format_occupied_owner_confirm(
+                            crate::kapi_takeover::format_occupied_owner_confirm_with_context(
                                 &occupant,
                                 privacy_active,
+                                same_account,
+                                session_count,
                             ),
                         )
                         .await;
@@ -2657,48 +2856,151 @@ impl Connection<'_> {
                     self.session_key(),
                     self.tx_from_authed.clone(),
                     self.lr.clone(),
+                    self.kapi_join_mode,
                     self.kapi_actor_user_id.clone(),
                     self.kapi_actor_username.clone(),
                     self.kapi_actor_name.clone(),
                     self.kapi_ticket_scope.clone(),
                 );
-                let (displaced_senders, privacy_transferred, privacy_shared) =
-                    privacy_mode::admit_and_commit_password_remote(
-                        candidate,
-                        self.kapi_force_takeover,
-                        self.kapi_join_mode,
-                    );
-                self.authed_conn_id = Some(self::raii::AuthedConnID::finalize_admitted(
-                    self.inner.id(),
-                    auth_conn_type,
-                ));
-                if privacy_transferred || privacy_shared {
-                    takeover_privacy_transferred = true;
-                    if crate::kapi_privacy_guard::is_privacy_guard_enabled() {
-                        self.kapi_privacy_guard_active = true;
+                let admission = privacy_mode::admit_and_commit_password_remote(
+                    candidate,
+                    self.kapi_force_takeover,
+                    self.kapi_join_mode,
+                    self.from_switch || self.kapi_host_authorized,
+                );
+                match admission.decision {
+                    crate::kapi_takeover::TakeoverDecision::AllowNormal => {
+                        self.authed_conn_id = Some(self::raii::AuthedConnID::finalize_admitted(
+                            self.inner.id(),
+                            auth_conn_type,
+                        ));
                     }
-                }
-                if !displaced_senders.is_empty() {
-                    self.kapi_takeover_occurred = true;
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    input_service::reset_input_on_takeover();
-                    // Register the taking-over connection with CM BEFORE displacing the old
-                    // session so `--cm` never closes mid-takeover and kills this connection.
-                    self.try_start_cm(
-                        self.lr.my_id.clone(),
-                        self.kapi_cm_peer_name(),
-                        true,
-                    );
-                    let by_conn_id = self.inner.id();
-                    let by_name = self.lr.my_name.clone();
-                    let by_platform = self.lr.my_platform.clone();
-                    for (_old_id, sender) in displaced_senders {
-                        let _ = sender.send(ipc::Data::KapiTakeoverClose {
-                            by_conn_id,
-                            by_name: by_name.clone(),
-                            by_platform: by_platform.clone(),
-                            by_owner: false,
-                        });
+                    crate::kapi_takeover::TakeoverDecision::AllowCoConnect {
+                        share_privacy, ..
+                    } => {
+                        if !self.kapi_join_mode.is_view_only() {
+                            self.kapi_join_mode = crate::kapi_takeover::JoinMode::CoConnect;
+                        }
+                        self.authed_conn_id = Some(self::raii::AuthedConnID::finalize_admitted(
+                            self.inner.id(),
+                            auth_conn_type,
+                        ));
+                        if admission.privacy_transferred || share_privacy {
+                            takeover_privacy_transferred = true;
+                            if crate::kapi_privacy_guard::is_privacy_guard_enabled() {
+                                self.kapi_privacy_guard_active = true;
+                            }
+                        }
+                        if !admission.displaced_senders.is_empty() {
+                            self.kapi_takeover_occurred = true;
+                            self.try_start_cm(
+                                self.lr.my_id.clone(),
+                                self.kapi_cm_peer_name(),
+                                true,
+                            );
+                            let by_conn_id = self.inner.id();
+                            let by_name = self.lr.my_name.clone();
+                            let by_platform = self.lr.my_platform.clone();
+                            for (_old_id, _old_actor_id, sender) in admission.displaced_senders {
+                                let _ = sender.send(ipc::Data::KapiTakeoverClose {
+                                    by_conn_id,
+                                    by_name: by_name.clone(),
+                                    by_platform: by_platform.clone(),
+                                    by_owner: false,
+                                    same_account: false,
+                                });
+                            }
+                        }
+                        let by_conn_id = self.inner.id();
+                        let by_name = self.lr.my_name.clone();
+                        let by_platform = self.lr.my_platform.clone();
+                        let view_only = self.kapi_join_mode.is_view_only();
+                        let active_count = admission.active_remote_count;
+                        for (_old_id, _old_actor_id, sender) in admission.co_connect_notify_senders
+                        {
+                            let _ = sender.send(ipc::Data::KapiPeerJoined {
+                                by_conn_id,
+                                by_name: by_name.clone(),
+                                by_platform: by_platform.clone(),
+                                by_actor_name: String::new(),
+                                by_owner: false,
+                                same_account: false,
+                                view_only,
+                                active_count,
+                            });
+                        }
+                    }
+                    crate::kapi_takeover::TakeoverDecision::AllowTakeover { .. } => {
+                        self.authed_conn_id = Some(self::raii::AuthedConnID::finalize_admitted(
+                            self.inner.id(),
+                            auth_conn_type,
+                        ));
+                        if admission.privacy_transferred || admission.privacy_shared {
+                            takeover_privacy_transferred = true;
+                            if crate::kapi_privacy_guard::is_privacy_guard_enabled() {
+                                self.kapi_privacy_guard_active = true;
+                            }
+                        }
+                        if !admission.displaced_senders.is_empty() {
+                            self.kapi_takeover_occurred = true;
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            input_service::reset_input_on_takeover();
+                            // Register the taking-over connection with CM BEFORE displacing the old
+                            // session so `--cm` never closes mid-takeover and kills this connection.
+                            self.try_start_cm(
+                                self.lr.my_id.clone(),
+                                self.kapi_cm_peer_name(),
+                                true,
+                            );
+                            let by_conn_id = self.inner.id();
+                            let by_name = self.lr.my_name.clone();
+                            let by_platform = self.lr.my_platform.clone();
+                            for (_old_id, _old_actor_id, sender) in admission.displaced_senders {
+                                let _ = sender.send(ipc::Data::KapiTakeoverClose {
+                                    by_conn_id,
+                                    by_name: by_name.clone(),
+                                    by_platform: by_platform.clone(),
+                                    by_owner: false,
+                                    same_account: false,
+                                });
+                            }
+                        }
+                    }
+                    crate::kapi_takeover::TakeoverDecision::RequireOwnerConfirm {
+                        occupant,
+                        privacy_active,
+                        same_account,
+                        session_count,
+                    } => {
+                        self.authorized = false;
+                        self.send_login_error_before_close(
+                            crate::kapi_takeover::format_occupied_owner_confirm_with_context(
+                                &occupant,
+                                privacy_active,
+                                same_account,
+                                session_count,
+                            ),
+                        )
+                        .await;
+                        return false;
+                    }
+                    crate::kapi_takeover::TakeoverDecision::RejectOccupiedByOther {
+                        occupant,
+                        privacy_active,
+                    } => {
+                        self.authorized = false;
+                        self.send_login_error_before_close(
+                            crate::kapi_takeover::format_occupied_by_other(
+                                &occupant,
+                                privacy_active,
+                            ),
+                        )
+                        .await;
+                        return false;
+                    }
+                    crate::kapi_takeover::TakeoverDecision::SupersededByNewer => {
+                        self.authorized = false;
+                        return false;
                     }
                 }
             } else {
@@ -2708,6 +3010,7 @@ impl Connection<'_> {
                     self.session_key(),
                     self.tx_from_authed.clone(),
                     self.lr.clone(),
+                    self.kapi_join_mode,
                     self.kapi_actor_user_id.clone(),
                     self.kapi_actor_username.clone(),
                     self.kapi_actor_name.clone(),
@@ -2718,6 +3021,7 @@ impl Connection<'_> {
         // One-time means gone once it has let a peer in (after takeover admission succeeded),
         // not when a connection was rejected by occupancy checks.
         password::update_temporary_password();
+        crate::server::notify_agent_temporary_password_rotated(&password::temporary_password());
         if auth_conn_type == AuthConnType::Remote {
             // Copy auto-unlocked mark from strictly older same-session siblings without
             // stripping live older siblings (they drop their own mark on handover/exit).
@@ -3107,6 +3411,9 @@ impl Connection<'_> {
                 self.send_permission(Permission::Keyboard, false).await;
                 self.send_permission(Permission::Clipboard, false).await;
                 self.send_permission(Permission::File, false).await;
+                self.send_permission(Permission::Restart, false).await;
+                self.send_permission(Permission::BlockInput, false).await;
+                self.send_permission(Permission::PrivacyMode, false).await;
             }
             if !wait_session_id_confirm {
                 // Apply host Privacy Guard BEFORE subscribing monitor services so privacy_mode_conn_id
@@ -3569,11 +3876,16 @@ impl Connection<'_> {
         true
     }
 
+    #[inline]
+    pub(super) fn is_stream_secured(&self) -> bool {
+        self.stream.is_secured() || self.delegated_webrtc_secured
+    }
+
     /// Sends current lock-screen & Keychain auto-unlock status exclusively to authenticated,
     /// E2E-encrypted same-account `owner` remote desktop sessions on supported hosts (macOS).
     async fn send_kapi_remote_auto_unlock_state(&mut self, allow_prompt: bool) {
         if !crate::kapi_privacy_guard::is_remote_auto_unlock_supported_platform()
-            || !self.stream.is_secured()
+            || !self.is_stream_secured()
             || !self.is_authed_remote_conn()
             || self.kapi_ticket_scope.as_deref() != Some("owner")
             || !self.peer_keyboard_enabled()
@@ -3665,7 +3977,7 @@ impl Connection<'_> {
         // spawning external OS subprocesses (`is_prelogin`).
         if let Err(err_code) = crate::kapi_privacy_guard::evaluate_remote_auto_unlock_access(
             crate::kapi_privacy_guard::is_remote_auto_unlock_supported_platform(),
-            self.stream.is_secured(),
+            self.is_stream_secured(),
             self.is_authed_remote_conn(),
             self.kapi_ticket_scope.as_deref(),
             self.peer_keyboard_enabled(),
@@ -4225,11 +4537,11 @@ impl Connection<'_> {
     }
 
     fn peer_keyboard_enabled(&self) -> bool {
-        self.keyboard && !self.disable_keyboard
+        self.keyboard && !self.disable_keyboard && !self.kapi_join_mode.is_view_only()
     }
 
     fn clipboard_enabled(&self) -> bool {
-        self.clipboard && !self.disable_clipboard
+        self.clipboard && !self.disable_clipboard && !self.kapi_join_mode.is_view_only()
     }
 
     #[inline]
@@ -4245,7 +4557,7 @@ impl Connection<'_> {
 
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
     fn file_transfer_enabled(&self) -> bool {
-        self.file && self.enable_file_transfer
+        self.file && self.enable_file_transfer && !self.kapi_join_mode.is_view_only()
     }
 
     #[cfg(feature = "unix-file-copy-paste")]
@@ -4266,6 +4578,7 @@ impl Connection<'_> {
         if authorized {
             self.cm_login_sent_authorized = true;
         }
+        let vo = self.kapi_join_mode.is_view_only();
         self.send_to_cm(ipc::Data::Login {
             id: self.inner.id(),
             is_file_transfer: self.file_transfer.is_some(),
@@ -4276,15 +4589,15 @@ impl Connection<'_> {
             name,
             avatar: self.lr.avatar.clone(),
             authorized,
-            keyboard: self.keyboard,
-            clipboard: self.clipboard,
+            keyboard: self.keyboard && !vo,
+            clipboard: self.clipboard && !vo,
             audio: self.audio,
-            file: self.file,
-            file_transfer_enabled: self.file,
-            restart: self.restart,
+            file: self.file && !vo,
+            file_transfer_enabled: self.file && !vo,
+            restart: self.restart && !vo,
             recording: self.recording,
-            block_input: self.block_input,
-            privacy_mode: self.privacy_mode,
+            block_input: self.block_input && !vo,
+            privacy_mode: self.privacy_mode && !vo,
             from_switch: self.from_switch,
         });
     }
@@ -4525,8 +4838,10 @@ impl Connection<'_> {
             state.failures,
             self.ip,
         );
-        state.password = new_password;
+        state.password = new_password.clone();
         state.failures = 0;
+        drop(state);
+        crate::server::notify_agent_temporary_password_rotated(&new_password);
     }
 
     fn validate_password(&mut self, allow_permanent_password: bool) -> bool {
@@ -4678,6 +4993,7 @@ impl Connection<'_> {
         self.kapi_actor_name.clear();
         self.kapi_force_takeover = false;
         self.kapi_join_mode = crate::kapi_takeover::JoinMode::Takeover;
+        self.kapi_host_authorized = false;
     }
 
     // Approval and whitelist decisions must stay bound to the same controller identity and
@@ -4895,11 +5211,6 @@ impl Connection<'_> {
                 _ => {
                     self.kapi_force_takeover = lr.kapi_force_takeover;
                     self.kapi_join_mode = crate::kapi_takeover::JoinMode::parse(&lr.kapi_join_mode);
-                    if self.kapi_join_mode.is_view_only() {
-                        self.keyboard = false;
-                        self.clipboard = false;
-                        self.file = false;
-                    }
                     if !self.should_defer_privacy_check_for_kapi_ticket(&lr)
                         && lr.password.is_empty()
                         && !self.check_privacy_mode_on().await
@@ -5163,37 +5474,41 @@ impl Connection<'_> {
                     .retain(|_, v| v.0.elapsed() < SWITCH_SIDES_UUID_TTL);
                 let uuid_old = SWITCH_SIDES_UUID.lock().unwrap().remove(&lr.my_id);
                 if let Ok(uuid) = uuid::Uuid::from_slice(_s.uuid.to_vec().as_ref()) {
-                    if let Some((_instant, uuid_old)) = uuid_old {
-                        if uuid == uuid_old {
-                            if lr.union.is_some() {
-                                log::warn!(
-                                    "Rejected switch sides response for non-remote-desktop session; closing connection"
-                                );
-                                self.send_login_error_before_close("Connection not allowed")
-                                    .await;
-                                return false;
-                            }
-                            self.reset_session_scope_for_login();
-                            self.handle_login_request_without_validation(&lr).await;
-                            // Switching sides authorizes without a password, so it must not bypass
-                            // the whitelist, which can be a locked policy pushed by the server.
-                            if !self.check_id_whitelist().await {
-                                return false;
-                            }
-                            self.from_switch = true;
-                            self.trusted_device = None;
-                            self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::SwitchSides);
-                            if !self.send_logon_response_and_keep_alive().await {
-                                return false;
-                            }
-                            self.try_start_cm(
-                                lr.my_id.clone(),
-                                lr.my_name.clone(),
-                                self.authorized,
+                    let matched = match uuid_old {
+                        Some((_instant, uuid_old)) => uuid == uuid_old,
+                        None => crate::server::claim_outbound_switch_sides_uuid_via_agent(
+                            &lr.my_id, &uuid,
+                        ),
+                    };
+                    if matched {
+                        if lr.union.is_some() {
+                            log::warn!(
+                                "Rejected switch sides response for non-remote-desktop session; closing connection"
                             );
-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            self.try_start_cm_ipc();
+                            self.send_login_error_before_close("Connection not allowed")
+                                .await;
+                            return false;
                         }
+                        self.reset_session_scope_for_login();
+                        self.handle_login_request_without_validation(&lr).await;
+                        // Switching sides authorizes without a password, so it must not bypass
+                        // the whitelist, which can be a locked policy pushed by the server.
+                        if !self.check_id_whitelist().await {
+                            return false;
+                        }
+                        self.from_switch = true;
+                        self.trusted_device = None;
+                        self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::SwitchSides);
+                        if !self.send_logon_response_and_keep_alive().await {
+                            return false;
+                        }
+                        self.try_start_cm(
+                            lr.my_id.clone(),
+                            lr.my_name.clone(),
+                            self.authorized,
+                        );
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        self.try_start_cm_ipc();
                     }
                 }
             }
@@ -5234,7 +5549,7 @@ impl Connection<'_> {
                             true,
                             self.show_my_cursor,
                         );
-                    } else if self.show_my_cursor {
+                    } else if self.show_my_cursor && !self.kapi_join_mode.is_view_only() {
                         #[cfg(target_os = "macos")]
                         self.retina.on_mouse_event(&mut me, self.display_idx);
                         self.input_mouse(
@@ -5475,7 +5790,7 @@ impl Connection<'_> {
                         // One-way file transfer: never serve this side's clipboard files to the peer.
                     } else if let Some(clip) = msg_2_clip(clip) {
                         #[cfg(target_os = "windows")]
-                        {
+                        if !self.kapi_join_mode.is_view_only() && self.file_transfer_enabled() {
                             self.send_to_cm(ipc::Data::ClipboardFile(clip));
                         }
                         #[cfg(feature = "unix-file-copy-paste")]
@@ -5932,7 +6247,10 @@ impl Connection<'_> {
                     }
                     #[cfg(windows)]
                     Some(misc::Union::ToggleVirtualDisplay(t)) => {
-                        if !self.view_camera {
+                        if !self.view_camera
+                            && !self.kapi_join_mode.is_view_only()
+                            && self.peer_keyboard_enabled()
+                        {
                             self.toggle_virtual_display(t).await;
                         }
                     }
@@ -5977,7 +6295,7 @@ impl Connection<'_> {
                     }
                     Some(misc::Union::RestartRemoteDevice(_)) => {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        if self.restart {
+                        if self.restart && !self.kapi_join_mode.is_view_only() {
                             // force_reboot, not work on linux vm and macos 14
                             #[cfg(any(target_os = "linux", target_os = "windows"))]
                             match system_shutdown::force_reboot() {
@@ -6018,11 +6336,21 @@ impl Connection<'_> {
                     #[cfg(feature = "flutter")]
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     Some(misc::Union::SwitchSidesRequest(s)) => {
+                        if self.kapi_join_mode.is_view_only() || !self.peer_keyboard_enabled() {
+                            return true;
+                        }
                         if let Ok(uuid) = uuid::Uuid::from_slice(&s.uuid.to_vec()[..]) {
-                            if crate::server::insert_pending_switch_sides_uuid(
-                                self.lr.my_id.clone(),
-                                uuid.clone(),
-                            ) {
+                            let inserted = crate::server::insert_pending_switch_sides_uuid_via_agent(
+                                &self.lr.my_id,
+                                &uuid,
+                            )
+                            .unwrap_or_else(|| {
+                                crate::server::insert_pending_switch_sides_uuid(
+                                    self.lr.my_id.clone(),
+                                    uuid.clone(),
+                                )
+                            });
+                            if inserted {
                                 crate::run_me(vec![
                                     "--connect",
                                     &self.lr.my_id,
@@ -6728,7 +7056,7 @@ impl Connection<'_> {
     #[cfg(windows)]
     async fn handle_elevation_request(&mut self, para: portable_client::StartPara) {
         let mut err;
-        if !self.keyboard {
+        if !self.keyboard || self.kapi_join_mode.is_view_only() {
             err = "No permission".to_string();
         } else {
             err = "No need to elevate".to_string();
@@ -6872,7 +7200,7 @@ impl Connection<'_> {
         if r.width <= 0 || r.height <= 0 {
             return;
         }
-        if self.keyboard {
+        if self.keyboard && !self.kapi_join_mode.is_view_only() {
             if let Ok(displays) = display_service::try_get_displays() {
                 let display_idx = d.unwrap_or(self.display_idx);
                 if let Some(display) = displays.get(display_idx) {
@@ -7145,7 +7473,7 @@ impl Connection<'_> {
             }
         }
         if let Ok(q) = o.block_input.enum_value() {
-            if self.keyboard && self.block_input {
+            if self.keyboard && self.block_input && !self.kapi_join_mode.is_view_only() {
                 match q {
                     BoolOption::Yes => {
                         self.tx_input.send(MessageInput::BlockOn).ok();
@@ -7176,7 +7504,9 @@ impl Connection<'_> {
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Ok(q) = o.show_my_cursor.enum_value() {
-            if q != BoolOption::NotSet {
+            if q != BoolOption::NotSet
+                && (q != BoolOption::Yes || !self.kapi_join_mode.is_view_only())
+            {
                 use crate::whiteboard;
                 self.show_my_cursor = q == BoolOption::Yes;
                 #[cfg(target_os = "windows")]
@@ -7366,11 +7696,8 @@ impl Connection<'_> {
                 impl_key,
             )
         } else {
-            let other_participants: Vec<i32> = privacy_mode::active_privacy_participant_conn_ids()
-                .into_iter()
-                .filter(|&cid| cid != self.inner.id())
-                .collect();
-            let turn_off_res = privacy_mode::turn_off_privacy(self.inner.id(), None);
+            let (turn_off_res, other_participants) =
+                privacy_mode::turn_off_privacy_returning_participants(self.inner.id(), None);
             if matches!(turn_off_res, Some(Ok(_))) {
                 self.kapi_privacy_guard_active = false;
                 self.spawn_active_session_heartbeat();
@@ -7510,6 +7837,10 @@ impl Connection<'_> {
                         was_auto_unlocked,
                     )
                     .is_some()
+                    || privacy_mode::transfer_auto_unlocked_to_any_other_live_remote(
+                        conn_id,
+                        was_auto_unlocked,
+                    )
             };
             if handoff_to_newer() {
                 return false;
@@ -7687,6 +8018,10 @@ impl Connection<'_> {
                     auto_unlocked,
                 )
                 .is_some()
+                || privacy_mode::transfer_auto_unlocked_to_any_other_live_remote(
+                    self.inner.id(),
+                    auto_unlocked,
+                )
             {
                 handed_off = true;
             }
@@ -7710,7 +8045,7 @@ impl Connection<'_> {
                 handed_off,
                 lock,
                 self.lock_after_session_end,
-                self.keyboard,
+                self.keyboard && !self.kapi_join_mode.is_view_only(),
                 effective_guard_active,
                 auto_unlocked,
                 privacy_lock_on_exit,
@@ -8153,7 +8488,11 @@ impl Connection<'_> {
 
     #[cfg(windows)]
     fn portable_check(&mut self) {
-        if self.portable.is_installed || !self.is_remote() || !self.keyboard {
+        if self.portable.is_installed
+            || !self.is_remote()
+            || !self.keyboard
+            || self.kapi_join_mode.is_view_only()
+        {
             return;
         }
         let running = portable_client::running();
@@ -9578,6 +9917,7 @@ mod raii {
             session_key: SessionKey,
             sender: mpsc::UnboundedSender<Data>,
             lr: LoginRequest,
+            kapi_join_mode: crate::kapi_takeover::JoinMode,
             kapi_actor_user_id: Option<String>,
             kapi_actor_username: String,
             kapi_actor_name: String,
@@ -9586,8 +9926,7 @@ mod raii {
             let printer = conn_type == crate::server::AuthConnType::Remote
                 && crate::is_support_remote_print(&lr.version)
                 && lr.my_platform == hbb_common::whoami::Platform::Windows.to_string();
-            let kapi_co_connect =
-                crate::kapi_takeover::JoinMode::parse(&lr.kapi_join_mode).is_co_connect();
+            let kapi_co_connect = kapi_join_mode.is_co_connect();
             AuthedConn {
                 conn_id,
                 conn_type,
@@ -9628,6 +9967,7 @@ mod raii {
             session_key: SessionKey,
             sender: mpsc::UnboundedSender<Data>,
             lr: LoginRequest,
+            kapi_join_mode: crate::kapi_takeover::JoinMode,
             kapi_actor_user_id: Option<String>,
             kapi_actor_username: String,
             kapi_actor_name: String,
@@ -9639,6 +9979,7 @@ mod raii {
                 session_key,
                 sender,
                 lr,
+                kapi_join_mode,
                 kapi_actor_user_id,
                 kapi_actor_username,
                 kapi_actor_name,
@@ -9685,22 +10026,15 @@ mod raii {
             let mut lock = SESSIONS.lock().unwrap();
             let contains = lock.contains_key(&key);
             if contains {
-                // No two remote connections with the same session key, just for ensure.
-                let is_remote = AUTHED_CONNS
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|c| c.conn_id == conn_id && c.conn_type == AuthConnType::Remote);
-                // If there are 2 connections with the same peer_id and session_id, a remote connection and a file transfer or port forward connection,
-                // If any of the connections is closed allowing retry, this will not be called;
-                // If the file transfer/port forward connection is closed with no retry, the session should be kept for remote control menu action;
-                // If the remote connection is closed with no retry, keep the session is not reasonable in case there is a retry button in the remote side, and ignore network fluctuations.
+                // Only remove the cached session when no OTHER live remote connection still
+                // owns the same `SessionKey` (prevents a displaced stale socket from wiping
+                // the replacement connection's temporary-password / 2FA session entry).
                 let another_remote = AUTHED_CONNS.lock().unwrap().iter().any(|c| {
                     c.conn_id != conn_id
                         && c.session_key == key
                         && c.conn_type == AuthConnType::Remote
                 });
-                if is_remote || !another_remote {
+                if !another_remote {
                     lock.remove(&key);
                     log::info!("remove session");
                 } else {
@@ -10055,6 +10389,22 @@ mod test {
         assert!(entries
             .iter()
             .any(|x| IpCidr::from_str(x).map_or(false, |y| y.contains(ip))));
+    }
+
+    #[test]
+    fn cm_err_keeps_authorized_session_alive_under_disk_pressure_only() {
+        assert!(should_ignore_cm_err(false, "expected", false));
+        // Unauthorized sessions must always remain fail-closed even when disk is full.
+        assert!(!should_ignore_cm_err(false, "No space left on device (os error 28)", true));
+        assert!(!should_ignore_cm_err(false, "There is not enough space on the disk. (os error 112)", true));
+        // Already-authorized sessions survive disk-full / critically-low-disk --cm crashes.
+        assert!(should_ignore_cm_err(true, "No space left on device (os error 28)", false));
+        assert!(should_ignore_cm_err(true, "There is not enough space on the disk. (os error 112)", false));
+        assert!(should_ignore_cm_err(true, "cm ipc closed unexpectedly", true));
+        // Normal non-disk cm errors and prefix-colliding error codes still close as before.
+        assert!(!should_ignore_cm_err(true, "cm process terminated", false));
+        assert!(!should_ignore_cm_err(true, "unexpected failure (os error 1120)", false));
+        assert!(!should_ignore_cm_err(true, "unexpected failure (os error 288)", false));
     }
 
     #[test]
@@ -10776,8 +11126,33 @@ mod test {
         }
         crate::kapi_privacy_guard::mark_session_auto_unlocked(91001);
 
-        // 1. Same-account takeover from iPhone (91003) displaces 91001, preserves 91002 FileTransfer,
-        // and propagates AUTO_UNLOCKED_CONN_IDS atomically to 91003.
+        // 1a. Second device of same account without explicit choice must prompt (not steal).
+        let (new_iphone_unconfirmed, _rx3a) = make_conn(
+            91003,
+            AuthConnType::Remote,
+            Some("u_alice"),
+            Some("owner"),
+            "Alice iPhone",
+        );
+        let unconfirmed = privacy_mode::admit_and_commit_kapi_remote_takeover(
+            new_iphone_unconfirmed,
+            "u_alice",
+            "owner",
+            false,
+        );
+        assert!(matches!(
+            unconfirmed.decision,
+            crate::kapi_takeover::TakeoverDecision::RequireOwnerConfirm {
+                same_account: true,
+                session_count: 1,
+                ..
+            }
+        ));
+        assert!(unconfirmed.displaced_senders.is_empty());
+        assert!(!AUTHED_CONNS.lock().unwrap().iter().any(|c| c.conn_id == 91003));
+
+        // 1b. Confirmed force takeover from iPhone (91003) displaces 91001, preserves 91002
+        // FileTransfer, and propagates AUTO_UNLOCKED_CONN_IDS atomically to 91003.
         let (new_iphone, _rx3) = make_conn(
             91003,
             AuthConnType::Remote,
@@ -10785,22 +11160,21 @@ mod test {
             Some("owner"),
             "Alice iPhone",
         );
-        let (decision, displaced, _privacy_transferred) =
-            privacy_mode::admit_and_commit_kapi_remote_takeover(
-                new_iphone,
-                "u_alice",
-                "owner",
-                false,
-            );
+        let takeover = privacy_mode::admit_and_commit_kapi_remote_takeover(
+            new_iphone,
+            "u_alice",
+            "owner",
+            true,
+        );
         assert_eq!(
-            decision,
+            takeover.decision,
             crate::kapi_takeover::TakeoverDecision::AllowTakeover {
                 displaced_conn_ids: vec![91001],
                 by_owner: false,
             }
         );
-        assert_eq!(displaced.len(), 1);
-        assert_eq!(displaced[0].0, 91001);
+        assert_eq!(takeover.displaced_senders.len(), 1);
+        assert_eq!(takeover.displaced_senders[0].0, 91001);
         assert!(crate::kapi_privacy_guard::is_session_auto_unlocked(91003));
         assert!(file_rx.try_recv().is_err());
         let _ = old_rx.try_recv(); // channel alive until caller sends KapiTakeoverClose
@@ -10813,13 +11187,13 @@ mod test {
             Some("shared"),
             "Bob PC",
         );
-        let (bob_decision, bob_displaced, _) =
+        let bob_admission =
             privacy_mode::admit_and_commit_kapi_remote_takeover(bob_conn, "u_bob", "shared", true);
         assert!(matches!(
-            bob_decision,
+            bob_admission.decision,
             crate::kapi_takeover::TakeoverDecision::RejectOccupiedByOther { .. }
         ));
-        assert!(bob_displaced.is_empty());
+        assert!(bob_admission.displaced_senders.is_empty());
         assert!(!AUTHED_CONNS.lock().unwrap().iter().any(|c| c.conn_id == 91004));
 
         // 3. Out-of-order owner takeover (smaller conn_id 91000 displacing colleague 91005)
@@ -10846,22 +11220,21 @@ mod test {
             Some("owner"),
             "Alice Mac",
         );
-        let (owner_dec, owner_displaced, _) =
-            privacy_mode::admit_and_commit_kapi_remote_takeover(
-                owner_smaller_id,
-                "u_alice",
-                "owner",
-                true,
-            );
+        let owner_admission = privacy_mode::admit_and_commit_kapi_remote_takeover(
+            owner_smaller_id,
+            "u_alice",
+            "owner",
+            true,
+        );
         assert_eq!(
-            owner_dec,
+            owner_admission.decision,
             crate::kapi_takeover::TakeoverDecision::AllowTakeover {
                 displaced_conn_ids: vec![91005],
                 by_owner: true,
             }
         );
-        assert_eq!(owner_displaced.len(), 1);
-        assert_eq!(owner_displaced[0].0, 91005);
+        assert_eq!(owner_admission.displaced_senders.len(), 1);
+        assert_eq!(owner_admission.displaced_senders[0].0, 91005);
         assert!(crate::kapi_privacy_guard::is_session_auto_unlocked(91000));
         assert!(super::raii::AuthedConnID::has_kapi_takeover_successor(
             91005,
@@ -10968,9 +11341,10 @@ mod test {
         let (c1, mut rx1) = make_conn(92001, Some("u_alice"), Some("owner"), false);
         AUTHED_CONNS.lock().unwrap().push(c1);
 
-        // Co-connect second device of same owner must keep 92001 alive and not mark it superseded.
+        // Co-connect second device of same owner must keep 92001 alive, not mark it superseded,
+        // and return 92001 in co_connect_notify_senders so A gets real-time peer-joined alert.
         let (c2, mut rx2) = make_conn(92002, Some("u_alice"), Some("owner"), true);
-        let (dec, displaced, _) = privacy_mode::admit_and_commit_kapi_remote_takeover_with_mode(
+        let co_admission = privacy_mode::admit_and_commit_kapi_remote_takeover_with_mode(
             c2,
             "u_alice",
             "owner",
@@ -10978,10 +11352,13 @@ mod test {
             crate::kapi_takeover::JoinMode::CoConnect,
         );
         assert!(matches!(
-            dec,
+            co_admission.decision,
             crate::kapi_takeover::TakeoverDecision::AllowCoConnect { .. }
         ));
-        assert!(displaced.is_empty());
+        assert!(co_admission.displaced_senders.is_empty());
+        assert_eq!(co_admission.co_connect_notify_senders.len(), 1);
+        assert_eq!(co_admission.co_connect_notify_senders[0].0, 92001);
+        assert_eq!(co_admission.active_remote_count, 2);
         assert!(!super::raii::AuthedConnID::has_kapi_takeover_successor(
             92001,
             Some("u_alice"),
@@ -10989,15 +11366,36 @@ mod test {
         ));
         assert!(rx1.try_recv().is_err());
 
-        // Password force-takeover displaces existing sessions cleanly.
-        let (c3, mut rx3) = make_conn(92003, None, None, false);
-        let (pw_displaced, _, _) = privacy_mode::admit_and_commit_password_remote(
-            c3,
+        // Password-only peer MUST NOT displace or co-connect into a verified `owner` session.
+        let (c3_pw_vs_owner, _rx3a) = make_conn(92003, None, None, false);
+        let pw_vs_owner = privacy_mode::admit_and_commit_password_remote(
+            c3_pw_vs_owner,
             true,
             crate::kapi_takeover::JoinMode::Takeover,
+            false,
         );
-        let pw_ids: Vec<i32> = pw_displaced.iter().map(|(id, _)| *id).collect();
-        assert!(pw_ids.contains(&92001) && pw_ids.contains(&92002));
+        assert!(matches!(
+            pw_vs_owner.decision,
+            crate::kapi_takeover::TakeoverDecision::RejectOccupiedByOther { .. }
+        ));
+        assert!(!AUTHED_CONNS.lock().unwrap().iter().any(|c| c.conn_id == 92003));
+
+        // Physical host click-accept joins alongside existing owner session and notifies live peers.
+        let (c3_click, mut rx3) = make_conn(92003, None, None, true);
+        let click_admission = privacy_mode::admit_and_commit_password_remote(
+            c3_click,
+            false,
+            crate::kapi_takeover::JoinMode::CoConnect,
+            true,
+        );
+        assert!(matches!(
+            click_admission.decision,
+            crate::kapi_takeover::TakeoverDecision::AllowCoConnect {
+                notify_peers: true,
+                ..
+            }
+        ));
+        assert_eq!(click_admission.co_connect_notify_senders.len(), 2);
 
         // Host disconnect command targets specific conn_id with KapiRemoteDisconnect.
         let signaled = privacy_mode::close_remote_connections_by_host_command(false, &[92002]);
@@ -11020,7 +11418,44 @@ mod test {
             .lock()
             .unwrap()
             .retain(|c| !test_ids.contains(&c.conn_id));
-        for id in test_ids {
+
+        // Password-only host (no verified owner): second password peer prompts RequireOwnerConfirm,
+        // then explicit force takeover succeeds cleanly.
+        let pw_ids = [92011, 92012, 92013];
+        let (p1, _prx1) = make_conn(92011, None, None, false);
+        AUTHED_CONNS.lock().unwrap().push(p1);
+        let (p2_prompt, _prx2a) = make_conn(92012, None, None, false);
+        let pw_prompt = privacy_mode::admit_and_commit_password_remote(
+            p2_prompt,
+            false,
+            crate::kapi_takeover::JoinMode::Takeover,
+            false,
+        );
+        assert!(matches!(
+            pw_prompt.decision,
+            crate::kapi_takeover::TakeoverDecision::RequireOwnerConfirm {
+                session_count: 1,
+                ..
+            }
+        ));
+        let (p3_force, _prx3) = make_conn(92013, None, None, false);
+        let pw_force = privacy_mode::admit_and_commit_password_remote(
+            p3_force,
+            true,
+            crate::kapi_takeover::JoinMode::Takeover,
+            false,
+        );
+        assert!(matches!(
+            pw_force.decision,
+            crate::kapi_takeover::TakeoverDecision::AllowTakeover { .. }
+        ));
+        assert_eq!(pw_force.displaced_senders.len(), 1);
+        assert_eq!(pw_force.displaced_senders[0].0, 92011);
+        AUTHED_CONNS
+            .lock()
+            .unwrap()
+            .retain(|c| !pw_ids.contains(&c.conn_id));
+        for id in test_ids.into_iter().chain(pw_ids) {
             privacy_mode::remove_privacy_co_owner(id);
             crate::kapi_privacy_guard::clear_session_auto_unlocked(id);
         }

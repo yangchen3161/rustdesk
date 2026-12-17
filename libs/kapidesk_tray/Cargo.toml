@@ -1,0 +1,16 @@
+[package]
+name = "kapidesk_tray"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Independent lightweight macOS menu bar tray helper for KapiDesk (zero Flutter/media/networking)"
+
+[[bin]]
+name = "kapidesk-tray"
+path = "src/main.rs"
+
+[dependencies]
+kapidesk_xpc = { path = "../kapidesk_xpc" }
+
+[build-dependencies]
+cc = "1"

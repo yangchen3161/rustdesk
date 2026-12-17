@@ -4254,6 +4254,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "kapidesk_headless"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "bytes",
+ "cc",
+ "chrono",
+ "hbb_common",
+ "kapidesk_xpc",
+ "kcp-sys",
+ "lazy_static",
+ "libc",
+ "parity-tokio-ipc",
+ "reqwest",
+ "serde 1.0.228",
+ "serde_derive",
+ "serde_json 1.0.118",
+ "sha2",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "kapidesk_tray"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "kapidesk_xpc",
+]
+
+[[package]]
+name = "kapidesk_xpc"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
+ "serde 1.0.228",
+ "serde_json 1.0.118",
+]
+
+[[package]]
 name = "kcp-sys"
 version = "0.1.0"
 source = "git+https://github.com/rustdesk-org/kcp-sys?branch=rustdesk-patches#938eda3e5e9757a612385503af7a6cb1189b2cdd"
@@ -7105,6 +7146,7 @@ dependencies = [
  "impersonate_system",
  "include_dir",
  "jni",
+ "kapidesk_xpc",
  "kcp-sys",
  "keepawake",
  "lazy_static",

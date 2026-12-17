@@ -51,6 +51,33 @@ enum MouseFocusScope {
   none
 }
 
+/// Builds local upload [SelectedItems] from dropped host filesystem paths.
+///
+/// Exported as a top-level helper so unit tests can verify upload direction
+/// (`isLocal == true`) and directory/file `entryType` (`1` vs `4`).
+SelectedItems buildDesktopDropUploadItems(List<String> rawPaths) {
+  final items = SelectedItems(isLocal: true);
+  for (final rawPath in rawPaths) {
+    if (rawPath.isEmpty) continue;
+    try {
+      final type = FileSystemEntity.typeSync(rawPath);
+      if (type == FileSystemEntityType.notFound) continue;
+      final isDir = type == FileSystemEntityType.directory;
+      final normalized = rawPath.replaceAll('\\', '/');
+      final parts = normalized.split('/').where((s) => s.isNotEmpty).toList();
+      final name = parts.isNotEmpty ? parts.last : rawPath;
+      items.add(Entry()
+        ..entryType = isDir ? 1 : 4
+        ..path = rawPath
+        ..name = name
+        ..size = isDir ? 0 : File(rawPath).lengthSync());
+    } catch (e) {
+      debugPrint('Skipping dropped file "$rawPath": $e');
+    }
+  }
+  return items;
+}
+
 class FileManagerPage extends StatefulWidget {
   FileManagerPage(
       {Key? key,
@@ -60,7 +87,8 @@ class FileManagerPage extends StatefulWidget {
       required this.isSharedPassword,
       this.tabController,
       this.connToken,
-      this.forceRelay})
+      this.forceRelay,
+      this.autoSendPaths})
       : super(key: key);
   final String id;
   final String? password;
@@ -68,10 +96,18 @@ class FileManagerPage extends StatefulWidget {
   final bool? isSharedPassword;
   final bool? forceRelay;
   final String? connToken;
+  final List<String>? autoSendPaths;
   final DesktopTabController? tabController;
   final SimpleWrapper<State<FileManagerPage>?> _lastState = SimpleWrapper(null);
 
   FFI get ffi => (_lastState.value! as _FileManagerPageState)._ffi;
+
+  void enqueueAutoSendPaths(List<String> paths) {
+    final state = _lastState.value;
+    if (state is _FileManagerPageState) {
+      state._enqueueAutoSendPaths(paths);
+    }
+  }
 
   @override
   State<StatefulWidget> createState() {
@@ -90,14 +126,69 @@ class _FileManagerPageState extends State<FileManagerPage>
   final _uniqueKey = UniqueKey();
 
   late FFI _ffi;
+  final List<String> _pendingAutoSendPaths = <String>[];
+  Worker? _autoSendDirWorker;
+  Worker? _autoSendPeerReadyWorker;
 
   FileModel get model => _ffi.fileModel;
   JobController get jobController => model.jobController;
+
+  void _enqueueAutoSendPaths(List<String> paths) {
+    final valid = paths.where((p) => p.isNotEmpty).toList();
+    if (valid.isEmpty) return;
+    _pendingAutoSendPaths.addAll(valid);
+    _tryFlushAutoSendPaths();
+  }
+
+  void _tryFlushAutoSendPaths() {
+    if (!mounted || _ffi.closed || _pendingAutoSendPaths.isEmpty) return;
+    if (_ffi.ffiModel.pi.isSet.isFalse) return;
+    final remoteDir = model.remoteController.directory.value;
+    if (remoteDir.path.isEmpty) return;
+    final remoteIsWindows = _ffi.ffiModel.pi.platform == kPeerPlatformWindows;
+    if (remoteIsWindows && remoteDir.path == '/') {
+      _pendingAutoSendPaths.clear();
+      final isZh = translate('Login') == '登录';
+      showToast(
+        isZh
+            ? '远端当前位于“此电脑”根目录，请先打开目标盘符再拖入文件'
+            : 'Remote is at This PC root; open a drive before dropping files',
+      );
+      return;
+    }
+    final batch = List<String>.from(_pendingAutoSendPaths);
+    _pendingAutoSendPaths.clear();
+    final items = buildDesktopDropUploadItems(batch);
+    if (items.items.isEmpty) return;
+    final remoteOptions = model.remoteController.options.value;
+    final remoteData = DirectoryData(
+      remoteDir,
+      DirectoryOptions(
+        home: remoteOptions.home,
+        showHidden: remoteOptions.showHidden,
+        isWindows: remoteIsWindows,
+      ),
+    );
+    unawaited(model.localController.sendFiles(items, remoteData));
+  }
 
   @override
   void initState() {
     super.initState();
     _ffi = FFI(null);
+    if (widget.autoSendPaths != null && widget.autoSendPaths!.isNotEmpty) {
+      _pendingAutoSendPaths.addAll(widget.autoSendPaths!);
+    }
+    _autoSendDirWorker = ever<FileDirectory>(
+      model.remoteController.directory,
+      (_) => _tryFlushAutoSendPaths(),
+    );
+    _autoSendPeerReadyWorker = ever<bool>(
+      _ffi.ffiModel.pi.isSet,
+      (isSet) {
+        if (isSet) _tryFlushAutoSendPaths();
+      },
+    );
     _ffi.start(widget.id,
         isFileTransfer: true,
         password: widget.password,
@@ -125,6 +216,11 @@ class _FileManagerPageState extends State<FileManagerPage>
 
   @override
   void dispose() {
+    _autoSendDirWorker?.dispose();
+    _autoSendDirWorker = null;
+    _autoSendPeerReadyWorker?.dispose();
+    _autoSendPeerReadyWorker = null;
+    _pendingAutoSendPaths.clear();
     model.close().whenComplete(() {
       _ffi.close();
       _ffi.dialogManager.dismissAll();

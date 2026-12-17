@@ -714,12 +714,11 @@ Future<List<TRadioMenu<String>>> toolbarViewStyle(
         groupValue: groupValue,
         onChanged: onChanged,
         actionId: kShortcutActionViewModeAdaptive),
-    if (!isMobile)
-      TRadioMenu<String>(
-          child: Text(translate('Scale fill')),
-          value: kRemoteViewStyleFill,
-          groupValue: groupValue,
-          onChanged: onChanged),
+    TRadioMenu<String>(
+        child: Text(translate('Scale fill')),
+        value: kRemoteViewStyleFill,
+        groupValue: groupValue,
+        onChanged: onChanged),
     TRadioMenu<String>(
         child: Text(translate('Scale original')),
         value: kRemoteViewStyleOriginal,
@@ -1104,7 +1103,9 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
           if (value == null) return;
           await bind.sessionToggleOption(
               sessionId: ffi.sessionId, value: kOptionToggleViewOnly);
-          ffiModel.setViewOnly(id, value);
+          final effective = bind.sessionGetToggleOptionSync(
+              sessionId: ffi.sessionId, arg: kOptionToggleViewOnly);
+          ffiModel.setViewOnly(id, effective);
         },
         child: Text(translate('View Mode'))));
   }

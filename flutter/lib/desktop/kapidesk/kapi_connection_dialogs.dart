@@ -1,5 +1,7 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 /// Ultra-minimal UU-aligned desktop loading / connecting / reconnecting card.
 ///
@@ -117,13 +119,14 @@ class KapiStatusDialogAction {
 }
 
 /// Ultra-minimal UU-aligned desktop status / confirmation dialog (occupied,
-/// owner takeover, etc.) with zero redundant boilerplate.
+/// owner takeover, connection error, etc.) with zero redundant boilerplate.
 class KapiMinimalStatusDialog extends StatelessWidget {
   final IconData icon;
   final Color? iconColor;
   final String title;
   final String? message;
   final List<KapiStatusDialogAction> actions;
+  final List<Widget> customActionWidgets;
 
   const KapiMinimalStatusDialog({
     Key? key,
@@ -132,85 +135,139 @@ class KapiMinimalStatusDialog extends StatelessWidget {
     required this.actions,
     this.iconColor,
     this.message,
+    this.customActionWidgets = const [],
   }) : super(key: key);
+
+  Widget _buildSelectableMessage(String text, KapiDesktopPalette p) {
+    final baseStyle = TextStyle(
+      fontSize: 12.5,
+      color: p.textSecondary,
+      height: 1.45,
+    );
+    final linkRegExp = RegExp(r'(https?://[^\s]+)');
+    if (!linkRegExp.hasMatch(text)) {
+      return SelectableText(text, style: baseStyle);
+    }
+    final spans = <InlineSpan>[];
+    var start = 0;
+    for (final match in linkRegExp.allMatches(text)) {
+      if (match.start > start) {
+        spans.add(TextSpan(text: text.substring(start, match.start)));
+      }
+      final rawUrl = match.group(0) ?? '';
+      final cleanUrl = rawUrl.replaceAll(RegExp(r'[.,;!?]+$'), '');
+      spans.add(
+        TextSpan(
+          text: rawUrl,
+          style: baseStyle.copyWith(
+            color: p.accent,
+            decoration: TextDecoration.underline,
+          ),
+          recognizer: TapGestureRecognizer()
+            ..onTap = () {
+              final uri = Uri.tryParse(cleanUrl);
+              if (uri != null) {
+                launchUrl(uri);
+              }
+            },
+        ),
+      );
+      start = match.end;
+    }
+    if (start < text.length) {
+      spans.add(TextSpan(text: text.substring(start)));
+    }
+    return SelectableText.rich(TextSpan(style: baseStyle, children: spans));
+  }
 
   @override
   Widget build(BuildContext context) {
     final p = KapiDesktopPalette.of(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final resolvedIconColor = iconColor ?? p.accent;
+    final maxDialogHeight = MediaQuery.sizeOf(context).height * 0.72;
 
     return Dialog(
       key: key == null ? const Key('kapi_minimal_status_dialog') : null,
       backgroundColor: Colors.transparent,
       elevation: 0,
-      child: Container(
-        width: 344,
-        padding: const EdgeInsets.fromLTRB(20, 18, 20, 16),
-        decoration: BoxDecoration(
-          color: isDark ? const Color(0xF51B1E28) : Colors.white,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: p.borderStrong, width: 0.9),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withOpacity(isDark ? 0.42 : 0.16),
-              blurRadius: 28,
-              offset: const Offset(0, 12),
-            ),
-          ],
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: 360,
+          maxHeight: maxDialogHeight > 180 ? maxDialogHeight : 180,
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                Container(
-                  width: 28,
-                  height: 28,
-                  decoration: BoxDecoration(
-                    color: resolvedIconColor.withOpacity(0.14),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  alignment: Alignment.center,
-                  child: Icon(icon, size: 16, color: resolvedIconColor),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.w700,
-                      color: p.textPrimary,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            if (message != null && message!.trim().isNotEmpty) ...[
-              const SizedBox(height: 10),
-              Text(
-                message!,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  color: p.textSecondary,
-                  height: 1.45,
-                ),
+        child: Container(
+          width: 344,
+          padding: const EdgeInsets.fromLTRB(20, 18, 20, 16),
+          decoration: BoxDecoration(
+            color: isDark ? const Color(0xF51B1E28) : Colors.white,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: p.borderStrong, width: 0.9),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withOpacity(isDark ? 0.42 : 0.16),
+                blurRadius: 28,
+                offset: const Offset(0, 12),
               ),
             ],
-            const SizedBox(height: 16),
-            Wrap(
-              alignment: WrapAlignment.end,
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final action in actions) _buildActionButton(action, p),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    width: 28,
+                    height: 28,
+                    decoration: BoxDecoration(
+                      color: resolvedIconColor.withOpacity(0.14),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    alignment: Alignment.center,
+                    child: Icon(icon, size: 16, color: resolvedIconColor),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 3),
+                      child: Text(
+                        title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w700,
+                          color: p.textPrimary,
+                          height: 1.3,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (message != null && message!.trim().isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: _buildSelectableMessage(message!, p),
+                  ),
+                ),
               ],
-            ),
-          ],
+              const SizedBox(height: 16),
+              Wrap(
+                alignment: WrapAlignment.end,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final action in actions) _buildActionButton(action, p),
+                  ...customActionWidgets,
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );

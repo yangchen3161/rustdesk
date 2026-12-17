@@ -3,6 +3,7 @@ import 'dart:io' as io;
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -140,7 +141,8 @@ class _RemotePageState extends State<RemotePage>
   late final int _thumbnailSessionStoreGen =
       KapiPeerThumbnailStore.instance.globalGeneration;
 
-  var _blockableOverlayState = BlockableOverlayState();
+  final _blockableOverlayState = BlockableOverlayState();
+  bool _lastImageReady = false;
 
   final FocusNode _rawKeyFocusNode = FocusNode(debugLabel: "rawkeyFocusNode");
 
@@ -150,6 +152,7 @@ class _RemotePageState extends State<RemotePage>
   Timer? _autoFitResolutionDebounceTimer;
   String? _lastAutoFitAppliedKey;
   bool _autoFitListenerAttached = false;
+  bool _fileDropHovering = false;
 
   // We need `_instanceIdOnEnterOrLeaveImage4Toolbar` together with `_onEnterOrLeaveImage4Toolbar`
   // to identify the toolbar instance and its callback function.
@@ -655,8 +658,8 @@ class _RemotePageState extends State<RemotePage>
 
   Future<void> _maybeAutoFitLocalResolution() async {
     if (!mounted || _ffi.connType != ConnType.defaultConn) return;
-    if (widget.kapiJoinMode == 'view_only' ||
-        widget.kapiJoinMode == 'co_connect') {
+    final activeJoinMode = _ffi.ffiModel.kapiJoinMode ?? widget.kapiJoinMode;
+    if (activeJoinMode == 'view_only' || activeJoinMode == 'co_connect') {
       return;
     }
     if (!_ffi.ffiModel.keyboard || _ffi.ffiModel.viewOnly) return;
@@ -837,15 +840,6 @@ class _RemotePageState extends State<RemotePage>
     removeSharedStates(widget.id);
   }
 
-  Widget emptyOverlay() => BlockableOverlay(
-        /// the Overlay key will be set with _blockableOverlayState in BlockableOverlay
-        /// see override build() in [BlockableOverlay]
-        state: _blockableOverlayState,
-        underlying: Container(
-          color: Colors.transparent,
-        ),
-      );
-
   Widget buildBody(BuildContext context) {
     remoteToolbar(BuildContext context) => RemoteToolbar(
           id: widget.id,
@@ -889,10 +883,21 @@ class _RemotePageState extends State<RemotePage>
       );
     }
 
+    bool canDropFilesNow() =>
+        !isWeb &&
+        _isSelectedTab &&
+        _blockableOverlayState.middleBlocked.isFalse &&
+        _ffi.connType == ConnType.defaultConn &&
+        !_ffi.closed &&
+        _ffi.ffiModel.pi.isSet.isTrue &&
+        _ffi.ffiModel.waitForFirstImage.isFalse &&
+        !_ffi.ffiModel.viewOnly &&
+        _ffi.ffiModel.permissions['file'] != false;
+
     bodyWidget() {
-      return Stack(
-        children: [
-          Container(
+      final isZh = translate('Login') == '登录';
+
+      final Widget baseCanvas = Container(
               color: kColorCanvas,
               child: RawKeyFocusScope(
                   focusNode: _rawKeyFocusNode,
@@ -917,7 +922,137 @@ class _RemotePageState extends State<RemotePage>
                     }
                   },
                   inputModel: _ffi.inputModel,
-                  child: getBodyForDesktop(context))),
+                  child: getBodyForDesktop(context)));
+
+      Widget wrapDropTarget(Widget inner) {
+        if (isWeb || _ffi.connType != ConnType.defaultConn) {
+          return inner;
+        }
+        return ListenableBuilder(
+          listenable: _ffi.ffiModel,
+          child: inner,
+          builder: (_, child) => Obx(() {
+            // Read Rx observables unconditionally so GetX Obx stays subscribed
+            // to tab switches, blocking overlays, and first-image readiness.
+            final isSelected = _isSelectedTab;
+            final isMiddleBlocked = _blockableOverlayState.middleBlocked.value;
+            final isPeerSet = _ffi.ffiModel.pi.isSet.value;
+            final isWaitingImage = _ffi.ffiModel.waitForFirstImage.value;
+            final canDropFiles = !isWeb &&
+                isSelected &&
+                !isMiddleBlocked &&
+                _ffi.connType == ConnType.defaultConn &&
+                !_ffi.closed &&
+                isPeerSet &&
+                !isWaitingImage &&
+                !_ffi.ffiModel.viewOnly &&
+                _ffi.ffiModel.permissions['file'] != false;
+            return Stack(
+              children: [
+                DropTarget(
+                  enable: canDropFiles,
+                  onDragEntered: (_) {
+                    if (!canDropFilesNow() || !mounted) return;
+                    if (!_fileDropHovering) {
+                      setState(() => _fileDropHovering = true);
+                    }
+                  },
+                  onDragExited: (_) {
+                    if (!mounted) return;
+                    if (_fileDropHovering) {
+                      setState(() => _fileDropHovering = false);
+                    }
+                  },
+                  onDragDone: (detail) {
+                    if (!mounted) return;
+                    if (_fileDropHovering) {
+                      setState(() => _fileDropHovering = false);
+                    }
+                    if (!canDropFilesNow()) return;
+                    final paths = detail.files
+                        .map((f) => f.path)
+                        .where((p) => p.isNotEmpty)
+                        .toList(growable: false);
+                    if (paths.isEmpty) return;
+                    final connToken =
+                        bind.sessionGetConnToken(sessionId: _ffi.sessionId);
+                    final loginMethod = bind.sessionGetCommonSync(
+                          sessionId: _ffi.sessionId,
+                          key: 'login_method',
+                          param: '',
+                        ) ??
+                        widget.loginMethod;
+                    showToast(
+                      isZh
+                          ? '正在打开文件传输并发送 ${paths.length} 个项目…'
+                          : 'Transferring ${paths.length} item(s) to remote…',
+                    );
+                    unawaited(connect(
+                      context,
+                      widget.id,
+                      isFileTransfer: true,
+                      loginMethod: loginMethod,
+                      password: widget.password,
+                      isSharedPassword: widget.isSharedPassword,
+                      forceRelay: widget.forceRelay ?? false,
+                      connToken: connToken,
+                      autoSendPaths: paths,
+                    ));
+                  },
+                  child: child!,
+                ),
+                if (_fileDropHovering && canDropFiles)
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: Container(
+                        key: const Key('kapi_remote_file_drop_overlay'),
+                        color: const Color(0xA60B1020),
+                        padding: const EdgeInsets.all(24),
+                        child: Container(
+                          decoration: BoxDecoration(
+                            color: const Color(0x283B82F6),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: const Color(0xFF60A5FA),
+                              width: 2,
+                            ),
+                          ),
+                          child: Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.drive_folder_upload_rounded,
+                                  size: 40,
+                                  color: Color(0xFF93C5FD),
+                                ),
+                                const SizedBox(height: 10),
+                                Text(
+                                  isZh
+                                      ? '松开即可传输文件到远端电脑'
+                                      : 'Drop files to send to remote computer',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          }),
+        );
+      }
+
+      return Stack(
+        children: [
+          wrapDropTarget(baseCanvas),
           Positioned.fill(
             child: IgnorePointer(
               child: Obx(() => _ffi.ffiModel.waitForFirstImage.isTrue
@@ -927,26 +1062,21 @@ class _RemotePageState extends State<RemotePage>
           ),
           Stack(
             children: [
-              _ffi.ffiModel.pi.isSet.isTrue &&
-                      _ffi.ffiModel.waitForFirstImage.isTrue
-                  ? emptyOverlay()
-                  : () {
-                      if (!_ffi.ffiModel.isPeerAndroid) {
-                        return Offstage();
-                      } else {
-                        return Obx(() => Offstage(
-                              offstage: _ffi.dialogManager
-                                  .mobileActionsOverlayVisible.isFalse,
-                              child: Overlay(initialEntries: [
-                                makeMobileActionsOverlayEntry(
-                                  () => _ffi.dialogManager
-                                      .setMobileActionsOverlayVisible(false),
-                                  ffi: _ffi,
-                                )
-                              ]),
-                            ));
-                      }
-                    }(),
+              !_ffi.ffiModel.isPeerAndroid ||
+                      (_ffi.ffiModel.pi.isSet.isTrue &&
+                          _ffi.ffiModel.waitForFirstImage.isTrue)
+                  ? const Offstage()
+                  : Obx(() => Offstage(
+                        offstage: _ffi.dialogManager
+                            .mobileActionsOverlayVisible.isFalse,
+                        child: Overlay(initialEntries: [
+                          makeMobileActionsOverlayEntry(
+                            () => _ffi.dialogManager
+                                .setMobileActionsOverlayVisible(false),
+                            ffi: _ffi,
+                          )
+                        ]),
+                      )),
               // Use Overlay to enable rebuild every time on menu button click.
               // Hide toolbar when relative mouse mode is active to prevent
               // cursor from escaping to toolbar area.
@@ -981,7 +1111,6 @@ class _RemotePageState extends State<RemotePage>
                       ])
                     : remoteToolbar(context);
               }),
-              _ffi.ffiModel.pi.isSet.isFalse ? emptyOverlay() : Offstage(),
             ],
           ),
         ],
@@ -990,32 +1119,34 @@ class _RemotePageState extends State<RemotePage>
 
     return Scaffold(
       backgroundColor: Theme.of(context).colorScheme.background,
-      body: Obx(() {
-        final imageReady = _ffi.ffiModel.pi.isSet.isTrue &&
-            _ffi.ffiModel.waitForFirstImage.isFalse;
-        if (imageReady) {
-          // If the privacy mode(disable physical displays) is switched,
-          // we should not dismiss the dialog immediately.
-          if (DateTime.now().difference(togglePrivacyModeTime) >
-              const Duration(milliseconds: 3000)) {
-            // `dismissAll()` is to ensure that the state is clean.
-            // It's ok to call dismissAll() here.
-            _ffi.dialogManager.dismissAll();
-            // Recreate the block state to refresh the state.
-            _blockableOverlayState = BlockableOverlayState();
-            _blockableOverlayState.applyFfi(_ffi);
+      body: BlockableOverlay(
+        state: _blockableOverlayState,
+        underlying: Obx(() {
+          final imageReady = _ffi.ffiModel.pi.isSet.isTrue &&
+              _ffi.ffiModel.waitForFirstImage.isFalse;
+          final becameReady = imageReady && !_lastImageReady;
+          _lastImageReady = imageReady;
+          if (becameReady &&
+              DateTime.now().difference(togglePrivacyModeTime) >
+                  const Duration(milliseconds: 3000)) {
+            // Defer overlay mutation to post-frame so `dismissAll()` never
+            // mutates Overlay entries synchronously during build.
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              if (_ffi.ffiModel.pi.isSet.isTrue &&
+                  _ffi.ffiModel.waitForFirstImage.isFalse &&
+                  DateTime.now().difference(togglePrivacyModeTime) >
+                      const Duration(milliseconds: 3000)) {
+                _ffi.dialogManager.dismissAll();
+                _blockableOverlayState.setMiddleBlocked(false);
+              }
+            });
           }
-          // Block the whole `bodyWidget()` when dialog shows.
-          return BlockableOverlay(
-            underlying: bodyWidget(),
-            state: _blockableOverlayState,
-          );
-        } else {
-          // `_blockableOverlayState` is not recreated here.
-          // The toolbar's block state won't work properly when reconnecting, but that's okay.
+          // Keep BlockableOverlay at a constant tree depth across reconnects so
+          // toggling `waitForFirstImage` never unmounts/remounts the canvas.
           return bodyWidget();
-        }
-      }),
+        }),
+      ),
     );
   }
 

@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "ios", allow(dead_code))]
+
 use hbb_common::serde_derive::{Deserialize, Serialize};
 #[cfg(any(test, not(target_os = "ios")))]
 use serde_json::json;
@@ -8,6 +10,7 @@ use hbb_common::{config::Config, lazy_static, log};
 pub const KAPI_TAKEN_OVER_PREFIX: &str = "__kapi_taken_over__:";
 pub const KAPI_OCCUPIED_OWNER_CONFIRM_PREFIX: &str = "__kapi_occupied_owner_confirm__:";
 pub const KAPI_OCCUPIED_BY_OTHER_PREFIX: &str = "__kapi_occupied_by_other__:";
+pub const KAPI_PEER_JOINED_PREFIX: &str = "__kapi_peer_joined__:";
 pub const SESSION_COMMON_KEY_KAPI_FORCE_TAKEOVER: &str = "kapi_force_takeover";
 pub const SESSION_COMMON_KEY_KAPI_JOIN_MODE: &str = "kapi_join_mode";
 pub const KAPI_JOIN_MODE_TAKEOVER: &str = "takeover";
@@ -63,6 +66,12 @@ pub struct TakenOverPayload {
     pub by_name: String,
     pub by_platform: String,
     pub by_owner: bool,
+    #[serde(default = "default_true")]
+    pub same_account: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,6 +82,10 @@ pub struct OccupiedOwnerConfirmPayload {
     pub controller_platform: String,
     pub privacy_active: bool,
     pub is_legacy: bool,
+    #[serde(default)]
+    pub same_account: bool,
+    #[serde(default)]
+    pub session_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,6 +96,22 @@ pub struct OccupiedByOtherPayload {
     pub privacy_active: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerJoinedPayload {
+    pub by_name: String,
+    pub by_platform: String,
+    #[serde(default)]
+    pub by_actor_name: String,
+    #[serde(default)]
+    pub by_owner: bool,
+    #[serde(default)]
+    pub same_account: bool,
+    #[serde(default)]
+    pub view_only: bool,
+    #[serde(default)]
+    pub active_count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveRemoteSnapshot {
     pub conn_id: i32,
@@ -90,8 +119,10 @@ pub struct ActiveRemoteSnapshot {
     pub actor_username: String,
     pub actor_name: String,
     pub actor_scope: Option<String>,
+    pub controller_peer_id: String,
     pub controller_name: String,
     pub controller_platform: String,
+    pub is_same_session: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,29 +134,53 @@ pub enum TakeoverDecision {
         displaced_conn_ids: Vec<i32>,
         by_owner: bool,
     },
-    /// Join alongside existing live remote session(s) without displacing them.
+    /// Join alongside existing live remote session(s) without displacing unrelated peers.
+    /// When a same-device reconnect occurs while another device is co-connected,
+    /// `replaced_same_device_ids` lists only this device's own stale socket(s) to replace
+    /// cleanly without spamming other peers (`notify_peers = false`).
     AllowCoConnect {
         share_privacy: bool,
+        replaced_same_device_ids: Vec<i32>,
+        notify_peers: bool,
     },
     /// A strictly newer remote connection already superseded this handshake.
     SupersededByNewer,
-    /// Incoming owner must explicitly confirm before taking over another user's or legacy session.
+    /// Incoming controller must explicitly choose Takeover / CoConnect / ViewOnly
+    /// before joining an already-controlled host.
     RequireOwnerConfirm {
         occupant: ActiveRemoteSnapshot,
         privacy_active: bool,
+        same_account: bool,
+        session_count: usize,
     },
-    /// Incoming shared user cannot displace another user's or legacy session.
+    /// Incoming shared user cannot displace or join onto another user's or legacy session.
     RejectOccupiedByOther {
         occupant: ActiveRemoteSnapshot,
         privacy_active: bool,
     },
 }
 
+const MAX_DISPLAY_FIELD_CHARS: usize = 128;
+
+fn sanitize_display_field(raw: &str) -> String {
+    raw.trim().chars().take(MAX_DISPLAY_FIELD_CHARS).collect()
+}
+
 pub fn format_taken_over_close_reason(by_name: &str, by_platform: &str, by_owner: bool) -> String {
+    format_taken_over_close_reason_with_scope(by_name, by_platform, by_owner, true)
+}
+
+pub fn format_taken_over_close_reason_with_scope(
+    by_name: &str,
+    by_platform: &str,
+    by_owner: bool,
+    same_account: bool,
+) -> String {
     let payload = TakenOverPayload {
-        by_name: by_name.trim().to_owned(),
-        by_platform: by_platform.trim().to_owned(),
+        by_name: sanitize_display_field(by_name),
+        by_platform: sanitize_display_field(by_platform),
         by_owner,
+        same_account,
     };
     let encoded = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
     format!("{KAPI_TAKEN_OVER_PREFIX}{encoded}")
@@ -139,13 +194,24 @@ pub fn format_occupied_owner_confirm(
     occupant: &ActiveRemoteSnapshot,
     privacy_active: bool,
 ) -> String {
+    format_occupied_owner_confirm_with_context(occupant, privacy_active, false, 1)
+}
+
+pub fn format_occupied_owner_confirm_with_context(
+    occupant: &ActiveRemoteSnapshot,
+    privacy_active: bool,
+    same_account: bool,
+    session_count: usize,
+) -> String {
     let payload = OccupiedOwnerConfirmPayload {
-        actor_name: occupant.actor_name.clone(),
-        actor_username: occupant.actor_username.clone(),
-        controller_name: occupant.controller_name.clone(),
-        controller_platform: occupant.controller_platform.clone(),
+        actor_name: sanitize_display_field(&occupant.actor_name),
+        actor_username: sanitize_display_field(&occupant.actor_username),
+        controller_name: sanitize_display_field(&occupant.controller_name),
+        controller_platform: sanitize_display_field(&occupant.controller_platform),
         privacy_active,
         is_legacy: occupant.actor_user_id.is_none(),
+        same_account,
+        session_count: session_count.max(1),
     };
     let encoded = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
     format!("{KAPI_OCCUPIED_OWNER_CONFIRM_PREFIX}{encoded}")
@@ -157,8 +223,8 @@ pub fn strip_occupied_owner_confirm(raw: &str) -> Option<&str> {
 
 pub fn format_occupied_by_other(occupant: &ActiveRemoteSnapshot, privacy_active: bool) -> String {
     let payload = OccupiedByOtherPayload {
-        actor_name: occupant.actor_name.clone(),
-        actor_username: occupant.actor_username.clone(),
+        actor_name: sanitize_display_field(&occupant.actor_name),
+        actor_username: sanitize_display_field(&occupant.actor_username),
         is_owner_controlled: occupant.actor_scope.as_deref() == Some("owner"),
         privacy_active,
     };
@@ -170,10 +236,36 @@ pub fn strip_occupied_by_other(raw: &str) -> Option<&str> {
     raw.strip_prefix(KAPI_OCCUPIED_BY_OTHER_PREFIX)
 }
 
+pub fn format_peer_joined_details(
+    by_name: &str,
+    by_platform: &str,
+    by_actor_name: &str,
+    by_owner: bool,
+    same_account: bool,
+    view_only: bool,
+    active_count: usize,
+) -> String {
+    let payload = PeerJoinedPayload {
+        by_name: sanitize_display_field(by_name),
+        by_platform: sanitize_display_field(by_platform),
+        by_actor_name: sanitize_display_field(by_actor_name),
+        by_owner,
+        same_account,
+        view_only,
+        active_count: active_count.max(1),
+    };
+    let encoded = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+    format!("{KAPI_PEER_JOINED_PREFIX}{encoded}")
+}
+
+pub fn strip_peer_joined_details(raw: &str) -> Option<&str> {
+    raw.strip_prefix(KAPI_PEER_JOINED_PREFIX)
+}
+
 /// Evaluates whether an authenticated KapiDesk remote connection (`incoming_conn_id`,
 /// verified `incoming_actor_id`, verified `incoming_scope`) can connect normally,
-/// silently take over same-account sessions, co-connect alongside live sessions,
-/// force-take over as owner, or must prompt/reject when another user is controlling the host.
+/// auto-resume its own stale socket, co-connect alongside live sessions,
+/// force-take over, or must prompt/reject when another device or user is controlling the host.
 pub fn evaluate_remote_takeover(
     incoming_conn_id: i32,
     incoming_actor_id: &str,
@@ -182,10 +274,11 @@ pub fn evaluate_remote_takeover(
     live_remotes: &[ActiveRemoteSnapshot],
     privacy_active: bool,
 ) -> TakeoverDecision {
-    evaluate_remote_takeover_with_mode(
+    evaluate_remote_takeover_for_peer(
         incoming_conn_id,
         incoming_actor_id,
         incoming_scope,
+        "",
         incoming_force_takeover,
         JoinMode::Takeover,
         live_remotes,
@@ -202,16 +295,29 @@ pub fn evaluate_remote_takeover_with_mode(
     live_remotes: &[ActiveRemoteSnapshot],
     privacy_active: bool,
 ) -> TakeoverDecision {
-    // Monotonicity guard only applies in exclusive Takeover mode; co-connect allows
-    // multiple concurrent devices of the same account regardless of arrival order.
-    if !join_mode.is_co_connect()
-        && live_remotes.iter().any(|c| {
-            c.conn_id > incoming_conn_id && c.actor_user_id.as_deref() == Some(incoming_actor_id)
-        })
-    {
-        return TakeoverDecision::SupersededByNewer;
-    }
+    evaluate_remote_takeover_for_peer(
+        incoming_conn_id,
+        incoming_actor_id,
+        incoming_scope,
+        "",
+        incoming_force_takeover,
+        join_mode,
+        live_remotes,
+        privacy_active,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_remote_takeover_for_peer(
+    incoming_conn_id: i32,
+    incoming_actor_id: &str,
+    incoming_scope: &str,
+    incoming_controller_peer_id: &str,
+    incoming_force_takeover: bool,
+    join_mode: JoinMode,
+    live_remotes: &[ActiveRemoteSnapshot],
+    privacy_active: bool,
+) -> TakeoverDecision {
     if live_remotes.is_empty() {
         return TakeoverDecision::AllowNormal;
     }
@@ -226,15 +332,77 @@ pub fn evaluate_remote_takeover_with_mode(
         }
     }
 
+    let incoming_peer = incoming_controller_peer_id.trim();
+    let is_same_device_conn = |c: &ActiveRemoteSnapshot| -> bool {
+        c.actor_user_id.as_deref() == Some(incoming_actor_id)
+            && (c.is_same_session
+                || (!incoming_peer.is_empty()
+                    && !c.controller_peer_id.trim().is_empty()
+                    && c.controller_peer_id.trim() == incoming_peer))
+    };
+    let my_stale_conns: Vec<&ActiveRemoteSnapshot> = live_remotes
+        .iter()
+        .filter(|c| is_same_device_conn(c))
+        .collect();
+    let my_stale_ids: Vec<i32> = my_stale_conns.iter().map(|c| c.conn_id).collect();
+
+    // If this exact same authenticated device is reconnecting while its own prior socket is
+    // still registered (whether alone or alongside co-connected peers), enforce monotonicity
+    // against our own sockets and replace ONLY our own stale socket(s) without prompting or
+    // spamming other live peers with duplicate KapiPeerJoined banners.
+    if !incoming_force_takeover && !my_stale_ids.is_empty() {
+        if my_stale_conns.iter().any(|c| c.conn_id > incoming_conn_id) {
+            return TakeoverDecision::SupersededByNewer;
+        }
+        if my_stale_ids.len() == live_remotes.len() {
+            return TakeoverDecision::AllowTakeover {
+                displaced_conn_ids: my_stale_ids,
+                by_owner: false,
+            };
+        }
+        return TakeoverDecision::AllowCoConnect {
+            share_privacy: privacy_active,
+            replaced_same_device_ids: my_stale_ids,
+            notify_peers: false,
+        };
+    }
+
     if others.is_empty() {
         if join_mode.is_co_connect() {
             return TakeoverDecision::AllowCoConnect {
                 share_privacy: privacy_active,
+                replaced_same_device_ids: Vec::new(),
+                notify_peers: true,
             };
         }
-        return TakeoverDecision::AllowTakeover {
-            displaced_conn_ids: same_actor_ids,
-            by_owner: false,
+        if incoming_force_takeover {
+            // Monotonicity guard prevents an older racing takeover handshake from
+            // displacing a strictly newer same-account connection.
+            if live_remotes.iter().any(|c| {
+                c.conn_id > incoming_conn_id
+                    && c.actor_user_id.as_deref() == Some(incoming_actor_id)
+            }) {
+                return TakeoverDecision::SupersededByNewer;
+            }
+            return TakeoverDecision::AllowTakeover {
+                displaced_conn_ids: same_actor_ids,
+                by_owner: false,
+            };
+        }
+        // Another device of the same account is actively controlling the host and
+        // the incoming controller has not yet chosen Takeover / CoConnect / ViewOnly.
+        let primary_occupant = live_remotes
+            .iter()
+            .filter(|c| !is_same_device_conn(c))
+            .max_by_key(|c| c.conn_id)
+            .or_else(|| live_remotes.iter().max_by_key(|c| c.conn_id))
+            .cloned()
+            .unwrap_or_else(|| live_remotes[0].clone());
+        return TakeoverDecision::RequireOwnerConfirm {
+            occupant: primary_occupant,
+            privacy_active,
+            same_account: true,
+            session_count: live_remotes.len(),
         };
     }
 
@@ -248,6 +416,8 @@ pub fn evaluate_remote_takeover_with_mode(
         if join_mode.is_co_connect() {
             return TakeoverDecision::AllowCoConnect {
                 share_privacy: privacy_active,
+                replaced_same_device_ids: Vec::new(),
+                notify_peers: true,
             };
         }
         if incoming_force_takeover {
@@ -260,6 +430,8 @@ pub fn evaluate_remote_takeover_with_mode(
             TakeoverDecision::RequireOwnerConfirm {
                 occupant: primary_occupant,
                 privacy_active,
+                same_account: false,
+                session_count: live_remotes.len(),
             }
         }
     } else {
@@ -267,6 +439,108 @@ pub fn evaluate_remote_takeover_with_mode(
             occupant: primary_occupant,
             privacy_active,
         }
+    }
+}
+
+/// Evaluates whether an authenticated password / trusted-device / host-authorized remote
+/// connection can connect normally, auto-resume its own dropped session, co-connect
+/// alongside live sessions (notifying them), force-take over, or must prompt/reject.
+///
+/// Security invariant: an unverified password-only peer (not physically accepted at the host
+/// via CM Authorize / SwitchSides) can NEVER displace, co-connect into, or inherit an active
+/// Ed25519-verified `owner` session (prevents shared colleagues dropping their ticket to
+/// bypass `RejectOccupiedByOther`, lift Privacy Guard, or hijack an owner auto-unlocked Mac).
+pub fn evaluate_password_remote_join(
+    incoming_conn_id: i32,
+    incoming_force_takeover: bool,
+    join_mode: JoinMode,
+    from_host_authorize_or_switch: bool,
+    live_remotes: &[ActiveRemoteSnapshot],
+    privacy_active: bool,
+) -> TakeoverDecision {
+    if live_remotes.is_empty() {
+        return TakeoverDecision::AllowNormal;
+    }
+
+    let my_stale_conns: Vec<&ActiveRemoteSnapshot> = live_remotes
+        .iter()
+        .filter(|c| c.is_same_session && c.actor_user_id.is_none())
+        .collect();
+    let my_stale_ids: Vec<i32> = my_stale_conns.iter().map(|c| c.conn_id).collect();
+
+    // Monotonicity guard for racing same-session reconnects.
+    if !my_stale_ids.is_empty() && my_stale_conns.iter().any(|c| c.conn_id > incoming_conn_id) {
+        return TakeoverDecision::SupersededByNewer;
+    }
+
+    // Physical host user explicitly clicked Accept in CM (or SwitchSides): join alongside
+    // existing non-privacy sessions and notify live controllers without kicking them.
+    if from_host_authorize_or_switch {
+        return TakeoverDecision::AllowCoConnect {
+            share_privacy: false,
+            replaced_same_device_ids: my_stale_ids.clone(),
+            notify_peers: my_stale_ids.is_empty(),
+        };
+    }
+
+    // Fail-closed security boundary: never let a password-only peer displace, co-connect into,
+    // or inspect occupancy details of a verified `owner` Ed25519 session.
+    if let Some(owner_occ) = live_remotes
+        .iter()
+        .filter(|c| {
+            c.actor_scope.as_deref() == Some(crate::kapi_account_trust::TICKET_SCOPE_OWNER)
+        })
+        .max_by_key(|c| c.conn_id)
+    {
+        return TakeoverDecision::RejectOccupiedByOther {
+            occupant: owner_occ.clone(),
+            privacy_active,
+        };
+    }
+
+    // Same-session reconnect (alone or alongside other co-connected password sessions).
+    if !incoming_force_takeover && !my_stale_ids.is_empty() {
+        if my_stale_ids.len() == live_remotes.len() {
+            return TakeoverDecision::AllowTakeover {
+                displaced_conn_ids: my_stale_ids,
+                by_owner: false,
+            };
+        }
+        return TakeoverDecision::AllowCoConnect {
+            share_privacy: privacy_active,
+            replaced_same_device_ids: my_stale_ids,
+            notify_peers: false,
+        };
+    }
+
+    if join_mode.is_co_connect() {
+        return TakeoverDecision::AllowCoConnect {
+            share_privacy: privacy_active,
+            replaced_same_device_ids: Vec::new(),
+            notify_peers: true,
+        };
+    }
+
+    if incoming_force_takeover {
+        let all_live_ids = live_remotes.iter().map(|c| c.conn_id).collect();
+        return TakeoverDecision::AllowTakeover {
+            displaced_conn_ids: all_live_ids,
+            by_owner: false,
+        };
+    }
+
+    let primary_occupant = live_remotes
+        .iter()
+        .filter(|c| !c.is_same_session)
+        .max_by_key(|c| c.conn_id)
+        .or_else(|| live_remotes.iter().max_by_key(|c| c.conn_id))
+        .cloned()
+        .unwrap_or_else(|| live_remotes[0].clone());
+    TakeoverDecision::RequireOwnerConfirm {
+        occupant: primary_occupant,
+        privacy_active,
+        same_account: false,
+        session_count: live_remotes.len(),
     }
 }
 
@@ -495,8 +769,10 @@ mod tests {
             actor_username: actor.unwrap_or("").to_owned(),
             actor_name: actor.unwrap_or("").to_owned(),
             actor_scope: scope.map(|s| s.to_owned()),
+            controller_peer_id: format!("peer-{conn_id}"),
             controller_name: ctrl_name.to_owned(),
             controller_platform: "macOS".to_owned(),
+            is_same_session: false,
         }
     }
 
@@ -509,19 +785,95 @@ mod tests {
     }
 
     #[test]
-    fn same_actor_silently_takes_over_for_both_owner_and_shared() {
+    fn same_actor_second_device_requires_confirm_while_same_device_auto_resumes() {
         let existing = vec![snap(5, Some("u_alice"), Some("owner"), "MacBook")];
+        // Second device of same owner without explicit choice must prompt (not silently steal/co-connect).
         assert_eq!(
-            evaluate_remote_takeover(10, "u_alice", "owner", false, &existing, true),
+            evaluate_remote_takeover_for_peer(
+                10,
+                "u_alice",
+                "owner",
+                "peer-iphone",
+                false,
+                JoinMode::Takeover,
+                &existing,
+                true,
+            ),
+            TakeoverDecision::RequireOwnerConfirm {
+                occupant: existing[0].clone(),
+                privacy_active: true,
+                same_account: true,
+                session_count: 1,
+            }
+        );
+
+        // Same device reconnecting (matching controller_peer_id) seamlessly replaces its own socket.
+        assert_eq!(
+            evaluate_remote_takeover_for_peer(
+                10,
+                "u_alice",
+                "owner",
+                "peer-5",
+                false,
+                JoinMode::Takeover,
+                &existing,
+                true,
+            ),
             TakeoverDecision::AllowTakeover {
                 displaced_conn_ids: vec![5],
                 by_owner: false,
             }
         );
 
+        // Explicit force takeover from second device succeeds cleanly.
+        assert_eq!(
+            evaluate_remote_takeover_for_peer(
+                10,
+                "u_alice",
+                "owner",
+                "peer-iphone",
+                true,
+                JoinMode::Takeover,
+                &existing,
+                true,
+            ),
+            TakeoverDecision::AllowTakeover {
+                displaced_conn_ids: vec![5],
+                by_owner: false,
+            }
+        );
+
+        // Shared user's second device also requires confirmation before displacing their first device.
         let shared_existing = vec![snap(6, Some("u_bob"), Some("shared"), "Bob-Win")];
         assert_eq!(
-            evaluate_remote_takeover(11, "u_bob", "shared", false, &shared_existing, true),
+            evaluate_remote_takeover_for_peer(
+                11,
+                "u_bob",
+                "shared",
+                "peer-bob-phone",
+                false,
+                JoinMode::Takeover,
+                &shared_existing,
+                true,
+            ),
+            TakeoverDecision::RequireOwnerConfirm {
+                occupant: shared_existing[0].clone(),
+                privacy_active: true,
+                same_account: true,
+                session_count: 1,
+            }
+        );
+        assert_eq!(
+            evaluate_remote_takeover_for_peer(
+                11,
+                "u_bob",
+                "shared",
+                "peer-bob-phone",
+                true,
+                JoinMode::Takeover,
+                &shared_existing,
+                true,
+            ),
             TakeoverDecision::AllowTakeover {
                 displaced_conn_ids: vec![6],
                 by_owner: false,
@@ -537,6 +889,8 @@ mod tests {
             TakeoverDecision::RequireOwnerConfirm {
                 occupant: existing[0].clone(),
                 privacy_active: true,
+                same_account: false,
+                session_count: 1,
             }
         );
         assert_eq!(
@@ -556,6 +910,8 @@ mod tests {
             TakeoverDecision::RequireOwnerConfirm {
                 occupant: existing[0].clone(),
                 privacy_active: false,
+                same_account: false,
+                session_count: 1,
             }
         );
         assert_eq!(
@@ -580,10 +936,24 @@ mod tests {
     }
 
     #[test]
-    fn strictly_newer_same_actor_supersedes_older_handshake() {
+    fn strictly_newer_same_actor_supersedes_older_takeover_handshake() {
         let existing = vec![snap(20, Some("u_alice"), Some("owner"), "iPhone")];
         assert_eq!(
-            evaluate_remote_takeover(15, "u_alice", "owner", false, &existing, true),
+            evaluate_remote_takeover(15, "u_alice", "owner", true, &existing, true),
+            TakeoverDecision::SupersededByNewer
+        );
+        // Same device reconnecting out-of-order is also superseded instead of kicking newer self.
+        assert_eq!(
+            evaluate_remote_takeover_for_peer(
+                15,
+                "u_alice",
+                "owner",
+                "peer-20",
+                false,
+                JoinMode::Takeover,
+                &existing,
+                true,
+            ),
             TakeoverDecision::SupersededByNewer
         );
     }
@@ -618,6 +988,8 @@ mod tests {
             TakeoverDecision::RequireOwnerConfirm {
                 occupant: colleague_c[0].clone(),
                 privacy_active: false,
+                same_account: false,
+                session_count: 1,
             }
         );
 
@@ -628,6 +1000,107 @@ mod tests {
             TakeoverDecision::AllowTakeover {
                 displaced_conn_ids: vec![20],
                 by_owner: true,
+            }
+        );
+    }
+
+    #[test]
+    fn password_remote_join_blocks_verified_owner_and_prompts_other_password_peers() {
+        assert_eq!(
+            evaluate_password_remote_join(10, false, JoinMode::Takeover, false, &[], false),
+            TakeoverDecision::AllowNormal
+        );
+
+        // Verified owner session: password-only peer MUST fail-closed (even with force or co-connect).
+        let owner_existing = vec![snap(8, Some("u_alice"), Some("owner"), "Alice-Mac")];
+        assert_eq!(
+            evaluate_password_remote_join(10, true, JoinMode::Takeover, false, &owner_existing, true),
+            TakeoverDecision::RejectOccupiedByOther {
+                occupant: owner_existing[0].clone(),
+                privacy_active: true,
+            }
+        );
+        assert_eq!(
+            evaluate_password_remote_join(10, false, JoinMode::CoConnect, false, &owner_existing, true),
+            TakeoverDecision::RejectOccupiedByOther {
+                occupant: owner_existing[0].clone(),
+                privacy_active: true,
+            }
+        );
+        // Host physical click-accept / SwitchSides joins alongside without kicking owner.
+        assert_eq!(
+            evaluate_password_remote_join(10, false, JoinMode::CoConnect, true, &owner_existing, false),
+            TakeoverDecision::AllowCoConnect {
+                share_privacy: false,
+                replaced_same_device_ids: vec![],
+                notify_peers: true,
+            }
+        );
+
+        // Non-owner password/legacy occupant: prompts by default, allows explicit takeover or co-connect.
+        let legacy_existing = vec![snap(8, None, None, "Win-PC")];
+        assert_eq!(
+            evaluate_password_remote_join(10, false, JoinMode::Takeover, false, &legacy_existing, false),
+            TakeoverDecision::RequireOwnerConfirm {
+                occupant: legacy_existing[0].clone(),
+                privacy_active: false,
+                same_account: false,
+                session_count: 1,
+            }
+        );
+        assert_eq!(
+            evaluate_password_remote_join(10, true, JoinMode::Takeover, false, &legacy_existing, true),
+            TakeoverDecision::AllowTakeover {
+                displaced_conn_ids: vec![8],
+                by_owner: false,
+            }
+        );
+        assert_eq!(
+            evaluate_password_remote_join(10, false, JoinMode::CoConnect, false, &legacy_existing, true),
+            TakeoverDecision::AllowCoConnect {
+                share_privacy: true,
+                replaced_same_device_ids: vec![],
+                notify_peers: true,
+            }
+        );
+        assert_eq!(
+            evaluate_password_remote_join(10, false, JoinMode::ViewOnly, false, &legacy_existing, false),
+            TakeoverDecision::AllowCoConnect {
+                share_privacy: false,
+                replaced_same_device_ids: vec![],
+                notify_peers: true,
+            }
+        );
+
+        // Exact same password session reconnecting auto-resumes cleanly (and rejects out-of-order older conn).
+        let mut same_sess = snap(8, None, None, "Win-PC");
+        same_sess.is_same_session = true;
+        assert_eq!(
+            evaluate_password_remote_join(12, false, JoinMode::Takeover, false, &[same_sess.clone()], false),
+            TakeoverDecision::AllowTakeover {
+                displaced_conn_ids: vec![8],
+                by_owner: false,
+            }
+        );
+        assert_eq!(
+            evaluate_password_remote_join(5, false, JoinMode::Takeover, false, &[same_sess.clone()], false),
+            TakeoverDecision::SupersededByNewer
+        );
+        // Same password session reconnecting while another peer is co-connected replaces only its own socket.
+        let other_pw = snap(9, None, None, "Mac-Guest");
+        assert_eq!(
+            evaluate_password_remote_join(
+                12,
+                false,
+                JoinMode::Takeover,
+                false,
+                &[same_sess, other_pw],
+                false,
+            ),
+            TakeoverDecision::AllowCoConnect {
+                share_privacy: false,
+                replaced_same_device_ids: vec![8],
+                notify_peers: false,
             }
         );
     }
@@ -685,9 +1158,11 @@ mod tests {
             ),
             TakeoverDecision::AllowCoConnect {
                 share_privacy: true,
+                replaced_same_device_ids: vec![],
+                notify_peers: true,
             }
         );
-        // Out-of-order conn_id in CoConnect still joins cleanly instead of SupersededByNewer.
+        // Out-of-order conn_id in CoConnect from a different device still joins cleanly.
         assert_eq!(
             evaluate_remote_takeover_with_mode(
                 3,
@@ -700,6 +1175,48 @@ mod tests {
             ),
             TakeoverDecision::AllowCoConnect {
                 share_privacy: false,
+                replaced_same_device_ids: vec![],
+                notify_peers: true,
+            }
+        );
+        // Same device reconnecting while another device is co-connected replaces only its own
+        // stale socket and does NOT prompt or spam the other peer with KapiPeerJoined.
+        let pair = vec![
+            snap(5, Some("u_alice"), Some("owner"), "MacBook"),
+            snap(6, Some("u_alice"), Some("owner"), "iPhone"),
+        ];
+        assert_eq!(
+            evaluate_remote_takeover_for_peer(
+                15,
+                "u_alice",
+                "owner",
+                "peer-5",
+                false,
+                JoinMode::Takeover,
+                &pair,
+                true,
+            ),
+            TakeoverDecision::AllowCoConnect {
+                share_privacy: true,
+                replaced_same_device_ids: vec![5],
+                notify_peers: false,
+            }
+        );
+        assert_eq!(
+            evaluate_remote_takeover_for_peer(
+                16,
+                "u_alice",
+                "owner",
+                "peer-6",
+                false,
+                JoinMode::CoConnect,
+                &pair,
+                true,
+            ),
+            TakeoverDecision::AllowCoConnect {
+                share_privacy: true,
+                replaced_same_device_ids: vec![6],
+                notify_peers: false,
             }
         );
         // Owner can co-connect alongside a colleague's session without kicking them.
@@ -716,6 +1233,8 @@ mod tests {
             ),
             TakeoverDecision::AllowCoConnect {
                 share_privacy: true,
+                replaced_same_device_ids: vec![],
+                notify_peers: true,
             }
         );
         // Shared colleague still cannot co-connect onto owner's active session.
@@ -758,17 +1277,37 @@ mod tests {
         assert!(!parsed.by_owner);
 
         let occ = snap(8, Some("u_bob"), Some("shared"), "Bob-Win");
-        let confirm_raw = format_occupied_owner_confirm(&occ, true);
+        let confirm_raw = format_occupied_owner_confirm_with_context(&occ, true, true, 2);
         let confirm: OccupiedOwnerConfirmPayload =
             serde_json::from_str(strip_occupied_owner_confirm(&confirm_raw).unwrap()).unwrap();
         assert_eq!(confirm.actor_name, "u_bob");
         assert!(confirm.privacy_active);
         assert!(!confirm.is_legacy);
+        assert!(confirm.same_account);
+        assert_eq!(confirm.session_count, 2);
 
         let other_raw = format_occupied_by_other(&occ, false);
         let other: OccupiedByOtherPayload =
             serde_json::from_str(strip_occupied_by_other(&other_raw).unwrap()).unwrap();
         assert_eq!(other.actor_username, "u_bob");
         assert!(!other.is_owner_controlled);
+
+        let joined_raw = format_peer_joined_details(
+            "Alice iPhone",
+            "iOS",
+            "Alice",
+            false,
+            true,
+            true,
+            2,
+        );
+        let joined: PeerJoinedPayload =
+            serde_json::from_str(strip_peer_joined_details(&joined_raw).unwrap()).unwrap();
+        assert_eq!(joined.by_name, "Alice iPhone");
+        assert_eq!(joined.by_platform, "iOS");
+        assert_eq!(joined.by_actor_name, "Alice");
+        assert!(joined.same_account);
+        assert!(joined.view_only);
+        assert_eq!(joined.active_count, 2);
     }
 }

@@ -13,8 +13,10 @@ fi
 APP_PATH="/Applications/KapiDesk.app"
 DAEMON_LABEL="com.carriez.RustDesk_service"
 AGENT_LABEL="com.carriez.RustDesk_server"
+TRAY_LABEL="work.kapi.kapidesk.tray"
 DAEMON_PLIST="/Library/LaunchDaemons/${DAEMON_LABEL}.plist"
 SYSTEM_AGENT_PLIST="/Library/LaunchAgents/${AGENT_LABEL}.plist"
+SYSTEM_TRAY_PLIST="/Library/LaunchAgents/${TRAY_LABEL}.plist"
 STATE_DIR="/private/var/run/kapidesk-pkg-install"
 STATE_FILE="${STATE_DIR}/state"
 
@@ -38,6 +40,18 @@ elif [ -n "$CONSOLE_HOME" ] && [ -f "${CONSOLE_HOME}/Library/LaunchAgents/${AGEN
   AGENT_PLIST_PATH="${CONSOLE_HOME}/Library/LaunchAgents/${AGENT_LABEL}.plist"
 fi
 
+# Detect whether the user explicitly persisted stop-service = 'Y' before install/upgrade.
+STOP_SERVICE=0
+CHECK_CFG=""
+if [ -n "$CONSOLE_HOME" ] && [ -f "${CONSOLE_HOME}/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml" ] && [ ! -L "${CONSOLE_HOME}/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml" ]; then
+  CHECK_CFG="${CONSOLE_HOME}/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml"
+elif [ -f "/var/root/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml" ] && [ ! -L "/var/root/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml" ]; then
+  CHECK_CFG="/var/root/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml"
+fi
+if [ -n "$CHECK_CFG" ] && /usr/bin/grep -Eiq "^[[:space:]]*stop-service[[:space:]]*=[[:space:]]*['\"]?(Y|true|1)['\"]?[[:space:]]*(#.*)?$" "$CHECK_CFG" 2>/dev/null; then
+  STOP_SERVICE=1
+fi
+
 # Detect whether the desktop GUI was running before upgrade.
 UI_WAS=0
 PREFIX="${APP_PATH}/Contents/MacOS/"
@@ -47,7 +61,10 @@ UI_PIDS="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$PREFIX" '{
   if (substr($0, 1, length(pfx)) != pfx) next
   rest = substr($0, length(pfx) + 1)
   if (rest == "service" || index(rest, "service ") == 1) next
-  if (rest ~ /(^|[[:space:]])--(server|tray|cm)([[:space:]]|$)/) next
+  if (rest == "kapidesk-daemon" || index(rest, "kapidesk-daemon ") == 1) next
+  if (rest == "kapidesk-agent" || index(rest, "kapidesk-agent ") == 1) next
+  if (rest == "kapidesk-tray" || index(rest, "kapidesk-tray ") == 1) next
+  if (rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm)([[:space:]]|$)/) next
   print pid
 }' || true)"
 if [ -n "$UI_PIDS" ]; then
@@ -58,23 +75,8 @@ if [ -n "$UI_PIDS" ]; then
   fi
 fi
 
-# Stop LaunchAgent if loaded (never use `unload -w` which permanently disables).
-AGENT_WAS=0
-if [ -n "$CONSOLE_UID" ] && /bin/launchctl print "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1; then
-  AGENT_WAS=1
-  log "stopping gui/${CONSOLE_UID}/${AGENT_LABEL}"
-  /bin/launchctl bootout "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1 || true
-  j=0
-  while [ "$j" -lt 10 ]; do
-    if ! /bin/launchctl print "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1; then
-      break
-    fi
-    /bin/sleep 0.2
-    j=$((j + 1))
-  done
-fi
-
-# Stop LaunchDaemon if loaded (never use `unload -w`).
+# Stop LaunchDaemon FIRST so its watchdog cannot respawn LaunchAgents mid-bootout
+# (never use `unload -w` which permanently disables).
 DAEMON_WAS=0
 if [ -f "$DAEMON_PLIST" ] && /bin/launchctl print "system/${DAEMON_LABEL}" >/dev/null 2>&1; then
   DAEMON_WAS=1
@@ -88,6 +90,56 @@ if [ -f "$DAEMON_PLIST" ] && /bin/launchctl print "system/${DAEMON_LABEL}" >/dev
     /bin/sleep 0.2
     j=$((j + 1))
   done
+fi
+
+# Stop LaunchAgent(s) across active console user, any other logged-in GUI users,
+# and LoginWindow (never use `unload -w` which permanently disables).
+ALL_UIDS=""
+if [ -n "$CONSOLE_UID" ]; then
+  ALL_UIDS="$CONSOLE_UID"
+fi
+for uid_candidate in $(/bin/ps -axo uid=,command= | /usr/bin/awk -v pfx="$PREFIX" '{
+  uid=$1
+  sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+  if (substr($0, 1, length(pfx)) == pfx && uid ~ /^[0-9]+$/) print uid
+}' | /usr/bin/sort -u || true); do
+  case " $ALL_UIDS " in
+    *" $uid_candidate "*) ;;
+    *) ALL_UIDS="${ALL_UIDS:+$ALL_UIDS }$uid_candidate" ;;
+  esac
+done
+
+AGENT_WAS=0
+for u in $ALL_UIDS; do
+  if [ "$u" = "0" ]; then
+    /bin/launchctl bootout "user/0/${AGENT_LABEL}" >/dev/null 2>&1 || true
+    /bin/launchctl bootout "system/${AGENT_LABEL}" >/dev/null 2>&1 || true
+    continue
+  fi
+  if /bin/launchctl print "gui/${u}/${TRAY_LABEL}" >/dev/null 2>&1; then
+    log "stopping gui/${u}/${TRAY_LABEL}"
+    /bin/launchctl bootout "gui/${u}/${TRAY_LABEL}" >/dev/null 2>&1 || true
+  fi
+  if /bin/launchctl print "gui/${u}/${AGENT_LABEL}" >/dev/null 2>&1; then
+    if [ "$u" = "$CONSOLE_UID" ]; then
+      AGENT_WAS=1
+    fi
+    log "stopping gui/${u}/${AGENT_LABEL}"
+    /bin/launchctl bootout "gui/${u}/${AGENT_LABEL}" >/dev/null 2>&1 || true
+    j=0
+    while [ "$j" -lt 10 ]; do
+      if ! /bin/launchctl print "gui/${u}/${AGENT_LABEL}" >/dev/null 2>&1; then
+        break
+      fi
+      /bin/sleep 0.2
+      j=$((j + 1))
+    done
+  fi
+done
+# Also unload any LoginWindow agent instance when installer runs at LoginWindow.
+/bin/launchctl bootout "user/0/${AGENT_LABEL}" >/dev/null 2>&1 || true
+if [ -f "$SYSTEM_AGENT_PLIST" ] && [ ! -L "$SYSTEM_AGENT_PLIST" ]; then
+  /bin/launchctl unload -S LoginWindow "$SYSTEM_AGENT_PLIST" >/dev/null 2>&1 || true
 fi
 
 # Terminate any remaining processes running out of /Applications/KapiDesk.app.
@@ -130,7 +182,9 @@ fi
 DAEMON_WAS=${DAEMON_WAS}
 AGENT_WAS=${AGENT_WAS}
 UI_WAS=${UI_WAS}
+STOP_SERVICE=${STOP_SERVICE}
 CONSOLE_UID=${CONSOLE_UID}
+CONSOLE_HOME=${CONSOLE_HOME}
 AGENT_PLIST_PATH=${AGENT_PLIST_PATH}
 EOF
 /bin/chmod 0600 "$STATE_FILE"

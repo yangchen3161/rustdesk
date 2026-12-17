@@ -109,10 +109,35 @@ Future<bool> _writeKapiAccountTrustOption(
 Future<void> applyKapiAccountTrustPayload(
   Map<String, dynamic>? payload, {
   Future<void> Function(String key, String value)? setOptionOverride,
+  String Function(String key)? getOptionOverride,
+  Future<bool> Function()? optionSyncedOverride,
   DateTime? now,
 }) async {
   final encoded = parseKapiAccountTrustJson(payload);
   if (encoded == null) return;
+  // Never skip daemon revocation (`encoded.isEmpty`) or retry of a pending write;
+  // skip redundant strict-IPC writes only when a non-empty payload matches a
+  // daemon-synced option snapshot (not stale unsynced GUI-local config).
+  if (encoded.isNotEmpty &&
+      _pendingKapiAccountTrustWrite == null &&
+      (setOptionOverride == null || getOptionOverride != null)) {
+    try {
+      final synced = optionSyncedOverride != null
+          ? await optionSyncedOverride()
+          : await bind.optionSynced();
+      if (synced) {
+        final current = getOptionOverride != null
+            ? getOptionOverride(kOptionKapiAccountTrust)
+            : bind.mainGetOptionSync(key: kOptionKapiAccountTrust);
+        if (current == encoded) {
+          _lastKapiAccountTrustRefreshAt = now ?? DateTime.now();
+          return;
+        }
+      }
+    } catch (_) {
+      // Fall through to explicit write if read fails.
+    }
+  }
   final ok = await _writeKapiAccountTrustOption(
     encoded,
     setOptionOverride: setOptionOverride,

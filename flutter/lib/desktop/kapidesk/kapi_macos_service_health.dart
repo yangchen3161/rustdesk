@@ -100,6 +100,22 @@ KapiMacDaemonState inspectKapiMacDaemonState({
     }
     if (normalizedBundle.isEmpty || !exePath.startsWith('$normalizedBundle/')) {
       sawLegacy = true;
+      continue;
+    }
+    final isPhase2Bundle =
+        fileExists('$normalizedBundle/Contents/MacOS/kapidesk-agent') &&
+            fileExists('$normalizedBundle/Contents/MacOS/kapidesk-daemon');
+    if (isPhase2Bundle) {
+      final isDaemonPlist = plistPath == kMacLaunchDaemonPlistPath;
+      final expectedSuffix = isDaemonPlist
+          ? '/Contents/MacOS/kapidesk-daemon'
+          : '/Contents/MacOS/kapidesk-agent';
+      final expectedMach = isDaemonPlist
+          ? 'work.kapi.kapidesk.daemon'
+          : 'work.kapi.kapidesk.agent';
+      if (!exePath.endsWith(expectedSuffix) || !body.contains(expectedMach)) {
+        sawLegacy = true;
+      }
     }
   }
 

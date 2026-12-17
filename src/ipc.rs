@@ -86,8 +86,98 @@ use ipc_fs::{
 #[cfg(all(target_os = "linux", feature = "drm"))]
 use ipc_fs::remove_ipc_entry_via_secure_parent_fd;
 use parity_tokio_ipc::{
-    Connection as Conn, ConnectionClient as ConnClient, Endpoint, Incoming, SecurityAttributes,
+    Connection as Conn, ConnectionClient as ParityConnClient, Endpoint, Incoming,
+    SecurityAttributes,
 };
+
+#[cfg(not(target_os = "macos"))]
+pub type ConnClient = ParityConnClient;
+
+/// On macOS, local IPC clients prefer in-kernel MachServices/XPC (`socketpair`
+/// fd transferred over XPC, surviving read-only or 0-byte full `/tmp`) and
+/// seamlessly fall back to Unix domain sockets for dev/legacy compatibility.
+#[cfg(target_os = "macos")]
+pub enum MacIpcClient {
+    Unix(ParityConnClient),
+    Xpc(tokio::net::UnixStream),
+}
+
+#[cfg(target_os = "macos")]
+pub type ConnClient = MacIpcClient;
+
+#[cfg(target_os = "macos")]
+impl std::os::unix::io::AsRawFd for MacIpcClient {
+    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+        match self {
+            MacIpcClient::Unix(c) => c.as_raw_fd(),
+            MacIpcClient::Xpc(s) => s.as_raw_fd(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl AsyncRead for MacIpcClient {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            MacIpcClient::Unix(c) => std::pin::Pin::new(c).poll_read(cx, buf),
+            MacIpcClient::Xpc(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl AsyncWrite for MacIpcClient {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            MacIpcClient::Unix(c) => std::pin::Pin::new(c).poll_write(cx, buf),
+            MacIpcClient::Xpc(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            MacIpcClient::Unix(c) => std::pin::Pin::new(c).poll_flush(cx),
+            MacIpcClient::Xpc(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            MacIpcClient::Unix(c) => std::pin::Pin::new(c).poll_shutdown(cx),
+            MacIpcClient::Xpc(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn connect_xpc_mach_service(
+    service_name: String,
+    privileged_daemon: bool,
+    ms_timeout: u64,
+) -> ResultType<ConnectionTmpl<MacIpcClient>> {
+    let clamped_ms = ms_timeout.clamp(200, 3_000);
+    let std_stream = tokio::task::spawn_blocking(move || {
+        kapidesk_xpc::open_ipc_stream(&service_name, privileged_daemon, clamped_ms)
+    })
+    .await
+    .map_err(|e| hbb_common::anyhow::anyhow!("xpc join error: {e}"))??;
+    let tokio_stream = tokio::net::UnixStream::from_std(std_stream)?;
+    Ok(ConnectionTmpl::new(MacIpcClient::Xpc(tokio_stream)))
+}
 use serde_derive::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::cell::Cell;
@@ -150,11 +240,34 @@ pub async fn connect_service(ms_timeout: u64) -> ResultType<ConnectionTmpl<ConnC
 pub(crate) async fn connect_root_service(
     ms_timeout: u64,
 ) -> ResultType<ConnectionTmpl<ConnClient>> {
-    let connection = connect_with_path(ms_timeout, &Config::ipc_path(crate::POSTFIX_SERVICE))
+    #[cfg(target_os = "macos")]
+    {
+        // Prefer kernel MachServices/XPC (`work.kapi.kapidesk.daemon` with
+        // XPC_CONNECTION_MACH_SERVICE_PRIVILEGED + euid == 0 verification) so
+        // root control-plane IPC works even when `/tmp` is unwritable or full.
+        if let Ok(conn) = connect_xpc_mach_service(
+            kapidesk_xpc::active_daemon_mach_service(),
+            true,
+            ms_timeout,
+        )
         .await
-        .map_err(crate::trusted_devices::authority::Unavailable)?;
-    ipc_auth::verify_service_uid(connection.peer_uid())?;
-    Ok(connection)
+        {
+            return Ok(conn);
+        }
+        let connection = connect_with_path(ms_timeout, &Config::ipc_path(crate::POSTFIX_SERVICE))
+            .await
+            .map_err(crate::trusted_devices::authority::Unavailable)?;
+        ipc_auth::verify_service_uid(connection.peer_uid())?;
+        return Ok(ConnectionTmpl::new(MacIpcClient::Unix(connection.into_inner())));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let connection = connect_with_path(ms_timeout, &Config::ipc_path(crate::POSTFIX_SERVICE))
+            .await
+            .map_err(crate::trusted_devices::authority::Unavailable)?;
+        ipc_auth::verify_service_uid(connection.peer_uid())?;
+        Ok(connection)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -382,6 +495,17 @@ pub enum Data {
         by_name: String,
         by_platform: String,
         by_owner: bool,
+        same_account: bool,
+    },
+    KapiPeerJoined {
+        by_conn_id: i32,
+        by_name: String,
+        by_platform: String,
+        by_actor_name: String,
+        by_owner: bool,
+        same_account: bool,
+        view_only: bool,
+        active_count: usize,
     },
     KapiRemoteDisconnect,
     #[cfg(windows)]
@@ -722,12 +846,77 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
     }
 }
 
+/// Classifies IPC listener startup errors that stem from host filesystem/storage
+/// exhaustion or directory permissions (e.g. `ENOSPC`, `EROFS`, `EIO`, `EACCES`,
+/// `EDQUOT`) rather than another live server already owning the socket.
+///
+/// When true (and no rival live listener responds on the socket), `--server`
+/// must stay alive so `RendezvousMediator` remains reachable remotely (for
+/// example, allowing an administrator to connect in and free disk space) while
+/// retrying IPC startup with exponential backoff in the background.
+pub(crate) fn is_ipc_storage_or_permission_error(err: &hbb_common::anyhow::Error) -> bool {
+    for cause in err.chain() {
+        let Some(io_err) = cause.downcast_ref::<std::io::Error>() else {
+            continue;
+        };
+        if io_err.kind() == std::io::ErrorKind::AddrInUse {
+            return false;
+        }
+        if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+            return true;
+        }
+        if let Some(code) = io_err.raw_os_error() {
+            #[cfg(unix)]
+            {
+                if matches!(
+                    code,
+                    hbb_common::libc::ENOSPC
+                        | hbb_common::libc::EROFS
+                        | hbb_common::libc::EIO
+                        | hbb_common::libc::EACCES
+                        | hbb_common::libc::EPERM
+                        | hbb_common::libc::EDQUOT
+                        | hbb_common::libc::EMFILE
+                        | hbb_common::libc::ENFILE
+                ) {
+                    return true;
+                }
+            }
+            #[cfg(windows)]
+            {
+                // ERROR_ACCESS_DENIED (5), ERROR_WRITE_PROTECT (19),
+                // ERROR_HANDLE_DISK_FULL (39), ERROR_DISK_FULL (112)
+                if matches!(code, 5 | 19 | 39 | 112) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Synchronous liveness probe used after an IPC bind/setup failure to distinguish
+/// a genuine rival server holding the Unix domain socket from storage/permission
+/// failures where no active listener is bound.
+pub(crate) fn is_existing_listener_alive_sync(postfix: &str) -> bool {
+    #[cfg(unix)]
+    {
+        let path = Config::ipc_path(postfix);
+        std::os::unix::net::UnixStream::connect(&path).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = postfix;
+        false
+    }
+}
+
 pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
     let path = Config::ipc_path(postfix);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let should_scrub_parent_entries = ensure_secure_ipc_parent_dir(&path, postfix)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let existing_listener_alive = check_pid(postfix).await;
+    let existing_listener_alive = check_pid(postfix).await?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if should_scrub_parent_entries_after_check_pid(
         should_scrub_parent_entries,
@@ -1491,7 +1680,10 @@ where
 }
 
 #[inline]
-async fn connect_with_path(ms_timeout: u64, path: &str) -> ResultType<ConnectionTmpl<ConnClient>> {
+async fn connect_with_path(
+    ms_timeout: u64,
+    path: &str,
+) -> ResultType<ConnectionTmpl<ParityConnClient>> {
     let client = timeout(ms_timeout, Endpoint::connect(path)).await??;
     Ok(ConnectionTmpl::new(client))
 }
@@ -1542,13 +1734,23 @@ fn running_server_uids_for_current_exe() -> ResultType<Vec<u32>> {
         if process.pid() == current_pid {
             continue;
         }
-        if process.cmd().get(1).map_or(true, |arg| arg != "--server") {
+        let is_legacy_server = process.cmd().get(1).is_some_and(|arg| arg == "--server");
+        let is_headless_agent = cfg!(target_os = "macos")
+            && process
+                .exe()
+                .file_name()
+                .and_then(|n| n.to_str())
+                == Some("kapidesk-agent");
+        if !is_legacy_server && !is_headless_agent {
             continue;
         }
         let Ok(process_path) = std::fs::canonicalize(process.exe()) else {
             continue;
         };
-        if process_path != current_exe_path {
+        let same_bundle = is_headless_agent
+            && process_path.parent().is_some()
+            && process_path.parent() == current_exe_path.parent();
+        if process_path != current_exe_path && !same_bundle {
             continue;
         }
         let Some(uid) = process.user_id().map(|uid| **uid as u32) else {
@@ -1593,10 +1795,36 @@ pub async fn connect(ms_timeout: u64, postfix: &str) -> ResultType<ConnectionTmp
             unsafe { hbb_common::libc::geteuid() == 0 } && postfix.is_empty() && use_user_main_ipc;
         if is_root_main_ipc {
             let uid = user_main_ipc_server_uid()?;
-            return unix_credentials::verified_main(ms_timeout, uid).await;
+            let conn = unix_credentials::verified_main(ms_timeout, uid).await?;
+            #[cfg(target_os = "macos")]
+            return Ok(ConnectionTmpl::new(MacIpcClient::Unix(conn.into_inner())));
+            #[cfg(target_os = "linux")]
+            return Ok(conn);
         }
-        let path = Config::ipc_path(postfix);
-        return connect_with_path(ms_timeout, &path).await;
+        #[cfg(target_os = "macos")]
+        {
+            // Prefer in-kernel MachServices/XPC (`work.kapi.kapidesk.agent`) for the main
+            // control plane so GUI/CLI keep working when `/tmp` is read-only or disk is full.
+            if postfix.is_empty() {
+                if let Ok(conn) = connect_xpc_mach_service(
+                    kapidesk_xpc::active_agent_mach_service(),
+                    false,
+                    ms_timeout,
+                )
+                .await
+                {
+                    return Ok(conn);
+                }
+            }
+            let path = Config::ipc_path(postfix);
+            let conn = connect_with_path(ms_timeout, &path).await?;
+            return Ok(ConnectionTmpl::new(MacIpcClient::Unix(conn.into_inner())));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let path = Config::ipc_path(postfix);
+            return connect_with_path(ms_timeout, &path).await;
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -1614,11 +1842,15 @@ pub async fn connect_for_uid(
     let path = Config::ipc_path_for_uid(uid, postfix);
     let conn = connect_with_path(ms_timeout, &path).await?;
     #[cfg(target_os = "macos")]
-    if postfix.is_empty()
-        && !authorize_user_server_process(conn.peer_uid(), conn.peer_pid(), uid)
     {
-        bail!("Rejected user IPC peer for uid {}", uid);
+        if postfix.is_empty()
+            && !authorize_user_server_process(conn.peer_uid(), conn.peer_pid(), uid)
+        {
+            bail!("Rejected user IPC peer for uid {}", uid);
+        }
+        return Ok(ConnectionTmpl::new(MacIpcClient::Unix(conn.into_inner())));
     }
+    #[cfg(target_os = "linux")]
     Ok(conn)
 }
 
@@ -1719,6 +1951,11 @@ where
         Self {
             inner: Framed::new(conn, BytesCodec::new()),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn into_inner(self) -> T {
+        self.inner.into_inner()
     }
 
     pub async fn send(&mut self, data: &Data) -> ResultType<()> {
@@ -2642,5 +2879,41 @@ mod test {
     #[test]
     fn test_select_server_uid_fails_when_multiple_servers_are_ambiguous() {
         assert!(select_server_uid_for_user_main_ipc(&[501, 502], None, false).is_err());
+    }
+
+    #[test]
+    fn test_is_ipc_storage_or_permission_error_classification() {
+        let addr_in_use: hbb_common::anyhow::Error =
+            std::io::Error::from(std::io::ErrorKind::AddrInUse).into();
+        assert!(!is_ipc_storage_or_permission_error(&addr_in_use));
+
+        let perm_denied = hbb_common::anyhow::Error::new(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        ))
+        .context("failed to mkdir ipc parent dir");
+        assert!(is_ipc_storage_or_permission_error(&perm_denied));
+
+        #[cfg(unix)]
+        {
+            for code in [
+                hbb_common::libc::ENOSPC,
+                hbb_common::libc::EROFS,
+                hbb_common::libc::EIO,
+                hbb_common::libc::EACCES,
+                hbb_common::libc::EDQUOT,
+            ] {
+                let err = hbb_common::anyhow::Error::new(std::io::Error::from_raw_os_error(code))
+                    .context("wrapped ipc fs failure");
+                assert!(
+                    is_ipc_storage_or_permission_error(&err),
+                    "expected errno {code} to classify as storage/permission error"
+                );
+            }
+            let eaddrinuse = hbb_common::anyhow::Error::new(std::io::Error::from_raw_os_error(
+                hbb_common::libc::EADDRINUSE,
+            ))
+            .context("socket busy");
+            assert!(!is_ipc_storage_or_permission_error(&eaddrinuse));
+        }
     }
 }

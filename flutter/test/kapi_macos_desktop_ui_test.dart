@@ -872,16 +872,18 @@ void main() {
         },
       );
 
-      // Start collapsing to 300x96 while chat is not yet marked open.
+      final capsuleWindowSize = resolveKapiCmCapsuleWindowSize();
+
+      // Start collapsing to platform-aware capsule outer window while chat is not yet marked open.
       final collapseFuture = controller.setCollapsed(
         true,
         canCollapseNow: () => !chatOpen,
         isChatOpenNow: () => chatOpen,
       );
       await Future<void>.delayed(Duration.zero);
-      expect(appliedSizes, [kKapiCmCollapsedWindowSize]);
+      expect(appliedSizes, [capsuleWindowSize]);
 
-      // While 300x96 resize is in flight, incoming message finishes opening chat.
+      // While capsule collapse resize is in flight, incoming message finishes opening chat.
       chatOpen = true;
       firstResizeGate.complete();
       await collapseFuture;
@@ -889,7 +891,7 @@ void main() {
       // Post-await reconciliation immediately restores 700x490 open-chat size.
       expect(
         appliedSizes,
-        [kKapiCmCollapsedWindowSize, kConnectionManagerWindowSizeOpenChat],
+        [capsuleWindowSize, kConnectionManagerWindowSizeOpenChat],
       );
       expect(controller.collapsed, isFalse);
       expect(controller.windowNeedsRestore, isFalse);
@@ -912,6 +914,8 @@ void main() {
         },
       );
 
+      final capsuleWindowSize = resolveKapiCmCapsuleWindowSize();
+
       final collapseFuture = controller.setCollapsed(
         true,
         canCollapseNow: () => !chatOpen,
@@ -919,23 +923,23 @@ void main() {
       );
       await Future<void>.delayed(Duration.zero);
 
-      // Chat opens and build triggers reconcileWhenNotCollapsible while 300x96 is still running.
+      // Chat opens and build triggers reconcileWhenNotCollapsible while capsule collapse resize is still running.
       chatOpen = true;
       final reconcileFuture = controller.reconcileWhenNotCollapsible(
         isChatOpenNow: () => chatOpen,
       );
       await Future<void>.delayed(Duration.zero);
 
-      // Before first resize finishes, only the initial 300x96 has started.
-      expect(appliedSizes, [kKapiCmCollapsedWindowSize]);
+      // Before first resize finishes, only the initial capsule collapse resize has started.
+      expect(appliedSizes, [capsuleWindowSize]);
 
       firstResizeGate.complete();
       await Future.wait([collapseFuture, reconcileFuture]);
 
-      // Reconciled 700x490 strictly lands LAST after 300x96 finishes.
+      // Reconciled 700x490 strictly lands LAST after capsule collapse resize finishes.
       expect(
         appliedSizes,
-        [kKapiCmCollapsedWindowSize, kConnectionManagerWindowSizeOpenChat],
+        [capsuleWindowSize, kConnectionManagerWindowSizeOpenChat],
       );
       expect(controller.collapsed, isFalse);
       expect(controller.windowNeedsRestore, isFalse);
@@ -958,21 +962,23 @@ void main() {
         },
       );
 
-      // 1. User clicks Collapse -> 300x96 resize starts and is in flight.
+      final capsuleWindowSize = resolveKapiCmCapsuleWindowSize();
+
+      // 1. User clicks Collapse -> platform-aware capsule resize starts and is in flight.
       final collapseFuture = controller.setCollapsed(
         true,
         canCollapseNow: () => !chatOpen,
         isChatOpenNow: () => chatOpen,
       );
       await Future<void>.delayed(Duration.zero);
-      expect(appliedSizes, [kKapiCmCollapsedWindowSize]);
+      expect(appliedSizes, [capsuleWindowSize]);
 
       // 2. User clicks Chat locally while incoming message is opening chat.
       controller.markChatOpening();
       expect(controller.collapsed, isFalse);
       expect(controller.windowNeedsRestore, isTrue);
 
-      // 3. Incoming chat resize finishes and marks chat open BEFORE 300x96 finishes.
+      // 3. Incoming chat resize finishes and marks chat open BEFORE capsule resize finishes.
       chatOpen = true;
       collapseResizeGate.complete();
       await collapseFuture;
@@ -980,7 +986,7 @@ void main() {
       // 4. Post-await reconciliation was NOT skipped and restores 700x490 last.
       expect(
         appliedSizes,
-        [kKapiCmCollapsedWindowSize, kConnectionManagerWindowSizeOpenChat],
+        [capsuleWindowSize, kConnectionManagerWindowSizeOpenChat],
       );
       expect(controller.collapsed, isFalse);
       expect(controller.windowNeedsRestore, isFalse);

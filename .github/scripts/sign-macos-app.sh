@@ -24,10 +24,12 @@ if [[ -d "$frameworks_path" ]]; then
   done < <(find "$frameworks_path" -depth -type d -name '*.framework' -print0)
 fi
 
-service_path="$app_path/Contents/MacOS/service"
-if [[ -f "$service_path" ]]; then
-  codesign "${sign_args[@]}" "$service_path"
-fi
+for helper_name in service kapidesk-daemon kapidesk-agent kapidesk-tray; do
+  helper_path="$app_path/Contents/MacOS/$helper_name"
+  if [[ -f "$helper_path" && ! -L "$helper_path" ]]; then
+    codesign "${sign_args[@]}" "$helper_path"
+  fi
+done
 
 codesign "${sign_args[@]}" --generate-entitlement-der \
   --entitlements "$entitlements" "$app_path"

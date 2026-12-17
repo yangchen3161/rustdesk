@@ -181,7 +181,14 @@ pub fn core_main() -> Option<CoreMainAction> {
             log_name = name;
         }
     }
-    hbb_common::init_log(false, &log_name);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        crate::kapi_disk_log::init_bounded_disk_log(&log_name);
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = hbb_common::init_log(false, &log_name);
+    }
 
     // linux uni (url) go here.
     #[cfg(all(target_os = "linux", feature = "flutter"))]
@@ -403,10 +410,21 @@ pub fn core_main() -> Option<CoreMainAction> {
             }
             #[cfg(target_os = "macos")]
             {
+                crate::platform::macos::cleanup_stale_config_temp_files_default();
+                crate::platform::macos::start_macos_server_power_management();
                 let handler = std::thread::spawn(move || crate::start_server(true, false));
                 crate::tray::start_tray();
                 // prevent server exit when encountering errors from tray
                 hbb_common::allow_err!(handler.join());
+            }
+            return None;
+        } else if args[0] == "--media-worker" {
+            #[cfg(target_os = "macos")]
+            {
+                log::info!("start --media-worker with user {}", crate::username());
+                crate::platform::macos::cleanup_stale_config_temp_files_default();
+                crate::platform::macos::disable_macos_app_nap_and_termination();
+                crate::server::start_macos_media_worker();
             }
             return None;
         } else if args[0] == "--import-config" {

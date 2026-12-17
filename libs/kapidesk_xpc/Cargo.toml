@@ -1,0 +1,16 @@
+[package]
+name = "kapidesk_xpc"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Headless macOS MachServices/XPC local control-plane transport for KapiDesk"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"

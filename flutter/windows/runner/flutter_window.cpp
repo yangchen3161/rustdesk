@@ -1,5 +1,6 @@
 #include "flutter_window.h"
 
+#include <desktop_drop/desktop_drop_plugin.h>
 #include <desktop_multi_window/desktop_multi_window_plugin.h>
 #include <texture_rgba_renderer/texture_rgba_renderer_plugin_c_api.h>
 #include <flutter_gpu_texture_renderer/flutter_gpu_texture_renderer_plugin_c_api.h>
@@ -54,30 +55,127 @@ constexpr UINT kForceRedrawIntervalMs = 200;
 // Give up eventually (with a log), so a genuinely stuck engine doesn't keep a
 // timer alive forever. 25 * 200ms covers slow starts comfortably.
 constexpr UINT kForceRedrawMaxTries = 25;
-// The first ticks use the cheap ForceRedraw(); later ticks use
-// ForceChildRefresh(), which may block the platform thread for up to 2x100ms
-// per call (each nudge re-enters the 100ms resize wait).
-constexpr UINT kForceRedrawCheapTries = 2;
+// Wait a couple of non-flashing ForceRedraw() ticks after the window actually
+// becomes visible before attempting a single fallback ForceChildRefresh() if
+// no post-show frame has arrived or an external post-show resize (e.g.
+// FancyZones) wedged FlutterWindowsView in kResizeStarted.
+constexpr UINT kForceRedrawChildRefreshTick = 3;
 
 // A nonzero intermediate width can time out before Flutter resizes its surface.
 // Restoring the old width then leaves that intermediate resize pending. Zero
 // width resends metrics without creating a new resize target, as in the plugin.
-void ForceChildRefresh(HWND child) {
+// Returns true only when the child HWND had non-zero dimensions and the refresh
+// actually executed.
+bool ForceChildRefresh(HWND child) {
   if (!child) {
-    return;
+    return false;
   }
   // FancyZones can queue a hide before the Flutter view is reparented.
   if ((GetWindowLongPtr(child, GWL_STYLE) & WS_VISIBLE) == 0) {
     ShowWindow(child, SW_SHOWNA);
   }
   RECT rect;
-  GetWindowRect(child, &rect);
+  if (!GetWindowRect(child, &rect)) {
+    return false;
+  }
   LONG width = rect.right - rect.left;
   LONG height = rect.bottom - rect.top;
+  if (width <= 0 || height <= 0) {
+    return false;
+  }
   SetWindowPos(child, nullptr, 0, 0, 0, height,
                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_FRAMECHANGED);
   SetWindowPos(child, nullptr, 0, 0, width, height,
                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_FRAMECHANGED);
+  return true;
+}
+
+HWND ResolveTopLevelWindow(HWND fallback_hwnd, flutter::FlutterView* view) {
+  if (fallback_hwnd != nullptr && IsWindow(fallback_hwnd)) {
+    return fallback_hwnd;
+  }
+  if (view == nullptr) {
+    return nullptr;
+  }
+  HWND child = view->GetNativeWindow();
+  if (child == nullptr) {
+    return nullptr;
+  }
+  HWND root = GetAncestor(child, GA_ROOT);
+  return root != nullptr ? root : child;
+}
+
+void RegisterHostMethodChannel(flutter::BinaryMessenger* messenger,
+                               HWND target_hwnd) {
+  if (!messenger) {
+    return;
+  }
+  flutter::MethodChannel<> channel(
+      messenger, "org.rustdesk.rustdesk/host",
+      &flutter::StandardMethodCodec::GetInstance());
+
+  channel.SetMethodCallHandler(
+      [target_hwnd](const flutter::MethodCall<>& call,
+                    std::unique_ptr<flutter::MethodResult<>> result) {
+        if (call.method_name() == "bumpMouse") {
+          const auto* arguments = call.arguments();
+          int dx = 0;
+          int dy = 0;
+          if (arguments != nullptr) {
+            if (std::holds_alternative<flutter::EncodableMap>(*arguments)) {
+              const auto& argsMap = std::get<flutter::EncodableMap>(*arguments);
+              auto dxIt = argsMap.find(flutter::EncodableValue("dx"));
+              auto dyIt = argsMap.find(flutter::EncodableValue("dy"));
+              if ((dxIt != argsMap.end()) &&
+                  std::holds_alternative<int>(dxIt->second)) {
+                dx = std::get<int>(dxIt->second);
+              }
+              if ((dyIt != argsMap.end()) &&
+                  std::holds_alternative<int>(dyIt->second)) {
+                dy = std::get<int>(dyIt->second);
+              }
+            } else if (std::holds_alternative<flutter::EncodableList>(
+                           *arguments)) {
+              const auto& argsList =
+                  std::get<flutter::EncodableList>(*arguments);
+              if ((argsList.size() >= 1) &&
+                  std::holds_alternative<int>(argsList[0])) {
+                dx = std::get<int>(argsList[0]);
+              }
+              if ((argsList.size() >= 2) &&
+                  std::holds_alternative<int>(argsList[1])) {
+                dy = std::get<int>(argsList[1]);
+              }
+            }
+          }
+          bool succeeded = Win32Desktop::BumpMouse(dx, dy);
+          result->Success(flutter::EncodableValue(succeeded));
+          return;
+        }
+        if (call.method_name() == "setAlwaysOnTop") {
+          bool enabled = false;
+          const auto* arguments = call.arguments();
+          if (arguments != nullptr &&
+              std::holds_alternative<flutter::EncodableMap>(*arguments)) {
+            const auto& argsMap = std::get<flutter::EncodableMap>(*arguments);
+            auto it = argsMap.find(flutter::EncodableValue("enabled"));
+            if (it != argsMap.end() &&
+                std::holds_alternative<bool>(it->second)) {
+              enabled = std::get<bool>(it->second);
+            }
+          }
+          if (!target_hwnd || !IsWindow(target_hwnd)) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          BOOL ok = SetWindowPos(
+              target_hwnd, enabled ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+          result->Success(flutter::EncodableValue(ok != FALSE));
+          return;
+        }
+        result->NotImplemented();
+      });
 }
 
 }  // namespace
@@ -85,7 +183,43 @@ void ForceChildRefresh(HWND child) {
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
-FlutterWindow::~FlutterWindow() {}
+FlutterWindow::~FlutterWindow() {
+  if (callback_alive_) {
+    *callback_alive_ = false;
+  }
+  flutter_controller_.reset();
+}
+
+void FlutterWindow::RegisterNextFrameCallback() {
+  if (!flutter_controller_ || !flutter_controller_->engine()) {
+    return;
+  }
+  auto alive = callback_alive_;
+  flutter_controller_->engine()->SetNextFrameCallback([alive, this]() {
+    if (!alive || !*alive) {
+      return;
+    }
+    frame_after_show_ = true;
+  });
+}
+
+void FlutterWindow::ArmPostShowRecovery(HWND hwnd, bool require_visible) {
+  if (!flutter_controller_ || !hwnd ||
+      (require_visible && !IsWindowVisible(hwnd)) || IsIconic(hwnd)) {
+    return;
+  }
+  force_redraw_tries_ = 0;
+  child_refresh_attempted_ = false;
+  frame_after_show_ = false;
+  post_show_resize_seen_ = false;
+  RegisterNextFrameCallback();
+  // Kick a cheap, non-flashing redraw immediately. In the normal non-wedged
+  // startup path this presents cleanly and completes on the first timer tick
+  // without ever invoking ForceChildRefresh().
+  flutter_controller_->ForceRedraw();
+  SetTimer(hwnd, kForceRedrawTimerId, kForceRedrawIntervalMs, nullptr);
+  recovery_timer_active_ = true;
+}
 
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
@@ -104,68 +238,53 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
 
-  flutter::MethodChannel<> channel(
-    flutter_controller_->engine()->messenger(),
-    "org.rustdesk.rustdesk/host",
-    &flutter::StandardMethodCodec::GetInstance());
-
-  channel.SetMethodCallHandler(
-    [](const flutter::MethodCall<>& call, std::unique_ptr<flutter::MethodResult<>> result) {
-      if (call.method_name() == "bumpMouse") {
-        auto arguments = call.arguments();
-
-        int dx = 0, dy = 0;
-
-        if (std::holds_alternative<flutter::EncodableMap>(*arguments)) {
-          auto argsMap = std::get<flutter::EncodableMap>(*arguments);
-
-          auto dxIt = argsMap.find(flutter::EncodableValue("dx"));
-          auto dyIt = argsMap.find(flutter::EncodableValue("dy"));
-
-          if ((dxIt != argsMap.end()) && std::holds_alternative<int>(dxIt->second)) {
-            dx = std::get<int>(dxIt->second);
-          }
-          if ((dyIt != argsMap.end()) && std::holds_alternative<int>(dyIt->second)) {
-            dy = std::get<int>(dyIt->second);
-          }
-        } else if (std::holds_alternative<flutter::EncodableList>(*arguments)) {
-          auto argsList = std::get<flutter::EncodableList>(*arguments);
-
-          if ((argsList.size() >= 1) && std::holds_alternative<int>(argsList[0])) {
-            dx = std::get<int>(argsList[0]);
-          }
-          if ((argsList.size() >= 2) && std::holds_alternative<int>(argsList[1])) {
-            dy = std::get<int>(argsList[1]);
-          }
-        }
-
-        bool succeeded = Win32Desktop::BumpMouse(dx, dy);
-
-        result->Success(succeeded);
-      }
-    });
+  RegisterHostMethodChannel(flutter_controller_->engine()->messenger(),
+                            GetHandle());
 
   DesktopMultiWindowSetWindowCreatedCallback([](void *controller) {
     auto *flutter_view_controller =
         reinterpret_cast<flutter::FlutterViewController *>(controller);
+    if (!flutter_view_controller) {
+      return;
+    }
     auto *registry = flutter_view_controller->engine();
+    if (!registry) {
+      return;
+    }
+    DesktopDropPluginRegisterWithRegistrar(
+        registry->GetRegistrarForPlugin("DesktopDropPlugin"));
     TextureRgbaRendererPluginCApiRegisterWithRegistrar(
         registry->GetRegistrarForPlugin("TextureRgbaRendererPlugin"));
     FlutterGpuTextureRendererPluginCApiRegisterWithRegistrar(
         registry->GetRegistrarForPlugin("FlutterGpuTextureRendererPluginCApi"));
+    HWND subwindow_hwnd =
+        ResolveTopLevelWindow(nullptr, flutter_view_controller->view());
+    RegisterHostMethodChannel(registry->messenger(), subwindow_hwnd);
   });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
-  // See the comment on kForceRedrawTimerId above.
-  flutter_controller_->engine()->SetNextFrameCallback(
-      [this]() { first_frame_rendered_ = true; });
-  SetTimer(GetHandle(), kForceRedrawTimerId, kForceRedrawIntervalMs, nullptr);
+  // Track engine frames without arming kForceRedrawTimerId while the top-level
+  // window is hidden (before Dart finishes initEnv/runApp/windowManager.show):
+  // firing ForceChildRefresh every 200ms during startup starves the platform
+  // thread and causes intense multi-second window flashing. Arm recovery once
+  // the window actually becomes visible in WM_SHOWWINDOW (or immediately if
+  // already visible and not minimized).
+  RegisterNextFrameCallback();
+  if (IsWindowVisible(GetHandle()) && !IsIconic(GetHandle())) {
+    ArmPostShowRecovery(GetHandle());
+  }
 
   return true;
 }
 
 void FlutterWindow::OnDestroy() {
-  KillTimer(GetHandle(), kForceRedrawTimerId);
+  if (callback_alive_) {
+    *callback_alive_ = false;
+  }
+  if (HWND hwnd = GetHandle()) {
+    KillTimer(hwnd, kForceRedrawTimerId);
+  }
+  recovery_timer_active_ = false;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -177,6 +296,17 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Observe minimize BEFORE plugin delegates run: WindowManagerPlugin consumes
+  // WM_SIZE(SIZE_MINIMIZED) and returns 0, so waiting until after
+  // HandleTopLevelWindowProc would leave was_minimized_ permanently false.
+  if (message == WM_SIZE && wparam == SIZE_MINIMIZED) {
+    was_minimized_ = true;
+    if (recovery_timer_active_) {
+      KillTimer(hwnd, kForceRedrawTimerId);
+      recovery_timer_active_ = false;
+    }
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
@@ -193,19 +323,17 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       break;
     case WM_TIMER:
       if (wparam == kForceRedrawTimerId) {
-        if (!flutter_controller_) {
-          KillTimer(hwnd, kForceRedrawTimerId);
-        } else if (first_frame_rendered_) {
-          // First frame is already rendered: avoid calling ForceChildRefresh()
-          // (which collapses the Flutter child HWND to width=0 and back and
-          // causes visible startup window jitter) unless earlier ticks never
-          // succeeded in presenting a frame.
-          if (force_redraw_tries_ > kForceRedrawCheapTries) {
-            ForceChildRefresh(flutter_controller_->view()->GetNativeWindow());
-          } else {
-            flutter_controller_->ForceRedraw();
+        if (!flutter_controller_ || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+          if (IsIconic(hwnd)) {
+            was_minimized_ = true;
           }
           KillTimer(hwnd, kForceRedrawTimerId);
+          recovery_timer_active_ = false;
+        } else if (frame_after_show_ && !post_show_resize_seen_) {
+          // A fresh frame was generated after the window became visible and no
+          // external post-show resize invalidated it: done without flashing.
+          KillTimer(hwnd, kForceRedrawTimerId);
+          recovery_timer_active_ = false;
         } else if (++force_redraw_tries_ > kForceRedrawMaxTries) {
           // Not std::cerr: the runner only attaches a console when started from
           // one or under a debugger (see main.cpp), and this fires on end-user
@@ -214,23 +342,56 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
               "rustdesk: Flutter window did not render its first frame, "
               "giving up.\n");
           KillTimer(hwnd, kForceRedrawTimerId);
-        } else if (force_redraw_tries_ <= kForceRedrawCheapTries) {
-          flutter_controller_->ForceRedraw();
+          recovery_timer_active_ = false;
+        } else if (force_redraw_tries_ >= kForceRedrawChildRefreshTick &&
+                   !child_refresh_attempted_) {
+          // Visible for ~600ms without a confirmed post-show frame (e.g.
+          // pre-show resize wedge, hidden-start --cm / tray restore wedge, or
+          // FancyZones post-show resize): run at most ONE ForceChildRefresh
+          // for this show cycle, never looping it every 200ms.
+          frame_after_show_ = false;
+          RegisterNextFrameCallback();
+          if (ForceChildRefresh(flutter_controller_->view()->GetNativeWindow())) {
+            child_refresh_attempted_ = true;
+            post_show_resize_seen_ = false;
+          }
         } else {
-          ForceChildRefresh(flutter_controller_->view()->GetNativeWindow());
+          flutter_controller_->ForceRedraw();
         }
         return 0;
       }
       break;
     case WM_SHOWWINDOW:
-      // A window created hidden (e.g. the connection manager) may be shown
-      // long after the creation-time force-redraw timer has given up, and
-      // FancyZones moves windows exactly when they are shown. Re-arm the
-      // protection if the first frame still hasn't been rendered by now (see
-      // kForceRedrawTimerId).
-      if (wparam == TRUE && !first_frame_rendered_ && flutter_controller_) {
-        force_redraw_tries_ = 0;
-        SetTimer(hwnd, kForceRedrawTimerId, kForceRedrawIntervalMs, nullptr);
+      // Cancel recovery when hidden; arm fresh post-show recovery whenever the
+      // window becomes visible (including initial show, hidden-start --cm, and
+      // tray restore). Note WM_SHOWWINDOW(TRUE) fires BEFORE USER32 sets
+      // WS_VISIBLE, so require_visible must be false here.
+      if (wparam == FALSE) {
+        KillTimer(hwnd, kForceRedrawTimerId);
+        recovery_timer_active_ = false;
+      } else if (wparam == TRUE) {
+        was_minimized_ = IsIconic(hwnd) != FALSE;
+        ArmPostShowRecovery(hwnd, /*require_visible=*/false);
+      }
+      break;
+    case WM_SIZE:
+      // Let Win32Window::MessageHandler resize child_content_ after updating
+      // our recovery state (do not return early here).
+      if (wparam == SIZE_RESTORED || wparam == SIZE_MAXIMIZED) {
+        if (was_minimized_) {
+          was_minimized_ = false;
+          if (IsWindowVisible(hwnd)) {
+            ArmPostShowRecovery(hwnd);
+          }
+        } else if (recovery_timer_active_ && LOWORD(lparam) > 0 &&
+                   HIWORD(lparam) > 0) {
+          // External resize while visible during startup (e.g. FancyZones):
+          // mark resize seen so a rejected old-size frame cannot stop recovery
+          // before a single ForceChildRefresh heals kResizeStarted.
+          post_show_resize_seen_ = true;
+          frame_after_show_ = false;
+          RegisterNextFrameCallback();
+        }
       }
       break;
   }

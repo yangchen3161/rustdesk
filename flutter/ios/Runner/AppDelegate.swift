@@ -1,6 +1,7 @@
 import UIKit
 import Flutter
 import AVFoundation
+import CoreMotion
 import Network
 
 @main
@@ -21,6 +22,8 @@ import Network
       LumeBackgroundKeepaliveManager.shared.attach(messenger: controller.binaryMessenger)
       LumeNetworkPathMonitor.shared.attach(messenger: controller.binaryMessenger)
       LumeClipboardBridge.shared.attach(messenger: controller.binaryMessenger)
+      LumeDeviceOrientationMonitor.shared.attach(messenger: controller.binaryMessenger)
+      LumeAudioSessionManager.shared.attach(messenger: controller.binaryMessenger)
       if let registry = controller.engine?.textureRegistry {
         LumeVideoTextureManager.shared.attach(
           messenger: controller.binaryMessenger,
@@ -41,11 +44,15 @@ import Network
       LumeBackgroundKeepaliveManager.shared.attach(messenger: registrar.messenger())
       LumeNetworkPathMonitor.shared.attach(messenger: registrar.messenger())
       LumeClipboardBridge.shared.attach(messenger: registrar.messenger())
+      LumeDeviceOrientationMonitor.shared.attach(messenger: registrar.messenger())
+      LumeAudioSessionManager.shared.attach(messenger: registrar.messenger())
       LumeVideoTextureManager.shared.attach(to: registrar)
     } else if let controller = window?.rootViewController as? FlutterViewController {
       LumeBackgroundKeepaliveManager.shared.attach(messenger: controller.binaryMessenger)
       LumeNetworkPathMonitor.shared.attach(messenger: controller.binaryMessenger)
       LumeClipboardBridge.shared.attach(messenger: controller.binaryMessenger)
+      LumeDeviceOrientationMonitor.shared.attach(messenger: controller.binaryMessenger)
+      LumeAudioSessionManager.shared.attach(messenger: controller.binaryMessenger)
       if let registry = controller.engine?.textureRegistry {
         LumeVideoTextureManager.shared.attach(
           messenger: controller.binaryMessenger,
@@ -62,11 +69,13 @@ import Network
 
   override func applicationDidEnterBackground(_ application: UIApplication) {
     LumeBackgroundKeepaliveManager.shared.handleDidEnterBackground()
+    LumeDeviceOrientationMonitor.shared.handleDidEnterBackground()
     super.applicationDidEnterBackground(application)
   }
 
   override func applicationWillEnterForeground(_ application: UIApplication) {
     LumeBackgroundKeepaliveManager.shared.handleWillEnterForeground()
+    LumeDeviceOrientationMonitor.shared.handleWillEnterForeground()
     super.applicationWillEnterForeground(application)
   }
 
@@ -427,5 +436,219 @@ final class LumeClipboardBridge {
         ])
       }
     }
+  }
+}
+
+/// Physical gravity-orientation sensor that works even when iOS Portrait Orientation
+/// Lock is enabled, matching UU Remote's seamless auto-rotation behavior.
+@MainActor
+final class LumeDeviceOrientationMonitor {
+  static let shared = LumeDeviceOrientationMonitor()
+
+  private let motionManager = CMMotionManager()
+  private let motionQueue: OperationQueue = {
+    let q = OperationQueue()
+    q.name = "com.orbilume.lumedesk.device_orientation"
+    q.maxConcurrentOperationCount = 1
+    q.qualityOfService = .userInitiated
+    return q
+  }()
+
+  private var channel: FlutterMethodChannel?
+  private var isMonitoringRequested = false
+  private var isBackgrounded = false
+  private var monitorGeneration = 0
+  private var lastConfirmed: String?
+  private var pendingCandidate: String?
+  private var debounceWorkItem: DispatchWorkItem?
+
+  func attach(messenger: FlutterBinaryMessenger) {
+    stopMonitoring()
+    channel?.setMethodCallHandler(nil)
+    let methodChannel = FlutterMethodChannel(
+      name: "com.orbilume.lumedesk/device_orientation",
+      binaryMessenger: messenger
+    )
+    methodChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self else {
+        result(nil)
+        return
+      }
+      switch call.method {
+      case "start":
+        self.startMonitoring()
+        result(self.motionManager.isAccelerometerAvailable)
+      case "stop":
+        self.stopMonitoring()
+        result(nil)
+      case "getLastOrientation":
+        result(self.lastConfirmed)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    channel = methodChannel
+  }
+
+  func handleDidEnterBackground() {
+    isBackgrounded = true
+    pauseUpdates()
+  }
+
+  func handleWillEnterForeground() {
+    isBackgrounded = false
+    if isMonitoringRequested {
+      resumeUpdates()
+    }
+  }
+
+  private func startMonitoring() {
+    isMonitoringRequested = true
+    if !isBackgrounded {
+      resumeUpdates()
+    }
+  }
+
+  private func stopMonitoring() {
+    isMonitoringRequested = false
+    lastConfirmed = nil
+    pauseUpdates()
+  }
+
+  private func pauseUpdates() {
+    monitorGeneration += 1
+    debounceWorkItem?.cancel()
+    debounceWorkItem = nil
+    pendingCandidate = nil
+    if motionManager.isAccelerometerActive {
+      motionManager.stopAccelerometerUpdates()
+    }
+  }
+
+  private func resumeUpdates() {
+    guard motionManager.isAccelerometerAvailable else { return }
+    pauseUpdates()
+    let generation = monitorGeneration
+    motionManager.accelerometerUpdateInterval = 0.10
+    motionManager.startAccelerometerUpdates(to: motionQueue) { [weak self] data, _ in
+      guard let accel = data?.acceleration else { return }
+      let candidate = Self.classify(x: accel.x, y: accel.y, z: accel.z)
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          self?.handleSample(candidate: candidate, generation: generation)
+        }
+      }
+    }
+  }
+
+  private func handleSample(candidate: String?, generation: Int) {
+    guard generation == monitorGeneration, isMonitoringRequested, !isBackgrounded else {
+      return
+    }
+    guard let candidate else {
+      debounceWorkItem?.cancel()
+      debounceWorkItem = nil
+      pendingCandidate = nil
+      return
+    }
+    if candidate == lastConfirmed {
+      debounceWorkItem?.cancel()
+      debounceWorkItem = nil
+      pendingCandidate = nil
+      return
+    }
+    if candidate == pendingCandidate {
+      return
+    }
+    pendingCandidate = candidate
+    debounceWorkItem?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      MainActor.assumeIsolated {
+        guard let self,
+          generation == self.monitorGeneration,
+          self.isMonitoringRequested,
+          !self.isBackgrounded,
+          self.pendingCandidate == candidate
+        else {
+          return
+        }
+        self.pendingCandidate = nil
+        self.debounceWorkItem = nil
+        self.lastConfirmed = candidate
+        self.channel?.invokeMethod("onOrientationChanged", arguments: [
+          "orientation": candidate,
+        ])
+      }
+    }
+    debounceWorkItem = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.26, execute: work)
+  }
+
+  /// Classifies raw CoreMotion gravity vectors with a flat-surface deadband
+  /// (`|z| > 0.78`) and 1.25x axis-dominance hysteresis to eliminate jitter.
+  private nonisolated static func classify(x: Double, y: Double, z: Double) -> String? {
+    if abs(z) > 0.78 {
+      return nil
+    }
+    let ax = abs(x)
+    let ay = abs(y)
+    guard max(ax, ay) >= 0.45 else {
+      return nil
+    }
+    if ax > ay * 1.25 {
+      // Flutter iOS FlutterPlatformPlugin maps DeviceOrientation.landscapeLeft ->
+      // UIInterfaceOrientationMaskLandscapeLeft (UIDeviceOrientationLandscapeRight, notch right, x > 0)
+      // and DeviceOrientation.landscapeRight ->
+      // UIInterfaceOrientationMaskLandscapeRight (UIDeviceOrientationLandscapeLeft, notch left, x < 0).
+      return x < 0 ? "landscapeRight" : "landscapeLeft"
+    }
+    if ay > ax * 1.25 && y < 0 {
+      return "portrait"
+    }
+    return nil
+  }
+}
+
+/// Switches iOS AVAudioSession between `.playback` (remote audio active, plays even
+/// when the hardware ringer switch is muted while mixing with other apps) and `.ambient`.
+@MainActor
+final class LumeAudioSessionManager {
+  static let shared = LumeAudioSessionManager()
+  private var channel: FlutterMethodChannel?
+
+  func attach(messenger: FlutterBinaryMessenger) {
+    channel?.setMethodCallHandler(nil)
+    let methodChannel = FlutterMethodChannel(
+      name: "com.orbilume.lumedesk/audio_session",
+      binaryMessenger: messenger
+    )
+    methodChannel.setMethodCallHandler { call, result in
+      guard call.method == "setRemoteAudioActive" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      let args = call.arguments as? [String: Any]
+      let active = args?["active"] as? Bool ?? false
+      do {
+        let session = AVAudioSession.sharedInstance()
+        if active {
+          try session.setCategory(.playback, options: [.mixWithOthers])
+          do {
+            try session.setActive(true)
+          } catch {
+            try? session.setCategory(.ambient)
+            throw error
+          }
+        } else {
+          try session.setCategory(.ambient)
+          try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        result(true)
+      } catch {
+        NSLog("Failed to update AVAudioSession (active=%d): %@", active ? 1 : 0, error.localizedDescription)
+        result(false)
+      }
+    }
+    channel = methodChannel
   }
 }

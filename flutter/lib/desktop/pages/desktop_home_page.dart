@@ -42,7 +42,7 @@ class DesktopHomePage extends StatefulWidget {
 const borderColor = Color(0xFF2F65BA);
 
 class _DesktopHomePageState extends State<DesktopHomePage>
-    with AutomaticKeepAliveClientMixin, WidgetsBindingObserver {
+    with AutomaticKeepAliveClientMixin, WidgetsBindingObserver, WindowListener {
   final _leftPaneScrollController = ScrollController();
 
   @override
@@ -55,6 +55,12 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   var watchIsInputMonitoring = false;
   var watchIsCanRecordAudio = false;
   Timer? _updateTimer;
+  bool _updateTimerInFlight = false;
+  bool _windowFocused = true;
+  DateTime? _lastBlurAt;
+  DateTime? _resumeGraceUntil;
+  DateTime? _lastIdFetchAt;
+  DateTime? _lastBackgroundTrustReconcileAt;
   final DateTime _homeStartedAt = DateTime.now();
   bool isCardClosed = false;
 
@@ -755,67 +761,98 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   @override
   void initState() {
     super.initState();
+    windowManager.addListener(this);
     _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
-      await gFFI.serverModel.fetchID();
-      // Pause transient service-error/stopped banner churn while an in-app
-      // update is swapping the app & restarting background services, and
-      // suppress brief startup noise before daemon IPC finishes syncing.
-      final suppressTransientBanners =
-          KapiAppUpdateController.instance.isInstalling ||
-              DateTime.now().difference(_homeStartedAt) <
-                  const Duration(milliseconds: 2500);
-      final error = await bind.mainGetError();
-      if (!suppressTransientBanners || error.isEmpty) {
-        if (systemError != error) {
-          systemError = error;
-          setState(() {});
-        }
-      }
-      final v = await mainGetBoolOption(kOptionStopService);
-      if ((!suppressTransientBanners || !v) && v != svcStopped.value) {
-        svcStopped.value = v;
-        setState(() {});
-      }
-      if (watchIsCanScreenRecording) {
-        if (bind.mainIsCanScreenRecording(prompt: false)) {
-          watchIsCanScreenRecording = false;
-          setState(() {});
-        }
-      }
-      if (watchIsProcessTrust) {
-        if (bind.mainIsProcessTrusted(prompt: false)) {
-          watchIsProcessTrust = false;
-          setState(() {});
-        }
-      }
-      if (watchIsInputMonitoring) {
-        if (bind.mainIsCanInputMonitoring(prompt: false)) {
-          watchIsInputMonitoring = false;
-          // Do not notify for now.
-          // Monitoring may not take effect until the process is restarted.
-          // rustDeskWinManager.call(
-          //     WindowType.RemoteDesktop, kWindowDisableGrabKeyboard, '');
-          setState(() {});
-        }
-      }
-      if (watchIsCanRecordAudio) {
-        if (isMacOS) {
-          Future.microtask(() async {
-            if ((await osxCanRecordAudio() ==
-                PermissionAuthorizeType.authorized)) {
-              watchIsCanRecordAudio = false;
-              setState(() {});
+      if (_updateTimerInFlight) return;
+      _updateTimerInFlight = true;
+      try {
+        final now = DateTime.now();
+        if (_windowFocused) {
+          final currentId = gFFI.serverModel.serverId.text.trim();
+          final hasValidId =
+              currentId.isNotEmpty && currentId != translate("Generating ...");
+          if (!hasValidId ||
+              _lastIdFetchAt == null ||
+              now.difference(_lastIdFetchAt!) >= const Duration(seconds: 15)) {
+            _lastIdFetchAt = now;
+            await gFFI.serverModel.fetchID();
+          }
+          // Pause transient service-error/stopped banner churn while an in-app
+          // update is swapping the app & restarting background services, and
+          // suppress brief startup/resume noise before daemon IPC finishes syncing.
+          final inResumeGrace =
+              _resumeGraceUntil != null && now.isBefore(_resumeGraceUntil!);
+          final suppressTransientBanners =
+              KapiAppUpdateController.instance.isInstalling ||
+                  now.difference(_homeStartedAt) <
+                      const Duration(milliseconds: 2500) ||
+                  inResumeGrace;
+          final error = await bind.mainGetError();
+          if (!suppressTransientBanners || error.isEmpty) {
+            if (systemError != error) {
+              systemError = error;
+              if (mounted) setState(() {});
             }
-          });
-        } else {
-          watchIsCanRecordAudio = false;
-          setState(() {});
+          }
+          final v = await mainGetBoolOption(kOptionStopService);
+          if ((!suppressTransientBanners || !v) && v != svcStopped.value) {
+            svcStopped.value = v;
+            if (mounted) setState(() {});
+          }
         }
+        // Keep active macOS permission watches polling even while System
+        // Settings holds focus side-by-side.
+        if (watchIsCanScreenRecording) {
+          if (bind.mainIsCanScreenRecording(prompt: false)) {
+            watchIsCanScreenRecording = false;
+            if (mounted) setState(() {});
+          }
+        }
+        if (watchIsProcessTrust) {
+          if (bind.mainIsProcessTrusted(prompt: false)) {
+            watchIsProcessTrust = false;
+            if (mounted) setState(() {});
+          }
+        }
+        if (watchIsInputMonitoring) {
+          if (bind.mainIsCanInputMonitoring(prompt: false)) {
+            watchIsInputMonitoring = false;
+            // Do not notify for now.
+            // Monitoring may not take effect until the process is restarted.
+            // rustDeskWinManager.call(
+            //     WindowType.RemoteDesktop, kWindowDisableGrabKeyboard, '');
+            if (mounted) setState(() {});
+          }
+        }
+        if (watchIsCanRecordAudio) {
+          if (isMacOS) {
+            Future.microtask(() async {
+              if ((await osxCanRecordAudio() ==
+                  PermissionAuthorizeType.authorized)) {
+                watchIsCanRecordAudio = false;
+                if (mounted) setState(() {});
+              }
+            });
+          } else {
+            watchIsCanRecordAudio = false;
+            if (mounted) setState(() {});
+          }
+        }
+        // Keep unattended host Ed25519 trust key rotation & revocation retries
+        // running even when hidden/unfocused (at a low-overhead 15s cadence).
+        if (_windowFocused ||
+            _lastBackgroundTrustReconcileAt == null ||
+            now.difference(_lastBackgroundTrustReconcileAt!) >=
+                const Duration(seconds: 15)) {
+          _lastBackgroundTrustReconcileAt = now;
+          unawaited(reconcileDesktopKapiAccountTrust(
+            refreshUser: () =>
+                gFFI.userModel.refreshCurrentUser(refreshOtherModels: false),
+          ));
+        }
+      } finally {
+        _updateTimerInFlight = false;
       }
-      unawaited(reconcileDesktopKapiAccountTrust(
-        refreshUser: () =>
-            gFFI.userModel.refreshCurrentUser(refreshOtherModels: false),
-      ));
     });
     Get.put<RxBool>(svcStopped, tag: 'stop-service');
     rustDeskWinManager.registerActiveWindowListener(onActiveWindowChanged);
@@ -875,11 +912,16 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           isTcpTunneling: call.arguments['isTcpTunneling'],
           isRDP: call.arguments['isRDP'],
           password: call.arguments['password'],
+          isSharedPassword: call.arguments['isSharedPassword'] as bool?,
           forceRelay: call.arguments['forceRelay'],
           connToken: call.arguments['connToken'],
           loginMethod: call.arguments['loginMethod'] ?? '',
           kapiJoinMode: call.arguments['kapiJoinMode'] as String?,
           kapiForceTakeover: call.arguments['kapiForceTakeover'] == true,
+          autoSendPaths: (call.arguments['autoSendPaths'] as List?)
+              ?.map((e) => e.toString())
+              .where((e) => e.isNotEmpty)
+              .toList(),
         );
       } else if (call.method == kWindowBumpMouse) {
         return RdPlatformChannel.instance.bumpMouse(
@@ -992,11 +1034,18 @@ class _DesktopHomePageState extends State<DesktopHomePage>
               showKapiTakenOverBanner(
                 info: info,
                 isZh: isZh,
-                onTakeBack: (!info.byOwner && takenPeerId.isNotEmpty)
+                onTakeBack: (!info.byOwner &&
+                        takenPeerId.isNotEmpty &&
+                        info.sameAccount)
                     ? () {
                         final ctx = globalKey.currentContext;
                         if (ctx != null) {
-                          connect(ctx, takenPeerId);
+                          connect(
+                            ctx,
+                            takenPeerId,
+                            kapiJoinMode: KapiJoinMode.takeover.wireValue,
+                            kapiForceTakeover: true,
+                          );
                         }
                       }
                     : null,
@@ -1037,8 +1086,28 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     _uniLinksSubscription?.cancel();
     Get.delete<RxBool>(tag: 'stop-service');
     _updateTimer?.cancel();
+    windowManager.removeListener(this);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  @override
+  void onWindowBlur() {
+    super.onWindowBlur();
+    _windowFocused = false;
+    _lastBlurAt = DateTime.now();
+  }
+
+  @override
+  void onWindowFocus() {
+    super.onWindowFocus();
+    _windowFocused = true;
+    final now = DateTime.now();
+    if (_lastBlurAt != null &&
+        now.difference(_lastBlurAt!) >= const Duration(seconds: 30)) {
+      _resumeGraceUntil = now.add(const Duration(milliseconds: 2500));
+    }
+    _lastIdFetchAt = null;
   }
 
   @override

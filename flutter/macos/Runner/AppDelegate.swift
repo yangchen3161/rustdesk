@@ -7,6 +7,7 @@ class AppDelegate: FlutterAppDelegate {
 
     private static let backgroundHelperFlags: Set<String> = [
         "--server",
+        "--media-worker",
         "--cm",
         "--tray",
         "--service",

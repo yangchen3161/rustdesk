@@ -213,6 +213,8 @@ class _KeepaliveAudio {
   }
 }
 
+const Duration _kInheritKeepaliveDuration = Duration(microseconds: -1);
+
 class _ManagedSession {
   _ManagedSession({
     required this.token,
@@ -227,6 +229,7 @@ class _ManagedSession {
     required this.canMuteAudio,
     required this.peerAudio,
     required this.onTimeoutDisconnect,
+    this.hasKeepaliveDurationOverride = false,
     this.keepaliveDurationOverride,
   });
 
@@ -253,7 +256,8 @@ class _ManagedSession {
   }
 
   final BackgroundTimeoutCallback onTimeoutDisconnect;
-  final Duration? keepaliveDurationOverride;
+  bool hasKeepaliveDurationOverride;
+  Duration? keepaliveDurationOverride;
 
   List<int>? pausedDisplays;
   _KeepaliveAudio audio = _KeepaliveAudio();
@@ -265,7 +269,9 @@ class _ManagedSession {
   DateTime? timeoutDeadline;
 
   Duration? effectiveDuration(Duration? defaultDuration) {
-    final duration = keepaliveDurationOverride ?? defaultDuration;
+    final duration = hasKeepaliveDurationOverride
+        ? keepaliveDurationOverride
+        : defaultDuration;
     if (duration == null) return null;
     return duration < Duration.zero ? Duration.zero : duration;
   }
@@ -366,6 +372,34 @@ class MobilePowerKeepaliveCoordinator {
   bool didTimeoutInBackground(String token) =>
       _sessions[token]?.timedOutInBackground == true;
 
+  /// Updates the active keepalive timeout window for [token] at runtime (e.g.
+  /// when the user switches between 30s / 3m / continuous in the Action Drawer).
+  /// Passing `null` explicitly disables the background timeout (continuous).
+  void updateSessionKeepaliveDuration(String token, Duration? duration) {
+    final session = _sessions[token];
+    if (session == null || session.detached) return;
+    session.hasKeepaliveDurationOverride = true;
+    session.keepaliveDurationOverride = duration;
+    if (_isBackgrounded && !session.timedOutInBackground) {
+      final effective = session.effectiveDuration(keepaliveDuration);
+      if (effective == null) {
+        session.cancelTimer();
+        _androidNotifiedBackgrounded = false;
+        unawaited(_safeCall(() => _setAndroidBackgrounded(false,
+            timeout:
+                keepaliveDuration ?? kDefaultBackgroundKeepaliveDuration)));
+      } else if (effective <= Duration.zero) {
+        _expireSession(session);
+      } else {
+        _scheduleSessionTimeout(session, effective);
+        _androidNotifiedBackgrounded = true;
+        unawaited(_safeCall(
+          () => _setAndroidBackgrounded(true, timeout: effective),
+        ));
+      }
+    }
+  }
+
   bool get _isMobilePlatform =>
       !kIsWeb &&
       (defaultTargetPlatform == TargetPlatform.android ||
@@ -382,11 +416,12 @@ class MobilePowerKeepaliveCoordinator {
     required AudioDisabledGetter getAudioDisabled,
     required ToggleAudioCallback toggleAudio,
     required BackgroundTimeoutCallback onTimeoutDisconnect,
-    Duration? keepaliveDuration,
+    Duration? keepaliveDuration = _kInheritKeepaliveDuration,
     KeepalivePeerAudio? peerAudio,
     bool Function() canMuteAudio = _canMute,
   }) {
     final previous = _sessions[_ownerBySessionId[sessionId]];
+    final hasOverride = keepaliveDuration != _kInheritKeepaliveDuration;
     final session = _ManagedSession(
       token: token,
       sessionId: sessionId,
@@ -400,7 +435,8 @@ class MobilePowerKeepaliveCoordinator {
       canMuteAudio: canMuteAudio,
       peerAudio: peerAudio,
       onTimeoutDisconnect: onTimeoutDisconnect,
-      keepaliveDurationOverride: keepaliveDuration,
+      hasKeepaliveDurationOverride: hasOverride,
+      keepaliveDurationOverride: hasOverride ? keepaliveDuration : null,
     );
     final samePeer =
         previous != null && previous.peerAudio?.peerId == peerAudio?.peerId;

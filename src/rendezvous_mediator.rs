@@ -341,6 +341,7 @@ impl RendezvousMediator {
                 allow_err!(super::lan::start_listening());
             });
         }
+        #[cfg(not(feature = "headless"))]
         scrap::codec::test_av1();
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
         loop {
@@ -375,6 +376,8 @@ impl RendezvousMediator {
                 }
                 join_all(futs).await;
             } else {
+                SHOULD_EXIT.store(false, Ordering::SeqCst);
+                MANUAL_RESTARTED.store(false, Ordering::SeqCst);
                 server.write().unwrap().close_connections();
             }
             Config::reset_online();

@@ -6,8 +6,11 @@ import 'package:bot_toast/bot_toast.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/overlay.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_home_view.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_peers_panel.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_server_card.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/pages/install_page.dart';
@@ -18,6 +21,7 @@ import 'package:flutter_hbb/desktop/screen/desktop_port_forward_screen.dart';
 import 'package:flutter_hbb/desktop/screen/desktop_remote_screen.dart';
 import 'package:flutter_hbb/desktop/screen/desktop_terminal_screen.dart';
 import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
+import 'package:flutter_hbb/models/kapi_peer_thumbnail_store.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
@@ -135,6 +139,77 @@ Future<void> initEnv(String appType) async {
   updateSystemWindowTheme();
 }
 
+Future<void> _warmInitialConnectStatus({
+  Duration timeout = const Duration(milliseconds: 250),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (true) {
+    try {
+      final raw = await bind.mainGetConnectStatus();
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        final statusNum = decoded['status_num'] as int?;
+        final videoCount = decoded['video_conn_count'];
+        if (videoCount is int) {
+          stateGlobal.videoConnCount.value = videoCount;
+        }
+        if (statusNum == 1) {
+          stateGlobal.svcStatus.value = SvcStatus.ready;
+          return;
+        } else if (statusNum == 0) {
+          stateGlobal.svcStatus.value = SvcStatus.connecting;
+        }
+      }
+    } catch (_) {
+      // Ignore transient startup IPC errors while daemon connects.
+    }
+    if (!DateTime.now().isBefore(deadline)) return;
+    await Future.delayed(const Duration(milliseconds: 25));
+  }
+}
+
+const String _kStartupPrewarmOnlineHandlerName = 'kapi_startup_prewarm_onlines';
+
+/// Fires a bounded non-blocking online status pre-warm for cached peers before
+/// revealing the main window so cold launches paint live online badges on
+/// Frame 1 instead of flashing Offline -> Online across the first few seconds.
+Future<void> _startInitialOnlinePrewarm() {
+  final ids = <String>{};
+  for (final ab in gFFI.abModel.addressbooks.values) {
+    for (final peer in ab.peers) {
+      final clean = trimID(peer.id);
+      if (clean.isNotEmpty) ids.add(clean);
+    }
+  }
+  for (final peer in gFFI.groupModel.peers) {
+    final clean = trimID(peer.id);
+    if (clean.isNotEmpty) ids.add(clean);
+  }
+  if (ids.isEmpty) {
+    return Future<void>.value();
+  }
+  final completer = Completer<void>();
+  platformFFI.registerEventHandler(
+    'callback_query_onlines',
+    _kStartupPrewarmOnlineHandlerName,
+    (evt) async {
+      KapiStartupOnlineCache.seedFromEvent(evt);
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    },
+    replace: true,
+  );
+  try {
+    bind.queryOnlines(ids: ids.toList(growable: false));
+  } catch (_) {
+    if (!completer.isCompleted) {
+      completer.complete();
+    }
+  }
+  return completer.future;
+}
+
 void runMainApp(bool startService) async {
   // register uni links
   await initEnv(kAppTypeMain);
@@ -144,7 +219,23 @@ void runMainApp(bool startService) async {
   if (startService) {
     gFFI.serverModel.startService();
   }
-  await Future.wait([gFFI.abModel.loadCache(), gFFI.groupModel.loadCache()]);
+  await Future.wait([
+    gFFI.abModel.loadCache(),
+    gFFI.groupModel.loadCache(),
+    gFFI.serverModel
+        .fetchID()
+        .catchError((_) {})
+        .timeout(const Duration(milliseconds: 300), onTimeout: () {}),
+    KapiPeerThumbnailStore.instance
+        .ensureInitialized()
+        .catchError((_) {})
+        .timeout(const Duration(milliseconds: 200), onTimeout: () {}),
+    prewarmKapiDesktopVersionMetadata()
+        .catchError((_) {})
+        .timeout(const Duration(milliseconds: 150), onTimeout: () {}),
+    _warmInitialConnectStatus(timeout: const Duration(milliseconds: 250)),
+  ]);
+  final onlinePrewarm = _startInitialOnlinePrewarm();
   gFFI.userModel.refreshCurrentUser();
   runApp(App());
 
@@ -158,14 +249,37 @@ void runMainApp(bool startService) async {
   WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
       isMainWindow: true, alwaysOnTop: alwaysOnTop);
   windowManager.waitUntilReadyToShow(windowOptions, () async {
-    // Restore the location of the main window before window hide or show.
+    // Restore the location and chrome of the main window before showing it so
+    // Windows and macOS do not flash through style/opacity/size/content transitions while visible.
     await restoreWindowPosition(WindowType.Main);
+    await windowManager.setTitle(getWindowName());
+    // Do not use `windowManager.setResizable()` here.
+    await setResizable(!bind.isIncomingOnly());
+    try {
+      await onlinePrewarm.timeout(
+        const Duration(milliseconds: 250),
+        onTimeout: () {},
+      );
+    } finally {
+      platformFFI.unregisterEventHandler(
+        'callback_query_onlines',
+        _kStartupPrewarmOnlineHandlerName,
+      );
+    }
     // Check the startup argument, if we successfully handle the argument, we keep the main window hidden.
     final handledByUniLinks = await initUniLinks();
     debugPrint("handled by uni links: $handledByUniLinks");
     if (handledByUniLinks || handleUriLink(cmdArgs: kBootArgs)) {
       windowManager.hide();
     } else {
+      if (isWindows || isMacOS) {
+        // Give Flutter a brief opportunity to rasterize a hydrated frame at the
+        // restored window size before revealing the native window, avoiding
+        // unpainted flashes and cold-start hydration jumps.
+        WidgetsBinding.instance.scheduleFrame();
+        await WidgetsBinding.instance.endOfFrame
+            .timeout(const Duration(milliseconds: 250), onTimeout: () {});
+      }
       await windowManager.show();
       await windowManager.focus();
       if (isMacOS) {
@@ -174,10 +288,12 @@ void runMainApp(bool startService) async {
       // Move registration of active main window here to prevent from async visible check.
       rustDeskWinManager.registerActiveWindow(kWindowMainId);
     }
-    windowManager.setOpacity(1);
-    windowManager.setTitle(getWindowName());
-    // Do not use `windowManager.setResizable()` here.
-    setResizable(!bind.isIncomingOnly());
+    // Neither Windows nor macOS hides the main window via opacity 0; calling
+    // `setOpacity(1)` after `show()` injects WS_EX_LAYERED on Windows or an
+    // unnecessary alpha-layer commit on macOS, causing a post-show flash.
+    if (!isWindows && !isMacOS) {
+      windowManager.setOpacity(1);
+    }
   });
 }
 
@@ -459,7 +575,8 @@ WindowOptions getHiddenTitleBarWindowOptions(
   return WindowOptions(
     size: size,
     center: center,
-    backgroundColor: (isMacOS && isMainWindow) ? null : Colors.transparent,
+    backgroundColor:
+        ((isMacOS || isWindows) && isMainWindow) ? null : Colors.transparent,
     skipTaskbar: false,
     titleBarStyle: defaultTitleBarStyle,
     alwaysOnTop: alwaysOnTop,
@@ -621,20 +738,44 @@ _registerEventHandler() {
 }
 
 Widget keyListenerBuilder(BuildContext context, Widget? child) {
-  return RawKeyboardListener(
-    // Keep this keyboard-only wrapper from taking focus away from web inputs.
-    includeSemantics: !isWeb,
-    // `skipTraversal: isWeb` is to fix "Bad state: RenderBox was not laid out: minified:aeL#c19e4"
-    focusNode: FocusNode(skipTraversal: isWeb),
-    child: child ?? Container(),
-    onKey: (RawKeyEvent event) {
-      if (event.logicalKey == LogicalKeyboardKey.shiftLeft) {
-        if (event is RawKeyDownEvent) {
-          gFFI.peerTabModel.setShiftDown(true);
-        } else if (event is RawKeyUpEvent) {
-          gFFI.peerTabModel.setShiftDown(false);
+  return _KapiShiftKeyListener(child: child ?? Container());
+}
+
+class _KapiShiftKeyListener extends StatefulWidget {
+  final Widget child;
+
+  const _KapiShiftKeyListener({required this.child});
+
+  @override
+  State<_KapiShiftKeyListener> createState() => _KapiShiftKeyListenerState();
+}
+
+class _KapiShiftKeyListenerState extends State<_KapiShiftKeyListener> {
+  // `skipTraversal: isWeb` is to fix "Bad state: RenderBox was not laid out: minified:aeL#c19e4"
+  late final FocusNode _focusNode = FocusNode(skipTraversal: isWeb);
+
+  @override
+  void dispose() {
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RawKeyboardListener(
+      // Keep this keyboard-only wrapper from taking focus away from web inputs.
+      includeSemantics: !isWeb,
+      focusNode: _focusNode,
+      child: widget.child,
+      onKey: (RawKeyEvent event) {
+        if (event.logicalKey == LogicalKeyboardKey.shiftLeft) {
+          if (event is RawKeyDownEvent) {
+            gFFI.peerTabModel.setShiftDown(true);
+          } else if (event is RawKeyUpEvent) {
+            gFFI.peerTabModel.setShiftDown(false);
+          }
         }
-      }
-    },
-  );
+      },
+    );
+  }
 }

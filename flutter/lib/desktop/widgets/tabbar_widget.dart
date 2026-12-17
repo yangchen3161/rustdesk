@@ -300,6 +300,7 @@ class DesktopTab extends StatefulWidget {
   final WidgetBuilder? customBarBuilder;
   final double? customBarHeight;
   final bool hideTabBar;
+  final bool suppressSaveFrame;
 
   final DesktopTabController controller;
 
@@ -330,6 +331,7 @@ class DesktopTab extends StatefulWidget {
     this.customBarBuilder,
     this.customBarHeight,
     this.hideTabBar = false,
+    this.suppressSaveFrame = false,
   }) : super(key: key);
 
   static RxString tablabelGetter(String peerId) {
@@ -459,6 +461,9 @@ class _DesktopTabState extends State<DesktopTab>
   }
 
   _saveFrame({bool? flush}) async {
+    if (widget.suppressSaveFrame) {
+      return;
+    }
     try {
       if (tabType == DesktopTabType.main) {
         await saveWindowPosition(WindowType.Main, flush: flush);
@@ -580,11 +585,13 @@ class _DesktopTabState extends State<DesktopTab>
             !(kUseCompatibleUiMode && isHideSingleItem())) {
           final isDropHighlighted = widget.dropHighlight?.value == true;
           if (widget.customBarBuilder != null) {
-            final barHeight = widget.customBarHeight ?? _kTabBarHeight;
+            final barHeight = max(0.0, widget.customBarHeight ?? _kTabBarHeight);
+            final effectiveDropHighlight =
+                isDropHighlighted && barHeight >= 4.0;
             return AnimatedContainer(
               duration: const Duration(milliseconds: 120),
               height: barHeight,
-              decoration: isDropHighlighted
+              decoration: effectiveDropHighlight
                   ? BoxDecoration(
                       color: const Color(0xFF2563EB).withOpacity(0.14),
                       border: const Border(
@@ -596,10 +603,13 @@ class _DesktopTabState extends State<DesktopTab>
               child: Stack(
                 children: [
                   SizedBox(
-                    height: isDropHighlighted ? barHeight - 2 : barHeight,
+                    height: max(
+                      0.0,
+                      effectiveDropHighlight ? barHeight - 2 : barHeight,
+                    ),
                     child: widget.customBarBuilder!(context),
                   ),
-                  if (isDropHighlighted)
+                  if (effectiveDropHighlight)
                     Positioned(
                       right: 120,
                       top: 8,

@@ -796,6 +796,17 @@ class OverlayKeyState {
 }
 
 class OverlayDialogManager {
+  VoidCallback? onCloseSession;
+
+  void closeSession({String? id}) {
+    final custom = onCloseSession;
+    if (custom != null) {
+      custom();
+      return;
+    }
+    closeConnection(id: id);
+  }
+
   final Map<String, Dialog> _dialogs = {};
   var _overlayKeyState = OverlayKeyState();
   int _tagCount = 0;
@@ -1228,7 +1239,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
         value: 'N',
       );
       dialogManager.dismissAll();
-      closeConnection();
+      dialogManager.closeSession();
     }
 
     void continueSession() {
@@ -1243,20 +1254,48 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     }
 
     dialogManager.show(
-      (setState, close, context) => CustomAlertDialog(
-        title: null,
-        content: SelectionArea(child: msgboxContent(type, title, text)),
-        actions: [
-          dialogButton(
-            'Continue',
-            onPressed: continueSession,
-            isOutline: true,
-          ),
-          dialogButton('Disconnect', onPressed: closeSession),
-        ],
-        onSubmit: closeSession,
-        onCancel: closeSession,
-      ),
+      (setState, close, context) {
+        if (isDesktop && shouldUseKapiMacDesktopUi()) {
+          return CustomAlertDialog(
+            content: const SizedBox.shrink(),
+            onSubmit: closeSession,
+            onCancel: closeSession,
+            customDialog: KapiMinimalStatusDialog(
+              key: const Key('kapi_insecure_connection_status_dialog'),
+              icon: Icons.gpp_maybe_rounded,
+              iconColor: const Color(0xFFF59E0B),
+              title: translate(title),
+              message: _translateMsgboxBody(text),
+              actions: [
+                KapiStatusDialogAction(
+                  label: translate('Continue'),
+                  onPressed: continueSession,
+                ),
+                KapiStatusDialogAction(
+                  label: translate('Disconnect'),
+                  primary: true,
+                  danger: true,
+                  onPressed: closeSession,
+                ),
+              ],
+            ),
+          );
+        }
+        return CustomAlertDialog(
+          title: null,
+          content: SelectionArea(child: msgboxContent(type, title, text)),
+          actions: [
+            dialogButton(
+              'Continue',
+              onPressed: continueSession,
+              isOutline: true,
+            ),
+            dialogButton('Disconnect', onPressed: closeSession),
+          ],
+          onSubmit: closeSession,
+          onCancel: closeSession,
+        );
+      },
       tag: '$sessionId-$type-$title-$text-$link',
     );
     return;
@@ -1282,7 +1321,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     } else {
       // https://github.com/rustdesk/rustdesk/blob/5e9a31340b899822090a3731769ae79c6bf5f3e5/src/ui/common.tis#L263
       if (!type.contains("custom") && desktopType != DesktopType.portForward) {
-        closeConnection();
+        dialogManager.closeSession();
       }
     }
   }
@@ -1295,6 +1334,156 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     if (link.startsWith('http')) {
       launchUrl(Uri.parse(link));
     }
+  }
+
+  hasCancel ??= !type.contains("error") &&
+      !type.contains("nocancel") &&
+      type != "restarting";
+
+  if (isDesktop && shouldUseKapiMacDesktopUi()) {
+    final isLoadingState = type == 'connecting' ||
+        type == 'restarting' ||
+        type == 'wait-remote-accept-nook';
+    if (isLoadingState &&
+        onRetry == null &&
+        reconnect == null &&
+        link.isEmpty &&
+        submitTimeout == null) {
+      final statusLine = _translateMsgboxBody(text).isNotEmpty
+          ? _translateMsgboxBody(text)
+          : translate(title);
+      final showCancelBtn = hasCancel == true ||
+          type == 'wait-remote-accept-nook' ||
+          type == 'restarting';
+      void onLoadingCancel() {
+        if (type == 'connecting' ||
+            type == 'wait-remote-accept-nook' ||
+            type == 'restarting') {
+          dialogManager.closeSession();
+        } else {
+          cancel();
+        }
+      }
+
+      dialogManager.show(
+        (setState, close, context) => CustomAlertDialog(
+          content: const SizedBox.shrink(),
+          onCancel: showCancelBtn ? onLoadingCancel : null,
+          customDialog: KapiMinimalLoadingCard(
+            text: statusLine,
+            showCancel: showCancelBtn,
+            onCancel: showCancelBtn ? onLoadingCancel : null,
+          ),
+        ),
+        tag: '$sessionId-$type-$title-$text-$link',
+      );
+      return;
+    }
+
+    final statusActions = <KapiStatusDialogAction>[];
+    final customWidgets = <Widget>[];
+    if (link.isNotEmpty) {
+      statusActions.add(KapiStatusDialogAction(
+        label: translate('JumpLink'),
+        onPressed: jumplink,
+      ));
+    }
+    if (hasCancel) {
+      statusActions.add(KapiStatusDialogAction(
+        label: translate('Cancel'),
+        onPressed: cancel,
+      ));
+    }
+    final willShowOk =
+        type != 'connecting' && type != 'success' && !type.contains('nook');
+    if (type.contains('hasclose')) {
+      final isSoleClose = !willShowOk &&
+          onRetry == null &&
+          !(reconnect != null &&
+              title == 'Connection Error' &&
+              reconnectTimeout != null);
+      statusActions.add(KapiStatusDialogAction(
+        label: translate('Close'),
+        primary: isSoleClose,
+        onPressed: () => dialogManager.dismissAll(),
+      ));
+    }
+    if (onRetry != null) {
+      statusActions.add(KapiStatusDialogAction(
+        label: translate('Reconnect'),
+        primary: true,
+        onPressed: onRetry,
+      ));
+    } else if (reconnect != null &&
+        title == 'Connection Error' &&
+        reconnectTimeout != null) {
+      final enabled = true.obs;
+      customWidgets.add(Obx(() => _CountDownButton(
+            text: 'Reconnect',
+            second: reconnectTimeout,
+            onPressed: enabled.isTrue
+                ? () {
+                    enabled.value = false;
+                    reconnect(dialogManager, sessionId, false);
+                  }
+                : null,
+          )));
+    }
+    if (willShowOk) {
+      hasOk = true;
+      if (submitTimeout != null) {
+        customWidgets.add(_CountDownButton(
+          text: 'OK',
+          second: submitTimeout,
+          onPressed: submit,
+          submitOnTimeout: true,
+        ));
+      } else {
+        statusActions.add(KapiStatusDialogAction(
+          label: translate('OK'),
+          primary: onRetry == null && customWidgets.isEmpty,
+          onPressed: submit,
+        ));
+      }
+    }
+
+    final resolvedTitle = translate(title).trim();
+    final resolvedBody = _translateMsgboxBody(text).trim();
+    final conciseTitle = resolvedTitle.isNotEmpty
+        ? resolvedTitle
+        : (type.contains('error') ? translate('Error') : translate('Prompt'));
+    final conciseBody =
+        resolvedBody.isNotEmpty && resolvedBody != conciseTitle
+            ? resolvedBody
+            : null;
+    final IconData statusIcon;
+    if (type.contains('error') || type == 're-input-password') {
+      statusIcon = Icons.error_outline_rounded;
+    } else if (type.contains('success')) {
+      statusIcon = Icons.check_circle_outline_rounded;
+    } else {
+      statusIcon = Icons.info_outline_rounded;
+    }
+
+    dialogManager.show(
+      (setState, close, context) => CustomAlertDialog(
+        content: const SizedBox.shrink(),
+        onSubmit: hasOk ? submit : null,
+        onCancel: (hasCancel == true || type.contains('hasclose'))
+            ? cancel
+            : null,
+        customDialog: KapiMinimalStatusDialog(
+          icon: statusIcon,
+          iconColor: _msgboxColor(type),
+          title: conciseTitle,
+          message: conciseBody,
+          actions: statusActions,
+          customActionWidgets: customWidgets,
+        ),
+      ),
+      tag: '$sessionId-$type-$title-$text-$link',
+    );
+    return;
   }
 
   if (type != "connecting" && type != "success" && !type.contains("nook")) {
@@ -1312,9 +1501,6 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     }
     buttons.insert(0, btn);
   }
-  hasCancel ??= !type.contains("error") &&
-      !type.contains("nocancel") &&
-      type != "restarting";
   if (hasCancel) {
     buttons.insert(
         0, dialogButton('Cancel', onPressed: cancel, isOutline: true));
@@ -1359,6 +1545,23 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     ),
     tag: '$sessionId-$type-$title-$text-$link',
   );
+}
+
+String _translateMsgboxBody(String text) {
+  if (text.indexOf('Failed') == 0 && text.indexOf(': ') > 0) {
+    final words = text.split(': ');
+    for (var i = 0; i < words.length; ++i) {
+      words[i] = translate(words[i]);
+    }
+    return words.join(': ');
+  }
+  final words = text.split(' ');
+  if (words.length > 1 && words[0].endsWith('_tip')) {
+    final translatedHead = translate(words[0]);
+    final rest = text.substring(words[0].length + 1);
+    return '$translatedHead ${translate(rest)}';
+  }
+  return translate(text);
 }
 
 Color? _msgboxColor(String type) {
@@ -2608,14 +2811,16 @@ connectMainDesktop(String id,
     bool? isSharedPassword,
     String loginMethod = '',
     String? kapiJoinMode,
-    bool kapiForceTakeover = false}) async {
+    bool kapiForceTakeover = false,
+    List<String>? autoSendPaths}) async {
   if (isFileTransfer) {
     await rustDeskWinManager.newFileTransfer(id,
         loginMethod: loginMethod,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
-        forceRelay: forceRelay);
+        forceRelay: forceRelay,
+        autoSendPaths: autoSendPaths);
   } else if (isViewCamera) {
     await rustDeskWinManager.newViewCamera(id,
         loginMethod: loginMethod,
@@ -2665,7 +2870,8 @@ connect(BuildContext context, String id,
     bool? isSharedPassword,
     String loginMethod = '',
     String? kapiJoinMode,
-    bool kapiForceTakeover = false}) async {
+    bool kapiForceTakeover = false,
+    List<String>? autoSendPaths}) async {
   if (id == '') return;
   if (!isDesktop || desktopType == DesktopType.main) {
     try {
@@ -2701,6 +2907,7 @@ connect(BuildContext context, String id,
         forceRelay: forceRelay,
         kapiJoinMode: kapiJoinMode,
         kapiForceTakeover: kapiForceTakeover,
+        autoSendPaths: autoSendPaths,
       );
     } else {
       await rustDeskWinManager.call(WindowType.Main, kWindowConnect, {
@@ -2718,6 +2925,8 @@ connect(BuildContext context, String id,
         if (kapiJoinMode != null && kapiJoinMode.isNotEmpty)
           'kapiJoinMode': kapiJoinMode,
         if (kapiForceTakeover) 'kapiForceTakeover': true,
+        if (autoSendPaths != null && autoSendPaths.isNotEmpty)
+          'autoSendPaths': autoSendPaths,
       });
     }
   } else {
@@ -3237,6 +3446,14 @@ Future<void> start_service(bool is_start) async {
       await callMainCheckSuperUserPermission();
   if (checked) {
     mainSetBoolOption(kOptionStopService, !is_start);
+    if (isMacOS &&
+        is_start &&
+        bind.mainIsInstalled() &&
+        !bind.mainIsInstalledDaemon(prompt: false)) {
+      // Re-install Phase 2 launchd plists if previously removed by tray
+      // "Stop background service" (`--uninstall-service`).
+      bind.mainIsInstalledDaemon(prompt: true);
+    }
   }
 }
 
@@ -3645,8 +3862,31 @@ class _CountDownButtonState extends State<_CountDownButton> {
 
   @override
   Widget build(BuildContext context) {
+    final label = '${translate(widget.text)} (${_countdownSeconds}s)';
+    if (isDesktop && shouldUseKapiMacDesktopUi()) {
+      final p = KapiDesktopPalette.of(context);
+      return SizedBox(
+        height: 32,
+        child: ElevatedButton(
+          onPressed: widget.onPressed,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: p.accent,
+            foregroundColor: Colors.white,
+            elevation: 0,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(8),
+            ),
+          ),
+          child: Text(
+            label,
+            style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+          ),
+        ),
+      );
+    }
     return dialogButton(
-      '${translate(widget.text)} (${_countdownSeconds}s)',
+      label,
       onPressed: widget.onPressed,
       isOutline: true,
     );
@@ -4143,12 +4383,12 @@ get windowResizeEdgeSize =>
 // So we use `setResizable()` instead of `windowManager.setResizable()`.
 //
 // We can only call `windowManager.setResizable(false)` if we need the default size on Linux.
-setResizable(bool resizable) {
+Future<void> setResizable(bool resizable) async {
   if (isLinux) {
     _linuxWindowResizable = resizable;
     stateGlobal.refreshResizeEdgeSize();
   } else {
-    windowManager.setResizable(resizable);
+    await windowManager.setResizable(resizable);
   }
 }
 

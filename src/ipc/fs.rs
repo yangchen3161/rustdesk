@@ -1,7 +1,7 @@
 #[cfg(target_os = "linux")]
 use super::ipc_auth::active_uid;
 use crate::ipc::{connect, Data};
-use hbb_common::{config, log, ResultType};
+use hbb_common::{anyhow, config, log, ResultType};
 use std::{
     ffi::CString,
     io::{Error, ErrorKind},
@@ -113,16 +113,11 @@ fn remove_parent_entry_via_fd(
         if err.kind() == ErrorKind::NotFound {
             return Ok(());
         }
-        return Err(Error::new(
-            err.kind(),
-            format!(
-                "failed to stat preexisting ipc parent dir entry by fd: parent={}, entry={}, err={}",
-                parent_dir.display(),
-                entry_name,
-                err
-            ),
-        )
-        .into());
+        return Err(anyhow::Error::new(err).context(format!(
+            "failed to stat preexisting ipc parent dir entry by fd: parent={}, entry={}",
+            parent_dir.display(),
+            entry_name
+        )));
     }
 
     let is_dir = (stat.st_mode & (hbb_common::libc::S_IFMT as hbb_common::libc::mode_t))
@@ -139,16 +134,11 @@ fn remove_parent_entry_via_fd(
         if err.kind() == ErrorKind::NotFound {
             return Ok(());
         }
-        return Err(Error::new(
-            err.kind(),
-            format!(
-                "failed to remove preexisting ipc parent dir entry by fd: parent={}, entry={}, err={}",
-                parent_dir.display(),
-                entry_name,
-                err
-            ),
-        )
-        .into());
+        return Err(anyhow::Error::new(err).context(format!(
+            "failed to remove preexisting ipc parent dir entry by fd: parent={}, entry={}",
+            parent_dir.display(),
+            entry_name
+        )));
     }
     Ok(())
 }
@@ -192,16 +182,11 @@ pub(crate) fn remove_ipc_entry_via_secure_parent_fd(path: &str) -> ResultType<()
             if open_err.kind() == ErrorKind::NotFound {
                 return Ok(());
             }
-            return Err(Error::new(
-                open_err.kind(),
-                format!(
-                    "failed to open ipc parent dir for stale socket cleanup (no-follow): path={}, parent={}, err={}",
-                    path,
-                    parent_dir.display(),
-                    open_err
-                ),
-            )
-            .into());
+            return Err(anyhow::Error::new(open_err).context(format!(
+                "failed to open ipc parent dir for stale socket cleanup (no-follow): path={}, parent={}",
+                path,
+                parent_dir.display()
+            )));
         }
     };
     let _fd_guard = FdGuard(fd);
@@ -263,44 +248,29 @@ pub(crate) fn ensure_secure_ipc_parent_dir(path: &str, postfix: &str) -> ResultT
                     let mkdir_err = std::io::Error::last_os_error();
                     // Handle a race where another process created the directory first.
                     if mkdir_err.raw_os_error() != Some(hbb_common::libc::EEXIST) {
-                        return Err(Error::new(
-                            mkdir_err.kind(),
-                            format!(
-                                "failed to mkdir ipc parent dir: postfix={}, parent={}, err={}",
-                                postfix,
-                                parent_dir.display(),
-                                mkdir_err
-                            ),
-                        )
-                        .into());
+                        return Err(anyhow::Error::new(mkdir_err).context(format!(
+                            "failed to mkdir ipc parent dir: postfix={}, parent={}",
+                            postfix,
+                            parent_dir.display()
+                        )));
                     }
                 }
                 match open_ipc_parent_dir_fd(&parent_c) {
                     Ok(fd) => fd,
                     Err(err) => {
-                        return Err(Error::new(
-                            err.kind(),
-                            format!(
-                                "failed to open ipc parent dir (no-follow): postfix={}, parent={}, err={}",
-                                postfix,
-                                parent_dir.display(),
-                                err
-                            ),
-                        )
-                        .into());
+                        return Err(anyhow::Error::new(err).context(format!(
+                            "failed to open ipc parent dir (no-follow): postfix={}, parent={}",
+                            postfix,
+                            parent_dir.display()
+                        )));
                     }
                 }
             } else {
-                return Err(Error::new(
-                    open_err.kind(),
-                    format!(
-                        "failed to open ipc parent dir (no-follow): postfix={}, parent={}, err={}",
-                        postfix,
-                        parent_dir.display(),
-                        open_err
-                    ),
-                )
-                .into());
+                return Err(anyhow::Error::new(open_err).context(format!(
+                    "failed to open ipc parent dir (no-follow): postfix={}, parent={}",
+                    postfix,
+                    parent_dir.display()
+                )));
             }
         }
     };
@@ -309,16 +279,11 @@ pub(crate) fn ensure_secure_ipc_parent_dir(path: &str, postfix: &str) -> ResultT
     let mut st: hbb_common::libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { hbb_common::libc::fstat(fd, &mut st as *mut _) } != 0 {
         let os_err = std::io::Error::last_os_error();
-        return Err(Error::new(
-            os_err.kind(),
-            format!(
-                "failed to stat ipc parent dir: postfix={}, parent={}, err={}",
-                postfix,
-                parent_dir.display(),
-                os_err
-            ),
-        )
-        .into());
+        return Err(anyhow::Error::new(os_err).context(format!(
+            "failed to stat ipc parent dir: postfix={}, parent={}",
+            postfix,
+            parent_dir.display()
+        )));
     }
     let mode = st.st_mode as u32;
     let is_dir = (mode & (hbb_common::libc::S_IFMT as u32)) == (hbb_common::libc::S_IFDIR as u32);
@@ -389,16 +354,11 @@ pub(crate) fn ensure_secure_ipc_parent_dir(path: &str, postfix: &str) -> ResultT
         // Use fchmod on the opened fd to avoid path-race between check and chmod.
         if unsafe { hbb_common::libc::fchmod(fd, expected_mode as hbb_common::libc::mode_t) } != 0 {
             let os_err = std::io::Error::last_os_error();
-            return Err(Error::new(
-                os_err.kind(),
-                format!(
-                    "failed to chmod ipc parent dir: postfix={}, parent={}, err={}",
-                    postfix,
-                    parent_dir.display(),
-                    os_err
-                ),
-            )
-            .into());
+            return Err(anyhow::Error::new(os_err).context(format!(
+                "failed to chmod ipc parent dir: postfix={}, parent={}",
+                postfix,
+                parent_dir.display()
+            )));
         }
     }
     let should_scrub =
@@ -412,15 +372,11 @@ pub(crate) fn scrub_secure_ipc_parent_dir(path: &str, postfix: &str) -> ResultTy
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput, format!("invalid ipc path: {path}")))?;
     let parent_c = CString::new(parent_dir.as_os_str().as_bytes().to_vec())?;
     let fd = open_ipc_parent_dir_fd(&parent_c).map_err(|err| {
-        Error::new(
-            err.kind(),
-            format!(
-                "failed to open ipc parent dir for scrub (no-follow): postfix={}, parent={}, err={}",
-                postfix,
-                parent_dir.display(),
-                err
-            ),
-        )
+        anyhow::Error::new(err).context(format!(
+            "failed to open ipc parent dir for scrub (no-follow): postfix={}, parent={}",
+            postfix,
+            parent_dir.display()
+        ))
     })?;
     let _fd_guard = FdGuard(fd);
     scrub_preexisting_ipc_parent_entries(fd, parent_dir, postfix)
@@ -668,7 +624,7 @@ async fn probe_existing_listener(postfix: &str) -> bool {
     )
 }
 
-pub(crate) async fn check_pid(postfix: &str) -> bool {
+pub(crate) async fn check_pid(postfix: &str) -> ResultType<bool> {
     let pid_file = std::path::PathBuf::from(get_pid_file(postfix));
     if let Some(pid) = read_pid_file_secure(&pid_file) {
         if pid > 0 {
@@ -677,26 +633,32 @@ pub(crate) async fn check_pid(postfix: &str) -> bool {
             if let Some(p) = sys.process(pid.into()) {
                 if let Some(current) = sys.process((std::process::id() as usize).into()) {
                     if current.name() == p.name() && probe_existing_listener(postfix).await {
-                        return true;
+                        return Ok(true);
                     }
                 }
             }
         }
     }
     if probe_existing_listener(postfix).await {
-        return true;
+        return Ok(true);
     }
     // if not remove old ipc file, the new ipc creation will fail
     // if we remove a ipc file, but the old ipc process is still running,
     // new connection to the ipc will connect to new ipc, old connection to old ipc still keep alive
     if let Err(err) = remove_ipc_socket_via_secure_parent_fd(postfix) {
+        if crate::ipc::is_ipc_storage_or_permission_error(&err) {
+            // Propagate storage/permission failures (EROFS, ENOSPC, EACCES, EPERM) so
+            // `new_listener` does not fall through to `bind()` and misreport a stale
+            // socket as `EADDRINUSE`.
+            return Err(err);
+        }
         log::debug!(
             "Failed to remove stale ipc socket via secure parent fd: postfix={}, err={}",
             postfix,
             err
         );
     }
-    false
+    Ok(false)
 }
 
 #[inline]
@@ -984,5 +946,32 @@ mod tests {
         assert!(ipc_pid_file.exists(), "pid marker should be preserved");
 
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn test_remove_ipc_entry_in_readonly_parent_preserves_storage_permission_error() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { hbb_common::libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "rustdesk-ipc-ro-unlink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("ipc");
+        std::fs::write(&sock_path, b"stale").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let err = super::remove_ipc_entry_via_secure_parent_fd(sock_path.to_str().unwrap())
+            .expect_err("expected EACCES unlinking stale ipc from 0500 dir");
+        assert!(
+            crate::ipc::is_ipc_storage_or_permission_error(&err),
+            "expected storage/permission error classification, got: {err:#}"
+        );
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
