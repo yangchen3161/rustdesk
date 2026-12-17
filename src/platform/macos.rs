@@ -121,6 +121,11 @@ extern "C" {
     fn CGWarpMouseCursorPosition(newCursorPosition: CGPoint) -> CGError;
     fn CGAssociateMouseAndMouseCursorPosition(connected: BooleanT) -> CGError;
     fn MacActivateProcessByPid(pid: i32);
+    fn MacIsScreenLocked() -> bool;
+    fn MacDisableAppNapAndTermination();
+    fn MacCreateIdleSleepAssertion(reason: *const hbb_common::libc::c_char) -> u32;
+    fn MacReleasePowerAssertion(assertion_id: u32);
+    fn MacIsOnACPower() -> bool;
 }
 
 pub fn major_version() -> u32 {
@@ -694,11 +699,15 @@ pub fn uninstall_service(show_new_window: bool, sync: bool) -> bool {
     };
 
     let func = move || {
-        match std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(script_body)
-            .status()
-        {
+        let caller_uid = unsafe { hbb_common::libc::getuid() };
+        let mut cmd = std::process::Command::new("osascript");
+        cmd.arg("-e").arg(script_body);
+        // When invoked from `--server` (e.g. menu bar tray), defer booting out our
+        // own LaunchAgent until after close_all_instances() and stop-service=Y are saved.
+        if crate::is_server() && caller_uid != 0 {
+            cmd.arg(caller_uid.to_string());
+        }
+        match cmd.status() {
             Err(e) => {
                 log::error!("run osascript failed: {}", e);
             }
@@ -718,10 +727,24 @@ pub fn uninstall_service(show_new_window: bool, sync: bool) -> bool {
                         std::thread::sleep(std::time::Duration::from_millis(300));
                     }
                     crate::ipc::set_option("stop-service", "Y");
-                    std::process::Command::new("launchctl")
-                        .args(&["remove", &format!("{}_server", crate::get_full_name())])
-                        .status()
-                        .ok();
+                    hbb_common::config::Config::set_option("stop-service".into(), "Y".into());
+                    let label = format!("{}_server", crate::get_full_name());
+                    let uid = unsafe { hbb_common::libc::getuid() };
+                    let booted_out = if uid != 0 {
+                        let target = format!("gui/{}/{}", uid, label);
+                        std::process::Command::new("/bin/launchctl")
+                            .args(["bootout", &target])
+                            .status()
+                            .is_ok_and(|s| s.success())
+                    } else {
+                        false
+                    };
+                    if !booted_out {
+                        std::process::Command::new("/bin/launchctl")
+                            .args(["remove", &label])
+                            .status()
+                            .ok();
+                    }
                     if show_new_window {
                         std::process::Command::new("open")
                             .arg("-n")
@@ -962,26 +985,67 @@ fn unsafe_get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
     }
 }
 
-fn get_active_user(t: &str) -> String {
-    if let Ok(output) = std::process::Command::new("ls")
-        .args(vec![t, "/dev/console"])
-        .output()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if let Some(n) = line.split_whitespace().nth(2) {
-                return n.to_owned();
-            }
-        }
+fn console_owner_uid() -> Option<u32> {
+    let mut st: hbb_common::libc::stat = unsafe { std::mem::zeroed() };
+    let path = b"/dev/console\0";
+    let rc = unsafe {
+        hbb_common::libc::stat(
+            path.as_ptr() as *const hbb_common::libc::c_char,
+            &mut st as *mut _,
+        )
+    };
+    if rc == 0 {
+        Some(st.st_uid as u32)
+    } else {
+        None
     }
-    "".to_owned()
+}
+
+fn lookup_passwd_by_uid(uid: u32) -> Option<(String, Option<PathBuf>)> {
+    let mut pwd: hbb_common::libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut hbb_common::libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0u8; 4096];
+    let rc = unsafe {
+        hbb_common::libc::getpwuid_r(
+            uid as hbb_common::libc::uid_t,
+            &mut pwd as *mut _,
+            buf.as_mut_ptr() as *mut hbb_common::libc::c_char,
+            buf.len(),
+            &mut result as *mut _,
+        )
+    };
+    if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+        .to_string_lossy()
+        .into_owned();
+    let home = if pwd.pw_dir.is_null() {
+        None
+    } else {
+        let dir = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }
+            .to_string_lossy()
+            .into_owned();
+        if dir.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(dir))
+        }
+    };
+    Some((name, home))
 }
 
 pub fn get_active_username() -> String {
-    get_active_user("-l")
+    console_owner_uid()
+        .and_then(lookup_passwd_by_uid)
+        .map(|(name, _)| name)
+        .unwrap_or_default()
 }
 
 pub fn get_active_userid() -> String {
-    get_active_user("-n")
+    console_owner_uid()
+        .map(|uid| uid.to_string())
+        .unwrap_or_default()
 }
 
 /// Return every UID with a login-window/session entry. Fast user switching
@@ -1040,6 +1104,11 @@ pub(crate) fn get_logged_in_uids() -> Vec<u32> {
 }
 
 pub fn get_active_user_home() -> Option<PathBuf> {
+    if let Some((_, Some(home))) = console_owner_uid().and_then(lookup_passwd_by_uid) {
+        if home.exists() {
+            return Some(home);
+        }
+    }
     let username = get_active_username();
     if !username.is_empty() {
         let home = PathBuf::from(format!("/Users/{}", username));
@@ -1054,36 +1123,8 @@ pub fn is_prelogin() -> bool {
     get_active_userid() == "0"
 }
 
-// https://stackoverflow.com/questions/11505255/osx-check-if-the-screen-is-locked
-// No "CGSSessionScreenIsLocked" can be found when macOS is not locked.
-//
-// `ioreg -n Root -d1` returns `"CGSSessionScreenIsLocked"=Yes`
-// `ioreg -n Root -d1 -a` returns
-// ```
-// ...
-//    <key>CGSSessionScreenIsLocked</key>
-//    <true/>
-// ...
-// ```
 pub fn is_locked() -> bool {
-    match std::process::Command::new("ioreg")
-        .arg("-n")
-        .arg("Root")
-        .arg("-d1")
-        .output()
-    {
-        Ok(output) => {
-            let output_str = String::from_utf8_lossy(&output.stdout);
-            // Although `"CGSSessionScreenIsLocked"=Yes` was printed on my macOS,
-            // I also check `"CGSSessionScreenIsLocked"=true` for better compability.
-            output_str.contains("\"CGSSessionScreenIsLocked\"=Yes")
-                || output_str.contains("\"CGSSessionScreenIsLocked\"=true")
-        }
-        Err(e) => {
-            log::error!("Failed to query ioreg for the lock state: {}", e);
-            false
-        }
-    }
+    unsafe { MacIsScreenLocked() }
 }
 
 pub fn is_logon_screen() -> bool {
@@ -1112,73 +1153,426 @@ pub fn lock_screen() {
     .ok();
 }
 
-/// Starts the macOS system service IPC listener and the background
-/// silent auto-update thread.
+const OPTION_KEEP_AWAKE_IDLE_SYSTEM_SLEEP: &str = "keep-awake-idle-system-sleep";
+
+pub(crate) fn should_hold_idle_sleep_assertion(option_val: &str, on_ac_power: bool) -> bool {
+    let trimmed = option_val.trim();
+    if trimmed.eq_ignore_ascii_case("N")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed == "0"
+    {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("always") {
+        return true;
+    }
+    on_ac_power
+}
+
+/// Disables macOS App Nap / Sudden Termination / Automatic Termination for the
+/// background `--server` process and holds a configurable
+/// `kIOPMAssertionTypePreventUserIdleSystemSleep` assertion (default enabled on
+/// AC power) so unattended macOS hosts stay reachable during idle periods.
+/// Decoupled from active-session `PreventUserIdleDisplaySleep` in `connection.rs`.
+pub fn start_macos_server_power_management() {
+    unsafe {
+        MacDisableAppNapAndTermination();
+    }
+    static POWER_GUARD_STARTED: std::sync::Once = std::sync::Once::new();
+    POWER_GUARD_STARTED.call_once(|| {
+        if let Err(err) = std::thread::Builder::new()
+            .name("macos-idle-sleep-guard".into())
+            .spawn(|| {
+                let reason = b"KapiDesk Unattended Host Idle Sleep Guard\0";
+                let mut assertion_id: u32 = 0;
+                loop {
+                    let stop_service = hbb_common::config::option2bool(
+                        "stop-service",
+                        &hbb_common::config::Config::get_option("stop-service"),
+                    );
+                    let opt = hbb_common::config::Config::get_option(
+                        OPTION_KEEP_AWAKE_IDLE_SYSTEM_SLEEP,
+                    );
+                    let on_ac = unsafe { MacIsOnACPower() };
+                    let want_assertion =
+                        !stop_service && should_hold_idle_sleep_assertion(&opt, on_ac);
+                    if want_assertion && assertion_id == 0 {
+                        assertion_id = unsafe {
+                            MacCreateIdleSleepAssertion(
+                                reason.as_ptr() as *const hbb_common::libc::c_char,
+                            )
+                        };
+                        if assertion_id != 0 {
+                            log::info!(
+                                "[power] Acquired PreventUserIdleSystemSleep assertion id={} (on_ac={})",
+                                assertion_id,
+                                on_ac
+                            );
+                        }
+                    } else if !want_assertion && assertion_id != 0 {
+                        let old_id = assertion_id;
+                        assertion_id = 0;
+                        unsafe {
+                            MacReleasePowerAssertion(old_id);
+                        }
+                        log::info!(
+                            "[power] Released PreventUserIdleSystemSleep assertion id={} (stop_service={}, on_ac={})",
+                            old_id,
+                            stop_service,
+                            on_ac
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                }
+            })
+        {
+            log::warn!("Failed to spawn macos-idle-sleep-guard thread: {err}");
+        }
+    });
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    let rc = unsafe { hbb_common::libc::kill(pid as hbb_common::libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(hbb_common::libc::EPERM)
+}
+
+/// Removes orphaned `confy` temporary config files (`<stem>.<pid>_ThreadId(*`)
+/// left behind when a previous config write failed with `ENOSPC` / I/O error.
+pub(crate) fn cleanup_stale_config_temp_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        // confy writes `<stem>.<pid>_ThreadId(...)_<nanos>`.
+        let Some(dot_pos) = name.rfind('.') else {
+            continue;
+        };
+        let ext = &name[dot_pos + 1..];
+        let Some((pid_str, rest)) = ext.split_once("_ThreadId(") else {
+            continue;
+        };
+        if !rest.contains(')') {
+            continue;
+        }
+        let Ok(owner_pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let is_zero_and_old = meta.len() == 0
+            && meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= std::time::Duration::from_secs(30));
+        if !is_pid_alive(owner_pid) || is_zero_and_old {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+pub fn cleanup_stale_config_temp_files_default() {
+    let cfg_file = hbb_common::config::Config::file();
+    if let Some(parent) = cfg_file.parent() {
+        let removed = cleanup_stale_config_temp_files(parent);
+        if removed > 0 {
+            log::info!(
+                "[config] Cleaned up {} stale temporary config file(s) in {}",
+                removed,
+                parent.display()
+            );
+        }
+    }
+}
+
+pub(crate) fn parse_stop_service_toml(content: &str) -> bool {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim() != "stop-service" {
+            continue;
+        }
+        let val = v.split('#').next().unwrap_or("").trim();
+        let unquoted = val
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .or_else(|| val.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+            .unwrap_or(val)
+            .trim();
+        return unquoted.eq_ignore_ascii_case("Y")
+            || unquoted.eq_ignore_ascii_case("true")
+            || unquoted == "1";
+    }
+    false
+}
+
+fn read_regular_file_bounded_nofollow(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::{ffi::OsStrExt, io::FromRawFd};
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let flags = hbb_common::libc::O_RDONLY
+        | hbb_common::libc::O_NOFOLLOW
+        | hbb_common::libc::O_NONBLOCK
+        | hbb_common::libc::O_CLOEXEC;
+    let fd = unsafe { hbb_common::libc::open(c_path.as_ptr(), flags) };
+    if fd < 0 {
+        return None;
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut st: hbb_common::libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { hbb_common::libc::fstat(fd, &mut st as *mut _) } != 0 {
+        return None;
+    }
+    let is_reg = (st.st_mode & (hbb_common::libc::S_IFMT as hbb_common::libc::mode_t))
+        == hbb_common::libc::S_IFREG;
+    if !is_reg || (st.st_size as usize) > max_bytes {
+        return None;
+    }
+    let mut buf = String::new();
+    file.take(max_bytes as u64).read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn is_user_stop_service_enabled(uid: u32) -> bool {
+    let Some((_, Some(home))) = lookup_passwd_by_uid(uid) else {
+        return false;
+    };
+    let app = crate::get_app_name();
+    let cfg_path = home
+        .join("Library")
+        .join("Preferences")
+        .join(format!("com.carriez.{}", app))
+        .join(format!("{}2.toml", app));
+    match read_regular_file_bounded_nofollow(&cfg_path, 256 * 1024) {
+        Some(content) => parse_stop_service_toml(&content),
+        None => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WatchdogBackoff {
+    base_secs: u64,
+    max_secs: u64,
+    consecutive_recoveries: u32,
+    healthy_since: Option<std::time::Instant>,
+}
+
+impl WatchdogBackoff {
+    pub(crate) fn new(base_secs: u64, max_secs: u64) -> Self {
+        Self {
+            base_secs: base_secs.max(1),
+            max_secs: max_secs.max(base_secs.max(1)),
+            consecutive_recoveries: 0,
+            healthy_since: None,
+        }
+    }
+
+    pub(crate) fn record_healthy(&mut self, now: std::time::Instant) {
+        let since = *self.healthy_since.get_or_insert(now);
+        if now.duration_since(since) >= std::time::Duration::from_secs(60) {
+            self.consecutive_recoveries = 0;
+        }
+    }
+
+    pub(crate) fn record_recovery_attempt(&mut self, _now: std::time::Instant) -> std::time::Duration {
+        self.healthy_since = None;
+        self.consecutive_recoveries = self.consecutive_recoveries.saturating_add(1);
+        let shift = self.consecutive_recoveries.saturating_sub(1).min(6);
+        let delay = self
+            .base_secs
+            .saturating_mul(1u64 << shift)
+            .min(self.max_secs);
+        std::time::Duration::from_secs(delay)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.consecutive_recoveries = 0;
+        self.healthy_since = None;
+    }
+
+    pub(crate) fn base_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.base_secs)
+    }
+}
+
+fn has_live_server_process_for_uid(uid: u32, expected_exe: &Path) -> bool {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessRefreshKind::new());
+    let expected_canon = std::fs::canonicalize(expected_exe).ok();
+    for proc_ in sys.processes().values() {
+        let Some(proc_uid) = proc_.user_id() else {
+            continue;
+        };
+        if **proc_uid != uid {
+            continue;
+        }
+        if !proc_.cmd().iter().skip(1).any(|arg| arg == "--server") {
+            continue;
+        }
+        if let Some(ref want) = expected_canon {
+            if let Ok(actual) = std::fs::canonicalize(proc_.exe()) {
+                if &actual == want {
+                    return true;
+                }
+            }
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_gui_agent_running(uid: u32, label: &str, agent_plist_path: &str) -> bool {
+    let domain = format!("gui/{}", uid);
+    let target = format!("{}/{}", domain, label);
+    let print_out = std::process::Command::new("/bin/launchctl")
+        .args(["print", &target])
+        .output();
+    match print_out {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if stdout.lines().any(|l| l.trim() == "state = running") {
+                return true;
+            }
+            log::warn!(
+                "[watchdog] {} is loaded but not running; kickstarting",
+                target
+            );
+            let _ = std::process::Command::new("/bin/launchctl")
+                .args(["enable", &target])
+                .status();
+            std::process::Command::new("/bin/launchctl")
+                .args(["kickstart", &target])
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+        _ => {
+            log::warn!(
+                "[watchdog] {} is not loaded; bootstrapping {}",
+                target,
+                agent_plist_path
+            );
+            let _ = std::process::Command::new("/bin/launchctl")
+                .args(["enable", &target])
+                .status();
+            let bootstrapped = std::process::Command::new("/bin/launchctl")
+                .args(["bootstrap", &domain, agent_plist_path])
+                .status()
+                .is_ok_and(|s| s.success());
+            let kickstarted = std::process::Command::new("/bin/launchctl")
+                .args(["kickstart", &target])
+                .status()
+                .is_ok_and(|s| s.success());
+            bootstrapped || kickstarted
+        }
+    }
+}
+
+fn start_macos_agent_watchdog() {
+    if let Err(err) = std::thread::Builder::new()
+        .name("macos-agent-watchdog".into())
+        .spawn(|| {
+            let mut backoff = WatchdogBackoff::new(20, 300);
+            // Allow boot/loginwindow or .pkg postinstall a short grace window.
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let label = format!("com.carriez.{}_server", crate::get_app_name());
+            let agent_plist_path = format!("/Library/LaunchAgents/{}.plist", label);
+            let expected_exe = active_installed_app_bundle()
+                .join("Contents")
+                .join("MacOS")
+                .join(crate::get_app_name());
+
+            loop {
+                let mut next_sleep = backoff.base_interval();
+                let now = std::time::Instant::now();
+                let plist_meta = std::fs::symlink_metadata(&agent_plist_path);
+                let plist_valid = plist_meta.is_ok_and(|m| m.file_type().is_file());
+
+                if !plist_valid {
+                    backoff.reset();
+                } else if let Some(uid) = console_owner_uid().filter(|&u| u != 0) {
+                    if is_user_stop_service_enabled(uid) {
+                        backoff.reset();
+                    } else if has_live_server_process_for_uid(uid, &expected_exe) {
+                        backoff.record_healthy(now);
+                    } else {
+                        let recovered = ensure_gui_agent_running(uid, &label, &agent_plist_path);
+                        next_sleep = backoff.record_recovery_attempt(now);
+                        log::info!(
+                            "[watchdog] Recovery attempt for gui/{}/{} finished (ok={}, next_check={}s)",
+                            uid,
+                            label,
+                            recovered,
+                            next_sleep.as_secs()
+                        );
+                    }
+                } else {
+                    backoff.reset();
+                }
+                std::thread::sleep(next_sleep);
+            }
+        })
+    {
+        log::error!("[watchdog] Failed to spawn macos-agent-watchdog thread: {err}");
+    }
+}
+
+/// Starts the macOS system service IPC listener, lightweight user-agent
+/// watchdog, and background silent auto-update thread.
 pub fn start_os_service() {
     log::info!("Username: {}", crate::username());
     // Silent auto-update — runs as root via LaunchDaemon, no osascript dialog needed
     crate::updater::start_auto_update_macos();
-    if let Err(err) = crate::ipc::start("_service") {
-        log::error!("Failed to start ipc_service: {}", err);
+    // Lightweight root watchdog ensures the user LaunchAgent recovers if unloaded
+    // or lost while the plist is installed and stop-service != Y.
+    start_macos_agent_watchdog();
+
+    let mut backoff_secs: u64 = 2;
+    let mut attempts: u32 = 0;
+    loop {
+        match crate::ipc::start("_service") {
+            Ok(()) => break,
+            Err(err) => {
+                attempts = attempts.saturating_add(1);
+                if attempts <= 3 || backoff_secs >= 60 {
+                    log::error!(
+                        "Failed to start ipc_service (attempt {}, retry in {}s): {:#}",
+                        attempts,
+                        backoff_secs,
+                        err
+                    );
+                }
+                cleanup_stale_config_temp_files_default();
+                std::thread::sleep(std::time::Duration::from_secs(backoff_secs));
+                backoff_secs = (backoff_secs.saturating_mul(2)).min(60);
+            }
+        }
     }
-
-    /* // mouse/keyboard works in prelogin now with launchctl asuser.
-       // below can avoid multi-users logged in problem, but having its own below problem.
-       // Not find a good way to start --cm without root privilege (affect file transfer).
-       // one way is to start with `launchctl asuser <uid> open -n -a /Applications/RustDesk.app/ --args --cm`,
-       // this way --cm is started with the user privilege, but we will have problem to start another RustDesk.app
-       // with open in explorer.
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        };
-        let running = Arc::new(AtomicBool::new(true));
-        let r = running.clone();
-        let mut uid = "".to_owned();
-        let mut server: Option<std::process::Child> = None;
-        if let Err(err) = ctrlc::set_handler(move || {
-            r.store(false, Ordering::SeqCst);
-        }) {
-            println!("Failed to set Ctrl-C handler: {}", err);
-        }
-        while running.load(Ordering::SeqCst) {
-            let tmp = get_active_userid();
-            let mut start_new = false;
-            if tmp != uid && !tmp.is_empty() {
-                uid = tmp;
-                log::info!("active uid: {}", uid);
-                if let Some(ps) = server.as_mut() {
-                    hbb_common::allow_err!(ps.kill());
-                }
-            }
-            if let Some(ps) = server.as_mut() {
-                match ps.try_wait() {
-                    Ok(Some(_)) => {
-                        server = None;
-                        start_new = true;
-                    }
-                    _ => {}
-                }
-            } else {
-                start_new = true;
-            }
-            if start_new {
-                match run_as_user("--server") {
-                    Ok(Some(ps)) => server = Some(ps),
-                    Err(err) => {
-                        log::error!("Failed to start server: {}", err);
-                    }
-                    _ => { /*no happen*/ }
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(super::SERVICE_INTERVAL));
-        }
-
-        if let Some(ps) = server.take().as_mut() {
-            hbb_common::allow_err!(ps.kill());
-        }
-        log::info!("Exit");
-    */
 }
 
 pub fn toggle_blank_screen(_v: bool) {
@@ -2914,6 +3308,140 @@ mod update_tests {
                 !is_macos_background_helper_arg(gui_arg),
                 "expected {gui_arg:?} to be classified as GUI process"
             );
+        }
+    }
+
+    #[test]
+    fn phase1_plists_and_uninstall_script_contract() {
+        let agent = PRIVILEGES_SCRIPTS_DIR
+            .get_file("agent.plist")
+            .unwrap()
+            .contents_utf8()
+            .unwrap();
+        let rendered_agent = render_plist_for_app_bundle(
+            agent,
+            "RustDesk",
+            Some("work.kapi.kapidesk"),
+            Path::new("/Applications/KapiDesk.app"),
+        );
+        assert!(rendered_agent.contains("<key>KeepAlive</key>\n        <true/>"));
+        assert!(!rendered_agent.contains("SuccessfulExit"));
+        assert!(rendered_agent.contains("<key>ProcessType</key>\n        <string>Interactive</string>"));
+        assert!(rendered_agent.contains("/Applications/KapiDesk.app/Contents/MacOS/RustDesk"));
+
+        let daemon = PRIVILEGES_SCRIPTS_DIR
+            .get_file("daemon.plist")
+            .unwrap()
+            .contents_utf8()
+            .unwrap();
+        let rendered_daemon = render_plist_for_app_bundle(
+            daemon,
+            "RustDesk",
+            Some("work.kapi.kapidesk"),
+            Path::new("/Applications/KapiDesk.app"),
+        );
+        assert!(rendered_daemon.contains("<key>ProcessType</key>\n        <string>Interactive</string>"));
+        assert!(rendered_daemon.contains("<string>/dev/null</string>"));
+        assert!(!rendered_daemon.contains("/var/log/rustdesk_service."));
+
+        let uninstall = PRIVILEGES_SCRIPTS_DIR
+            .get_file("uninstall.scpt")
+            .unwrap()
+            .contents_utf8()
+            .unwrap();
+        assert!(uninstall.contains("launchctl bootout gui/$uid/com.carriez.RustDesk_server"));
+        assert!(uninstall.contains("launchctl remove com.carriez.RustDesk_server"));
+    }
+
+    #[test]
+    fn parse_stop_service_toml_handles_variants() {
+        assert!(parse_stop_service_toml("[options]\nstop-service = 'Y'\n"));
+        assert!(parse_stop_service_toml("stop-service = \"Y\" # comment\n"));
+        assert!(parse_stop_service_toml("  stop-service = true  "));
+        assert!(!parse_stop_service_toml("stop-service = 'N'\n"));
+        assert!(!parse_stop_service_toml("stop-service = ''\n"));
+        assert!(!parse_stop_service_toml("# stop-service = 'Y'\n"));
+        assert!(!parse_stop_service_toml("[options]\nother = 'Y'\n"));
+    }
+
+    #[test]
+    fn idle_sleep_assertion_policy_matrix() {
+        assert!(should_hold_idle_sleep_assertion("", true));
+        assert!(!should_hold_idle_sleep_assertion("", false));
+        assert!(should_hold_idle_sleep_assertion("Y", true));
+        assert!(!should_hold_idle_sleep_assertion("Y", false));
+        assert!(!should_hold_idle_sleep_assertion("N", true));
+        assert!(!should_hold_idle_sleep_assertion("false", true));
+        assert!(should_hold_idle_sleep_assertion("always", false));
+        assert!(should_hold_idle_sleep_assertion("ALWAYS", true));
+    }
+
+    #[test]
+    fn watchdog_backoff_grows_on_rapid_failures_and_resets_after_healthy_window() {
+        let mut wb = WatchdogBackoff::new(20, 300);
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            wb.record_recovery_attempt(t0),
+            std::time::Duration::from_secs(20)
+        );
+        assert_eq!(
+            wb.record_recovery_attempt(t0 + std::time::Duration::from_secs(25)),
+            std::time::Duration::from_secs(40)
+        );
+        assert_eq!(
+            wb.record_recovery_attempt(t0 + std::time::Duration::from_secs(50)),
+            std::time::Duration::from_secs(80)
+        );
+        assert_eq!(
+            wb.record_recovery_attempt(t0 + std::time::Duration::from_secs(130)),
+            std::time::Duration::from_secs(160)
+        );
+        assert_eq!(
+            wb.record_recovery_attempt(t0 + std::time::Duration::from_secs(290)),
+            std::time::Duration::from_secs(300)
+        );
+        wb.record_healthy(t0 + std::time::Duration::from_secs(310));
+        wb.record_healthy(t0 + std::time::Duration::from_secs(375));
+        assert_eq!(
+            wb.record_recovery_attempt(t0 + std::time::Duration::from_secs(380)),
+            std::time::Duration::from_secs(20)
+        );
+    }
+
+    #[test]
+    fn cleanup_stale_config_temp_files_only_removes_orphaned_confy_temps() {
+        let dir = std::env::temp_dir().join(format!(
+            "kapi-stale-cfg-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid_cfg = dir.join("RustDesk2.toml");
+        let dead_pid_tmp = dir.join("RustDesk2.999999_ThreadId(7)_1700000000000");
+        let live_nonempty_tmp = dir.join(format!(
+            "RustDesk2.{}_ThreadId(1)_1700000000001",
+            std::process::id()
+        ));
+        std::fs::write(&valid_cfg, "[options]\n").unwrap();
+        std::fs::write(&dead_pid_tmp, "").unwrap();
+        std::fs::write(&live_nonempty_tmp, "in-progress").unwrap();
+
+        let removed = cleanup_stale_config_temp_files(&dir);
+        assert_eq!(removed, 1);
+        assert!(valid_cfg.exists());
+        assert!(!dead_pid_tmp.exists());
+        assert!(live_nonempty_tmp.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_console_user_lookup_runs_without_fork() {
+        // Smoke test that native stat("/dev/console") + getpwuid_r works cleanly.
+        let uid = get_active_userid();
+        let name = get_active_username();
+        if !uid.is_empty() {
+            assert!(uid.parse::<u32>().is_ok());
+            assert!(!name.is_empty());
         }
     }
 }

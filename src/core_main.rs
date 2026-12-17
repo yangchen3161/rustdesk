@@ -181,7 +181,11 @@ pub fn core_main() -> Option<CoreMainAction> {
             log_name = name;
         }
     }
-    hbb_common::init_log(false, &log_name);
+    if cfg!(target_os = "macos") && log_name == "server" {
+        crate::kapi_disk_log::init_bounded_disk_log(&log_name);
+    } else {
+        let _ = hbb_common::init_log(false, &log_name);
+    }
 
     // linux uni (url) go here.
     #[cfg(all(target_os = "linux", feature = "flutter"))]
@@ -403,6 +407,8 @@ pub fn core_main() -> Option<CoreMainAction> {
             }
             #[cfg(target_os = "macos")]
             {
+                crate::platform::macos::cleanup_stale_config_temp_files_default();
+                crate::platform::macos::start_macos_server_power_management();
                 let handler = std::thread::spawn(move || crate::start_server(true, false));
                 crate::tray::start_tray();
                 // prevent server exit when encountering errors from tray

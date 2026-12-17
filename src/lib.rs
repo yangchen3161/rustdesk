@@ -45,6 +45,8 @@ pub mod mobile_video;
 use common::*;
 mod auth_2fa;
 pub(crate) mod kapi_account_trust;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod kapi_disk_log;
 pub(crate) mod kapi_privacy_guard;
 pub(crate) mod kapi_takeover;
 mod trusted_devices;

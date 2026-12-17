@@ -722,12 +722,77 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
     }
 }
 
+/// Classifies IPC listener startup errors that stem from host filesystem/storage
+/// exhaustion or directory permissions (e.g. `ENOSPC`, `EROFS`, `EIO`, `EACCES`,
+/// `EDQUOT`) rather than another live server already owning the socket.
+///
+/// When true (and no rival live listener responds on the socket), `--server`
+/// must stay alive so `RendezvousMediator` remains reachable remotely (for
+/// example, allowing an administrator to connect in and free disk space) while
+/// retrying IPC startup with exponential backoff in the background.
+pub(crate) fn is_ipc_storage_or_permission_error(err: &hbb_common::anyhow::Error) -> bool {
+    for cause in err.chain() {
+        let Some(io_err) = cause.downcast_ref::<std::io::Error>() else {
+            continue;
+        };
+        if io_err.kind() == std::io::ErrorKind::AddrInUse {
+            return false;
+        }
+        if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+            return true;
+        }
+        if let Some(code) = io_err.raw_os_error() {
+            #[cfg(unix)]
+            {
+                if matches!(
+                    code,
+                    hbb_common::libc::ENOSPC
+                        | hbb_common::libc::EROFS
+                        | hbb_common::libc::EIO
+                        | hbb_common::libc::EACCES
+                        | hbb_common::libc::EPERM
+                        | hbb_common::libc::EDQUOT
+                        | hbb_common::libc::EMFILE
+                        | hbb_common::libc::ENFILE
+                ) {
+                    return true;
+                }
+            }
+            #[cfg(windows)]
+            {
+                // ERROR_ACCESS_DENIED (5), ERROR_WRITE_PROTECT (19),
+                // ERROR_HANDLE_DISK_FULL (39), ERROR_DISK_FULL (112)
+                if matches!(code, 5 | 19 | 39 | 112) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Synchronous liveness probe used after an IPC bind/setup failure to distinguish
+/// a genuine rival server holding the Unix domain socket from storage/permission
+/// failures where no active listener is bound.
+pub(crate) fn is_existing_listener_alive_sync(postfix: &str) -> bool {
+    #[cfg(unix)]
+    {
+        let path = Config::ipc_path(postfix);
+        std::os::unix::net::UnixStream::connect(&path).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = postfix;
+        false
+    }
+}
+
 pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
     let path = Config::ipc_path(postfix);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let should_scrub_parent_entries = ensure_secure_ipc_parent_dir(&path, postfix)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let existing_listener_alive = check_pid(postfix).await;
+    let existing_listener_alive = check_pid(postfix).await?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if should_scrub_parent_entries_after_check_pid(
         should_scrub_parent_entries,
@@ -2642,5 +2707,41 @@ mod test {
     #[test]
     fn test_select_server_uid_fails_when_multiple_servers_are_ambiguous() {
         assert!(select_server_uid_for_user_main_ipc(&[501, 502], None, false).is_err());
+    }
+
+    #[test]
+    fn test_is_ipc_storage_or_permission_error_classification() {
+        let addr_in_use: hbb_common::anyhow::Error =
+            std::io::Error::from(std::io::ErrorKind::AddrInUse).into();
+        assert!(!is_ipc_storage_or_permission_error(&addr_in_use));
+
+        let perm_denied = hbb_common::anyhow::Error::new(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        ))
+        .context("failed to mkdir ipc parent dir");
+        assert!(is_ipc_storage_or_permission_error(&perm_denied));
+
+        #[cfg(unix)]
+        {
+            for code in [
+                hbb_common::libc::ENOSPC,
+                hbb_common::libc::EROFS,
+                hbb_common::libc::EIO,
+                hbb_common::libc::EACCES,
+                hbb_common::libc::EDQUOT,
+            ] {
+                let err = hbb_common::anyhow::Error::new(std::io::Error::from_raw_os_error(code))
+                    .context("wrapped ipc fs failure");
+                assert!(
+                    is_ipc_storage_or_permission_error(&err),
+                    "expected errno {code} to classify as storage/permission error"
+                );
+            }
+            let eaddrinuse = hbb_common::anyhow::Error::new(std::io::Error::from_raw_os_error(
+                hbb_common::libc::EADDRINUSE,
+            ))
+            .context("socket busy");
+            assert!(!is_ipc_storage_or_permission_error(&eaddrinuse));
+        }
     }
 }

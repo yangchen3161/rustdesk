@@ -14,6 +14,9 @@ fn main() {
         }
         std::process::exit(0);
     }
-    hbb_common::init_log(false, "service");
+    // Bounded, non-blocking, ENOSPC-shedding logger so disk exhaustion never
+    // blocks the root watchdog or grows RSS via an unbounded async queue.
+    librustdesk::kapi_disk_log::init_bounded_disk_log("service");
+    librustdesk::platform::macos::cleanup_stale_config_temp_files_default();
     crate::start_os_service();
 }

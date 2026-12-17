@@ -694,23 +694,57 @@ pub async fn start_server(is_server: bool, no_server: bool) {
         crate::common::set_server_running(true);
         if !cfg!(windows) || crate::is_server() {
             std::thread::spawn(move || {
-                if let Err(err) = crate::ipc::start("") {
-                    log::error!("Failed to start ipc: {}", err);
-                    if crate::is_server() {
-                        #[cfg(windows)]
-                        {
-                            const MAIN_IPC_STARTUP_GRACE: Duration = Duration::from_secs(1);
-                            // Give the GUI time to arrange its replacement before forced takeover.
-                            std::thread::sleep(MAIN_IPC_STARTUP_GRACE);
-                            match crate::ipc::start("") {
-                                Ok(()) => return,
-                                Err(err) => log::error!("Failed to retry ipc startup: {err}"),
+                let mut backoff_secs: u64 = 2;
+                let mut attempts: u32 = 0;
+                loop {
+                    match crate::ipc::start("") {
+                        Ok(()) => return,
+                        Err(err) => {
+                            let is_storage_or_perm =
+                                crate::ipc::is_ipc_storage_or_permission_error(&err);
+                            let rival_alive = crate::ipc::is_existing_listener_alive_sync("");
+                            if is_storage_or_perm && !rival_alive {
+                                attempts = attempts.saturating_add(1);
+                                if attempts <= 3 || backoff_secs >= 60 {
+                                    log::error!(
+                                        "IPC listener degraded due to storage/permission error (attempt {attempts}, retry in {backoff_secs}s; keeping RendezvousMediator online): {err:#}"
+                                    );
+                                }
+                                #[cfg(target_os = "macos")]
+                                crate::platform::macos::cleanup_stale_config_temp_files_default();
+                                std::thread::sleep(Duration::from_secs(backoff_secs));
+                                backoff_secs = (backoff_secs.saturating_mul(2)).min(60);
+                                continue;
                             }
+                            log::error!("Failed to start ipc: {err:#}");
+                            if crate::is_server() {
+                                #[cfg(windows)]
+                                {
+                                    const MAIN_IPC_STARTUP_GRACE: Duration = Duration::from_secs(1);
+                                    // Give the GUI time to arrange its replacement before forced takeover.
+                                    std::thread::sleep(MAIN_IPC_STARTUP_GRACE);
+                                    match crate::ipc::start("") {
+                                        Ok(()) => return,
+                                        Err(err) => {
+                                            if crate::ipc::is_ipc_storage_or_permission_error(&err) {
+                                                log::error!(
+                                                    "IPC retry hit storage/permission error (keeping server online): {err:#}"
+                                                );
+                                                std::thread::sleep(Duration::from_secs(backoff_secs));
+                                                backoff_secs =
+                                                    (backoff_secs.saturating_mul(2)).min(60);
+                                                continue;
+                                            }
+                                            log::error!("Failed to retry ipc startup: {err:#}");
+                                        }
+                                    }
+                                }
+                                log::error!("ipc is occupied by another process, try kill it");
+                                std::thread::spawn(stop_main_window_process).join().ok();
+                            }
+                            std::process::exit(-1);
                         }
-                        log::error!("ipc is occupied by another process, try kill it");
-                        std::thread::spawn(stop_main_window_process).join().ok();
                     }
-                    std::process::exit(-1);
                 }
             });
         }

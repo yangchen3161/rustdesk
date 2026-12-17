@@ -2,6 +2,8 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <IOKit/ps/IOPSKeys.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <ImageIO/ImageIO.h>
 #import <OpenDirectory/OpenDirectory.h>
@@ -2900,6 +2902,70 @@ extern "C" bool MacWakeDisplay() {
         return true;
     }
     return false;
+}
+
+static id g_kapiAppNapActivity = nil;
+
+extern "C" void MacDisableAppNapAndTermination() {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        @autoreleasepool {
+            NSProcessInfo *pi = [NSProcessInfo processInfo];
+            [pi disableSuddenTermination];
+            [pi disableAutomaticTermination:@"KapiDesk background remote desktop service"];
+            NSActivityOptions opts =
+                NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical;
+            g_kapiAppNapActivity =
+                [[pi beginActivityWithOptions:opts
+                                       reason:@"KapiDesk background remote desktop service"] retain];
+        }
+    });
+}
+
+extern "C" uint32_t MacCreateIdleSleepAssertion(const char *reason) {
+    @autoreleasepool {
+        CFStringRef cfReason = NULL;
+        if (reason != NULL && reason[0] != '\0') {
+            cfReason = CFStringCreateWithCString(kCFAllocatorDefault, reason, kCFStringEncodingUTF8);
+        }
+        if (cfReason == NULL) {
+            cfReason = (CFStringRef)CFRetain(CFSTR("KapiDesk Unattended Host Keepalive"));
+        }
+        IOPMAssertionID assertionID = 0;
+        IOReturn ret = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleSystemSleep,
+            kIOPMAssertionLevelOn,
+            cfReason,
+            &assertionID);
+        CFRelease(cfReason);
+        if (ret == kIOReturnSuccess) {
+            return (uint32_t)assertionID;
+        }
+        return 0;
+    }
+}
+
+extern "C" void MacReleasePowerAssertion(uint32_t assertion_id) {
+    if (assertion_id != 0) {
+        IOPMAssertionRelease((IOPMAssertionID)assertion_id);
+    }
+}
+
+extern "C" bool MacIsOnACPower() {
+    @autoreleasepool {
+        CFTypeRef blob = IOPSCopyPowerSourcesInfo();
+        if (blob == NULL) {
+            return true;
+        }
+        CFStringRef sourceType = IOPSGetProvidingPowerSourceType(blob);
+        bool onAC = true;
+        if (sourceType != NULL &&
+            CFStringCompare(sourceType, CFSTR(kIOPMBatteryPowerKey), 0) == kCFCompareEqualTo) {
+            onAC = false;
+        }
+        CFRelease(blob);
+        return onAC;
+    }
 }
 
 extern "C" bool MacIsScreenLocked() {

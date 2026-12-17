@@ -38,6 +38,18 @@ elif [ -n "$CONSOLE_HOME" ] && [ -f "${CONSOLE_HOME}/Library/LaunchAgents/${AGEN
   AGENT_PLIST_PATH="${CONSOLE_HOME}/Library/LaunchAgents/${AGENT_LABEL}.plist"
 fi
 
+# Detect whether the user explicitly persisted stop-service = 'Y' before install/upgrade.
+STOP_SERVICE=0
+CHECK_CFG=""
+if [ -n "$CONSOLE_HOME" ] && [ -f "${CONSOLE_HOME}/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml" ] && [ ! -L "${CONSOLE_HOME}/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml" ]; then
+  CHECK_CFG="${CONSOLE_HOME}/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml"
+elif [ -f "/var/root/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml" ] && [ ! -L "/var/root/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml" ]; then
+  CHECK_CFG="/var/root/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml"
+fi
+if [ -n "$CHECK_CFG" ] && /usr/bin/grep -Eiq "^[[:space:]]*stop-service[[:space:]]*=[[:space:]]*['\"]?(Y|true|1)['\"]?[[:space:]]*(#.*)?$" "$CHECK_CFG" 2>/dev/null; then
+  STOP_SERVICE=1
+fi
+
 # Detect whether the desktop GUI was running before upgrade.
 UI_WAS=0
 PREFIX="${APP_PATH}/Contents/MacOS/"
@@ -130,6 +142,7 @@ fi
 DAEMON_WAS=${DAEMON_WAS}
 AGENT_WAS=${AGENT_WAS}
 UI_WAS=${UI_WAS}
+STOP_SERVICE=${STOP_SERVICE}
 CONSOLE_UID=${CONSOLE_UID}
 AGENT_PLIST_PATH=${AGENT_PLIST_PATH}
 EOF
