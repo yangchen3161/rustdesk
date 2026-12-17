@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/desktop/widgets/kapi_remote_tab_drag.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/models/input_model.dart';
@@ -269,7 +270,7 @@ class RustDeskMultiWindowManager {
           RemoteWindowTabBarTarget(
             windowId: wId,
             windowFrame: frame,
-            tabBarHeight: kDesktopRemoteTabBarHeight,
+            tabBarHeight: resolveDesktopRemoteTabBarHeight(),
             tabCount: peers.length,
             title: title,
           ).toJson(),

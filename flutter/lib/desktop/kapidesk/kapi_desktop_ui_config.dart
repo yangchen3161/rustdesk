@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/consts.dart';
 
 /// Feature flag gating the KapiDesk UU/mobile-aligned desktop shell on macOS & Windows.
 /// Flip to `false` to fall back to the upstream RustDesk desktop widgets.
@@ -83,9 +84,39 @@ bool isKapiAppInApplications(String executablePath, {String? homeDir}) {
   return false;
 }
 
-/// Collapsed mini-pill window size for the macOS incoming connection card
-/// (28px tab bar + compact 56px pill + vertical breathing room).
-const Size kKapiCmCollapsedWindowSize = Size(300, 96);
+/// UU-aligned desktop remote window top tab bar height (accommodating curved
+/// multi-monitor tabs, signal/timer pill, and Control Center entry).
+const double kKapiRemoteTabBarHeight = 38.0;
+
+/// Resolves the active remote-screen top tab bar height.
+double resolveDesktopRemoteTabBarHeight() =>
+    shouldUseKapiMacDesktopUi() ? kKapiRemoteTabBarHeight : kDesktopRemoteTabBarHeight;
+
+/// Slim right-edge ear window size when the host CM capsule auto-hides.
+const Size kKapiCmEdgeEarWindowSize = Size(48, 52);
+
+/// Windows outer window size for the host CM edge ear, accounting for
+/// `window_manager`'s `WM_NCCALCSIZE` hidden-titlebar resize frame (`16x8px`)
+/// so the visible client area remains `48x52` and exceeds the custom min size.
+const Size kKapiCmWindowsEdgeEarWindowSize = Size(64, 60);
+
+/// Ultra-minimal floating capsule window size for an active single-client host CM.
+const Size kKapiCmCapsuleWindowSize = Size(268, 52);
+
+/// Windows outer window size for the host CM capsule (`268x52` client area +
+/// `16x8px` hidden-titlebar frame).
+const Size kKapiCmWindowsCapsuleWindowSize = Size(284, 60);
+
+/// Collapsed mini-pill window size for the incoming connection card.
+const Size kKapiCmCollapsedWindowSize = kKapiCmCapsuleWindowSize;
+
+/// Resolves the platform-aware outer CM edge-ear window size.
+Size resolveKapiCmEdgeEarWindowSize() =>
+    isWindows ? kKapiCmWindowsEdgeEarWindowSize : kKapiCmEdgeEarWindowSize;
+
+/// Resolves the platform-aware outer CM capsule window size.
+Size resolveKapiCmCapsuleWindowSize() =>
+    isWindows ? kKapiCmWindowsCapsuleWindowSize : kKapiCmCapsuleWindowSize;
 
 /// Semantic color tokens aligned with native macOS Light and Dark appearances.
 @immutable

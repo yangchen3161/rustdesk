@@ -7,6 +7,8 @@ import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/overlay.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_server_card.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/pages/install_page.dart';
 import 'package:flutter_hbb/desktop/pages/server_page.dart';
@@ -310,30 +312,63 @@ void runConnectionManagerScreen() async {
 }
 
 bool _isCmReadyToShow = false;
+bool _isCmWindowVisible = false;
+bool _cmWindowShowing = false;
+
+/// Monotonic tick incremented each time `showCmWindow` finishes native setup
+/// (`waitUntilReadyToShow` + `setSizeAlignment`), letting `ConnectionManager`
+/// and `KapiConnectionCard` sync macOS window buttons and auto-collapse safely
+/// without racing `showCmWindow`.
+final ValueNotifier<int> kapiCmWindowReadyEpoch = ValueNotifier<int>(0);
+
+bool get isKapiCmWindowReady =>
+    isTest || (_isCmReadyToShow && _isCmWindowVisible && !_cmWindowShowing);
 
 showCmWindow({bool isStartup = false}) async {
   if (isStartup) {
-    WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
-        size: kConnectionManagerWindowSizeClosedChat, alwaysOnTop: true);
-    await windowManager.waitUntilReadyToShow(windowOptions, null);
-    bind.mainHideDock();
-    await Future.wait([
-      windowManager.show(),
-      windowManager.focus(),
-      windowManager.setOpacity(1)
-    ]);
-    // ensure initial window size to be changed
-    await windowManager.setSizeAlignment(
-        kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
-    _isCmReadyToShow = true;
-  } else if (_isCmReadyToShow) {
-    if (await windowManager.getOpacity() != 1) {
-      await windowManager.setOpacity(1);
-      await windowManager.focus();
-      await windowManager.minimize(); //needed
+    _cmWindowShowing = true;
+    try {
+      WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
+          size: kConnectionManagerWindowSizeClosedChat, alwaysOnTop: true);
+      await windowManager.waitUntilReadyToShow(windowOptions, null);
+      bind.mainHideDock();
+      await Future.wait([
+        windowManager.show(),
+        windowManager.focus(),
+        windowManager.setOpacity(1)
+      ]);
+      // ensure initial window size to be changed
       await windowManager.setSizeAlignment(
           kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
-      windowOnTop(null);
+      _isCmReadyToShow = true;
+      _isCmWindowVisible = true;
+    } finally {
+      _cmWindowShowing = false;
+      kapiCmWindowReadyEpoch.value++;
+    }
+  } else if (_isCmReadyToShow) {
+    if (_cmWindowShowing) return;
+    if (_isCmWindowVisible) {
+      if (await windowManager.getOpacity() == 1) return;
+      if (_cmWindowShowing) return;
+    }
+    _cmWindowShowing = true;
+    try {
+      if (await windowManager.getOpacity() != 1) {
+        if (shouldUseKapiMacDesktopUi()) {
+          KapiCmWindowSizeController.shared.resetTrackedState();
+        }
+        await windowManager.setOpacity(1);
+        await windowManager.focus();
+        await windowManager.minimize(); //needed
+        await windowManager.setSizeAlignment(
+            kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
+        windowOnTop(null);
+      }
+      _isCmWindowVisible = true;
+    } finally {
+      _cmWindowShowing = false;
+      kapiCmWindowReadyEpoch.value++;
     }
   }
 }
@@ -348,7 +383,12 @@ hideCmWindow({bool isStartup = false}) async {
     await windowManager.minimize();
     await windowManager.hide();
     _isCmReadyToShow = true;
+    _isCmWindowVisible = false;
   } else if (_isCmReadyToShow) {
+    _isCmWindowVisible = false;
+    if (shouldUseKapiMacDesktopUi()) {
+      KapiCmWindowSizeController.shared.resetTrackedState();
+    }
     if (await windowManager.getOpacity() != 0) {
       await windowManager.setOpacity(0);
       bind.mainHideDock();

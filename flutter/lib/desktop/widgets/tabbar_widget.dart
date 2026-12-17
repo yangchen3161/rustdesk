@@ -297,6 +297,9 @@ class DesktopTab extends StatefulWidget {
   final Color? selectedBorderColor;
   final RemoteTabDragHandler? remoteTabDragHandler;
   final RxBool? dropHighlight;
+  final WidgetBuilder? customBarBuilder;
+  final double? customBarHeight;
+  final bool hideTabBar;
 
   final DesktopTabController controller;
 
@@ -324,6 +327,9 @@ class DesktopTab extends StatefulWidget {
     this.selectedBorderColor,
     this.remoteTabDragHandler,
     this.dropHighlight,
+    this.customBarBuilder,
+    this.customBarHeight,
+    this.hideTabBar = false,
   }) : super(key: key);
 
   static RxString tablabelGetter(String peerId) {
@@ -569,10 +575,60 @@ class _DesktopTabState extends State<DesktopTab>
   Widget build(BuildContext context) {
     return Column(children: [
       Obx(() {
-        if (stateGlobal.showTabBar.isTrue &&
+        if (!widget.hideTabBar &&
+            stateGlobal.showTabBar.isTrue &&
             !(kUseCompatibleUiMode && isHideSingleItem())) {
-          final showBottomDivider = _showTabBarBottomDivider(tabType);
           final isDropHighlighted = widget.dropHighlight?.value == true;
+          if (widget.customBarBuilder != null) {
+            final barHeight = widget.customBarHeight ?? _kTabBarHeight;
+            return AnimatedContainer(
+              duration: const Duration(milliseconds: 120),
+              height: barHeight,
+              decoration: isDropHighlighted
+                  ? BoxDecoration(
+                      color: const Color(0xFF2563EB).withOpacity(0.14),
+                      border: const Border(
+                        bottom:
+                            BorderSide(color: Color(0xFF2563EB), width: 2),
+                      ),
+                    )
+                  : null,
+              child: Stack(
+                children: [
+                  SizedBox(
+                    height: isDropHighlighted ? barHeight - 2 : barHeight,
+                    child: widget.customBarBuilder!(context),
+                  ),
+                  if (isDropHighlighted)
+                    Positioned(
+                      right: 120,
+                      top: 8,
+                      child: IgnorePointer(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF2563EB),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            translate('Login') == '登录'
+                                ? '松开合并到此标签栏'
+                                : 'Drop to merge tab here',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            );
+          }
+          final showBottomDivider = _showTabBarBottomDivider(tabType);
           return AnimatedContainer(
             duration: const Duration(milliseconds: 120),
             height: _kTabBarHeight,

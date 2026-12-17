@@ -183,7 +183,15 @@ void main() {
 
           expect(controller.phase, MacGesturePhase.longPressArmed);
           expect(bus.holdArmed, isTrue);
-          expect(sink.hints.last, '松手右键 · 滑动定位光标');
+          expect(
+            sink.hints.last,
+            preset == MacGesturePreset.directTouchScroll
+                ? '松手右键 · 滑动定位光标'
+                : '松手右键 · 拖动左键拖拽',
+          );
+          if (preset == MacGesturePreset.enhancedTrackpad) {
+            expect(bus.magnifier, isNull);
+          }
           expect(sink.mouseEvents, isEmpty);
 
           controller.handlePointerMove(_move(1, const Offset(159, 200), 460));

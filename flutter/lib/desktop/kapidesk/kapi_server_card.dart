@@ -1,9 +1,13 @@
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
+import 'package:flutter_hbb/desktop/widgets/windows_cm_window_position.dart';
+import 'package:flutter_hbb/main.dart' show isKapiCmWindowReady, kapiCmWindowReadyEpoch;
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
@@ -34,30 +38,50 @@ bool canCollapseKapiCmCard({
       clientCount == 1;
 }
 
-/// Resolves the target macOS Connection Manager window size from live state.
+/// Resolves the target Connection Manager window size from live state.
 Size resolveKapiCmTargetWindowSize({
   required bool collapsed,
   required bool canCollapse,
   required bool isShowCMSidePage,
+  bool edgeHidden = false,
 }) {
   if (isShowCMSidePage) {
     return kConnectionManagerWindowSizeOpenChat;
   }
   if (collapsed && canCollapse) {
-    return kKapiCmCollapsedWindowSize;
+    return edgeHidden
+        ? resolveKapiCmEdgeEarWindowSize()
+        : resolveKapiCmCapsuleWindowSize();
   }
   return kConnectionManagerWindowSizeClosedChat;
 }
 
 typedef KapiCmWindowResizer = Future<void> Function(Size size);
 
-/// Coordinates collapse/expand window resizes on a FIFO queue with post-await
-/// reconciliation so a 300x96 collapse resize racing with `ChatModel`'s
-/// open-chat resize can never leave the Connection Manager window clipped at
-/// pill height.
+Future<void> _defaultResizeKapiCmWindow(Size size) async {
+  try {
+    if (isWindows) {
+      await setWindowsCmWindowBounds(size);
+    } else if (isMacOS) {
+      await windowManager.setSizeAlignment(size, Alignment.topRight);
+    }
+  } catch (_) {
+    // Window resize may be unavailable in headless tests or during teardown.
+  }
+}
+
+/// Coordinates collapse/edge-hide/expand window resizes on a FIFO queue with
+/// post-await reconciliation so a capsule/edge-ear resize racing with
+/// `ChatModel`'s open-chat resize can never leave the CM window clipped.
 class KapiCmWindowSizeController {
+  /// Window-scoped shared controller so rapid client disconnect/reconnect
+  /// transitions and `showCmWindow()` never race separate resize queues.
+  static final KapiCmWindowSizeController shared =
+      KapiCmWindowSizeController(resize: _defaultResizeKapiCmWindow);
+
   final KapiCmWindowResizer _resize;
   bool _collapsed = false;
+  bool _edgeHidden = false;
   bool _windowNeedsRestore = false;
   bool _chatOpeningInFlight = false;
   int _inFlightResizes = 0;
@@ -68,7 +92,18 @@ class KapiCmWindowSizeController {
       : _resize = resize;
 
   bool get collapsed => _collapsed;
+  bool get edgeHidden => _edgeHidden;
   bool get windowNeedsRestore => _windowNeedsRestore;
+
+  /// Resets tracked state to expanded without enqueuing an OS resize (used when
+  /// `showCmWindow` / `hideCmWindow` explicitly resets the native CM window).
+  void resetTrackedState() {
+    _epoch++;
+    _collapsed = false;
+    _edgeHidden = false;
+    _windowNeedsRestore = false;
+    _chatOpeningInFlight = false;
+  }
 
   Future<void> _enqueueResize(Size size) {
     _inFlightResizes++;
@@ -83,12 +118,13 @@ class KapiCmWindowSizeController {
     return next;
   }
 
-  /// Clears collapsed UI state when Chat is opened locally. If a 300x96
-  /// collapse resize is already in flight, preserves `_windowNeedsRestore` and
-  /// does not advance `_epoch`, ensuring post-await reconciliation still
-  /// repairs the window if the 300x96 resize lands after ChatModel's resize.
+  /// Clears collapsed UI state when Chat is opened locally. If a collapse
+  /// resize is already in flight, preserves `_windowNeedsRestore` and does not
+  /// advance `_epoch`, ensuring post-await reconciliation still repairs the
+  /// window if the collapse resize lands after ChatModel's resize.
   void markChatOpening() {
     _collapsed = false;
+    _edgeHidden = false;
     if (_inFlightResizes == 0) {
       _windowNeedsRestore = false;
       _chatOpeningInFlight = false;
@@ -101,43 +137,62 @@ class KapiCmWindowSizeController {
     bool wantCollapsed, {
     required bool Function() canCollapseNow,
     required bool Function() isChatOpenNow,
+    bool wantEdgeHidden = false,
+    VoidCallback? onBeforeShrinkResize,
   }) async {
     if (wantCollapsed && !canCollapseNow()) {
       return;
     }
+    final prevCollapsed = _collapsed;
+    final prevEdgeHidden = _edgeHidden;
     final epoch = ++_epoch;
     _collapsed = wantCollapsed;
+    _edgeHidden = wantCollapsed && wantEdgeHidden;
     _chatOpeningInFlight = false;
     if (wantCollapsed) {
       _windowNeedsRestore = true;
+    }
+    final isShrinking = (!prevCollapsed && _collapsed) ||
+        (!prevEdgeHidden && _edgeHidden);
+    if (isShrinking) {
+      // Switch Flutter to the smaller layout BEFORE shrinking the native window
+      // so intermediate frames never overflow.
+      onBeforeShrinkResize?.call();
     }
     final initialTarget = resolveKapiCmTargetWindowSize(
       collapsed: _collapsed,
       canCollapse: canCollapseNow(),
       isShowCMSidePage: isChatOpenNow(),
+      edgeHidden: _edgeHidden,
     );
     await _enqueueResize(initialTarget);
     if (_epoch != epoch) return;
 
     // Post-await reconciliation: if chat opened, a second client joined, or the
-    // session disconnected while our 300x96 resize was in flight, immediately
-    // restore the live target size (700x490 for open chat, 300x490 otherwise).
+    // session disconnected while our resize was in flight, immediately restore
+    // the live target size (700x490 for open chat, 300x490 otherwise).
     final liveTarget = resolveKapiCmTargetWindowSize(
       collapsed: _collapsed,
       canCollapse: canCollapseNow(),
       isShowCMSidePage: isChatOpenNow(),
+      edgeHidden: _edgeHidden,
     );
+    final edgeSize = resolveKapiCmEdgeEarWindowSize();
+    final capsuleSize = resolveKapiCmCapsuleWindowSize();
     if (liveTarget != initialTarget) {
-      _collapsed = liveTarget == kKapiCmCollapsedWindowSize;
+      _collapsed = liveTarget == capsuleSize || liveTarget == edgeSize;
+      _edgeHidden = liveTarget == edgeSize;
       await _enqueueResize(liveTarget);
       if (_epoch != epoch) return;
       final afterRestore = resolveKapiCmTargetWindowSize(
         collapsed: _collapsed,
         canCollapse: canCollapseNow(),
         isShowCMSidePage: isChatOpenNow(),
+        edgeHidden: _edgeHidden,
       );
       if (afterRestore != liveTarget) {
-        _collapsed = afterRestore == kKapiCmCollapsedWindowSize;
+        _collapsed = afterRestore == capsuleSize || afterRestore == edgeSize;
+        _edgeHidden = afterRestore == edgeSize;
         await _enqueueResize(afterRestore);
       }
       final waitingForChatCommit = _chatOpeningInFlight && !isChatOpenNow();
@@ -151,12 +206,30 @@ class KapiCmWindowSizeController {
     }
   }
 
+  Future<void> setEdgeHidden(
+    bool wantEdgeHidden, {
+    required bool Function() canCollapseNow,
+    required bool Function() isChatOpenNow,
+    VoidCallback? onBeforeShrinkResize,
+  }) async {
+    if (!_collapsed) return;
+    if (_edgeHidden == wantEdgeHidden) return;
+    await setCollapsed(
+      true,
+      wantEdgeHidden: wantEdgeHidden,
+      canCollapseNow: canCollapseNow,
+      isChatOpenNow: isChatOpenNow,
+      onBeforeShrinkResize: onBeforeShrinkResize,
+    );
+  }
+
   Future<void> reconcileWhenNotCollapsible({
     required bool Function() isChatOpenNow,
   }) async {
-    if (!_collapsed && !_windowNeedsRestore) return;
+    if (!_collapsed && !_edgeHidden && !_windowNeedsRestore) return;
     final epoch = ++_epoch;
     _collapsed = false;
+    _edgeHidden = false;
     _chatOpeningInFlight = false;
     final needsResize = _windowNeedsRestore;
     _windowNeedsRestore = false;
@@ -234,10 +307,23 @@ class KapiConnectionCard extends StatefulWidget {
 
 class _KapiConnectionCardState extends State<KapiConnectionCard>
     with AutomaticKeepAliveClientMixin {
-  int _elapsedSeconds = 0;
+  static const Duration _kAutoEdgeHideDelay = Duration(seconds: 4);
+
+  final ValueNotifier<int> _elapsedSeconds = ValueNotifier<int>(0);
   Timer? _timer;
-  late final KapiCmWindowSizeController _windowController =
-      KapiCmWindowSizeController(resize: _resizeCmWindow);
+  Timer? _autoEdgeHideTimer;
+  Timer? _hoverRevealVerifyTimer;
+  int _hoverRevealSeq = 0;
+  bool _hovered = false;
+  bool _didAutoCollapseForSession = false;
+  bool _canModifyPermission = true;
+  bool _canElevate = false;
+  bool _hideUnauthElevate = false;
+  bool _supportsPrivacyMode = false;
+  String? _cachedAvatarData;
+  Widget? _cachedAvatarWidget;
+  final KapiCmWindowSizeController _windowController =
+      KapiCmWindowSizeController.shared;
 
   Client get client => widget.client;
 
@@ -247,10 +333,12 @@ class _KapiConnectionCardState extends State<KapiConnectionCard>
   @override
   void initState() {
     super.initState();
+    _loadStaticCapabilities();
+    kapiCmWindowReadyEpoch.addListener(_onCmWindowReadyChanged);
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       if (client.authorized && !client.disconnected) {
-        setState(() => _elapsedSeconds += 1);
+        _elapsedSeconds.value += 1;
       }
     });
     WidgetsBinding.instance.addPostFrameCallback((_) async {
@@ -263,13 +351,53 @@ class _KapiConnectionCardState extends State<KapiConnectionCard>
           // Ignore if window title API is unavailable in tests or teardown.
         }
       }
+      _maybeAutoCollapseOnAuthorized();
     });
+  }
+
+  void _onCmWindowReadyChanged() {
+    if (!mounted) return;
+    setState(() {});
+    _maybeAutoCollapseOnAuthorized();
+  }
+
+  void _loadStaticCapabilities() {
+    try {
+      _canModifyPermission = bind.mainGetBuildinOption(
+              key: kOptionEnablePermChangeInAcceptWindow) !=
+          'N';
+      _canElevate = bind.cmCanElevate();
+      _hideUnauthElevate = bind.mainGetBuildinOption(
+              key: kOptionHideElevateButtonInAcceptWindow) ==
+          'Y';
+      _supportsPrivacyMode = bind.mainSupportedPrivacyModeImpls() != '[]';
+    } catch (_) {}
+  }
+
+  Widget? _avatarWidgetFor(String avatar) {
+    if (_cachedAvatarData != avatar) {
+      _cachedAvatarData = avatar;
+      _cachedAvatarWidget = buildAvatarWidget(
+        avatar: avatar,
+        size: 42,
+        borderRadius: 11,
+      );
+    }
+    return _cachedAvatarWidget;
   }
 
   @override
   void dispose() {
+    kapiCmWindowReadyEpoch.removeListener(_onCmWindowReadyChanged);
     _timer?.cancel();
-    if (_windowController.windowNeedsRestore || _windowController.collapsed) {
+    _autoEdgeHideTimer?.cancel();
+    _hoverRevealVerifyTimer?.cancel();
+    _elapsedSeconds.dispose();
+    // Skip restoring to 300x490 when no clients remain (CM window is being hidden).
+    if (gFFI.serverModel.clients.isNotEmpty &&
+        (_windowController.windowNeedsRestore ||
+            _windowController.collapsed ||
+            _windowController.edgeHidden)) {
       unawaited(_windowController.reconcileWhenNotCollapsible(
         isChatOpenNow: () => gFFI.chatModel.isShowCMSidePage,
       ));
@@ -277,12 +405,109 @@ class _KapiConnectionCardState extends State<KapiConnectionCard>
     super.dispose();
   }
 
-  Future<void> _resizeCmWindow(Size size) async {
-    if (!isMacOS) return;
+  void _maybeAutoCollapseOnAuthorized() {
+    if (!mounted || _didAutoCollapseForSession || !isKapiCmWindowReady) return;
+    final expectedClientId = client.id;
+    if (!_canCollapseLive(expectedClientId)) return;
+    _didAutoCollapseForSession = true;
+    unawaited(_setCollapsed(true, expectedClientId: expectedClientId));
+  }
+
+  void _scheduleAutoEdgeHide(int expectedClientId) {
+    _autoEdgeHideTimer?.cancel();
+    if (_hovered ||
+        !_windowController.collapsed ||
+        _windowController.edgeHidden ||
+        !_canCollapseLive(expectedClientId)) {
+      return;
+    }
+    _autoEdgeHideTimer = Timer(_kAutoEdgeHideDelay, () {
+      if (!mounted ||
+          _hovered ||
+          !_windowController.collapsed ||
+          _windowController.edgeHidden ||
+          !_canCollapseLive(expectedClientId)) {
+        return;
+      }
+      unawaited(_setEdgeHidden(true, expectedClientId: expectedClientId));
+    });
+  }
+
+  bool _allowRemoteCmModification() {
     try {
-      await windowManager.setSizeAlignment(size, Alignment.topRight);
+      return option2bool(
+        kOptionAllowRemoteCmModification,
+        bind.mainGetLocalOption(key: kOptionAllowRemoteCmModification),
+      );
     } catch (_) {
-      // Window resize may be unavailable in headless tests or during teardown.
+      return false;
+    }
+  }
+
+  void _handleMouseEnterEdgeReveal(int expectedClientId) {
+    _hoverRevealVerifyTimer?.cancel();
+    final seq = ++_hoverRevealSeq;
+    if (_allowRemoteCmModification()) {
+      unawaited(_setEdgeHidden(false, expectedClientId: expectedClientId));
+      return;
+    }
+    // Anti-clickjacking: verify the pointer entering the edge ear is a local
+    // mouse rather than remote input (matching `shouldBeBlocked`'s 120ms check).
+    final enterMs = DateTime.now().millisecondsSinceEpoch;
+    unawaited(() async {
+      try {
+        await bind.mainCheckMouseTime();
+      } catch (_) {
+        return;
+      }
+      if (!mounted || !_hovered || seq != _hoverRevealSeq) return;
+      _hoverRevealVerifyTimer = Timer(const Duration(milliseconds: 130), () {
+        unawaited(() async {
+          if (!mounted ||
+              !_hovered ||
+              seq != _hoverRevealSeq ||
+              widget.client.id != expectedClientId ||
+              !_windowController.edgeHidden) {
+            return;
+          }
+          try {
+            final d = enterMs - await bind.mainGetMouseTime();
+            if (d < 120) return;
+          } catch (_) {
+            return;
+          }
+          if (!mounted ||
+              !_hovered ||
+              seq != _hoverRevealSeq ||
+              widget.client.id != expectedClientId ||
+              !_windowController.edgeHidden) {
+            return;
+          }
+          await _setEdgeHidden(false, expectedClientId: expectedClientId);
+        }());
+      });
+    }());
+  }
+
+  Future<void> _setEdgeHidden(
+    bool hidden, {
+    required int expectedClientId,
+  }) async {
+    await _windowController.setEdgeHidden(
+      hidden,
+      canCollapseNow: () => _canCollapseLive(expectedClientId),
+      isChatOpenNow: () => gFFI.chatModel.isShowCMSidePage,
+      onBeforeShrinkResize: () {
+        if (mounted) setState(() {});
+      },
+    );
+    if (mounted) {
+      setState(() {});
+      // If pointer left while expanding from edge ear, re-arm auto-hide so the
+      // capsule never gets stuck open.
+      if (!hidden && !_hovered && _windowController.collapsed) {
+        _scheduleAutoEdgeHide(expectedClientId);
+      }
     }
   }
 
@@ -303,13 +528,21 @@ class _KapiConnectionCardState extends State<KapiConnectionCard>
     bool collapsed, {
     required int expectedClientId,
   }) async {
+    _autoEdgeHideTimer?.cancel();
+    _hoverRevealVerifyTimer?.cancel();
     await _windowController.setCollapsed(
       collapsed,
       canCollapseNow: () => _canCollapseLive(expectedClientId),
       isChatOpenNow: () => gFFI.chatModel.isShowCMSidePage,
+      onBeforeShrinkResize: () {
+        if (mounted) setState(() {});
+      },
     );
     if (mounted) {
       setState(() {});
+      if (collapsed) {
+        _scheduleAutoEdgeHide(expectedClientId);
+      }
     }
   }
 
@@ -447,7 +680,7 @@ class _KapiConnectionCardState extends State<KapiConnectionCard>
           icon: Icons.block_outlined,
           enabled: client.blockInput,
         ),
-      if (bind.mainSupportedPrivacyModeImpls() != '[]')
+      if (_supportsPrivacyMode)
         KapiCmPermissionItem(
           name: 'privacy_mode',
           label: kapiTranslate('Privacy mode'),
@@ -519,9 +752,7 @@ class _KapiConnectionCardState extends State<KapiConnectionCard>
             type != ClientType.file &&
             type != ClientType.portForward &&
             type != ClientType.terminal;
-        final canModifyPermission = bind.mainGetBuildinOption(
-                key: kOptionEnablePermChangeInAcceptWindow) !=
-            'N';
+        final canModifyPermission = _canModifyPermission;
         final canCollapse = canCollapseKapiCmCard(
           mounted: true,
           sameClient: true,
@@ -533,9 +764,17 @@ class _KapiConnectionCardState extends State<KapiConnectionCard>
           clientCount: serverModel.clients.length,
         );
         final isCollapsed = _windowController.collapsed && canCollapse;
+        final isEdgeHidden = isCollapsed && _windowController.edgeHidden;
+        if (canCollapse && !_didAutoCollapseForSession) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _maybeAutoCollapseOnAuthorized();
+          });
+        }
         if (!isCollapsed &&
             (_windowController.collapsed ||
+                _windowController.edgeHidden ||
                 _windowController.windowNeedsRestore)) {
+          _autoEdgeHideTimer?.cancel();
           WidgetsBinding.instance.addPostFrameCallback((_) {
             unawaited(_windowController.reconcileWhenNotCollapsible(
               isChatOpenNow: () => gFFI.chatModel.isShowCMSidePage,
@@ -546,100 +785,133 @@ class _KapiConnectionCardState extends State<KapiConnectionCard>
             (type == ClientType.remote ||
                 type == ClientType.file ||
                 type == ClientType.camera);
-        final canElevate = bind.cmCanElevate();
         final showElevation =
-            canElevate && serverModel.showElevation && type == ClientType.remote;
-        final showUnauthElevation = showElevation &&
-            bind.mainGetBuildinOption(
-                    key: kOptionHideElevateButtonInAcceptWindow) !=
-                'Y';
+            _canElevate && serverModel.showElevation && type == ClientType.remote;
+        final showUnauthElevation = showElevation && !_hideUnauthElevate;
         final showAccept = serverModel.approveMode != 'password';
 
-        return KapiConnectionCardContent(
-          peerName: client.name,
-          peerId: client.peerId,
-          authorized: client.authorized,
-          disconnected: client.disconnected,
-          collapsed: isCollapsed,
-          canCollapse: canCollapse,
-          sessionTypeTag: _sessionTypeTag(),
-          durationText:
-              formatDurationToTime(Duration(seconds: _elapsedSeconds)),
-          avatarWidget: buildAvatarWidget(
-            avatar: client.avatar,
-            size: 42,
-            borderRadius: 11,
+        return MouseRegion(
+          onEnter: (_) {
+            _hovered = true;
+            _autoEdgeHideTimer?.cancel();
+            if (_windowController.collapsed && _windowController.edgeHidden) {
+              _handleMouseEnterEdgeReveal(client.id);
+            }
+          },
+          onExit: (_) {
+            _hovered = false;
+            _hoverRevealVerifyTimer?.cancel();
+            _hoverRevealSeq++;
+            if (_windowController.collapsed && !_windowController.edgeHidden) {
+              _scheduleAutoEdgeHide(client.id);
+            }
+          },
+          child: KapiConnectionCardContent(
+            peerName: client.name,
+            peerId: client.peerId,
+            authorized: client.authorized,
+            disconnected: client.disconnected,
+            collapsed: isCollapsed,
+            edgeHidden: isEdgeHidden,
+            canCollapse: canCollapse,
+            sessionTypeTag: _sessionTypeTag(),
+            durationText:
+                formatDurationToTime(Duration(seconds: _elapsedSeconds.value)),
+            elapsedSecondsListenable: _elapsedSeconds,
+            avatarWidget: _avatarWidgetFor(client.avatar),
+            showChatButton: showChatButton,
+            isFileTransferChat: type == ClientType.file,
+            unreadChatCount: client.unreadChatMessageCount.value,
+            showPermissions: showPermissions,
+            canModifyPermissions: canModifyPermission,
+            permissions: showPermissions ? _buildPermissionItems() : const [],
+            showAccept: showAccept,
+            showElevation: client.authorized ? showElevation : showUnauthElevation,
+            inVoiceCall:
+                client.authorized && !client.disconnected && client.inVoiceCall,
+            incomingVoiceCall: client.authorized &&
+                !client.disconnected &&
+                client.incomingVoiceCall,
+            fromSwitch:
+                client.authorized && !client.disconnected && client.fromSwitch,
+            onRevealFromEdge: () {
+              final expectedClientId = client.id;
+              widget.onCheckClick(() {
+                if (!mounted ||
+                    widget.client.id != expectedClientId ||
+                    !_windowController.edgeHidden) {
+                  return;
+                }
+                unawaited(
+                  _setEdgeHidden(false, expectedClientId: expectedClientId),
+                );
+              });
+            },
+            onToggleCollapsed: () {
+              final expectedClientId = client.id;
+              final targetCollapsed = !isCollapsed;
+              widget.onCheckClick(() {
+                if (!mounted || widget.client.id != expectedClientId) return;
+                if (targetCollapsed && !_canCollapseLive(expectedClientId)) {
+                  return;
+                }
+                unawaited(_setCollapsed(
+                  targetCollapsed,
+                  expectedClientId: expectedClientId,
+                ));
+              });
+            },
+            onOpenChat: () {
+              final expectedClientId = client.id;
+              widget.onCheckClick(() {
+                if (!mounted || widget.client.id != expectedClientId) return;
+                _autoEdgeHideTimer?.cancel();
+                _hoverRevealVerifyTimer?.cancel();
+                if (_windowController.collapsed ||
+                    _windowController.edgeHidden ||
+                    _windowController.windowNeedsRestore) {
+                  _windowController.markChatOpening();
+                  setState(() {});
+                }
+                widget.onOpenChat();
+              });
+            },
+            onTogglePermission: (name, enabled) {
+              if (!canModifyPermission) return;
+              widget.onCheckClick(() {
+                widget.onSwitchPermission(name, enabled);
+                _applyLocalPermission(name, enabled);
+              });
+            },
+            onDisconnect: () => widget.onCheckClick(widget.onDisconnect),
+            onAccept: () => widget.onCheckClick(() {
+              if (!mounted) return;
+              widget.onAccept(context);
+              // Do not call windowManager.minimize() here: KapiDesk transitions
+              // smoothly into the compact capsule -> 4s edge-ear flow.
+            }),
+            onAcceptAndElevate: () => widget.onCheckClick(() {
+              if (!mounted) return;
+              widget.onAccept(context);
+              widget.onElevate(context);
+            }),
+            onElevate: () => widget.onCheckClick(() {
+              if (!mounted) return;
+              widget.onElevate(context);
+            }),
+            onCloseDisconnected: () =>
+                widget.onCheckClick(widget.onCloseDisconnected),
+            onSwitchBack: () => widget.onCheckClick(widget.onSwitchBack),
+            onAcceptVoiceCall: () =>
+                widget.onCheckClick(() => widget.onHandleVoiceCall(true)),
+            onDismissVoiceCall: () =>
+                widget.onCheckClick(() => widget.onHandleVoiceCall(false)),
+            onCloseVoiceCall: () => widget.onCheckClick(widget.onCloseVoiceCall),
+            onSelectAudioInput: (details) => widget.onCheckClick(() {
+              if (!mounted) return;
+              unawaited(_showAudioInputMenu(context, details.globalPosition));
+            }),
           ),
-          showChatButton: showChatButton,
-          isFileTransferChat: type == ClientType.file,
-          unreadChatCount: client.unreadChatMessageCount.value,
-          showPermissions: showPermissions,
-          canModifyPermissions: canModifyPermission,
-          permissions: showPermissions ? _buildPermissionItems() : const [],
-          showAccept: showAccept,
-          showElevation: client.authorized ? showElevation : showUnauthElevation,
-          inVoiceCall: client.authorized && !client.disconnected && client.inVoiceCall,
-          incomingVoiceCall:
-              client.authorized && !client.disconnected && client.incomingVoiceCall,
-          fromSwitch: client.authorized && !client.disconnected && client.fromSwitch,
-          onToggleCollapsed: () {
-            final expectedClientId = client.id;
-            final targetCollapsed = !isCollapsed;
-            widget.onCheckClick(() {
-              if (!mounted || widget.client.id != expectedClientId) return;
-              if (targetCollapsed && !_canCollapseLive(expectedClientId)) {
-                return;
-              }
-              unawaited(_setCollapsed(
-                targetCollapsed,
-                expectedClientId: expectedClientId,
-              ));
-            });
-          },
-          onOpenChat: () {
-            final expectedClientId = client.id;
-            widget.onCheckClick(() {
-              if (!mounted || widget.client.id != expectedClientId) return;
-              if (_windowController.collapsed ||
-                  _windowController.windowNeedsRestore) {
-                _windowController.markChatOpening();
-                setState(() {});
-              }
-              widget.onOpenChat();
-            });
-          },
-          onTogglePermission: (name, enabled) {
-            if (!canModifyPermission) return;
-            widget.onCheckClick(() {
-              widget.onSwitchPermission(name, enabled);
-              _applyLocalPermission(name, enabled);
-            });
-          },
-          onDisconnect: () => widget.onCheckClick(widget.onDisconnect),
-          onAccept: () => widget.onCheckClick(() {
-            widget.onAccept(context);
-            windowManager.minimize();
-          }),
-          onAcceptAndElevate: () => widget.onCheckClick(() {
-            widget.onAccept(context);
-            widget.onElevate(context);
-            windowManager.minimize();
-          }),
-          onElevate: () => widget.onCheckClick(() {
-            widget.onElevate(context);
-            windowManager.minimize();
-          }),
-          onCloseDisconnected: () =>
-              widget.onCheckClick(widget.onCloseDisconnected),
-          onSwitchBack: () => widget.onCheckClick(widget.onSwitchBack),
-          onAcceptVoiceCall: () =>
-              widget.onCheckClick(() => widget.onHandleVoiceCall(true)),
-          onDismissVoiceCall: () =>
-              widget.onCheckClick(() => widget.onHandleVoiceCall(false)),
-          onCloseVoiceCall: () => widget.onCheckClick(widget.onCloseVoiceCall),
-          onSelectAudioInput: (details) => widget.onCheckClick(() {
-            unawaited(_showAudioInputMenu(context, details.globalPosition));
-          }),
         );
       },
     );
@@ -654,9 +926,11 @@ class KapiConnectionCardContent extends StatelessWidget {
   final bool authorized;
   final bool disconnected;
   final bool collapsed;
+  final bool edgeHidden;
   final bool canCollapse;
   final String? sessionTypeTag;
   final String durationText;
+  final ValueListenable<int>? elapsedSecondsListenable;
   final Widget? avatarWidget;
   final bool showChatButton;
   final bool isFileTransferChat;
@@ -669,6 +943,7 @@ class KapiConnectionCardContent extends StatelessWidget {
   final bool inVoiceCall;
   final bool incomingVoiceCall;
   final bool fromSwitch;
+  final VoidCallback? onRevealFromEdge;
   final VoidCallback onToggleCollapsed;
   final VoidCallback onOpenChat;
   final void Function(String name, bool enabled) onTogglePermission;
@@ -690,9 +965,11 @@ class KapiConnectionCardContent extends StatelessWidget {
     required this.authorized,
     required this.disconnected,
     required this.collapsed,
+    this.edgeHidden = false,
     required this.canCollapse,
     required this.sessionTypeTag,
     required this.durationText,
+    this.elapsedSecondsListenable,
     required this.avatarWidget,
     required this.showChatButton,
     required this.isFileTransferChat,
@@ -705,6 +982,7 @@ class KapiConnectionCardContent extends StatelessWidget {
     this.inVoiceCall = false,
     this.incomingVoiceCall = false,
     this.fromSwitch = false,
+    this.onRevealFromEdge,
     required this.onToggleCollapsed,
     required this.onOpenChat,
     required this.onTogglePermission,
@@ -723,25 +1001,114 @@ class KapiConnectionCardContent extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = KapiDesktopPalette.of(context);
-    if (collapsed) {
-      return _buildCollapsedPill(p);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Defensive layout fallback prevents RenderFlex overflow on any
+        // transient frame while the OS window is resizing.
+        if ((collapsed && edgeHidden) || constraints.maxWidth < 120) {
+          return _buildEdgeEar(p, constraints);
+        }
+        if (collapsed || constraints.maxHeight < 110) {
+          return _buildCollapsedPill(p);
+        }
+        return ColoredBox(
+          color: p.windowBg,
+          child: Padding(
+            padding: const EdgeInsets.all(10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _buildPeerCard(p),
+                if (showPermissions) ...[
+                  const SizedBox(height: 10),
+                  Expanded(child: _buildPermissionsCard(p)),
+                ] else
+                  const Spacer(),
+                const SizedBox(height: 10),
+                _buildFooter(p),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildDurationText({
+    required TextStyle style,
+    String prefix = '',
+  }) {
+    final listenable = elapsedSecondsListenable;
+    if (listenable == null) {
+      return Text(
+        '$prefix$durationText',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: style,
+      );
     }
+    return ValueListenableBuilder<int>(
+      valueListenable: listenable,
+      builder: (_, secs, __) => Text(
+        '$prefix${formatDurationToTime(Duration(seconds: secs))}',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: style,
+      ),
+    );
+  }
+
+  Widget _buildEdgeEar(KapiDesktopPalette p, BoxConstraints constraints) {
+    final earW = constraints.maxWidth.isFinite
+        ? math.min(40.0, math.max(24.0, constraints.maxWidth - 4.0))
+        : 40.0;
+    final earH = constraints.maxHeight.isFinite
+        ? math.min(40.0, math.max(24.0, constraints.maxHeight - 4.0))
+        : 40.0;
     return ColoredBox(
       color: p.windowBg,
-      child: Padding(
-        padding: const EdgeInsets.all(10),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _buildPeerCard(p),
-            if (showPermissions) ...[
-              const SizedBox(height: 10),
-              Expanded(child: _buildPermissionsCard(p)),
-            ] else
-              const Spacer(),
-            const SizedBox(height: 10),
-            _buildFooter(p),
-          ],
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            key: const Key('kapi_cm_edge_ear'),
+            behavior: HitTestBehavior.opaque,
+            onTap: onRevealFromEdge,
+            child: Container(
+              width: earW,
+              height: earH,
+              margin: const EdgeInsets.only(right: 2),
+              decoration: BoxDecoration(
+                color: p.surface,
+                borderRadius: const BorderRadius.horizontal(
+                  left: Radius.circular(20),
+                  right: Radius.circular(10),
+                ),
+                border: Border.all(color: p.borderStrong),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 6.5,
+                    height: 6.5,
+                    decoration: BoxDecoration(
+                      color: p.green,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 1),
+                  Icon(
+                    Icons.chevron_left_rounded,
+                    size: 15,
+                    color: p.textSecondary,
+                  ),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -753,8 +1120,8 @@ class KapiConnectionCardContent extends StatelessWidget {
       child: Center(
         child: Container(
           key: const Key('kapi_cm_collapsed_pill'),
-          margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
+          margin: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+          padding: const EdgeInsets.fromLTRB(11, 5, 7, 5),
           decoration: BoxDecoration(
             color: p.surface,
             borderRadius: BorderRadius.circular(999),
@@ -784,19 +1151,18 @@ class KapiConnectionCardContent extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 6),
-              Text(
-                durationText,
+              _buildDurationText(
                 style: TextStyle(
                   fontSize: 11,
-                  color: p.textMuted,
+                  color: p.textSecondary,
                   fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
               const SizedBox(width: 6),
               _MiniPillIconAction(
                 key: const Key('kapi_cm_expand_btn'),
-                icon: Icons.unfold_more_rounded,
-                tooltip: kapiTranslate('Restore'),
+                icon: Icons.tune_rounded,
+                tooltip: kapiTranslate('Permissions'),
                 color: p.textPrimary,
                 bg: p.subtle,
                 border: p.border,
@@ -882,17 +1248,21 @@ class KapiConnectionCardContent extends StatelessWidget {
                     color: p.textPrimary,
                   ),
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  peerId,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: p.textMuted,
-                    fontFeatures: const [FontFeature.tabularFigures()],
+                // Security invariant: always show true peerId on unauthorized
+                // requests so callers cannot spoof a trusted name before Accept.
+                if (!authorized && peerName.isNotEmpty && peerId.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    peerId,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: p.textSecondary,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
                   ),
-                ),
+                ],
                 if (sessionTypeTag != null) ...[
                   const SizedBox(height: 3),
                   Text(
@@ -910,17 +1280,27 @@ class KapiConnectionCardContent extends StatelessWidget {
                     color: statusBg,
                     borderRadius: BorderRadius.circular(999),
                   ),
-                  child: Text(
-                    statusText,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: statusColor,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
+                  child: authorized && !disconnected
+                      ? _buildDurationText(
+                          prefix: '${kapiTranslate('Connected')} ',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: statusColor,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        )
+                      : Text(
+                          statusText,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: statusColor,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
                 ),
               ],
             ),
@@ -1152,12 +1532,15 @@ class KapiConnectionCardContent extends StatelessWidget {
                     icon: const Icon(Icons.call_rounded, size: 14),
                     label: Text(
                       kapiTranslate('Accept'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 12),
                     ),
                     style: ElevatedButton.styleFrom(
                       backgroundColor: p.accent,
                       foregroundColor: Colors.white,
                       elevation: 0,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(8),
                       ),
@@ -1175,11 +1558,14 @@ class KapiConnectionCardContent extends StatelessWidget {
                     icon: const Icon(Icons.phone_disabled_rounded, size: 14),
                     label: Text(
                       kapiTranslate('Dismiss'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 12),
                     ),
                     style: OutlinedButton.styleFrom(
                       foregroundColor: p.danger,
                       side: BorderSide(color: p.dangerBorder),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(8),
                       ),

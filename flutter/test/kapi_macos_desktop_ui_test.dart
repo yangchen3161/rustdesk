@@ -1032,7 +1032,8 @@ void main() {
       );
 
       expect(find.text('Miyongpeng'), findsOneWidget);
-      expect(find.text('1205241953'), findsOneWidget);
+      // Ultra-minimal UU card omits redundant Peer ID when peerName is present.
+      expect(find.text('1205241953'), findsNothing);
       expect(find.text('2 / 3'), findsOneWidget);
       expect(find.byKey(const Key('kapi_cm_chat_unread_dot')), findsOneWidget);
 

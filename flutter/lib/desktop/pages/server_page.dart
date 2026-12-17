@@ -159,6 +159,10 @@ class ConnectionManagerState extends State<ConnectionManager>
     with WidgetsBindingObserver {
   final RxBool _controlPageBlock = false.obs;
   final RxBool _sidePageBlock = false.obs;
+  bool? _lastMacWindowButtonsVisible;
+  bool _localDragVerified = false;
+  Timer? _localDragVerifyTimer;
+  int _localDragVerifySeq = 0;
 
   ConnectionManagerState() {
     gFFI.serverModel.tabController.onSelected = (client_id_str) {
@@ -197,13 +201,85 @@ class ConnectionManagerState extends State<ConnectionManager>
   void initState() {
     gFFI.serverModel.updateClientState();
     WidgetsBinding.instance.addObserver(this);
+    kapiCmWindowReadyEpoch.addListener(_onCmWindowReadyChanged);
+    if (shouldUseKapiMacDesktopUi() && isWindows) {
+      // Allow Win32 WM_GETMINMAXINFO to shrink to the slim edge ear without
+      // clamping to SM_CXMINTRACK (~136px).
+      unawaited(() async {
+        try {
+          await windowManager.setMinimumSize(const Size(48, 48));
+        } catch (_) {}
+      }());
+    }
     super.initState();
   }
 
   @override
   void dispose() {
+    kapiCmWindowReadyEpoch.removeListener(_onCmWindowReadyChanged);
+    _localDragVerifyTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  void _onCmWindowReadyChanged() {
+    _lastMacWindowButtonsVisible = null;
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _syncMacWindowButtonsVisibility(bool visible) {
+    if (!isMacOS || !shouldUseKapiMacDesktopUi() || !isKapiCmWindowReady) {
+      return;
+    }
+    if (_lastMacWindowButtonsVisible == visible) return;
+    _lastMacWindowButtonsVisible = visible;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(() async {
+        try {
+          await windowManager.setTitleBarStyle(
+            TitleBarStyle.hidden,
+            windowButtonVisibility: visible,
+          );
+        } catch (_) {}
+      }());
+    });
+  }
+
+  void _beginLocalDragVerification() {
+    _localDragVerifyTimer?.cancel();
+    _localDragVerified = false;
+    final seq = ++_localDragVerifySeq;
+    final enterMs = DateTime.now().millisecondsSinceEpoch;
+    unawaited(() async {
+      try {
+        await bind.mainCheckMouseTime();
+      } catch (_) {
+        return;
+      }
+      if (!mounted || seq != _localDragVerifySeq) return;
+      _localDragVerifyTimer = Timer(const Duration(milliseconds: 130), () {
+        unawaited(() async {
+          if (!mounted || seq != _localDragVerifySeq) return;
+          try {
+            final d = enterMs - await bind.mainGetMouseTime();
+            if (mounted &&
+                seq == _localDragVerifySeq &&
+                d >= 120 &&
+                !_controlPageBlock.value) {
+              _localDragVerified = true;
+            }
+          } catch (_) {}
+        }());
+      });
+    }());
+  }
+
+  void _cancelLocalDragVerification() {
+    _localDragVerifyTimer?.cancel();
+    _localDragVerifySeq++;
+    _localDragVerified = false;
   }
 
   @override
@@ -216,6 +292,12 @@ class ConnectionManagerState extends State<ConnectionManager>
         debugPrint("CM hidden timer has been canceled");
       }
     }
+
+    final chatModel = Provider.of<ChatModel>(context);
+    final singleFramelessCm = shouldUseKapiMacDesktopUi() &&
+        serverModel.clients.length == 1 &&
+        !chatModel.isShowCMSidePage;
+    _syncMacWindowButtonsVisibility(!singleFramelessCm);
 
     return serverModel.clients.isEmpty
         ? Column(
@@ -236,6 +318,7 @@ class ConnectionManagerState extends State<ConnectionManager>
               showMaximize: false,
               showMinimize: true,
               showClose: true,
+              hideTabBar: singleFramelessCm,
               onWindowCloseButton: handleWindowCloseButton,
               controller: serverModel.tabController,
               selectedBorderColor: MyTheme.accent,
@@ -258,26 +341,45 @@ class ConnectionManagerState extends State<ConnectionManager>
               },
               pageViewBuilder: (pageView) => LayoutBuilder(
                 builder: (context, constrains) {
+                  final isOpenChatWidth = constrains.maxWidth >
+                      kConnectionManagerWindowSizeClosedChat.width;
                   var borderWidth = 0.0;
-                  if (constrains.maxWidth >
-                      kConnectionManagerWindowSizeClosedChat.width) {
+                  if (isOpenChatWidth) {
                     borderWidth = kConnectionManagerWindowSizeOpenChat.width -
                         constrains.maxWidth;
-                  } else {
-                    borderWidth = kConnectionManagerWindowSizeClosedChat.width -
-                        constrains.maxWidth;
+                    if (borderWidth < 0 || borderWidth > 50) {
+                      borderWidth = 0;
+                    }
                   }
-                  if (borderWidth < 0 || borderWidth > 50) {
-                    borderWidth = 0;
-                  }
-                  final realClosedWidth =
-                      kConnectionManagerWindowSizeClosedChat.width -
-                          borderWidth;
+                  final realClosedWidth = isOpenChatWidth
+                      ? (kConnectionManagerWindowSizeClosedChat.width -
+                          borderWidth)
+                      : constrains.maxWidth;
                   final realChatPageWidth =
                       constrains.maxWidth - realClosedWidth;
+                  final wrappedPageView = singleFramelessCm
+                      ? MouseRegion(
+                          onEnter: (_) {
+                            if (!allowRemoteCMModification()) {
+                              _beginLocalDragVerification();
+                            }
+                          },
+                          onExit: (_) => _cancelLocalDragVerification(),
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.translucent,
+                            onPanStart: (_) {
+                              if (allowRemoteCMModification() ||
+                                  (_localDragVerified &&
+                                      !_controlPageBlock.value)) {
+                                windowManager.startDragging();
+                              }
+                            },
+                            child: pageView,
+                          ),
+                        )
+                      : pageView;
                   final row = Row(children: [
-                    if (constrains.maxWidth >
-                        kConnectionManagerWindowSizeClosedChat.width)
+                    if (isOpenChatWidth)
                       Consumer<ChatModel>(
                           builder: (_, model, child) => SizedBox(
                                 width: realChatPageWidth,
@@ -290,15 +392,13 @@ class ConnectionManagerState extends State<ConnectionManager>
                               )),
                     SizedBox(
                         width: realClosedWidth,
-                        child: SizedBox(
-                            width: realClosedWidth,
-                            child: allowRemoteCMModification()
-                                ? pageView
-                                : buildRemoteBlock(
-                                    child: _buildKeyEventBlock(pageView),
-                                    block: _controlPageBlock,
-                                    mask: false,
-                                  ))),
+                        child: allowRemoteCMModification()
+                            ? wrappedPageView
+                            : buildRemoteBlock(
+                                child: _buildKeyEventBlock(wrappedPageView),
+                                block: _controlPageBlock,
+                                mask: false,
+                              )),
                   ]);
                   return Container(
                     color: Theme.of(context).scaffoldBackgroundColor,

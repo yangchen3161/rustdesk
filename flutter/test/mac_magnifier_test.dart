@@ -1011,5 +1011,109 @@ void main() {
         expect(find.byKey(const ValueKey('mac-magnifier-loupe')), findsNothing);
       },
     );
+
+    testWidgets(
+      'enhancedTrackpad suppresses magnifier overlay during long-press drag, tap-drag, and virtual Left hold',
+      (tester) async {
+        final store = MacGestureConfigStore.instance;
+        final saved = store.config;
+        await store.update(const MacGestureConfig(
+          preset: MacGesturePreset.enhancedTrackpad,
+          autoCopyOnMagnifierSelectMacOs: true,
+        ));
+        final sink = _RecordingSink();
+        final bus = MacTouchFeedbackBus();
+        final controller = MacTouchGestureController(
+          sink: sink,
+          feedback: bus,
+          configProvider: () => store.config,
+        );
+        final ffi = _FakeFFI(
+          ffiModel: _FakeFfiModel(
+            pi: _FakePeerInfo([_FakeDisplay(1920, 1080)]),
+            rect: const Rect.fromLTWH(0, 0, 1920, 1080),
+          ),
+          canvasModel: _FakeCanvasModel(x: 0, y: 120, scale: 0.2),
+          cursorModel: _FakeCursorModel(x: 960, y: 540),
+          imageModel: _FakeImageModel(
+            useTextureRender: true,
+            hasTextureFrame: true,
+          ),
+          textureModel: _FakeTextureModel(42),
+        );
+        try {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: SizedBox(
+                width: 390,
+                height: 700,
+                child: MacMagnifierOverlay(
+                  ffi: ffi,
+                  bus: bus,
+                  configStore: store,
+                ),
+              ),
+            ),
+          );
+
+          // 1. Long-press + slide drags freely immediately with no magnifier or selection pill.
+          controller.handlePointerDown(_down(1, const Offset(150, 200), 0));
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(bus.magnifier, isNull);
+          expect(find.byKey(const ValueKey('mac-magnifier-loupe')), findsNothing);
+
+          await tester.pump(const Duration(milliseconds: 200));
+          expect(controller.phase, MacGesturePhase.longPressArmed);
+          expect(bus.magnifier, isNull);
+
+          controller.handlePointerMove(_move(1, const Offset(175, 210), 470));
+          await tester.pump();
+          expect(controller.phase, MacGesturePhase.dragging);
+          expect(controller.isLeftButtonHeld, isTrue);
+          expect(bus.magnifier, isNull);
+          expect(find.byKey(const ValueKey('mac-magnifier-loupe')), findsNothing);
+          expect(sink.mouseEvents, [('down', MouseButtons.left)]);
+
+          controller.handlePointerUp(_up(1, const Offset(175, 210), 500));
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(bus.selectionMenu, isNull);
+          expect(
+            sink.mouseEvents,
+            [('down', MouseButtons.left), ('up', MouseButtons.left)],
+          );
+
+          // 2. Tap-and-drag drags freely with no magnifier.
+          sink.clear();
+          controller.handlePointerDown(_down(2, const Offset(150, 200), 800));
+          controller.handlePointerUp(_up(2, const Offset(150, 200), 840));
+          await tester.pump(const Duration(milliseconds: 40));
+          controller.handlePointerDown(_down(3, const Offset(152, 200), 900));
+          controller.handlePointerMove(_move(3, const Offset(190, 210), 930));
+          await tester.pump();
+          expect(controller.phase, MacGesturePhase.dragging);
+          expect(bus.magnifier, isNull);
+          expect(find.byKey(const ValueKey('mac-magnifier-loupe')), findsNothing);
+          controller.handlePointerUp(_up(3, const Offset(190, 210), 960));
+          await tester.pump(const Duration(milliseconds: 40));
+
+          // 3. Sustained virtual Left hold in trackpad mode does NOT pop up magnifier.
+          bus.setVirtualLeftButtonHeld(true);
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(find.byKey(const ValueKey('mac-magnifier-loupe')), findsNothing);
+          controller.handlePointerDown(_down(4, const Offset(150, 200), 1300));
+          controller.handlePointerMove(_move(4, const Offset(200, 200), 1340));
+          await tester.pump();
+          expect(bus.magnifier, isNull);
+          expect(find.byKey(const ValueKey('mac-magnifier-loupe')), findsNothing);
+          controller.handlePointerUp(_up(4, const Offset(200, 200), 1370));
+          bus.setVirtualLeftButtonHeld(false);
+          await tester.pump(const Duration(milliseconds: 1500));
+        } finally {
+          controller.dispose();
+          bus.resetAll();
+          await store.update(saved);
+        }
+      },
+    );
   });
 }

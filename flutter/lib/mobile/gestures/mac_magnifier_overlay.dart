@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:get/get.dart';
@@ -159,11 +160,13 @@ MacMagnifierPlacement computeMagnifierPlacement({
 class MacMagnifierOverlay extends StatefulWidget {
   final FFI ffi;
   final MacTouchFeedbackBus? bus;
+  final MacGestureConfigStore? configStore;
 
   const MacMagnifierOverlay({
     super.key,
     required this.ffi,
     this.bus,
+    this.configStore,
   });
 
   @override
@@ -179,6 +182,10 @@ class _MacMagnifierOverlayState extends State<MacMagnifierOverlay> {
   ImageModel? _imageModel;
 
   MacTouchFeedbackBus get _bus => widget.bus ?? MacTouchFeedbackBus.instance;
+  MacGestureConfigStore get _store =>
+      widget.configStore ?? MacGestureConfigStore.instance;
+  bool get _isTrackpadPreset =>
+      _store.config.preset == MacGesturePreset.enhancedTrackpad;
 
   static ImageModel? _tryGetImageModel(FFI ffi) {
     try {
@@ -192,6 +199,7 @@ class _MacMagnifierOverlayState extends State<MacMagnifierOverlay> {
   void initState() {
     super.initState();
     _bus.addListener(_onBusChanged);
+    _store.addListener(_onConfigChanged);
     widget.ffi.ffiModel.addListener(_onRemoteStateChanged);
     widget.ffi.cursorModel.addListener(_onRemoteStateChanged);
     widget.ffi.canvasModel.addListener(_onRemoteStateChanged);
@@ -209,6 +217,12 @@ class _MacMagnifierOverlayState extends State<MacMagnifierOverlay> {
       _bus.addListener(_onBusChanged);
       _syncVirtualLeftReveal();
     }
+    final oldStore = oldWidget.configStore ?? MacGestureConfigStore.instance;
+    if (!identical(oldStore, _store)) {
+      oldStore.removeListener(_onConfigChanged);
+      _store.addListener(_onConfigChanged);
+      _syncVirtualLeftReveal();
+    }
     if (!identical(oldWidget.ffi, widget.ffi)) {
       oldWidget.ffi.ffiModel.removeListener(_onRemoteStateChanged);
       oldWidget.ffi.cursorModel.removeListener(_onRemoteStateChanged);
@@ -223,6 +237,12 @@ class _MacMagnifierOverlayState extends State<MacMagnifierOverlay> {
   }
 
   void _syncVirtualLeftReveal() {
+    if (_isTrackpadPreset) {
+      _virtualLeftRevealTimer?.cancel();
+      _virtualLeftRevealTimer = null;
+      _virtualLeftRevealed = false;
+      return;
+    }
     if (_bus.virtualLeftButtonHeld) {
       if (_bus.magnifier != null) {
         _virtualLeftRevealTimer?.cancel();
@@ -232,7 +252,7 @@ class _MacMagnifierOverlayState extends State<MacMagnifierOverlay> {
         _virtualLeftRevealTimer = Timer(_kVirtualLeftRevealDelay, () {
           _virtualLeftRevealTimer = null;
           if (!mounted) return;
-          if (_bus.virtualLeftButtonHeld) {
+          if (_bus.virtualLeftButtonHeld && !_isTrackpadPreset) {
             setState(() => _virtualLeftRevealed = true);
           }
         });
@@ -245,6 +265,9 @@ class _MacMagnifierOverlayState extends State<MacMagnifierOverlay> {
   }
 
   MacMagnifierState? _effectiveMagnifierState() {
+    if (_isTrackpadPreset) {
+      return null;
+    }
     final direct = _bus.magnifier;
     if (direct != null) {
       if (direct.isSelecting && !_bus.leftButtonHeld) {
@@ -267,6 +290,11 @@ class _MacMagnifierOverlayState extends State<MacMagnifierOverlay> {
       );
     }
     return null;
+  }
+
+  void _onConfigChanged() {
+    _syncVirtualLeftReveal();
+    if (mounted) setState(() {});
   }
 
   void _onBusChanged() {
@@ -301,6 +329,7 @@ class _MacMagnifierOverlayState extends State<MacMagnifierOverlay> {
   void dispose() {
     _virtualLeftRevealTimer?.cancel();
     _bus.removeListener(_onBusChanged);
+    _store.removeListener(_onConfigChanged);
     widget.ffi.ffiModel.removeListener(_onRemoteStateChanged);
     widget.ffi.cursorModel.removeListener(_onRemoteStateChanged);
     widget.ffi.canvasModel.removeListener(_onRemoteStateChanged);
