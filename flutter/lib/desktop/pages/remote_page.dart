@@ -26,6 +26,8 @@ import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
 import '../../common/shared_state.dart';
 import '../../utils/image.dart';
+import '../kapidesk/kapi_desktop_ui_config.dart';
+import '../kapidesk/kapi_remote_control_center.dart';
 import '../widgets/remote_toolbar.dart';
 import '../widgets/kb_layout_type_chooser.dart';
 import '../widgets/tabbar_widget.dart';
@@ -74,9 +76,15 @@ class RemotePage extends StatefulWidget {
   final String? kapiJoinMode;
   final bool kapiForceTakeover;
   final SimpleWrapper<State<RemotePage>?> _lastState = SimpleWrapper(null);
+  final ValueNotifier<FFI?> ffiNotifier = ValueNotifier<FFI?>(null);
+  final DateTime sessionStartedAt = DateTime.now();
   final DesktopTabController? tabController;
 
   FFI get ffi => (_lastState.value! as _RemotePageState)._ffi;
+  FFI? get ffiOrNull {
+    final f = ffiNotifier.value;
+    return (f == null || f.closed) ? null : f;
+  }
 
   void releaseMacOSInputForTabTransfer() {
     if (!isMacOS) return;
@@ -178,6 +186,13 @@ class _RemotePageState extends State<RemotePage>
           widget.tabController?.state.listen(_onMacOSTabStateChanged);
     }
     Get.put<FFI>(_ffi, tag: widget.id);
+    // Defer notification past the current build/layout pass: DesktopTab builds
+    // KapiRemoteTopBar (Child 0) before PageView (Child 1) inflates RemotePage.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_ffi.closed) {
+        widget.ffiNotifier.value = _ffi;
+      }
+    });
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
       _ffi.canvasModel.activateLocalCursor();
       showKBLayoutTypeChooserIfNeeded(
@@ -766,6 +781,13 @@ class _RemotePageState extends State<RemotePage>
       _autoFitListenerAttached = false;
     }
     final closeSession = closeSessionOnDispose.remove(widget.id) ?? true;
+    final disposedFfi = _ffi;
+    final notifier = widget.ffiNotifier;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (identical(notifier.value, disposedFfi)) {
+        notifier.value = null;
+      }
+    });
 
     // https://github.com/flutter/flutter/issues/64935
     if (isMacOS) {
@@ -879,7 +901,7 @@ class _RemotePageState extends State<RemotePage>
                         "onFocusChange(window active:${!_isWindowBlur}) $imageFocused");
                     // See [onWindowBlur].
                     if (isWindows) {
-                      if (_isWindowBlur) {
+                      if (_isWindowBlur || !_windowsCanFocusRemoteInput) {
                         imageFocused = false;
                         Future.delayed(Duration.zero, () {
                           _rawKeyFocusNode.unfocus();
@@ -928,13 +950,37 @@ class _RemotePageState extends State<RemotePage>
               // Use Overlay to enable rebuild every time on menu button click.
               // Hide toolbar when relative mouse mode is active to prevent
               // cursor from escaping to toolbar area.
-              Obx(() => _ffi.inputModel.relativeMouseMode.value
-                  ? const Offstage()
-                  : _ffi.ffiModel.pi.isSet.isTrue
-                      ? Overlay(initialEntries: [
-                          OverlayEntry(builder: remoteToolbar)
-                        ])
-                      : remoteToolbar(context)),
+              Obx(() {
+                if (_ffi.inputModel.relativeMouseMode.value) {
+                  return const Offstage();
+                }
+                if (shouldUseKapiMacDesktopUi() &&
+                    _ffi.connType == ConnType.defaultConn) {
+                  if (stateGlobal.fullscreen.isFalse) {
+                    return const Offstage();
+                  }
+                  return KapiRemoteFullscreenBar(
+                    peerId: widget.id,
+                    ffi: _ffi,
+                    startedAt: widget.sessionStartedAt,
+                    onExitFullscreen: () => stateGlobal.setFullscreen(false),
+                    onCloseSession: () {
+                      final tab = widget.tabController?.state.value.tabs
+                          .firstWhereOrNull((t) => t.key == widget.id);
+                      if (tab?.onTabCloseButton != null) {
+                        tab!.onTabCloseButton!();
+                      } else {
+                        closeConnection();
+                      }
+                    },
+                  );
+                }
+                return _ffi.ffiModel.pi.isSet.isTrue
+                    ? Overlay(initialEntries: [
+                        OverlayEntry(builder: remoteToolbar)
+                      ])
+                    : remoteToolbar(context);
+              }),
               _ffi.ffiModel.pi.isSet.isFalse ? emptyOverlay() : Offstage(),
             ],
           ),
@@ -1274,12 +1320,20 @@ class _RemotePageState extends State<RemotePage>
                 )));
     }
     paints.add(
-      Positioned(
-        top: 10,
-        right: 10,
-        child: _buildRawTouchAndPointerRegion(
-            QualityMonitor(_ffi.qualityMonitorModel), null, null),
-      ),
+      shouldUseKapiMacDesktopUi()
+          ? Positioned(
+              right: 14,
+              bottom: 14,
+              child: KapiQualityMonitorHud(
+                qualityMonitorModel: _ffi.qualityMonitorModel,
+              ),
+            )
+          : Positioned(
+              top: 10,
+              right: 10,
+              child: _buildRawTouchAndPointerRegion(
+                  QualityMonitor(_ffi.qualityMonitorModel), null, null),
+            ),
     );
     return Stack(
       children: paints,

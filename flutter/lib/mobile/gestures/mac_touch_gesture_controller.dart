@@ -382,11 +382,15 @@ class MacTouchGestureController {
     if (feedback?.virtualLeftButtonHeld == true) {
       _phase = MacGesturePhase.cursorMoving;
       feedback?.showReticle(sticky: true);
-      feedback?.updateMagnifier(const MacMagnifierState(
-        mode: MacMagnifierMode.selecting,
-        anchorLocalPos: null,
-        isDirectTouch: false,
-      ));
+      if (_effectivePreset == MacGesturePreset.directTouchScroll) {
+        feedback?.updateMagnifier(const MacMagnifierState(
+          mode: MacMagnifierMode.selecting,
+          anchorLocalPos: null,
+          isDirectTouch: false,
+        ));
+      } else {
+        feedback?.clearMagnifier();
+      }
       return;
     }
 
@@ -401,7 +405,9 @@ class MacTouchGestureController {
 
     if (!_isSecondTapCandidate) {
       feedback?.beginHold(event.localPosition);
-      _startMagnifierPreviewTimer();
+      if (_effectivePreset == MacGesturePreset.directTouchScroll) {
+        _startMagnifierPreviewTimer();
+      }
       _startLongPressTimer();
     }
 
@@ -459,8 +465,8 @@ class MacTouchGestureController {
       _phase = MacGesturePhase.longPressArmed;
       feedback?.markHoldArmed();
       sink.triggerHaptic(MacHapticType.medium);
-      sink.showStatusHint('松手右键 · 滑动定位光标', transient: false);
       if (_effectivePreset == MacGesturePreset.directTouchScroll) {
+        sink.showStatusHint('松手右键 · 滑动定位光标', transient: false);
         if (sink.isInRemoteRect(armedPos)) {
           unawaited(_moveDirectCursor(armedPos));
           feedback?.updateMagnifier(MacMagnifierState(
@@ -471,13 +477,8 @@ class MacTouchGestureController {
           ));
         }
       } else {
+        sink.showStatusHint('松手右键 · 拖动左键拖拽', transient: false);
         feedback?.showReticle(sticky: true);
-        feedback?.updateMagnifier(const MacMagnifierState(
-          mode: MacMagnifierMode.locating,
-          anchorLocalPos: null,
-          isDirectTouch: false,
-          rightClickReady: true,
-        ));
       }
     });
   }
@@ -486,6 +487,9 @@ class MacTouchGestureController {
   /// blue left-button selection drag (called by the silent 1.0s dwell timer,
   /// the quick-select thumb button, or a 2nd-finger tap while locating).
   bool promoteMagnifierToSelection() {
+    if (_effectivePreset == MacGesturePreset.enhancedTrackpad) {
+      return false;
+    }
     if (_phase != MacGesturePhase.magnifierPreview &&
         _phase != MacGesturePhase.longPressArmed &&
         _phase != MacGesturePhase.magnifierLocating) {
@@ -668,6 +672,7 @@ class MacTouchGestureController {
       _phase = MacGesturePhase.dragging;
       _dragStartedFromMagnifier = false;
       _clearRecentSelection();
+      feedback?.clearMagnifier();
       feedback?.updateDrag(track.position);
       feedback?.showReticle(sticky: true);
       sink.triggerHaptic(MacHapticType.light);
@@ -676,12 +681,32 @@ class MacTouchGestureController {
         track.position - anchorOrigin,
         track.velocityTracker.getVelocity().pixelsPerSecond.distance,
       );
-      feedback?.updateMagnifier(const MacMagnifierState(
-        mode: MacMagnifierMode.selecting,
-        anchorLocalPos: null,
-        isDirectTouch: false,
-      ));
     }
+  }
+
+  void _enterTrackpadHoldDrag(
+    _ActivePointer track, {
+    required Offset anchorOrigin,
+  }) {
+    _cancelHoldTimers();
+    _cancelDwellSelectTimer();
+    feedback?.clearHold();
+    feedback?.clearMagnifier();
+    _phase = MacGesturePhase.dragging;
+    _dragStartedFromMagnifier = false;
+    _dragStartPos = null;
+    _dragLastValidPos = null;
+    _dragMaxExtent = 0.0;
+    _clearRecentSelection();
+    feedback?.updateDrag(track.position);
+    feedback?.showReticle(sticky: true);
+    sink.triggerHaptic(MacHapticType.light);
+    sink.showStatusHint('拖拽中', transient: false);
+    _acquireCanvasDrag();
+    _moveCursorAccelerated(
+      track.position - anchorOrigin,
+      track.velocityTracker.getVelocity().pixelsPerSecond.distance,
+    );
   }
 
   void _onSingleFingerMove(_ActivePointer track, Offset delta) {
@@ -744,6 +769,8 @@ class MacTouchGestureController {
         if (armedDist >= kPrecisionMoveSlop) {
           if (_leftHold.virtualLeftButtonHeld) {
             _enterDraggingWithVirtualLeft(track, anchorOrigin: armedOrigin);
+          } else if (_effectivePreset == MacGesturePreset.enhancedTrackpad) {
+            _enterTrackpadHoldDrag(track, anchorOrigin: armedOrigin);
           } else {
             _enterMagnifierLocating(track, originPos: armedOrigin);
           }
@@ -822,11 +849,6 @@ class MacTouchGestureController {
             delta,
             track.velocityTracker.getVelocity().pixelsPerSecond.distance,
           );
-          feedback?.updateMagnifier(const MacMagnifierState(
-            mode: MacMagnifierMode.selecting,
-            anchorLocalPos: null,
-            isDirectTouch: false,
-          ));
         }
         break;
       case MacGesturePhase.scrolling:
@@ -838,7 +860,8 @@ class MacTouchGestureController {
           delta,
           track.velocityTracker.getVelocity().pixelsPerSecond.distance,
         );
-        if (_leftHold.virtualLeftButtonHeld) {
+        if (_leftHold.virtualLeftButtonHeld &&
+            _effectivePreset == MacGesturePreset.directTouchScroll) {
           feedback?.updateMagnifier(const MacMagnifierState(
             mode: MacMagnifierMode.selecting,
             anchorLocalPos: null,
@@ -881,17 +904,13 @@ class MacTouchGestureController {
         ));
       }
     } else {
+      feedback?.clearMagnifier();
       _acquireCanvasDrag();
       _moveCursorAccelerated(
         track.position - track.downPosition,
         track.velocityTracker.getVelocity().pixelsPerSecond.distance,
       );
       feedback?.showReticle(sticky: true);
-      feedback?.updateMagnifier(const MacMagnifierState(
-        mode: MacMagnifierMode.selecting,
-        anchorLocalPos: null,
-        isDirectTouch: false,
-      ));
     }
   }
 

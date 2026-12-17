@@ -404,7 +404,6 @@ Future<KapiJoinMode?> showKapiMultiSessionJoinDialog(
   final textSecondary =
       isDark ? const Color(0xFF94A3B8) : const Color(0xFF475569);
   final anyPrivacy = activeSessions.any((s) => s.privacyActive);
-  final count = activeSessions.length;
 
   return showDialog<KapiJoinMode>(
     context: context,
@@ -414,7 +413,6 @@ Future<KapiJoinMode?> showKapiMultiSessionJoinDialog(
         required Key key,
         required IconData icon,
         required String title,
-        required String subtitle,
         required bool primary,
         required KapiJoinMode mode,
       }) {
@@ -426,7 +424,8 @@ Future<KapiJoinMode?> showKapiMultiSessionJoinDialog(
             borderRadius: BorderRadius.circular(10),
             onTap: () => Navigator.of(dialogCtx).pop(mode),
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+              height: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 13),
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(
@@ -435,52 +434,27 @@ Future<KapiJoinMode?> showKapiMultiSessionJoinDialog(
               ),
               child: Row(
                 children: [
-                  Container(
-                    width: 32,
-                    height: 32,
-                    decoration: BoxDecoration(
-                      color: primary
-                          ? Colors.white.withOpacity(0.16)
-                          : const Color(0xFF2563EB).withOpacity(0.10),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    alignment: Alignment.center,
-                    child: Icon(
-                      icon,
-                      size: 17,
-                      color: primary ? Colors.white : const Color(0xFF2563EB),
-                    ),
+                  Icon(
+                    icon,
+                    size: 16,
+                    color: primary ? Colors.white : const Color(0xFF2563EB),
                   ),
-                  const SizedBox(width: 11),
+                  const SizedBox(width: 10),
                   Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          title,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: primary ? Colors.white : textPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          subtitle,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: primary
-                                ? Colors.white.withOpacity(0.84)
-                                : textSecondary,
-                          ),
-                        ),
-                      ],
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: primary ? Colors.white : textPrimary,
+                      ),
                     ),
                   ),
                   Icon(
                     Icons.chevron_right_rounded,
-                    size: 18,
+                    size: 17,
                     color: primary
                         ? Colors.white.withOpacity(0.85)
                         : textSecondary,
@@ -497,8 +471,8 @@ Future<KapiJoinMode?> showKapiMultiSessionJoinDialog(
         backgroundColor: Colors.transparent,
         elevation: 0,
         child: Container(
-          width: 420,
-          padding: const EdgeInsets.all(20),
+          width: 344,
+          padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
           decoration: BoxDecoration(
             color: surface,
             borderRadius: BorderRadius.circular(14),
@@ -506,8 +480,8 @@ Future<KapiJoinMode?> showKapiMultiSessionJoinDialog(
             boxShadow: [
               BoxShadow(
                 color: Colors.black.withOpacity(0.22),
-                blurRadius: 30,
-                offset: const Offset(0, 14),
+                blurRadius: 28,
+                offset: const Offset(0, 12),
               ),
             ],
           ),
@@ -519,46 +493,59 @@ Future<KapiJoinMode?> showKapiMultiSessionJoinDialog(
                 children: [
                   Expanded(
                     child: Text(
-                      isZh ? '选择远程接入方式' : 'Choose Connection Mode',
+                      deviceTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontSize: 15.5,
+                        fontSize: 14.5,
                         fontWeight: FontWeight.w700,
                         color: textPrimary,
                       ),
                     ),
                   ),
+                  if (anyPrivacy)
+                    Container(
+                      margin: const EdgeInsets.only(right: 6),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF2563EB).withOpacity(0.14),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        isZh ? '防窥中' : 'Privacy',
+                        style: const TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF2563EB),
+                        ),
+                      ),
+                    ),
                   IconButton(
                     icon: Icon(Icons.close_rounded,
-                        size: 18, color: textSecondary),
+                        size: 17, color: textSecondary),
                     padding: EdgeInsets.zero,
                     constraints:
-                        const BoxConstraints(minWidth: 28, minHeight: 28),
+                        const BoxConstraints(minWidth: 26, minHeight: 26),
                     onPressed: () => Navigator.of(dialogCtx).pop(),
                   ),
                 ],
               ),
-              const SizedBox(height: 6),
-              Text(
-                isZh
-                    ? '「$deviceTitle」当前有 $count 台设备正在接入${anyPrivacy ? '（隐私防窥中）' : ''}：'
-                    : '$deviceTitle has $count active session(s)${anyPrivacy ? ' (Privacy Mode active)' : ''}:',
-                style: TextStyle(fontSize: 12.5, color: textSecondary),
-              ),
               if (activeSessions.isNotEmpty) ...[
-                const SizedBox(height: 8),
+                const SizedBox(height: 6),
                 Container(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
                   decoration: BoxDecoration(
                     color: subtle,
-                    borderRadius: BorderRadius.circular(9),
+                    borderRadius: BorderRadius.circular(8),
                     border: Border.all(color: border),
                   ),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       for (var i = 0; i < activeSessions.length; i++) ...[
-                        if (i > 0) Divider(height: 10, color: border),
+                        if (i > 0) Divider(height: 8, color: border),
                         Row(
                           children: [
                             Icon(
@@ -567,7 +554,7 @@ Future<KapiJoinMode?> showKapiMultiSessionJoinDialog(
                                   : (activeSessions[i].viewOnly
                                       ? Icons.visibility_outlined
                                       : Icons.devices_rounded),
-                              size: 14,
+                              size: 13.5,
                               color: const Color(0xFF2563EB),
                             ),
                             const SizedBox(width: 7),
@@ -593,15 +580,6 @@ Future<KapiJoinMode?> showKapiMultiSessionJoinDialog(
                                   fontSize: 11,
                                   color: textSecondary,
                                 ),
-                              )
-                            else if (activeSessions[i].privacyActive)
-                              Text(
-                                isZh ? '隐私防窥' : 'Privacy',
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  color: Color(0xFF2563EB),
-                                  fontWeight: FontWeight.w600,
-                                ),
                               ),
                           ],
                         ),
@@ -610,40 +588,27 @@ Future<KapiJoinMode?> showKapiMultiSessionJoinDialog(
                   ),
                 ),
               ],
-              const SizedBox(height: 14),
+              const SizedBox(height: 12),
               optionCard(
                 key: const Key('kapi_join_mode_takeover_btn'),
                 icon: Icons.bolt_rounded,
                 title: isZh ? '强制接管控制' : 'Force Take Over',
-                subtitle: anyPrivacy
-                    ? (isZh
-                        ? '无缝接管当前控制与隐私防窥，断开其他设备'
-                        : 'Take over seamlessly with privacy shield intact')
-                    : (isZh
-                        ? '断开其他远控设备，由本机独占控制'
-                        : 'Disconnect other devices and take full control'),
                 primary: true,
                 mode: KapiJoinMode.takeover,
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 7),
               optionCard(
                 key: const Key('kapi_join_mode_co_connect_btn'),
                 icon: Icons.group_add_rounded,
                 title: isZh ? '多设备同时接入' : 'Connect Alongside',
-                subtitle: isZh
-                    ? '保留现有远控会话，多台设备同时查看与操作'
-                    : 'Keep existing sessions active and share control',
                 primary: false,
                 mode: KapiJoinMode.coConnect,
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 7),
               optionCard(
                 key: const Key('kapi_join_mode_view_only_btn'),
                 icon: Icons.visibility_outlined,
-                title: isZh ? '仅观看模式加入' : 'Join View-Only',
-                subtitle: isZh
-                    ? '仅实时观看屏幕画面，不发送键鼠与剪贴板输入'
-                    : 'Watch screen only without keyboard/mouse input',
+                title: isZh ? '仅观看模式' : 'Join View-Only',
                 primary: false,
                 mode: KapiJoinMode.viewOnly,
               ),

@@ -115,6 +115,7 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface>
           child: MacMagnifierOverlay(
             ffi: widget.ffi,
             bus: _bus,
+            configStore: _store,
           ),
         ),
         ListenableBuilder(

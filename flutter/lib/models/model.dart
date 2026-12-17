@@ -14,6 +14,8 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter_hbb/common/widgets/kapi_takeover_ui.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_connection_dialogs.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/mobile/mobile_connect_warmup.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
@@ -1650,6 +1652,81 @@ class FfiModel with ChangeNotifier {
         closeConnection(id: peerId);
       }
 
+      if (isDesktop && shouldUseKapiMacDesktopUi()) {
+        Future<void> reconnectAs({
+          required KapiJoinMode mode,
+          required bool forceTakeover,
+          required String loadingText,
+        }) async {
+          close();
+          await bind.sessionSetCommon(
+            sessionId: sessionId,
+            key: kSessionCommonKeyKapiJoinMode,
+            value: mode.wireValue,
+          );
+          await bind.sessionSetCommon(
+            sessionId: sessionId,
+            key: kSessionCommonKeyKapiForceTakeover,
+            value: forceTakeover ? 'Y' : '',
+          );
+          final ffi = parent.target;
+          if (ffi == null || ffi.closed) return;
+          clearSilentResumeReconnect();
+          ffi.inputModel.setRelativeMouseMode(false);
+          _cancelPendingMonitorRestore();
+          waitForImageTimer?.cancel();
+          waitForImageTimer = null;
+          waitForFirstImage.value = true;
+          waitForImageDialogShow.value = true;
+          isRefreshing = false;
+          ffi.imageModel.clearImage();
+          clearPermissions();
+          if (isMobile) {
+            _peerCloseGuard.clearEstablished(currentMobileCloseGeneration);
+          }
+          bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
+          dialogManager.dismissAll();
+          dialogManager.showLoading(
+            loadingText,
+            onCancel: () => closeConnection(id: peerId),
+          );
+        }
+
+        return CustomAlertDialog(
+          content: const SizedBox.shrink(),
+          onCancel: cancelTakeover,
+          customDialog: KapiMinimalStatusDialog(
+            key: const Key('kapi_owner_takeover_dialog'),
+            icon: Icons.devices_rounded,
+            title: isZh ? '设备正在被使用' : 'Device In Use',
+            message: info.message(isZh: isZh),
+            actions: [
+              KapiStatusDialogAction(
+                label: isZh ? '取消' : 'Cancel',
+                onPressed: cancelTakeover,
+              ),
+              KapiStatusDialogAction(
+                label: isZh ? '同时接入' : 'Co-Connect',
+                onPressed: () => unawaited(reconnectAs(
+                  mode: KapiJoinMode.coConnect,
+                  forceTakeover: false,
+                  loadingText: isZh ? '正在接入…' : 'Connecting...',
+                )),
+              ),
+              KapiStatusDialogAction(
+                label: isZh ? '接管控制' : 'Take Over',
+                primary: true,
+                onPressed: () => unawaited(reconnectAs(
+                  mode: KapiJoinMode.takeover,
+                  forceTakeover: true,
+                  loadingText: isZh ? '正在接管…' : 'Connecting...',
+                )),
+              ),
+            ],
+          ),
+        );
+      }
+
       return CustomAlertDialog(
         title: Text(isZh ? '设备正在被使用' : 'Device In Use'),
         content: ConstrainedBox(
@@ -1757,6 +1834,27 @@ class FfiModel with ChangeNotifier {
       void dismissOccupied() {
         close();
         closeConnection(id: peerId);
+      }
+
+      if (isDesktop && shouldUseKapiMacDesktopUi()) {
+        return CustomAlertDialog(
+          content: const SizedBox.shrink(),
+          onCancel: dismissOccupied,
+          customDialog: KapiMinimalStatusDialog(
+            key: const Key('kapi_occupied_by_other_dialog'),
+            icon: Icons.person_outline_rounded,
+            iconColor: const Color(0xFFF59E0B),
+            title: isZh ? '设备正在被控制' : 'Device Occupied',
+            message: info.message(isZh: isZh),
+            actions: [
+              KapiStatusDialogAction(
+                label: isZh ? '知道了' : 'OK',
+                primary: true,
+                onPressed: dismissOccupied,
+              ),
+            ],
+          ),
+        );
       }
 
       return CustomAlertDialog(

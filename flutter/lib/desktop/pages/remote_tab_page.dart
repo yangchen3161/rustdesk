@@ -9,6 +9,9 @@ import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_remote_control_center.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_remote_top_bar.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
 import 'package:flutter_hbb/desktop/widgets/kapi_remote_tab_drag.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
@@ -53,6 +56,19 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
   final RxBool _dropHighlight = false.obs;
   final RxInt _otherRemoteWindowsCount = 0.obs;
   List<RemoteWindowTabBarTarget> _cachedOtherTargets = const [];
+
+  DateTime _sessionStartTimeFor(String id) {
+    final page = tabController.widget(id);
+    if (page is RemotePage) return page.sessionStartedAt;
+    return DateTime.now();
+  }
+
+  void _clearAllTabs() {
+    for (final tab in List<TabInfo>.from(tabController.state.value.tabs)) {
+      KapiRemoteDisplayTabsRegistry.remove(tab.key);
+    }
+    tabController.clear();
+  }
 
   var connectionMap = RxList<Widget>.empty(growable: true);
 
@@ -247,6 +263,20 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         onWindowCloseButton: handleWindowCloseButton,
         remoteTabDragHandler: _remoteTabDragHandler,
         dropHighlight: _dropHighlight,
+        customBarHeight:
+            shouldUseKapiMacDesktopUi() ? kKapiRemoteTabBarHeight : null,
+        customBarBuilder: shouldUseKapiMacDesktopUi()
+            ? (_) => KapiRemoteTopBar(
+                  tabController: tabController,
+                  remoteTabDragHandler: _remoteTabDragHandler,
+                  otherRemoteWindowsCount: _otherRemoteWindowsCount,
+                  getCachedOtherTargets: () => _cachedOtherTargets,
+                  onMergeTabToWindow: _mergeTabToWindow,
+                  onMergeAllRemoteTabsHere: _mergeAllRemoteTabsHere,
+                  onWindowCloseButton: handleWindowCloseButton,
+                  getSessionStartTime: _sessionStartTimeFor,
+                )
+            : null,
         tail: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -531,6 +561,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     ConnectionTypeState.delete(id);
     // Clean up relative mouse mode state for this peer.
     stateGlobal.relativeMouseModeState.remove(id);
+    KapiRemoteDisplayTabsRegistry.remove(id);
     _update_remote_count();
   }
 
@@ -549,7 +580,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       }
     }
     if (connLength <= 1) {
-      tabController.clear();
+      _clearAllTabs();
       return true;
     } else {
       final bool res;
@@ -560,7 +591,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         res = await closeConfirmDialog();
       }
       if (res) {
-        tabController.clear();
+        _clearAllTabs();
       }
       return res;
     }
@@ -639,7 +670,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     } else if (call.method == kWindowDisableGrabKeyboard) {
       // ???
     } else if (call.method == "onDestroy") {
-      tabController.clear();
+      _clearAllTabs();
     } else if (call.method == kWindowActionRebuild) {
       reloadCurrentWindow();
     } else if (call.method == kWindowEventActiveSession) {

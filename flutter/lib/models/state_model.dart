@@ -3,6 +3,9 @@ import 'package:flutter_hbb/common.dart';
 import 'package:get/get.dart';
 
 import '../consts.dart';
+import '../desktop/kapidesk/kapi_desktop_ui_config.dart';
+import '../main.dart';
+import '../utils/multi_window_manager.dart';
 import './platform_model.dart';
 
 enum SvcStatus { notReady, connecting, ready }
@@ -40,7 +43,11 @@ class StateGlobal {
   int get windowId => _windowId;
   RxBool get fullscreen => _fullscreen;
   bool get isMinimized => _isMinimized;
-  double get tabBarHeight => fullscreen.isTrue ? 0 : kDesktopRemoteTabBarHeight;
+  double get tabBarHeight => fullscreen.isTrue
+      ? 0
+      : (kWindowType == WindowType.RemoteDesktop
+          ? resolveDesktopRemoteTabBarHeight()
+          : kDesktopRemoteTabBarHeight);
   RxBool get showTabBar => _showTabBar;
   RxDouble get resizeEdgeSize => _resizeEdgeSize;
   RxDouble get windowBorderWidth => _windowBorderWidth;

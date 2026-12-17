@@ -37,6 +37,8 @@ import 'mobile/pages/file_manager_page.dart';
 import 'mobile/pages/remote_page.dart';
 import 'mobile/pages/view_camera_page.dart';
 import 'mobile/pages/terminal_page.dart';
+import 'desktop/kapidesk/kapi_connection_dialogs.dart';
+import 'desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'desktop/pages/remote_page.dart' as desktop_remote;
 import 'desktop/pages/file_manager_page.dart' as desktop_file_manager;
 import 'desktop/pages/view_camera_page.dart' as desktop_view_camera;
@@ -918,6 +920,18 @@ class OverlayDialogManager {
         }
       }
 
+      if (isDesktop && shouldUseKapiMacDesktopUi()) {
+        return CustomAlertDialog(
+          content: const SizedBox.shrink(),
+          customDialog: KapiMinimalLoadingCard(
+            text: translate(text),
+            showCancel: showCancel,
+            onCancel: showCancel ? cancel : null,
+          ),
+          onCancel: showCancel ? cancel : null,
+        );
+      }
+
       return CustomAlertDialog(
         content: Container(
             constraints: const BoxConstraints(maxWidth: 240),
@@ -1080,6 +1094,7 @@ class CustomAlertDialog extends StatelessWidget {
       this.actions,
       this.contentPadding,
       this.contentBoxConstraints = const BoxConstraints(maxWidth: 500),
+      this.customDialog,
       this.onSubmit,
       this.onCancel})
       : super(key: key);
@@ -1090,6 +1105,7 @@ class CustomAlertDialog extends StatelessWidget {
   final List<Widget>? actions;
   final double? contentPadding;
   final BoxConstraints contentBoxConstraints;
+  final Widget? customDialog;
   final Function()? onSubmit;
   final Function()? onCancel;
 
@@ -1127,19 +1143,20 @@ class CustomAlertDialog extends StatelessWidget {
         }
         return KeyEventResult.ignored;
       },
-      child: AlertDialog(
-          scrollable: true,
-          title: title,
-          content: ConstrainedBox(
-            constraints: contentBoxConstraints,
-            child: content,
-          ),
-          actions: actions,
-          titlePadding: titlePadding ?? MyTheme.dialogTitlePadding(),
-          contentPadding:
-              MyTheme.dialogContentPadding(actions: actions is List),
-          actionsPadding: MyTheme.dialogActionsPadding(),
-          buttonPadding: MyTheme.dialogButtonPadding),
+      child: customDialog ??
+          AlertDialog(
+              scrollable: true,
+              title: title,
+              content: ConstrainedBox(
+                constraints: contentBoxConstraints,
+                child: content,
+              ),
+              actions: actions,
+              titlePadding: titlePadding ?? MyTheme.dialogTitlePadding(),
+              contentPadding:
+                  MyTheme.dialogContentPadding(actions: actions is List),
+              actionsPadding: MyTheme.dialogActionsPadding(),
+              buttonPadding: MyTheme.dialogButtonPadding),
     );
   }
 }
