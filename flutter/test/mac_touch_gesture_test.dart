@@ -894,7 +894,6 @@ void main() {
         'MacPortraitBottomDock triggers Disconnect, Rotate, Keyboard, Actions, and swipe Space switch',
         (tester) async {
       final sink = _RecordingSink();
-      var disconnectTapped = 0;
       var rotateTapped = 0;
       var keyboardTapped = 0;
       var actionsTapped = 0;
@@ -905,7 +904,6 @@ void main() {
             bottomNavigationBar: MacPortraitBottomDock(
               sink: sink,
               isKeyboardOpen: false,
-              onDisconnect: () => disconnectTapped++,
               onToggleRotation: () => rotateTapped++,
               onToggleKeyboard: () => keyboardTapped++,
               onOpenActions: () => actionsTapped++,
@@ -914,9 +912,15 @@ void main() {
         ),
       );
 
-      await tester.tap(find.text('退出远控'));
+      // Exit remote control lives in the action drawer; dock exposes 所有窗口 instead.
+      expect(find.text('退出远控'), findsNothing);
+      final allWindowsBtn =
+          find.byKey(const ValueKey('portrait-dock-all-windows-btn'));
+      expect(allWindowsBtn, findsOneWidget);
+      expect(find.text('所有窗口'), findsOneWidget);
+      await tester.tap(allWindowsBtn);
       await tester.pump();
-      expect(disconnectTapped, 1);
+      expect(sink.combos.last, 'Ctrl+VK_UP');
 
       await tester.tap(find.text('旋转屏幕'));
       await tester.pump();
@@ -2040,14 +2044,20 @@ void main() {
       expect(find.byKey(const ValueKey('drawer-page-security')), findsOneWidget);
       expect(find.byKey(const ValueKey('drawer-page-root')), findsNothing);
 
-      // Returning to Level-1 shows live summary on "安全" row.
+      // Returning to Level-1 shows the concise root cards without explanatory subtitles,
+      // and re-entering Security preserves the toggled View Only state.
       await tester.tap(find.byKey(const ValueKey('drawer-back-btn')));
       await tester.pumpAndSettle();
-      expect(find.text('仅观看中'), findsOneWidget);
+      expect(find.byKey(const ValueKey('drawer-page-root')), findsOneWidget);
+      expect(find.byKey(const ValueKey('drawer-entry-security')), findsOneWidget);
 
-      // Re-entering Security and tapping "立即锁屏" triggers lock callback & closes drawer.
+      // Re-entering Security preserves View Only and tapping "立即锁屏" triggers lock callback & closes drawer.
       await tester.tap(find.byKey(const ValueKey('drawer-entry-security')));
       await tester.pumpAndSettle();
+      expect(
+        tester.widget<Switch>(find.byKey(const ValueKey('switch-view-only'))).value,
+        isTrue,
+      );
       await tester.tap(find.byKey(const ValueKey('btn-lock-now')));
       await tester.pumpAndSettle();
       expect(lockNowCalls, 1);
@@ -2714,8 +2724,8 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('drawer-quick-monitors')));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('drawer-page-monitors')), findsOneWidget);
-      expect(find.text('Retina HiDPI（推荐 · 清晰缩放）'), findsOneWidget);
-      expect(find.text('1x 物理分辨率（原生像素，字号较小）'), findsOneWidget);
+      expect(find.text('Retina HiDPI'), findsOneWidget);
+      expect(find.text('1x 物理分辨率'), findsOneWidget);
 
       // 1512x982 is marked current (checkmark), tapping 1280x800 fires change.
       final res1280 = find.byKey(const ValueKey('drawer-res-1280x800'));
@@ -3170,13 +3180,12 @@ void main() {
     });
 
     testWidgets(
-        'MacLandscapeEdgeHandle and landscape action drawer expose 退出远控 and highlighted 触控板与鼠标操控 zone',
+        'MacLandscapeEdgeHandle exposes 所有窗口 while landscape action drawer keeps 退出远控 and highlighted 触控板与鼠标操控 zone',
         (tester) async {
       final sink = _RecordingSink();
       final store = MacGestureConfigStore.instance;
       await store.update(const MacGestureConfig());
       addTearDown(() => store.update(const MacGestureConfig()));
-      var railDisconnects = 0;
       var drawerDisconnects = 0;
 
       // Landscape viewport
@@ -3207,7 +3216,6 @@ void main() {
                     );
                   },
                   onToggleRotation: () {},
-                  onDisconnect: () => railDisconnects++,
                 ),
               ],
             ),
@@ -3215,15 +3223,18 @@ void main() {
         ),
       ));
 
-      // Expand landscape quick rail and tap 退出远控
+      // Expand landscape quick rail: exposes 所有窗口 (Mission Control) and does NOT expose 退出远控
       await tester.tap(find.byIcon(Icons.chevron_left));
       await tester.pumpAndSettle();
-      final railExit =
-          find.byKey(const ValueKey('landscape-edge-disconnect-btn'));
-      expect(railExit, findsOneWidget);
-      await tester.tap(railExit);
+      expect(find.byKey(const ValueKey('landscape-edge-disconnect-btn')),
+          findsNothing);
+      expect(find.text('退出远控'), findsNothing);
+      final railAllWindows =
+          find.byKey(const ValueKey('landscape-edge-all-windows-btn'));
+      expect(railAllWindows, findsOneWidget);
+      await tester.tap(railAllWindows);
       await tester.pumpAndSettle();
-      expect(railDisconnects, 1);
+      expect(sink.combos.last, 'Ctrl+VK_UP');
 
       // Re-expand rail -> open landscape side drawer
       await tester.tap(find.byIcon(Icons.chevron_left));

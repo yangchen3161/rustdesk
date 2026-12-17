@@ -8,6 +8,7 @@
 pub mod common_shim;
 pub mod control_plane;
 pub mod disk_log;
+pub mod hbbs_sync;
 pub mod media_supervisor;
 pub mod plists;
 pub mod power;
@@ -31,7 +32,9 @@ pub mod platform {
 
 pub mod hbbs_http {
     pub mod sync {
-        pub fn start() {}
+        pub fn start() {
+            crate::hbbs_sync::start();
+        }
     }
 }
 

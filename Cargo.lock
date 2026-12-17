@@ -4267,6 +4267,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "parity-tokio-ipc",
+ "reqwest",
  "serde 1.0.228",
  "serde_derive",
  "serde_json 1.0.118",

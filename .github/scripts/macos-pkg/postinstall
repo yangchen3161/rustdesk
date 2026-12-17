@@ -35,6 +35,7 @@ AGENT_WAS="$(read_state AGENT_WAS)"
 UI_WAS="$(read_state UI_WAS)"
 STOP_SERVICE="$(read_state STOP_SERVICE)"
 CONSOLE_UID="$(read_state CONSOLE_UID)"
+CONSOLE_HOME="$(read_state CONSOLE_HOME)"
 AGENT_PLIST_PATH="$(read_state AGENT_PLIST_PATH)"
 
 : "${DAEMON_WAS:=0}"
@@ -42,13 +43,12 @@ AGENT_PLIST_PATH="$(read_state AGENT_PLIST_PATH)"
 : "${UI_WAS:=0}"
 : "${STOP_SERVICE:=0}"
 
-# Fallback console UID detection if state file was absent.
-CONSOLE_HOME=""
-if [ -z "$CONSOLE_UID" ]; then
+# Fallback console UID / home detection if state file was absent.
+if [ -z "$CONSOLE_UID" ] || [ -z "$CONSOLE_HOME" ]; then
   CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
   if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ] && [ "$CONSOLE_USER" != "_mbsetupuser" ]; then
-    CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
-    CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/sed -n 's/^NFSHomeDirectory:[[:space:]]*//p' || true)"
+    : "${CONSOLE_UID:=$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)}"
+    : "${CONSOLE_HOME:=$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/sed -n 's/^NFSHomeDirectory:[[:space:]]*//p' || true)}"
   fi
 fi
 
@@ -71,16 +71,37 @@ if [ -d "$APP_PATH" ] && [ ! -L "$APP_PATH" ]; then
   /bin/chmod -R go-w "$APP_PATH" >/dev/null 2>&1 || true
 fi
 
+# Always remove stale per-user LaunchAgent plist with dropped user privileges
+# and strict ancestor non-symlink checks so root can never be tricked into
+# unlinking `/Library/LaunchAgents/*` or any other root-owned file.
+if [ -n "$CONSOLE_UID" ] && [ "$CONSOLE_UID" -ne 0 ] && [ -n "$CONSOLE_HOME" ] \
+  && [ -d "$CONSOLE_HOME" ] && [ ! -L "$CONSOLE_HOME" ] \
+  && [ -d "${CONSOLE_HOME}/Library" ] && [ ! -L "${CONSOLE_HOME}/Library" ] \
+  && [ -d "${CONSOLE_HOME}/Library/LaunchAgents" ] && [ ! -L "${CONSOLE_HOME}/Library/LaunchAgents" ]; then
+  USER_AGENT_PLIST="${CONSOLE_HOME}/Library/LaunchAgents/${AGENT_LABEL}.plist"
+  if [ -f "$USER_AGENT_PLIST" ] && [ ! -L "$USER_AGENT_PLIST" ]; then
+    log "removing stale per-user plist ${USER_AGENT_PLIST} as uid ${CONSOLE_UID}"
+    /usr/bin/sudo -n -u "#${CONSOLE_UID}" /bin/sh -c 'test -f "$1" && test ! -L "$1" && /bin/rm -f "$1"' _ "$USER_AGENT_PLIST" >/dev/null 2>&1 || true
+  fi
+fi
+
+PLIST_WRITER=""
+if [ -x "${APP_PATH}/Contents/MacOS/kapidesk-daemon" ] && [ ! -L "${APP_PATH}/Contents/MacOS/kapidesk-daemon" ]; then
+  PLIST_WRITER="${APP_PATH}/Contents/MacOS/kapidesk-daemon"
+elif [ -x "${APP_PATH}/Contents/MacOS/service" ] && [ ! -L "${APP_PATH}/Contents/MacOS/service" ]; then
+  PLIST_WRITER="${APP_PATH}/Contents/MacOS/service"
+fi
+
 if [ "$STOP_SERVICE" = "1" ]; then
-  log "skipping plist installation and service startup because stop-service=Y"
+  # If legacy plists already exist on disk while stop-service=Y, migrate them on
+  # disk WITHOUT starting services so re-enabling later never runs stale plists.
+  if [ -n "$PLIST_WRITER" ] && ( [ -f "$DAEMON_PLIST" ] || [ -f "$SYSTEM_AGENT_PLIST" ] ); then
+    log "migrating existing plists on disk while keeping stop-service=Y"
+    "$PLIST_WRITER" --write-plists >/dev/null 2>&1 || true
+  fi
+  log "skipping service startup because stop-service=Y"
 else
   # Write/refresh Phase 2 LaunchDaemon, headless LaunchAgent, and tray helper plists.
-  PLIST_WRITER=""
-  if [ -x "${APP_PATH}/Contents/MacOS/kapidesk-daemon" ] && [ ! -L "${APP_PATH}/Contents/MacOS/kapidesk-daemon" ]; then
-    PLIST_WRITER="${APP_PATH}/Contents/MacOS/kapidesk-daemon"
-  elif [ -x "${APP_PATH}/Contents/MacOS/service" ] && [ ! -L "${APP_PATH}/Contents/MacOS/service" ]; then
-    PLIST_WRITER="${APP_PATH}/Contents/MacOS/service"
-  fi
   if [ -n "$PLIST_WRITER" ]; then
     log "writing launchd plists via ${PLIST_WRITER} --write-plists"
     if ! "$PLIST_WRITER" --write-plists >/dev/null 2>&1; then

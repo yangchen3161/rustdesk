@@ -75,27 +75,8 @@ if [ -n "$UI_PIDS" ]; then
   fi
 fi
 
-# Stop LaunchAgent(s) if loaded (never use `unload -w` which permanently disables).
-if [ -n "$CONSOLE_UID" ] && /bin/launchctl print "gui/${CONSOLE_UID}/${TRAY_LABEL}" >/dev/null 2>&1; then
-  log "stopping gui/${CONSOLE_UID}/${TRAY_LABEL}"
-  /bin/launchctl bootout "gui/${CONSOLE_UID}/${TRAY_LABEL}" >/dev/null 2>&1 || true
-fi
-AGENT_WAS=0
-if [ -n "$CONSOLE_UID" ] && /bin/launchctl print "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1; then
-  AGENT_WAS=1
-  log "stopping gui/${CONSOLE_UID}/${AGENT_LABEL}"
-  /bin/launchctl bootout "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1 || true
-  j=0
-  while [ "$j" -lt 10 ]; do
-    if ! /bin/launchctl print "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1; then
-      break
-    fi
-    /bin/sleep 0.2
-    j=$((j + 1))
-  done
-fi
-
-# Stop LaunchDaemon if loaded (never use `unload -w`).
+# Stop LaunchDaemon FIRST so its watchdog cannot respawn LaunchAgents mid-bootout
+# (never use `unload -w` which permanently disables).
 DAEMON_WAS=0
 if [ -f "$DAEMON_PLIST" ] && /bin/launchctl print "system/${DAEMON_LABEL}" >/dev/null 2>&1; then
   DAEMON_WAS=1
@@ -109,6 +90,56 @@ if [ -f "$DAEMON_PLIST" ] && /bin/launchctl print "system/${DAEMON_LABEL}" >/dev
     /bin/sleep 0.2
     j=$((j + 1))
   done
+fi
+
+# Stop LaunchAgent(s) across active console user, any other logged-in GUI users,
+# and LoginWindow (never use `unload -w` which permanently disables).
+ALL_UIDS=""
+if [ -n "$CONSOLE_UID" ]; then
+  ALL_UIDS="$CONSOLE_UID"
+fi
+for uid_candidate in $(/bin/ps -axo uid=,command= | /usr/bin/awk -v pfx="$PREFIX" '{
+  uid=$1
+  sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+  if (substr($0, 1, length(pfx)) == pfx && uid ~ /^[0-9]+$/) print uid
+}' | /usr/bin/sort -u || true); do
+  case " $ALL_UIDS " in
+    *" $uid_candidate "*) ;;
+    *) ALL_UIDS="${ALL_UIDS:+$ALL_UIDS }$uid_candidate" ;;
+  esac
+done
+
+AGENT_WAS=0
+for u in $ALL_UIDS; do
+  if [ "$u" = "0" ]; then
+    /bin/launchctl bootout "user/0/${AGENT_LABEL}" >/dev/null 2>&1 || true
+    /bin/launchctl bootout "system/${AGENT_LABEL}" >/dev/null 2>&1 || true
+    continue
+  fi
+  if /bin/launchctl print "gui/${u}/${TRAY_LABEL}" >/dev/null 2>&1; then
+    log "stopping gui/${u}/${TRAY_LABEL}"
+    /bin/launchctl bootout "gui/${u}/${TRAY_LABEL}" >/dev/null 2>&1 || true
+  fi
+  if /bin/launchctl print "gui/${u}/${AGENT_LABEL}" >/dev/null 2>&1; then
+    if [ "$u" = "$CONSOLE_UID" ]; then
+      AGENT_WAS=1
+    fi
+    log "stopping gui/${u}/${AGENT_LABEL}"
+    /bin/launchctl bootout "gui/${u}/${AGENT_LABEL}" >/dev/null 2>&1 || true
+    j=0
+    while [ "$j" -lt 10 ]; do
+      if ! /bin/launchctl print "gui/${u}/${AGENT_LABEL}" >/dev/null 2>&1; then
+        break
+      fi
+      /bin/sleep 0.2
+      j=$((j + 1))
+    done
+  fi
+done
+# Also unload any LoginWindow agent instance when installer runs at LoginWindow.
+/bin/launchctl bootout "user/0/${AGENT_LABEL}" >/dev/null 2>&1 || true
+if [ -f "$SYSTEM_AGENT_PLIST" ] && [ ! -L "$SYSTEM_AGENT_PLIST" ]; then
+  /bin/launchctl unload -S LoginWindow "$SYSTEM_AGENT_PLIST" >/dev/null 2>&1 || true
 fi
 
 # Terminate any remaining processes running out of /Applications/KapiDesk.app.
@@ -153,6 +184,7 @@ AGENT_WAS=${AGENT_WAS}
 UI_WAS=${UI_WAS}
 STOP_SERVICE=${STOP_SERVICE}
 CONSOLE_UID=${CONSOLE_UID}
+CONSOLE_HOME=${CONSOLE_HOME}
 AGENT_PLIST_PATH=${AGENT_PLIST_PATH}
 EOF
 /bin/chmod 0600 "$STATE_FILE"

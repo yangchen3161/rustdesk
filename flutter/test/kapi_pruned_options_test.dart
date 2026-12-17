@@ -165,10 +165,12 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    // Root keeps dedicated privacy banner and updated clean More subtitle.
+    // Root keeps dedicated privacy banner and concise cards with zero explanatory subtitles.
     expect(find.byKey(const ValueKey('drawer-quick-privacy')), findsOneWidget);
-    expect(find.text('触控手势 · 剪贴板'), findsOneWidget);
+    expect(find.byKey(const ValueKey('drawer-entry-more')), findsOneWidget);
+    expect(find.text('触控手势 · 剪贴板'), findsNothing);
     expect(find.text('触控手势 · 聊天 · 录像'), findsNothing);
+    expect(find.text('左 / 中 / 右键 · 长按中键四向滚屏'), findsNothing);
 
     // Display subpage drops legacy showOptions leak.
     await tapKey('drawer-entry-display');

@@ -167,6 +167,135 @@ impl WatchdogTracker {
     }
 }
 
+fn is_user_launch_agent_loaded(uid: u32, label: &str) -> bool {
+    let target = format!("gui/{uid}/{label}");
+    Command::new("/bin/launchctl")
+        .args(["print", &target])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn bootout_and_bootstrap_user_agent(uid: u32, label: &str, plist_path: &str) {
+    if !Path::new(plist_path).is_file() {
+        return;
+    }
+    let domain = format!("gui/{uid}");
+    let target = format!("{domain}/{label}");
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &target])
+        .status();
+    // Wait up to 3s for legacy monolithic `RustDesk --server` to exit cleanly
+    // before bootstrapping the Phase 2 LaunchAgent.
+    for _ in 0..15 {
+        if !is_user_launch_agent_loaded(uid, label) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = Command::new("/bin/launchctl")
+        .args(["enable", &target])
+        .status();
+    let st = Command::new("/bin/launchctl")
+        .args(["bootstrap", &domain, plist_path])
+        .status();
+    if !st.map(|s| s.success()).unwrap_or(false) {
+        std::thread::sleep(Duration::from_millis(500));
+        let st2 = Command::new("/bin/launchctl")
+            .args(["bootstrap", &domain, plist_path])
+            .status();
+        if !st2.map(|s| s.success()).unwrap_or(false) {
+            let _ = Command::new("/bin/launchctl")
+                .args(["kickstart", "-k", &target])
+                .status();
+            return;
+        }
+    }
+    let _ = Command::new("/bin/launchctl")
+        .args(["kickstart", "-k", &target])
+        .status();
+}
+
+/// Automatically migrates legacy pre-Phase-2 plists (e.g. when a user on
+/// `kapi.29`/`kapi.30` upgrades via the older in-app DMG self-updater that
+/// swaps `/Applications/KapiDesk.app` without rewriting launchd plists).
+///
+/// Safe & non-looping:
+/// - Only runs as `root` when `/Library/LaunchDaemons/com.carriez.RustDesk_service.plist`
+///   already exists (never reinstalls a service the user explicitly uninstalled).
+/// - Respects `stop-service=Y` (updates on-disk plists without starting services).
+/// - Never triggers repeated daemon reloads (only reloads daemon once when
+///   `daemon.plist` itself lacked Phase 2 `kapidesk-daemon` + `MachServices`).
+fn auto_migrate_legacy_plists_if_needed(bundle: &Path) {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let daemon_path = Path::new(plists::DAEMON_PLIST_PATH);
+    if !daemon_path.is_file() {
+        return;
+    }
+    let agent_path = Path::new(plists::AGENT_PLIST_PATH);
+    let tray_path = Path::new(plists::TRAY_PLIST_PATH);
+
+    let daemon_ok = plists::read_plist_bounded(daemon_path)
+        .map(|s| plists::is_phase2_daemon_plist(&s, bundle))
+        .unwrap_or(false);
+    let agent_ok = plists::read_plist_bounded(agent_path)
+        .map(|s| plists::is_phase2_agent_plist(&s, bundle))
+        .unwrap_or(false);
+    let tray_ok = plists::read_plist_bounded(tray_path)
+        .map(|s| plists::is_phase2_tray_plist(&s, bundle))
+        .unwrap_or(false);
+
+    let console = power::console_user().filter(|u| {
+        u.uid != 0 && !u.username.is_empty() && u.username != "root" && u.username != "loginwindow"
+    });
+    let removed_stale_user_plist = console
+        .as_ref()
+        .map(|u| plists::remove_stale_user_agent_plist(&u.home_dir, u.uid))
+        .unwrap_or(false);
+
+    if daemon_ok && agent_ok && tray_ok && !removed_stale_user_plist {
+        return;
+    }
+
+    log::warn!(
+        "[migration] detected legacy/incomplete Phase 2 plists (daemon_ok={daemon_ok} agent_ok={agent_ok} tray_ok={tray_ok} stale_user_removed={removed_stale_user_plist}); migrating atomically"
+    );
+    if let Err(err) = plists::write_all_plists_for_bundle(bundle) {
+        log::error!("[migration] failed writing Phase 2 plists: {err:#}");
+        return;
+    }
+
+    if let Some(u) = console {
+        if !is_stop_service_enabled_for_home(&u.home_dir) {
+            if !agent_ok || removed_stale_user_plist {
+                bootout_and_bootstrap_user_agent(
+                    u.uid,
+                    plists::AGENT_LABEL,
+                    plists::AGENT_PLIST_PATH,
+                );
+            }
+            if !tray_ok {
+                bootout_and_bootstrap_user_agent(
+                    u.uid,
+                    plists::TRAY_LABEL,
+                    plists::TRAY_PLIST_PATH,
+                );
+            }
+        }
+    }
+
+    if !daemon_ok {
+        log::info!(
+            "[migration] daemon.plist upgraded to Phase 2 on disk (active _service IPC fallback remains healthy until next reboot/update)"
+        );
+    }
+}
+
 fn spawn_headless_watchdog() {
     let _ = std::thread::Builder::new()
         .name("kapidesk-daemon-watchdog".to_owned())
@@ -193,9 +322,61 @@ fn spawn_headless_watchdog() {
                     continue;
                 }
 
+                // Always remove any stale per-user `~/Library/LaunchAgents/com.carriez.RustDesk_server.plist`
+                // (e.g. if daemon started at LoginWindow before user logged in) so it
+                // cannot shadow `/Library/LaunchAgents/` and cause a watchdog kill-loop.
+                if plists::remove_stale_user_agent_plist(&console.home_dir, console.uid) {
+                    log::warn!(
+                        "[watchdog] removed stale per-user LaunchAgent plist for uid={}; reloading Phase 2 agent",
+                        console.uid
+                    );
+                    bootout_and_bootstrap_user_agent(
+                        console.uid,
+                        plists::AGENT_LABEL,
+                        plists::AGENT_PLIST_PATH,
+                    );
+                    continue;
+                }
+
+                // Never enter a kill-loop if the on-disk agent plist is still legacy
+                // (e.g. if a stale user plist or legacy upgrade survived); migrate first.
+                let agent_plist_is_phase2 =
+                    plists::read_plist_bounded(Path::new(plists::AGENT_PLIST_PATH))
+                        .map(|s| plists::is_phase2_agent_plist(&s, &bundle))
+                        .unwrap_or(false);
+                if !agent_plist_is_phase2 {
+                    auto_migrate_legacy_plists_if_needed(&bundle);
+                    continue;
+                }
+
                 // 0-fork exact-inode check for pure-headless `kapidesk-agent`
                 let agent_alive =
                     power::count_user_procs_by_exact_path(console.uid, &agent_exe) > 0;
+                if !agent_alive
+                    && is_user_launch_agent_loaded(console.uid, plists::AGENT_LABEL)
+                    && Instant::now() >= agent_tracker.next_kick
+                {
+                    // Loaded job is not running `kapidesk-agent` (e.g. legacy job still registered
+                    // under `com.carriez.RustDesk_server`); bootout & bootstrap cleanly under
+                    // exponential backoff instead of `kickstart -k` which would keep restarting
+                    // the legacy executable.
+                    log::warn!(
+                        "[watchdog] gui/{}/{} loaded without kapidesk-agent; re-bootstrapping Phase 2 plist (next backoff {}s)",
+                        console.uid,
+                        plists::AGENT_LABEL,
+                        agent_tracker.backoff_secs
+                    );
+                    agent_tracker.healthy_since = None;
+                    bootout_and_bootstrap_user_agent(
+                        console.uid,
+                        plists::AGENT_LABEL,
+                        plists::AGENT_PLIST_PATH,
+                    );
+                    agent_tracker.next_kick =
+                        Instant::now() + Duration::from_secs(agent_tracker.backoff_secs);
+                    agent_tracker.backoff_secs = (agent_tracker.backoff_secs * 2).min(300);
+                    continue;
+                }
                 agent_tracker.tick(
                     agent_alive,
                     plists::AGENT_LABEL,
@@ -239,6 +420,7 @@ fn main() {
         unsafe { libc::geteuid() }
     );
 
+    auto_migrate_legacy_plists_if_needed(&plists::active_app_bundle());
     spawn_headless_watchdog();
 
     let rt = tokio::runtime::Builder::new_current_thread()

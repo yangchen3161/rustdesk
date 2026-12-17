@@ -2706,7 +2706,7 @@ class KapiRemoteFullscreenBar extends StatefulWidget {
 
 class _KapiRemoteFullscreenBarState extends State<KapiRemoteFullscreenBar> {
   static const Duration _kAutoHideDelay = Duration(milliseconds: 1600);
-  static const Duration _kHoverDwellDelay = Duration(milliseconds: 180);
+  static const Duration _kHoverDwellDelay = Duration(milliseconds: 80);
 
   bool _visible = true;
   bool _pinned = false;
@@ -2795,8 +2795,12 @@ class _KapiRemoteFullscreenBarState extends State<KapiRemoteFullscreenBar> {
     final pi = widget.ffi.ffiModel.pi;
     final screenW = MediaQuery.sizeOf(context).width;
     // On macOS native fullscreen, hovering y=0 reveals the ~28-32px system
-    // menu bar; offset the floating capsule cleanly below it.
-    final revealedTop = isMacOS ? 34.0 : 10.0;
+    // menu bar; offset the floating capsule cleanly below it AND extend the
+    // centered hover hot-zone down to y=38px with a brief 80ms dwell so hovering
+    // right below the macOS menu bar reveals the capsule without fighting the
+    // OS menu bar or popping open on fast pointer pass-through.
+    final revealedTop = isMacOS ? 36.0 : 10.0;
+    final hiddenTriggerHeight = isMacOS ? 38.0 : 16.0;
 
     return Stack(
       children: [
@@ -2821,16 +2825,30 @@ class _KapiRemoteFullscreenBarState extends State<KapiRemoteFullscreenBar> {
                   });
                 }
               },
+              onHover: (_) {
+                // Recover seamlessly if macOS native fullscreen menu bar animation
+                // temporarily swallowed the initial `onEnter` event at y=0.
+                _triggerHovered = true;
+                _hideTimer?.cancel();
+                if (!_visible &&
+                    (_dwellTimer == null || !_dwellTimer!.isActive)) {
+                  _dwellTimer = Timer(_kHoverDwellDelay, () {
+                    if (mounted && _triggerHovered) {
+                      _reveal();
+                    }
+                  });
+                }
+              },
               onExit: (_) {
                 _triggerHovered = false;
                 _dwellTimer?.cancel();
                 _scheduleAutoHide();
               },
               child: Container(
-                width: 320,
-                height: _visible ? revealedTop : 10,
+                width: 240,
+                height: _visible ? revealedTop : hiddenTriggerHeight,
                 alignment: Alignment.topCenter,
-                padding: const EdgeInsets.only(top: 3),
+                padding: const EdgeInsets.only(top: 4),
                 child: IgnorePointer(
                   ignoring: _visible,
                   child: GestureDetector(
@@ -2838,17 +2856,17 @@ class _KapiRemoteFullscreenBarState extends State<KapiRemoteFullscreenBar> {
                     onTap: _reveal,
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 2,
+                        horizontal: 10,
+                        vertical: 3,
                       ),
                       child: AnimatedOpacity(
                         duration: const Duration(milliseconds: 160),
-                        opacity: _visible ? 0.0 : 0.6,
+                        opacity: _visible ? 0.0 : 0.65,
                         child: Container(
-                          width: 44,
+                          width: 48,
                           height: 4,
                           decoration: BoxDecoration(
-                            color: Colors.white.withOpacity(0.55),
+                            color: Colors.white.withOpacity(0.6),
                             borderRadius: BorderRadius.circular(2),
                           ),
                         ),

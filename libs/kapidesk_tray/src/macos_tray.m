@@ -24,6 +24,7 @@ typedef void (*kapi_tray_action_cb)(void);
 @property(assign, nonatomic) kapi_tray_action_cb openCb;
 @property(assign, nonatomic) kapi_tray_action_cb stopCb;
 @property(assign, nonatomic) BOOL pollInFlight;
+@property(assign, nonatomic) BOOL launched;
 @end
 
 @implementation KapiTrayDelegate
@@ -77,6 +78,7 @@ typedef void (*kapi_tray_action_cb)(void);
     [menu addItem:stopItem];
 
     self.statusItem.menu = menu;
+    self.launched = YES;
 
     [self pollStatusNow];
     self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:3.0
@@ -135,7 +137,37 @@ typedef void (*kapi_tray_action_cb)(void);
     }
 }
 
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    (void)sender;
+    (void)flag;
+    if (self.launched) {
+        [self handleOpen:nil];
+    }
+    return NO;
+}
+
+- (BOOL)applicationShouldOpenUntitledFile:(NSApplication *)sender {
+    (void)sender;
+    if (self.launched) {
+        [self handleOpen:nil];
+    }
+    return NO;
+}
+
 @end
+
+void kapi_tray_activate_pid(int32_t pid) {
+    if (pid <= 0) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSRunningApplication *app =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+        if (app != nil) {
+            [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+        }
+    });
+}
 
 int kapi_tray_run(
     const uint8_t *icon_bytes,

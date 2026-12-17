@@ -220,20 +220,156 @@ fn write_file_atomically(path: &str, body: &str) -> ResultType<()> {
 }
 
 pub fn write_all_plists() -> ResultType<()> {
+    let bundle = active_app_bundle();
+    write_all_plists_for_bundle(&bundle)
+}
+
+pub fn write_all_plists_for_bundle(bundle: &Path) -> ResultType<()> {
     #[cfg(not(unix))]
     {
+        let _ = bundle;
         bail!("launchd plists are macOS-only");
     }
     #[cfg(unix)]
     {
-        let bundle = active_app_bundle();
         if !bundle.is_dir() {
             bail!("app bundle does not exist: {}", bundle.display());
         }
-        write_file_atomically(DAEMON_PLIST_PATH, &render_daemon_plist(&bundle, DEFAULT_BUNDLE_ID))?;
-        write_file_atomically(AGENT_PLIST_PATH, &render_agent_plist(&bundle, DEFAULT_BUNDLE_ID))?;
-        write_file_atomically(TRAY_PLIST_PATH, &render_tray_plist(&bundle, DEFAULT_BUNDLE_ID))?;
+        write_file_atomically(DAEMON_PLIST_PATH, &render_daemon_plist(bundle, DEFAULT_BUNDLE_ID))?;
+        write_file_atomically(AGENT_PLIST_PATH, &render_agent_plist(bundle, DEFAULT_BUNDLE_ID))?;
+        write_file_atomically(TRAY_PLIST_PATH, &render_tray_plist(bundle, DEFAULT_BUNDLE_ID))?;
         Ok(())
+    }
+}
+
+/// Validates whether a LaunchDaemon plist already uses the Phase 2
+/// `kapidesk-daemon` executable and `work.kapi.kapidesk.daemon` MachService.
+pub fn is_phase2_daemon_plist(content: &str, bundle: &Path) -> bool {
+    let expected_exe = bundle.join("Contents/MacOS/kapidesk-daemon");
+    let expected_str = format!("<string>{}</string>", expected_exe.display());
+    content.contains(&expected_str) && content.contains(kapidesk_xpc::MACH_SERVICE_DAEMON)
+}
+
+/// Validates whether a LaunchAgent plist already uses the Phase 2
+/// `kapidesk-agent` executable and `work.kapi.kapidesk.agent` MachService.
+pub fn is_phase2_agent_plist(content: &str, bundle: &Path) -> bool {
+    let expected_exe = bundle.join("Contents/MacOS/kapidesk-agent");
+    let expected_str = format!("<string>{}</string>", expected_exe.display());
+    content.contains(&expected_str)
+        && content.contains(kapidesk_xpc::MACH_SERVICE_AGENT)
+        && !content.contains("--server")
+}
+
+/// Validates whether the isolated tray LaunchAgent plist references the Phase 2
+/// `kapidesk-tray` executable.
+pub fn is_phase2_tray_plist(content: &str, bundle: &Path) -> bool {
+    let expected_exe = bundle.join("Contents/MacOS/kapidesk-tray");
+    let expected_str = format!("<string>{}</string>", expected_exe.display());
+    content.contains(&expected_str)
+}
+
+#[cfg(unix)]
+pub fn read_plist_bounded(path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > 128 * 1024 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take(128 * 1024 + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > 128 * 1024 {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+#[cfg(unix)]
+struct OwnedFd(libc::c_int);
+
+#[cfg(unix)]
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_owned_dir_nofollow(parent_fd: Option<libc::c_int>, name: &str, expected_uid: u32) -> Option<OwnedFd> {
+    let c_name = std::ffi::CString::new(name).ok()?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = match parent_fd {
+        Some(pfd) => unsafe { libc::openat(pfd, c_name.as_ptr(), flags) },
+        None => unsafe { libc::open(c_name.as_ptr(), flags) },
+    };
+    if fd < 0 {
+        return None;
+    }
+    let guard = OwnedFd(fd);
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(guard.0, &mut st) } != 0 {
+        return None;
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != expected_uid {
+        return None;
+    }
+    Some(guard)
+}
+
+/// Safely removes a stale legacy per-user
+/// `~/Library/LaunchAgents/com.carriez.RustDesk_server.plist` so it cannot shadow
+/// `/Library/LaunchAgents/com.carriez.RustDesk_server.plist`.
+///
+/// Walks `home_dir -> Library -> LaunchAgents` with `O_DIRECTORY | O_NOFOLLOW`
+/// and verifies every directory + the target regular file are owned by the
+/// non-root `expected_uid`, eliminating both intermediate-symlink traversal and
+/// TOCTOU root-unlink races.
+pub fn remove_stale_user_agent_plist(home_dir: &str, expected_uid: u32) -> bool {
+    if home_dir.is_empty() || expected_uid == 0 || !home_dir.starts_with('/') {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Some(home_fd) = open_owned_dir_nofollow(None, home_dir, expected_uid) else {
+            return false;
+        };
+        let Some(lib_fd) = open_owned_dir_nofollow(Some(home_fd.0), "Library", expected_uid) else {
+            return false;
+        };
+        let Some(la_fd) =
+            open_owned_dir_nofollow(Some(lib_fd.0), "LaunchAgents", expected_uid)
+        else {
+            return false;
+        };
+        let filename = format!("{AGENT_LABEL}.plist");
+        let Ok(c_file) = std::ffi::CString::new(filename) else {
+            return false;
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(la_fd.0, c_file.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+        } != 0
+        {
+            return false;
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != expected_uid {
+            return false;
+        }
+        unsafe { libc::unlinkat(la_fd.0, c_file.as_ptr(), 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }
 
@@ -252,15 +388,83 @@ mod tests {
         assert!(daemon.contains("work.kapi.kapidesk.daemon"));
         assert!(daemon.contains("<key>KeepAlive</key>\n        <true/>"));
         assert!(daemon.contains("<key>ProcessType</key>\n        <string>Interactive</string>"));
+        assert!(is_phase2_daemon_plist(&daemon, &app));
 
         assert!(agent.contains("kapidesk-agent"));
         assert!(agent.contains("work.kapi.kapidesk.agent"));
         assert!(agent.contains("<string>LoginWindow</string>"));
         assert!(agent.contains("<string>Aqua</string>"));
         assert!(!agent.contains("--server"));
+        assert!(is_phase2_agent_plist(&agent, &app));
 
         assert!(tray.contains("kapidesk-tray"));
         assert!(tray.contains("work.kapi.kapidesk.tray"));
         assert!(!tray.contains("LoginWindow"));
+        assert!(is_phase2_tray_plist(&tray, &app));
+
+        let legacy_agent = "<string>/Applications/KapiDesk.app/Contents/MacOS/RustDesk</string><string>--server</string>";
+        assert!(!is_phase2_agent_plist(legacy_agent, &app));
+        let legacy_daemon = "<string>/Applications/KapiDesk.app/Contents/MacOS/service</string>";
+        assert!(!is_phase2_daemon_plist(legacy_daemon, &app));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_stale_user_agent_plist_enforces_uid_and_refuses_intermediate_or_leaf_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let uid = unsafe { libc::geteuid() };
+        if uid == 0 {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "kapidesk-plist-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. Legitimate regular plist under owned Library/LaunchAgents -> removed.
+        let home_ok = base.join("home_ok");
+        let la_ok = home_ok.join("Library/LaunchAgents");
+        std::fs::create_dir_all(&la_ok).unwrap();
+        let plist_ok = la_ok.join(format!("{AGENT_LABEL}.plist"));
+        std::fs::write(&plist_ok, b"<plist/>").unwrap();
+        // uid == 0 or mismatched uid must be refused.
+        assert!(!remove_stale_user_agent_plist(home_ok.to_str().unwrap(), 0));
+        assert!(!remove_stale_user_agent_plist(
+            home_ok.to_str().unwrap(),
+            uid.saturating_add(1)
+        ));
+        assert!(plist_ok.exists());
+        // Matching non-root uid removes it.
+        assert!(remove_stale_user_agent_plist(home_ok.to_str().unwrap(), uid));
+        assert!(!plist_ok.exists());
+
+        // 2. Intermediate symlink `Library/LaunchAgents -> victim_dir` -> refused, victim untouched.
+        let victim_dir = base.join("victim_dir");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        let victim_plist = victim_dir.join(format!("{AGENT_LABEL}.plist"));
+        std::fs::write(&victim_plist, b"protected").unwrap();
+        let home_mid_sym = base.join("home_mid_sym");
+        std::fs::create_dir_all(home_mid_sym.join("Library")).unwrap();
+        symlink(&victim_dir, home_mid_sym.join("Library/LaunchAgents")).unwrap();
+        assert!(!remove_stale_user_agent_plist(
+            home_mid_sym.to_str().unwrap(),
+            uid
+        ));
+        assert!(victim_plist.exists());
+
+        // 3. Leaf symlink `com.carriez.RustDesk_server.plist -> victim_file` -> refused.
+        let home_leaf_sym = base.join("home_leaf_sym");
+        let la_leaf = home_leaf_sym.join("Library/LaunchAgents");
+        std::fs::create_dir_all(&la_leaf).unwrap();
+        symlink(&victim_plist, la_leaf.join(format!("{AGENT_LABEL}.plist"))).unwrap();
+        assert!(!remove_stale_user_agent_plist(
+            home_leaf_sym.to_str().unwrap(),
+            uid
+        ));
+        assert!(victim_plist.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

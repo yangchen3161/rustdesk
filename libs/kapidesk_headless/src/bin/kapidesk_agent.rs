@@ -71,11 +71,17 @@ fn main() {
             }
         };
 
-        // 2. Legacy `/tmp/RustDesk-<uid>/ipc` listener (best-effort fallback, never exits on ENOSPC)
-        tokio::spawn(control_plane::run_legacy_unix_ipc_loop(
-            String::new(),
-            false,
-        ));
+        // 2. Legacy `/tmp/RustDesk-<uid>/ipc` listener (best-effort fallback, never exits on ENOSPC).
+        // Skip binding the global `/tmp` path when running under an isolated custom test MachService.
+        if std::env::var(kapidesk_xpc::ENV_AGENT_MACH_SERVICE)
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true)
+        {
+            tokio::spawn(control_plane::run_legacy_unix_ipc_loop(
+                String::new(),
+                false,
+            ));
+        }
 
         // 3. Initial root -> user reconciliation & background user -> root sync
         // (skipped when running as root in LoginWindow session, which already shares /var/root).
@@ -88,7 +94,10 @@ fn main() {
             log::warn!("[kapidesk-agent] trusted_devices initialize failed: {err}");
         }
 
-        // 4. Continuous `hbbs` heartbeat & incoming connection signaling loop
+        // 4. Headless `/api/sysinfo` & `/api/heartbeat` reporting for idle Macs
+        kapidesk_headless::hbbs_sync::start();
+
+        // 5. Continuous `hbbs` heartbeat & incoming connection signaling loop
         RendezvousMediator::start_all().await;
     });
 }

@@ -187,9 +187,11 @@ fn should_hold_idle_sleep_assertion(option_val: &str, on_ac_power: bool) -> bool
 
 #[cfg(target_os = "macos")]
 fn sync_idle_sleep_assertion() {
+    let stop_service =
+        hbb_common::config::option2bool("stop-service", &Config::get_option("stop-service"));
     let opt = Config::get_option(OPTION_KEEP_AWAKE_IDLE_SLEEP);
     let on_ac = unsafe { kapi_headless_is_on_ac_power() != 0 };
-    let want = should_hold_idle_sleep_assertion(&opt, on_ac);
+    let want = !stop_service && should_hold_idle_sleep_assertion(&opt, on_ac);
     let current = IDLE_SLEEP_ASSERTION_ID.load(Ordering::Acquire);
     if want && current == 0 {
         let reason = CString::new("KapiDesk headless agent remote availability").unwrap();

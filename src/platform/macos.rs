@@ -387,13 +387,55 @@ fn plist_references_existing_executable(plist_path: &Path, expected_bundle: &Pat
     executable_belongs_to_bundle(&exe_path, expected_bundle)
 }
 
+fn plist_contains_phase2_markers(
+    plist_path: &Path,
+    expected_exe_name: &str,
+    expected_mach_service: &str,
+) -> bool {
+    let Ok(content) = std::fs::read_to_string(plist_path) else {
+        return false;
+    };
+    let Some(exe_path) = extract_plist_executable_from_file(plist_path) else {
+        return false;
+    };
+    let name_ok = exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n == expected_exe_name)
+        .unwrap_or(false);
+    name_ok && content.contains(expected_mach_service)
+}
+
 fn are_daemon_plists_valid(
     daemon_plist_path: &Path,
     agent_plist_path: &Path,
     expected_bundle: &Path,
 ) -> bool {
-    plist_references_existing_executable(daemon_plist_path, expected_bundle)
-        && plist_references_existing_executable(agent_plist_path, expected_bundle)
+    if !plist_references_existing_executable(daemon_plist_path, expected_bundle)
+        || !plist_references_existing_executable(agent_plist_path, expected_bundle)
+    {
+        return false;
+    }
+    // When running from a Phase 2 split bundle (containing `kapidesk-agent` +
+    // `kapidesk-daemon`), require both plists to reference the Phase 2 headless
+    // binaries and MachServices so stale legacy `RustDesk --server` / `service`
+    // plists are flagged for migration instead of falsely reporting healthy.
+    let bundle_is_phase2 = expected_bundle.join("Contents/MacOS/kapidesk-agent").is_file()
+        && expected_bundle
+            .join("Contents/MacOS/kapidesk-daemon")
+            .is_file();
+    if bundle_is_phase2 {
+        return plist_contains_phase2_markers(
+            daemon_plist_path,
+            "kapidesk-daemon",
+            kapidesk_xpc::MACH_SERVICE_DAEMON,
+        ) && plist_contains_phase2_markers(
+            agent_plist_path,
+            "kapidesk-agent",
+            kapidesk_xpc::MACH_SERVICE_AGENT,
+        );
+    }
+    true
 }
 
 // Remember to check if `update_daemon_agent()` need to be changed if changing `is_installed_daemon()`.
@@ -2831,7 +2873,7 @@ pub fn activate_running_gui_process() -> bool {
 pub fn handle_application_should_open_untitled_file() {
     hbb_common::log::debug!("icon clicked on finder");
     let x = std::env::args().nth(1).unwrap_or_default();
-    if x == "--server" || x == "--cm" || x == "--tray" {
+    if x == "--server" || x == "--cm" || x == "--tray" || x == "--media-worker" {
         // Yield activation on the helper's main thread while LaunchServices focus
         // belongs to us, then ask the GUI process via ipc_url (or spawn it).
         activate_running_gui_process();
@@ -3347,6 +3389,43 @@ mod update_tests {
         );
         std::fs::write(&agent_plist, program_only_plist).unwrap();
         assert!(are_daemon_plists_valid(&daemon_plist, &agent_plist, &kapi_bundle));
+
+        // Phase 2 bundle (contains kapidesk-agent + kapidesk-daemon): legacy
+        // `service` + `RustDesk --server` plists MUST be rejected so migration runs.
+        let kapi_daemon_bin = kapi_bundle.join("Contents/MacOS/kapidesk-daemon");
+        let kapi_agent_bin = kapi_bundle.join("Contents/MacOS/kapidesk-agent");
+        std::fs::write(&kapi_daemon_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&kapi_agent_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&daemon_plist, make_plist(&kapi_service)).unwrap();
+        std::fs::write(&agent_plist, make_plist(&kapi_server)).unwrap();
+        assert!(
+            !are_daemon_plists_valid(&daemon_plist, &agent_plist, &kapi_bundle),
+            "Phase 2 bundle must reject legacy service/RustDesk plists"
+        );
+        let make_phase2_plist = |exe: &Path, mach: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>MachServices</key><dict><key>{mach}</key><true/></dict>
+  <key>ProgramArguments</key><array><string>{}</string></array>
+</dict></plist>"#,
+                exe.display()
+            )
+        };
+        std::fs::write(
+            &daemon_plist,
+            make_phase2_plist(&kapi_daemon_bin, kapidesk_xpc::MACH_SERVICE_DAEMON),
+        )
+        .unwrap();
+        std::fs::write(
+            &agent_plist,
+            make_phase2_plist(&kapi_agent_bin, kapidesk_xpc::MACH_SERVICE_AGENT),
+        )
+        .unwrap();
+        assert!(
+            are_daemon_plists_valid(&daemon_plist, &agent_plist, &kapi_bundle),
+            "Phase 2 bundle must accept Phase 2 plists with MachServices"
+        );
 
         // Malformed plist where ProgramArguments has no <array> must not bleed into next key's <array>.
         let malformed = r#"<plist version="1.0"><dict>

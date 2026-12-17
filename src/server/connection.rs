@@ -3021,6 +3021,7 @@ impl Connection<'_> {
         // One-time means gone once it has let a peer in (after takeover admission succeeded),
         // not when a connection was rejected by occupancy checks.
         password::update_temporary_password();
+        crate::server::notify_agent_temporary_password_rotated(&password::temporary_password());
         if auth_conn_type == AuthConnType::Remote {
             // Copy auto-unlocked mark from strictly older same-session siblings without
             // stripping live older siblings (they drop their own mark on handover/exit).
@@ -4837,8 +4838,10 @@ impl Connection<'_> {
             state.failures,
             self.ip,
         );
-        state.password = new_password;
+        state.password = new_password.clone();
         state.failures = 0;
+        drop(state);
+        crate::server::notify_agent_temporary_password_rotated(&new_password);
     }
 
     fn validate_password(&mut self, allow_permanent_password: bool) -> bool {
@@ -5471,37 +5474,41 @@ impl Connection<'_> {
                     .retain(|_, v| v.0.elapsed() < SWITCH_SIDES_UUID_TTL);
                 let uuid_old = SWITCH_SIDES_UUID.lock().unwrap().remove(&lr.my_id);
                 if let Ok(uuid) = uuid::Uuid::from_slice(_s.uuid.to_vec().as_ref()) {
-                    if let Some((_instant, uuid_old)) = uuid_old {
-                        if uuid == uuid_old {
-                            if lr.union.is_some() {
-                                log::warn!(
-                                    "Rejected switch sides response for non-remote-desktop session; closing connection"
-                                );
-                                self.send_login_error_before_close("Connection not allowed")
-                                    .await;
-                                return false;
-                            }
-                            self.reset_session_scope_for_login();
-                            self.handle_login_request_without_validation(&lr).await;
-                            // Switching sides authorizes without a password, so it must not bypass
-                            // the whitelist, which can be a locked policy pushed by the server.
-                            if !self.check_id_whitelist().await {
-                                return false;
-                            }
-                            self.from_switch = true;
-                            self.trusted_device = None;
-                            self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::SwitchSides);
-                            if !self.send_logon_response_and_keep_alive().await {
-                                return false;
-                            }
-                            self.try_start_cm(
-                                lr.my_id.clone(),
-                                lr.my_name.clone(),
-                                self.authorized,
+                    let matched = match uuid_old {
+                        Some((_instant, uuid_old)) => uuid == uuid_old,
+                        None => crate::server::claim_outbound_switch_sides_uuid_via_agent(
+                            &lr.my_id, &uuid,
+                        ),
+                    };
+                    if matched {
+                        if lr.union.is_some() {
+                            log::warn!(
+                                "Rejected switch sides response for non-remote-desktop session; closing connection"
                             );
-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            self.try_start_cm_ipc();
+                            self.send_login_error_before_close("Connection not allowed")
+                                .await;
+                            return false;
                         }
+                        self.reset_session_scope_for_login();
+                        self.handle_login_request_without_validation(&lr).await;
+                        // Switching sides authorizes without a password, so it must not bypass
+                        // the whitelist, which can be a locked policy pushed by the server.
+                        if !self.check_id_whitelist().await {
+                            return false;
+                        }
+                        self.from_switch = true;
+                        self.trusted_device = None;
+                        self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::SwitchSides);
+                        if !self.send_logon_response_and_keep_alive().await {
+                            return false;
+                        }
+                        self.try_start_cm(
+                            lr.my_id.clone(),
+                            lr.my_name.clone(),
+                            self.authorized,
+                        );
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        self.try_start_cm_ipc();
                     }
                 }
             }
@@ -6333,10 +6340,17 @@ impl Connection<'_> {
                             return true;
                         }
                         if let Ok(uuid) = uuid::Uuid::from_slice(&s.uuid.to_vec()[..]) {
-                            if crate::server::insert_pending_switch_sides_uuid(
-                                self.lr.my_id.clone(),
-                                uuid.clone(),
-                            ) {
+                            let inserted = crate::server::insert_pending_switch_sides_uuid_via_agent(
+                                &self.lr.my_id,
+                                &uuid,
+                            )
+                            .unwrap_or_else(|| {
+                                crate::server::insert_pending_switch_sides_uuid(
+                                    self.lr.my_id.clone(),
+                                    uuid.clone(),
+                                )
+                            });
+                            if inserted {
                                 crate::run_me(vec![
                                     "--connect",
                                     &self.lr.my_id,

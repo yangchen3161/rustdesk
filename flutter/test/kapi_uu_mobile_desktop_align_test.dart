@@ -585,7 +585,7 @@ void main() {
 
   group('Mobile 5-button dock, draggable edge handle, and upgraded drawer', () {
     testWidgets(
-        'MacPortraitBottomDock exposes 传文件 when callback is provided',
+        'MacPortraitBottomDock exposes 所有窗口 and 传文件 without 退出远控 (Windows dispatches Win+Tab)',
         (tester) async {
       final sink = _TestSink();
       var fileTaps = 0;
@@ -594,8 +594,8 @@ void main() {
           home: Scaffold(
             bottomNavigationBar: MacPortraitBottomDock(
               sink: sink,
+              peerPlatform: kPeerPlatformWindows,
               isKeyboardOpen: false,
-              onDisconnect: () {},
               onOpenFileTransfer: () => fileTaps++,
               onToggleRotation: () {},
               onToggleKeyboard: () {},
@@ -604,7 +604,13 @@ void main() {
           ),
         ),
       );
+      expect(find.text('退出远控'), findsNothing);
+      expect(find.text('所有窗口'), findsOneWidget);
       expect(find.text('传文件'), findsOneWidget);
+      await tester.tap(find.text('所有窗口'));
+      await tester.pump();
+      expect(sink.combos.last.vk, 'VK_TAB');
+      expect(sink.combos.last.command, isTrue);
       await tester.tap(find.text('传文件'));
       await tester.pump();
       expect(fileTaps, 1);

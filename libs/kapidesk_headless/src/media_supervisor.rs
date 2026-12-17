@@ -20,13 +20,13 @@
 //!    frames never deadlock each other.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     net::SocketAddr,
     os::unix::io::{FromRawFd, IntoRawFd, OwnedFd},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
         Arc, Condvar, Mutex, RwLock,
     },
     time::{Duration, Instant},
@@ -54,7 +54,7 @@ use hbb_common::{
     websocket::{check_ws, is_ws_endpoint},
     ResultType, Stream,
 };
-use kapidesk_xpc::SessionHandoffDescriptor;
+use kapidesk_xpc::{SessionHandoffDescriptor, WorkerConfigReload};
 use uuid::Uuid;
 
 pub const ENV_MEDIA_WORKER_BIN: &str = "KAPIDESK_MEDIA_WORKER_BIN";
@@ -96,11 +96,36 @@ struct PendingSession {
     claimed: Arc<AtomicBool>,
 }
 
+const SWITCH_SIDES_UUID_TTL: Duration = Duration::from_secs(10);
+
+pub enum WorkerPullOutcome {
+    Session(SessionHandoffDescriptor, OwnedFd),
+    ConfigReload(WorkerConfigReload),
+    Empty,
+}
+
 pub struct MediaSupervisor {
     pending: Mutex<VecDeque<PendingSession>>,
     pending_cv: Condvar,
     worker: Mutex<Option<Child>>,
     active_sessions: AtomicUsize,
+    /// Authoritative remote-desktop video session count reported by `--media-worker`.
+    remote_video_sessions: AtomicUsize,
+    /// Latest remote input timestamps & control-permissions flag synced from `--media-worker`.
+    worker_mouse_move_time: AtomicI64,
+    worker_click_time: AtomicI64,
+    worker_remote_modify_perm: Mutex<Option<bool>>,
+    /// Monotonic generation bumped when GUI updates options / config / trusted devices /
+    /// voice-call-input / temporary-password so a live `--media-worker` reloads in <5ms.
+    config_gen: AtomicU64,
+    /// Monotonic temporary-password generation so concurrent session handoffs
+    /// never roll back a rotated one-time password.
+    temp_password_gen: AtomicU64,
+    /// Direction 1 outbound Switch-Sides grants keyed by peer_id -> (created_at, uuid), 10s TTL.
+    outbound_switch_sides: Mutex<HashMap<String, (Instant, Uuid)>>,
+    /// Direction 2 inbound pending Switch-Sides grants keyed by peer_id -> (created_at, uuid, claimed),
+    /// 10s TTL with claimed-tombstone retention to prevent replay.
+    pending_switch_sides: Mutex<HashMap<String, (Instant, Uuid, bool)>>,
     /// Only enabled by integration tests to allow an in-process simulated worker
     /// running under the test process's own PID to pull sessions.
     allow_self_pid_as_worker: AtomicBool,
@@ -117,6 +142,14 @@ impl MediaSupervisor {
             pending_cv: Condvar::new(),
             worker: Mutex::new(None),
             active_sessions: AtomicUsize::new(0),
+            remote_video_sessions: AtomicUsize::new(0),
+            worker_mouse_move_time: AtomicI64::new(0),
+            worker_click_time: AtomicI64::new(0),
+            worker_remote_modify_perm: Mutex::new(None),
+            config_gen: AtomicU64::new(1),
+            temp_password_gen: AtomicU64::new(1),
+            outbound_switch_sides: Mutex::new(HashMap::new()),
+            pending_switch_sides: Mutex::new(HashMap::new()),
             allow_self_pid_as_worker: AtomicBool::new(false),
         }
     }
@@ -133,6 +166,146 @@ impl MediaSupervisor {
         self.active_sessions.load(Ordering::Acquire)
     }
 
+    pub fn remote_video_sessions(&self) -> usize {
+        if !self.allow_self_pid_as_worker.load(Ordering::Acquire)
+            && self.media_worker_pid().is_none()
+        {
+            return 0;
+        }
+        self.remote_video_sessions.load(Ordering::Acquire)
+    }
+
+    pub fn set_remote_video_sessions(&self, count: usize) {
+        self.remote_video_sessions.store(count, Ordering::Release);
+    }
+
+    pub fn update_worker_runtime_state(
+        &self,
+        mouse_move_time: i64,
+        click_time: i64,
+        remote_modify_perm: Option<bool>,
+        remote_video_sessions: usize,
+    ) {
+        self.worker_mouse_move_time
+            .store(mouse_move_time, Ordering::Release);
+        self.worker_click_time.store(click_time, Ordering::Release);
+        *self.worker_remote_modify_perm.lock().unwrap() = remote_modify_perm;
+        self.remote_video_sessions
+            .store(remote_video_sessions, Ordering::Release);
+    }
+
+    fn reset_worker_runtime_state(&self) {
+        self.remote_video_sessions.store(0, Ordering::Release);
+        self.worker_mouse_move_time.store(0, Ordering::Release);
+        self.worker_click_time.store(0, Ordering::Release);
+        *self.worker_remote_modify_perm.lock().unwrap() = None;
+    }
+
+    pub fn worker_mouse_move_time(&self) -> i64 {
+        if !self.allow_self_pid_as_worker.load(Ordering::Acquire)
+            && self.media_worker_pid().is_none()
+        {
+            return 0;
+        }
+        self.worker_mouse_move_time.load(Ordering::Acquire)
+    }
+
+    pub fn worker_click_time(&self) -> i64 {
+        if !self.allow_self_pid_as_worker.load(Ordering::Acquire)
+            && self.media_worker_pid().is_none()
+        {
+            return 0;
+        }
+        self.worker_click_time.load(Ordering::Acquire)
+    }
+
+    pub fn worker_remote_modify_perm(&self) -> Option<bool> {
+        if !self.allow_self_pid_as_worker.load(Ordering::Acquire)
+            && self.media_worker_pid().is_none()
+        {
+            return None;
+        }
+        *self.worker_remote_modify_perm.lock().unwrap()
+    }
+
+    pub fn config_gen(&self) -> u64 {
+        self.config_gen.load(Ordering::Acquire)
+    }
+
+    pub fn temp_password_gen(&self) -> u64 {
+        self.temp_password_gen.load(Ordering::Acquire)
+    }
+
+    pub fn bump_temp_password_gen(&self) -> u64 {
+        self.temp_password_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn notify_config_reload(&self) {
+        let _guard = self.pending.lock().unwrap();
+        self.config_gen.fetch_add(1, Ordering::AcqRel);
+        self.pending_cv.notify_all();
+    }
+
+    /// Direction 1: Mac A GUI calls `Data::SwitchSidesRequest(peer_id)`.
+    pub fn insert_outbound_switch_sides_uuid(&self, id: String, uuid: Uuid) {
+        let mut map = self.outbound_switch_sides.lock().unwrap();
+        map.retain(|_, (ts, _)| ts.elapsed() < SWITCH_SIDES_UUID_TTL);
+        map.insert(id, (Instant::now(), uuid));
+    }
+
+    /// Direction 1: Mac A `--media-worker` claims the outbound grant when Mac B connects back.
+    pub fn claim_outbound_switch_sides_uuid(&self, id: &str, uuid: &Uuid) -> bool {
+        let mut map = self.outbound_switch_sides.lock().unwrap();
+        map.retain(|_, (ts, _)| ts.elapsed() < SWITCH_SIDES_UUID_TTL);
+        if map
+            .get(id)
+            .map(|(_, stored)| stored == uuid)
+            .unwrap_or(false)
+        {
+            map.remove(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Direction 2: Mac B `--media-worker` inserts an inbound grant before spawning GUI.
+    /// Rejects duplicates/replays while the same `(id, uuid)` is still within 10s TTL.
+    pub fn insert_pending_switch_sides_uuid(&self, id: String, uuid: Uuid) -> bool {
+        let mut map = self.pending_switch_sides.lock().unwrap();
+        map.retain(|_, (ts, _, _)| ts.elapsed() < SWITCH_SIDES_UUID_TTL);
+        if let Some((_, existing_uuid, _)) = map.get(&id) {
+            if *existing_uuid == uuid {
+                return false;
+            }
+        }
+        map.insert(id, (Instant::now(), uuid, false));
+        true
+    }
+
+    /// Direction 2: Mac B GUI checks `Data::SwitchSidesUuid(..., Check)` on `kapidesk-agent`.
+    pub fn has_pending_switch_sides_uuid(&self, id: &str, uuid: &Uuid) -> bool {
+        let mut map = self.pending_switch_sides.lock().unwrap();
+        map.retain(|_, (ts, _, _)| ts.elapsed() < SWITCH_SIDES_UUID_TTL);
+        map.get(id)
+            .map(|(_, stored_uuid, claimed)| stored_uuid == uuid && !*claimed)
+            == Some(true)
+    }
+
+    /// Direction 2: Mac B GUI consumes `Data::SwitchSidesUuid(..., Consume)` on `kapidesk-agent`,
+    /// retaining a claimed tombstone until 10s TTL expires so replays cannot re-spawn connections.
+    pub fn claim_pending_switch_sides_uuid(&self, id: &str, uuid: &Uuid) -> bool {
+        let mut map = self.pending_switch_sides.lock().unwrap();
+        map.retain(|_, (ts, _, _)| ts.elapsed() < SWITCH_SIDES_UUID_TTL);
+        if let Some((_, stored_uuid, claimed)) = map.get_mut(id) {
+            if stored_uuid == uuid && !*claimed {
+                *claimed = true;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn media_worker_pid(&self) -> Option<u32> {
         let mut guard = self.worker.lock().unwrap();
         if let Some(child) = guard.as_mut() {
@@ -145,9 +318,11 @@ impl MediaSupervisor {
                         status
                     );
                     *guard = None;
+                    self.reset_worker_runtime_state();
                 }
                 Err(_) => {
                     *guard = None;
+                    self.reset_worker_runtime_state();
                 }
             }
         }
@@ -178,6 +353,7 @@ impl MediaSupervisor {
         }
         let mut queue = self.pending.lock().unwrap();
         queue.clear();
+        self.reset_worker_runtime_state();
     }
 
     fn resolve_media_worker_binary() -> PathBuf {
@@ -260,14 +436,41 @@ impl MediaSupervisor {
         queue.retain(|p| p.desc.session_id != session_id);
     }
 
+    /// Refreshes authoritative `(Config, Config2)`, `TEMPORARY_PASSWORD`,
+    /// `config_gen`, and `temp_password_gen` at dequeue time so concurrent
+    /// queued sessions NEVER roll back rotated passwords or revoked trusted devices.
+    fn hydrate_handoff_descriptor(&self, mut desc: SessionHandoffDescriptor) -> SessionHandoffDescriptor {
+        desc.config_gen = self.config_gen.load(Ordering::Acquire);
+        desc.temp_password_gen = self.temp_password_gen.load(Ordering::Acquire);
+        let cfg = Config::get();
+        let cfg2 = Config2::get_for_sync().unwrap_or_else(|_| Config2::get());
+        desc.sync_config_json = serde_json::to_string(&(cfg, cfg2)).ok();
+        desc.temporary_password = Some(password_security::temporary_password());
+        desc
+    }
+
+    fn build_config_reload(&self, cur_gen: u64) -> WorkerConfigReload {
+        let cfg = Config::get();
+        let cfg2 = Config2::get_for_sync().unwrap_or_else(|_| Config2::get());
+        WorkerConfigReload {
+            config_gen: cur_gen,
+            temp_password_gen: self.temp_password_gen.load(Ordering::Acquire),
+            sync_config_json: serde_json::to_string(&(cfg, cfg2)).ok(),
+            voice_call_input: Config::get_option("voice-call-input"),
+            temporary_password: Some(password_security::temporary_password()),
+        }
+    }
+
     /// Blocks up to `wait_ms` (clamped to `[50, 2_000]` to keep GCD threads free)
-    /// and returns `(SessionHandoffDescriptor, OwnedFd)` strictly to the
-    /// authorized `--media-worker` PID.
-    pub fn pull_session_for_worker(
+    /// and returns either a queued session handoff OR a live `ConfigReload` when
+    /// GUI updated options/config/trusted-devices/voice-call-input/temporary-password
+    /// while the worker is running.
+    pub fn pull_session_or_reload_for_worker(
         &self,
         caller_pid: i32,
         wait_ms: u64,
-    ) -> Result<Option<(SessionHandoffDescriptor, OwnedFd)>, String> {
+        last_config_gen: u64,
+    ) -> Result<WorkerPullOutcome, String> {
         if !self.is_authorized_worker_pid(caller_pid) {
             return Err(format!(
                 "unauthorized worker pid={} (expected {:?})",
@@ -289,10 +492,19 @@ impl MediaSupervisor {
             }
             if let Some(item) = queue.pop_front() {
                 item.claimed.store(true, Ordering::Release);
-                return Ok(Some((item.desc, item.client_fd)));
+                drop(queue);
+                let fresh_desc = self.hydrate_handoff_descriptor(item.desc);
+                return Ok(WorkerPullOutcome::Session(fresh_desc, item.client_fd));
+            }
+            let cur_gen = self.config_gen.load(Ordering::Acquire);
+            if cur_gen > last_config_gen {
+                drop(queue);
+                return Ok(WorkerPullOutcome::ConfigReload(
+                    self.build_config_reload(cur_gen),
+                ));
             }
             if now >= deadline {
-                return Ok(None);
+                return Ok(WorkerPullOutcome::Empty);
             }
             let (next_q, wait_res) = self
                 .pending_cv
@@ -310,10 +522,31 @@ impl MediaSupervisor {
                 }
                 if let Some(item) = queue.pop_front() {
                     item.claimed.store(true, Ordering::Release);
-                    return Ok(Some((item.desc, item.client_fd)));
+                    drop(queue);
+                    let fresh_desc = self.hydrate_handoff_descriptor(item.desc);
+                    return Ok(WorkerPullOutcome::Session(fresh_desc, item.client_fd));
                 }
-                return Ok(None);
+                let cur_gen2 = self.config_gen.load(Ordering::Acquire);
+                if cur_gen2 > last_config_gen {
+                    drop(queue);
+                    return Ok(WorkerPullOutcome::ConfigReload(
+                        self.build_config_reload(cur_gen2),
+                    ));
+                }
+                return Ok(WorkerPullOutcome::Empty);
             }
+        }
+    }
+
+    pub fn pull_session_for_worker(
+        &self,
+        caller_pid: i32,
+        wait_ms: u64,
+    ) -> Result<Option<(SessionHandoffDescriptor, OwnedFd)>, String> {
+        let cur_gen = self.config_gen.load(Ordering::Acquire);
+        match self.pull_session_or_reload_for_worker(caller_pid, wait_ms, cur_gen)? {
+            WorkerPullOutcome::Session(desc, fd) => Ok(Some((desc, fd))),
+            _ => Ok(None),
         }
     }
 }
@@ -413,13 +646,10 @@ pub async fn create_tcp_connection(
         .and_then(|cc| cc.write_to_bytes().ok())
         .map(|b| BASE64.encode(b));
 
-    let sync_config_json = {
-        let cfg = Config::get();
-        let cfg2 = Config2::get_for_sync().unwrap_or_else(|_| Config2::get());
-        serde_json::to_string(&(cfg, cfg2)).ok()
-    };
-
     let session_id = Uuid::new_v4().to_string();
+    // `temporary_password`, `sync_config_json`, `config_gen`, and `temp_password_gen`
+    // are hydrated fresh at dequeue time in `hydrate_handoff_descriptor` so concurrent
+    // sessions never deliver stale or rolled-back credentials.
     let desc = SessionHandoffDescriptor {
         session_id: session_id.clone(),
         peer_addr: peer_addr.to_string(),
@@ -428,8 +658,10 @@ pub async fn create_tcp_connection(
         webrtc_dtls_fingerprint,
         control_permissions_b64,
         controlled_context_b64,
-        temporary_password: Some(password_security::temporary_password()),
-        sync_config_json,
+        temporary_password: None,
+        sync_config_json: None,
+        config_gen: 0,
+        temp_password_gen: 0,
     };
 
     if let Err(err) = supervisor.ensure_media_worker_running() {

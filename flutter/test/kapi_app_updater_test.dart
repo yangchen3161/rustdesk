@@ -858,7 +858,10 @@ void main() {
       );
       expect(osascriptArgs![1], contains('NFSHomeDirectory'));
       expect(osascriptArgs![1], contains('stop_bg_procs'));
-      expect(osascriptArgs![1], contains('--(server|tray|cm)'));
+      expect(osascriptArgs![1], contains('--(server|media-worker|tray|cm)'));
+      expect(osascriptArgs![1], contains('kapidesk-daemon'));
+      expect(osascriptArgs![1], contains('--write-plists'));
+      expect(osascriptArgs![1], contains('work.kapi.kapidesk.tray'));
       if (Platform.isMacOS) {
         final inspectScript = osascriptArgs![1].replaceFirst(
           RegExp(r'do shell script shCmd.*'),

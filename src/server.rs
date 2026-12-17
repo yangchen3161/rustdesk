@@ -370,6 +370,7 @@ async fn identity_handshake(
                             }
                         } else if pk.asymmetric_value.is_empty() {
                             Config::set_key_confirmed(false);
+                            notify_agent_key_unconfirmed();
                             log::info!("Force to update pk");
                         } else {
                             bail!("Handshake failed: invalid public sign key length from peer");
@@ -1083,31 +1084,168 @@ pub async fn stop_main_window_process() {
 }
 
 #[cfg(target_os = "macos")]
+static IS_MACOS_MEDIA_WORKER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static LOCAL_TEMP_PASSWORD_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+fn run_worker_xpc_rpc(req: kapidesk_xpc::XpcRpcRequest, timeout_ms: u64) -> Option<kapidesk_xpc::XpcRpcResponse> {
+    if !IS_MACOS_MEDIA_WORKER.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let svc = kapidesk_xpc::active_agent_mach_service();
+    let call = move || kapidesk_xpc::send_rpc(&svc, false, &req, timeout_ms).ok();
+    if hbb_common::tokio::runtime::Handle::try_current()
+        .map(|h| h.runtime_flavor() == hbb_common::tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false)
+    {
+        hbb_common::tokio::task::block_in_place(call)
+    } else {
+        call()
+    }
+}
+
+pub fn notify_agent_temporary_password_rotated(new_password: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        if !IS_MACOS_MEDIA_WORKER.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        // Advance local monotonic generation before/regardless of RPC timeout so
+        // an in-flight older descriptor can NEVER roll back our rotated password.
+        LOCAL_TEMP_PASSWORD_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Some(kapidesk_xpc::XpcRpcResponse::TempPasswordSynced { temp_password_gen }) =
+            run_worker_xpc_rpc(
+                kapidesk_xpc::XpcRpcRequest::WorkerTempPasswordRotated {
+                    worker_pid: std::process::id(),
+                    new_password: new_password.to_owned(),
+                },
+                500,
+            )
+        {
+            LOCAL_TEMP_PASSWORD_GEN
+                .fetch_max(temp_password_gen, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = new_password;
+    }
+}
+
+pub fn notify_agent_key_unconfirmed() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = run_worker_xpc_rpc(
+            kapidesk_xpc::XpcRpcRequest::WorkerKeyUnconfirmed {
+                worker_pid: std::process::id(),
+            },
+            500,
+        );
+    }
+}
+
+/// Direction 1 Switch-Sides: Mac A `--media-worker` claims the outbound UUID
+/// registered earlier by Mac A's GUI via `Data::SwitchSidesRequest`.
+pub fn claim_outbound_switch_sides_uuid_via_agent(id: &str, uuid: &uuid::Uuid) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(kapidesk_xpc::XpcRpcResponse::BoolResult { allowed }) = run_worker_xpc_rpc(
+            kapidesk_xpc::XpcRpcRequest::WorkerClaimOutboundSwitchSides {
+                worker_pid: std::process::id(),
+                id: id.to_owned(),
+                uuid: uuid.to_string(),
+            },
+            500,
+        ) {
+            return allowed;
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (id, uuid);
+        false
+    }
+}
+
+/// Direction 2 Switch-Sides: Mac B `--media-worker` registers a pending UUID
+/// into `kapidesk-agent` before spawning Mac B's GUI with `--switch_uuid`.
+/// Returns `None` when not running as a macOS `--media-worker`.
+pub fn insert_pending_switch_sides_uuid_via_agent(id: &str, uuid: &uuid::Uuid) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        if !IS_MACOS_MEDIA_WORKER.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        match run_worker_xpc_rpc(
+            kapidesk_xpc::XpcRpcRequest::WorkerInsertPendingSwitchSides {
+                worker_pid: std::process::id(),
+                id: id.to_owned(),
+                uuid: uuid.to_string(),
+            },
+            500,
+        ) {
+            Some(kapidesk_xpc::XpcRpcResponse::BoolResult { allowed }) => Some(allowed),
+            _ => Some(false),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (id, uuid);
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn count_remote_video_sessions() -> usize {
+    AUTHED_CONNS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|x| x.conn_type == AuthConnType::Remote)
+        .count()
+}
+
+#[cfg(target_os = "macos")]
 pub fn start_macos_media_worker() {
     use hbb_common::{
         base64::{engine::general_purpose::STANDARD as BASE64, Engine as _},
         password_security,
+        rendezvous_proto::control_permissions::Permission,
         tokio::net::TcpStream,
     };
     use kapidesk_xpc::{
         active_agent_mach_service, send_rpc, send_rpc_with_fd, XpcRpcRequest, XpcRpcResponse,
     };
     use std::os::unix::io::{FromRawFd, IntoRawFd};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
+
+    IS_MACOS_MEDIA_WORKER.store(true, Ordering::Release);
+    LOCAL_TEMP_PASSWORD_GEN.store(0, Ordering::Release);
 
     struct StopMainRunLoopGuard;
     impl Drop for StopMainRunLoopGuard {
         fn drop(&mut self) {
+            IS_MACOS_MEDIA_WORKER.store(false, Ordering::Release);
             crate::platform::macos::stop_macos_main_runloop();
         }
     }
 
     // Reap `/usr/bin/caffeinate` and other child processes spawned in `CHILD_PROCESS`,
-    // keep modifier-key release timeouts active, and initialize trusted-device storage.
+    // keep modifier-key release timeouts active, initialize trusted-device storage,
+    // and ensure VideoToolbox hwcodec capabilities are both fetched from agent and probed.
     check_zombie();
     input_service::fix_key_down_timeout_loop();
     allow_err!(crate::trusted_devices::initialize());
+    #[cfg(feature = "hwcodec")]
+    {
+        crate::ipc::client_get_hwcodec_config_thread(1);
+        scrap::hwcodec::start_check_process();
+    }
 
     let idle_exit_secs: u64 = std::env::var("KAPIDESK_MEDIA_WORKER_IDLE_EXIT_SECS")
         .ok()
@@ -1139,11 +1277,65 @@ pub fn start_macos_media_worker() {
             rt.block_on(async move {
                 let server = new();
                 let active = Arc::new(AtomicUsize::new(0));
+                let stop_state_sync = Arc::new(AtomicBool::new(false));
                 let mut idle_since: Option<Instant> = None;
                 let mut consecutive_rpc_errors: u32 = 0;
+                let mut last_config_gen: u64 = 0;
+
+                // Lightweight 25ms runtime-state mirror: only emits an XPC RPC
+                // when `MOUSE_MOVE_TIME`, `CLICK_TIME`, `remote_modify` control
+                // permission, or `AuthConnType::Remote` count actually changes.
+                let state_stop_flag = stop_state_sync.clone();
+                let state_svc = svc_name.clone();
+                let state_sync_task = tokio::spawn(async move {
+                    let mut last_mouse = 0i64;
+                    let mut last_click = 0i64;
+                    let mut last_perm: Option<bool> = None;
+                    let mut last_video = 0usize;
+                    let mut tick = tokio::time::interval(Duration::from_millis(25));
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    while !state_stop_flag.load(Ordering::Acquire) {
+                        tick.tick().await;
+                        let cur_mouse = MOUSE_MOVE_TIME.load(Ordering::SeqCst);
+                        let cur_click = CLICK_TIME.load(Ordering::SeqCst);
+                        let cur_perm = get_control_permission_state(Permission::remote_modify, true);
+                        let cur_video = count_remote_video_sessions();
+                        if cur_mouse != last_mouse
+                            || cur_click != last_click
+                            || cur_perm != last_perm
+                            || cur_video != last_video
+                        {
+                            let svc_c = state_svc.clone();
+                            let res = tokio::task::spawn_blocking(move || {
+                                send_rpc(
+                                    &svc_c,
+                                    false,
+                                    &XpcRpcRequest::WorkerRuntimeState {
+                                        worker_pid,
+                                        mouse_move_time: cur_mouse,
+                                        click_time: cur_click,
+                                        remote_modify_perm: cur_perm,
+                                        remote_video_sessions: cur_video,
+                                    },
+                                    300,
+                                )
+                            })
+                            .await;
+                            // Only commit `last_*` after XPC confirms delivery so a
+                            // transient timeout never drops a security permission transition.
+                            if matches!(res, Ok(Ok(_))) {
+                                last_mouse = cur_mouse;
+                                last_click = cur_click;
+                                last_perm = cur_perm;
+                                last_video = cur_video;
+                            }
+                        }
+                    }
+                });
 
                 loop {
                     let svc = svc_name.clone();
+                    let cur_gen = last_config_gen;
                     let pull_res = tokio::task::spawn_blocking(move || {
                         send_rpc_with_fd(
                             &svc,
@@ -1151,6 +1343,7 @@ pub fn start_macos_media_worker() {
                             &XpcRpcRequest::WorkerPullSession {
                                 worker_pid,
                                 wait_ms: 2_000,
+                                last_config_gen: cur_gen,
                             },
                             5_000,
                         )
@@ -1158,6 +1351,52 @@ pub fn start_macos_media_worker() {
                     .await;
 
                     match pull_res {
+                        Ok(Ok((XpcRpcResponse::ConfigReload(reload), _))) => {
+                            consecutive_rpc_errors = 0;
+                            if reload.config_gen >= last_config_gen {
+                                last_config_gen = reload.config_gen;
+                                if let Some(ref cfg_json) = reload.sync_config_json {
+                                    if let Ok((cfg, cfg2)) =
+                                        serde_json::from_str::<(Config, Config2)>(cfg_json)
+                                    {
+                                        if let Some(v) = cfg2.options.get("privacy-mode-impl-key") {
+                                            crate::privacy_mode::switch(v);
+                                        }
+                                        if let Err(err) = crate::trusted_devices::config::sync_config(
+                                            cfg.clone(),
+                                            cfg2.clone(),
+                                        ) {
+                                            log::warn!(
+                                                "[media-worker] reload sync_config fallback: {err:#}"
+                                            );
+                                            Config::set(cfg);
+                                            Config2::set(cfg2);
+                                        }
+                                        tokio::task::spawn_blocking(
+                                            crate::kapi_privacy_guard::sync_macos_privacy_preferences,
+                                        );
+                                    }
+                                }
+                                let voice_opt = if reload.voice_call_input.is_empty() {
+                                    None
+                                } else {
+                                    Some(reload.voice_call_input.clone())
+                                };
+                                crate::audio_service::set_voice_call_input_device(voice_opt, true);
+                            }
+                            if let Some(ref temp_pw) = reload.temporary_password {
+                                let local_pw_gen = LOCAL_TEMP_PASSWORD_GEN.load(Ordering::Acquire);
+                                if !temp_pw.is_empty() && reload.temp_password_gen > local_pw_gen {
+                                    if let Ok(mut guard) =
+                                        password_security::TEMPORARY_PASSWORD.write()
+                                    {
+                                        *guard = temp_pw.clone();
+                                    }
+                                    LOCAL_TEMP_PASSWORD_GEN
+                                        .fetch_max(reload.temp_password_gen, Ordering::AcqRel);
+                                }
+                            }
+                        }
                         Ok(Ok((XpcRpcResponse::SessionHandoff(Some(desc)), maybe_fd))) => {
                             consecutive_rpc_errors = 0;
                             idle_since = None;
@@ -1170,30 +1409,39 @@ pub fn start_macos_media_worker() {
                                 continue;
                             };
 
-                            if let Some(ref cfg_json) = desc.sync_config_json {
-                                if let Ok((cfg, cfg2)) =
-                                    serde_json::from_str::<(Config, Config2)>(cfg_json)
-                                {
-                                    if let Err(err) = crate::trusted_devices::config::sync_config(
-                                        cfg.clone(),
-                                        cfg2.clone(),
-                                    ) {
-                                        log::warn!(
-                                            "[media-worker] sync_config fell back to in-memory update ({err:#})"
-                                        );
-                                        Config::set(cfg);
-                                        Config2::set(cfg2);
+                            if desc.config_gen >= last_config_gen {
+                                last_config_gen = desc.config_gen;
+                                if let Some(ref cfg_json) = desc.sync_config_json {
+                                    if let Ok((cfg, cfg2)) =
+                                        serde_json::from_str::<(Config, Config2)>(cfg_json)
+                                    {
+                                        if let Err(err) = crate::trusted_devices::config::sync_config(
+                                            cfg.clone(),
+                                            cfg2.clone(),
+                                        ) {
+                                            log::warn!(
+                                                "[media-worker] sync_config fell back to in-memory update ({err:#})"
+                                            );
+                                            Config::set(cfg);
+                                            Config2::set(cfg2);
+                                        }
                                     }
                                 }
                             }
 
                             if let Some(ref temp_pw) = desc.temporary_password {
-                                if !temp_pw.is_empty() {
+                                let local_pw_gen = LOCAL_TEMP_PASSWORD_GEN.load(Ordering::Acquire);
+                                if !temp_pw.is_empty()
+                                    && (local_pw_gen == 0
+                                        || desc.temp_password_gen > local_pw_gen)
+                                {
                                     if let Ok(mut guard) =
                                         password_security::TEMPORARY_PASSWORD.write()
                                     {
                                         *guard = temp_pw.clone();
                                     }
+                                    LOCAL_TEMP_PASSWORD_GEN
+                                        .fetch_max(desc.temp_password_gen, Ordering::AcqRel);
                                 }
                             }
 
@@ -1271,6 +1519,9 @@ pub fn start_macos_media_worker() {
                                         &XpcRpcRequest::WorkerSessionCount {
                                             worker_pid,
                                             active_sessions: cur,
+                                            remote_video_sessions: Some(
+                                                count_remote_video_sessions(),
+                                            ),
                                         },
                                         1000,
                                     );
@@ -1306,6 +1557,9 @@ pub fn start_macos_media_worker() {
                                         &XpcRpcRequest::WorkerSessionCount {
                                             worker_pid,
                                             active_sessions: left,
+                                            remote_video_sessions: Some(
+                                                count_remote_video_sessions(),
+                                            ),
                                         },
                                         1000,
                                     );
@@ -1348,6 +1602,8 @@ pub fn start_macos_media_worker() {
                         Err(_) => break,
                     }
                 }
+                stop_state_sync.store(true, Ordering::Release);
+                state_sync_task.abort();
             });
         })
         .expect("failed to spawn media-worker-rt thread");

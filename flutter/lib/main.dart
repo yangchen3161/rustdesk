@@ -288,10 +288,10 @@ void runMainApp(bool startService) async {
       // Move registration of active main window here to prevent from async visible check.
       rustDeskWinManager.registerActiveWindow(kWindowMainId);
     }
-    // On Windows, calling `setOpacity(1)` on the main window (which was never
-    // hidden via opacity 0) injects `WS_EX_LAYERED` after `show()` and triggers
-    // an extra DWM composition flash.
-    if (!isWindows) {
+    // Neither Windows nor macOS hides the main window via opacity 0; calling
+    // `setOpacity(1)` after `show()` injects WS_EX_LAYERED on Windows or an
+    // unnecessary alpha-layer commit on macOS, causing a post-show flash.
+    if (!isWindows && !isMacOS) {
       windowManager.setOpacity(1);
     }
   });

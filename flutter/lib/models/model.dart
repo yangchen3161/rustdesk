@@ -152,6 +152,7 @@ class FfiModel with ChangeNotifier {
   int? pendingMonitorRestore;
   Timer? _pendingRestoreTimer;
   Rect? _rect;
+  List<Size>? _lastSessionDisplaySizes;
 
   var _inputBlocked = false;
   final _permissions = <String, bool>{};
@@ -337,6 +338,7 @@ class FfiModel with ChangeNotifier {
 
   clear() {
     _pi = PeerInfo();
+    _lastSessionDisplaySizes = null;
     lastUserDisplay = null;
     _kapiJoinMode = null;
     _kapiConnectPassword = null;
@@ -960,19 +962,36 @@ class FfiModel with ChangeNotifier {
     }
   }
 
+  bool _displaySizesChanged(List<Size> current) {
+    final prev = _lastSessionDisplaySizes;
+    if (prev == null || prev.length != current.length) return true;
+    for (var i = 0; i < current.length; i++) {
+      if (prev[i] != current[i]) return true;
+    }
+    return false;
+  }
+
   Future<void> updateCurDisplay(SessionID sessionId,
       {updateCursorPos = false}) async {
     final newRect = displaysRect();
     if (newRect == null) {
       return;
     }
-    if (newRect != _rect) {
-      if (newRect.left != _rect?.left || newRect.top != _rect?.top) {
+    final curDisplaySizes = _pi
+        .getCurDisplays()
+        .map((d) => Size(d.width.toDouble(), d.height.toDouble()))
+        .toList(growable: false);
+    final rectChanged = newRect != _rect;
+    final sizesChanged = _displaySizesChanged(curDisplaySizes);
+    if (rectChanged || sizesChanged) {
+      if (rectChanged &&
+          (newRect.left != _rect?.left || newRect.top != _rect?.top)) {
         parent.target?.cursorModel.updateDisplayOrigin(
             newRect.left, newRect.top,
             updateCursorPos: updateCursorPos);
       }
       _rect = newRect;
+      _lastSessionDisplaySizes = curDisplaySizes;
       // Await updateViewStyle to ensure view geometry is fully updated before
       // updating pointer lock center. This prevents stale center calculations.
       await parent.target?.canvasModel
@@ -1023,7 +1042,9 @@ class FfiModel with ChangeNotifier {
     newDisplay._scale = _pi.scaleOfDisplay(display);
     _pi.displays[display] = newDisplay;
 
-    if (!_pi.isSupportMultiUiSession || _pi.currentDisplay == display) {
+    if (!_pi.isSupportMultiUiSession ||
+        _pi.currentDisplay == display ||
+        _pi.currentDisplay == kAllDisplayValue) {
       updateCurDisplay(sessionId);
     }
 
@@ -2068,10 +2089,56 @@ class FfiModel with ChangeNotifier {
       return;
     }
 
+    waitForImageTimer?.cancel();
+    waitForImageTimer = null;
+    waitForImageDialogShow.value = false;
+    dialogManager.dismissAll();
     dialogManager.show(tag: '$sessionId-$type', (setState, close, context) {
       onClose() {
         dialogManager.closeSession();
         close();
+      }
+
+      if (isDesktop && shouldUseKapiMacDesktopUi()) {
+        final conciseMsg = translate(text).trim();
+        final resolvedTitle = translate(title).trim();
+        return CustomAlertDialog(
+          content: const SizedBox.shrink(),
+          onCancel: onClose,
+          customDialog: KapiMinimalStatusDialog(
+            key: const Key('kapi_relay_hint_status_dialog'),
+            icon: Icons.wifi_off_rounded,
+            iconColor: KapiDesktopPalette.of(context).danger,
+            title: resolvedTitle.isNotEmpty
+                ? resolvedTitle
+                : translate('Connection Error'),
+            message: conciseMsg.isNotEmpty && conciseMsg != resolvedTitle
+                ? conciseMsg
+                : null,
+            actions: [
+              KapiStatusDialogAction(
+                label: translate('Close'),
+                onPressed: onClose,
+              ),
+              if (type == 'relay-hint')
+                KapiStatusDialogAction(
+                  label: translate('Connect via relay'),
+                  onPressed: () => reconnect(dialogManager, sessionId, true),
+                ),
+              KapiStatusDialogAction(
+                label: translate('Retry'),
+                primary: type != 'relay-hint2',
+                onPressed: () => reconnect(dialogManager, sessionId, false),
+              ),
+              if (type == 'relay-hint2')
+                KapiStatusDialogAction(
+                  label: translate('Connect via relay'),
+                  primary: true,
+                  onPressed: () => reconnect(dialogManager, sessionId, true),
+                ),
+            ],
+          ),
+        );
       }
 
       final style =
@@ -2122,13 +2189,30 @@ class FfiModel with ChangeNotifier {
     // A second show under the same tag would orphan the first overlay: no dismiss can reach it.
     clearWaitingForImage(dialogManager, sessionId);
     dialogManager.show(
-      (setState, close, context) => CustomAlertDialog(
+      (setState, close, context) {
+        if (isDesktop && shouldUseKapiMacDesktopUi()) {
+          final statusText = translate(
+            text.trim().isNotEmpty ? text : 'Connected, waiting for image...',
+          );
+          return CustomAlertDialog(
+            content: const SizedBox.shrink(),
+            onCancel: onClose,
+            customDialog: KapiMinimalLoadingCard(
+              text: statusText,
+              showCancel: true,
+              onCancel: onClose,
+            ),
+          );
+        }
+        return CustomAlertDialog(
           title: null,
           content: SelectionArea(child: msgboxContent(type, title, text)),
           actions: [
             dialogButton("Cancel", onPressed: onClose, isOutline: true)
           ],
-          onCancel: onClose),
+          onCancel: onClose,
+        );
+      },
       tag: '$sessionId-waiting-for-image',
     );
     waitForImageDialogShow.value = true;

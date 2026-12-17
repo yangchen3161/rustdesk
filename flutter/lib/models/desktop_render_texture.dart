@@ -354,16 +354,28 @@ class TextureModel {
       }
     }
 
+    final existingKeys = <int>{
+      ..._control.keys,
+      ..._pixelbufferRenderTextures.keys,
+      ..._gpuRenderTextures.keys,
+    };
+
     if (curDisplay == kAllDisplayValue) {
       final displays = ffi.ffiModel.pi.getCurDisplays();
       for (var i = 0; i < displays.length; i++) {
         tryCreateTexture(i);
       }
+      // Clean up textures for monitors that were hot-unplugged while tiled.
+      for (final idx in existingKeys) {
+        if (idx < 0 || idx >= displays.length) {
+          tryRemoveTexture(idx);
+        }
+      }
     } else {
       tryCreateTexture(curDisplay);
-      for (var i = 0; i < ffi.ffiModel.pi.displays.length; i++) {
-        if (i != curDisplay) {
-          tryRemoveTexture(i);
+      for (final idx in existingKeys) {
+        if (idx != curDisplay) {
+          tryRemoveTexture(idx);
         }
       }
     }

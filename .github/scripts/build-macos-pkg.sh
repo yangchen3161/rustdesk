@@ -122,11 +122,15 @@ SCRIPTS_DIR="${WORK_DIR}/scripts"
 /bin/mkdir -p "$ROOT_DIR" "$SCRIPTS_DIR"
 
 echo "==> Staging KapiDesk.app and installer scripts..."
-/usr/bin/ditto "$APP_PATH" "${ROOT_DIR}/KapiDesk.app"
-/usr/bin/xattr -dr com.apple.quarantine "${ROOT_DIR}/KapiDesk.app" >/dev/null 2>&1 || true
+export COPYFILE_DISABLE=1
+/usr/bin/ditto --noextattr --norsrc "$APP_PATH" "${ROOT_DIR}/KapiDesk.app"
+/usr/bin/xattr -cr "${ROOT_DIR}/KapiDesk.app" >/dev/null 2>&1 || true
+/usr/bin/find "${ROOT_DIR}/KapiDesk.app" -name '._*' -delete 2>/dev/null || true
+/usr/bin/codesign --verify --deep --strict "${ROOT_DIR}/KapiDesk.app"
 
-/bin/cp "${PKG_SCRIPTS_SRC}/preinstall" "${SCRIPTS_DIR}/preinstall"
-/bin/cp "${PKG_SCRIPTS_SRC}/postinstall" "${SCRIPTS_DIR}/postinstall"
+/bin/cp -X "${PKG_SCRIPTS_SRC}/preinstall" "${SCRIPTS_DIR}/preinstall"
+/bin/cp -X "${PKG_SCRIPTS_SRC}/postinstall" "${SCRIPTS_DIR}/postinstall"
+/usr/bin/xattr -cr "$SCRIPTS_DIR" >/dev/null 2>&1 || true
 /bin/chmod 0755 "${SCRIPTS_DIR}/preinstall" "${SCRIPTS_DIR}/postinstall"
 
 # Write an explicit single-component plist disabling bundle relocation and

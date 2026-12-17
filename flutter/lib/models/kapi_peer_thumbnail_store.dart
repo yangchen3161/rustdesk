@@ -667,7 +667,7 @@ class KapiPeerThumbnailStore {
       }
       if (removedFromDisk) {
         _entries.remove(victim.peerKey);
-        _evictFileImage(victim.filePath);
+        _evictFileImage(victim.filePath, version: victim.version);
         evictedAny = true;
       }
     }

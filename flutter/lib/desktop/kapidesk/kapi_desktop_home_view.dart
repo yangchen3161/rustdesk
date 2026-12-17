@@ -1089,7 +1089,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
             final showPasswordlessQuickEntry =
                 !isOutgoingOnly && !disableSettings;
             final sameAccountPasswordless = showPasswordlessQuickEntry &&
-                (inStartupGrace || isKapiSameAccountConnectEnabled());
+                isKapiSameAccountConnectEnabled();
             final privacyGuardEnabled = showPasswordlessQuickEntry &&
                 isMacOS &&
                 isKapiPrivacyGuardEnabled();

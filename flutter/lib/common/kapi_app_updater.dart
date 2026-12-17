@@ -868,10 +868,11 @@ launch_app() {
       AGENT_PID="$(printf '%s\n' "$INFO" | /usr/bin/awk '/^[[:space:]]*pid = / { print $3; exit }')"
       if printf '%s\n' "$INFO" | /usr/bin/grep -Eq '^[[:space:]]*state = running' \
          && [ -n "$AGENT_PID" ] \
-         && [ -S "/tmp/RustDesk-${UID_NUM}/ipc" ] \
-         && [ -f "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
-         && [ ! -L "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
-         && [ "$(/bin/cat "/tmp/RustDesk-${UID_NUM}/ipc.pid" 2>/dev/null)" = "$AGENT_PID" ]; then
+         && ( /usr/bin/grep -q 'kapidesk-agent' "$PLIST" 2>/dev/null \
+              || ( [ -S "/tmp/RustDesk-${UID_NUM}/ipc" ] \
+                   && [ -f "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
+                   && [ ! -L "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
+                   && [ "$(/bin/cat "/tmp/RustDesk-${UID_NUM}/ipc.pid" 2>/dev/null)" = "$AGENT_PID" ] ) ); then
         break
       fi
       /bin/sleep 0.1
@@ -879,7 +880,7 @@ launch_app() {
     done
     /bin/sleep 0.5
   fi
-  GUI_PID="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$TARGET/Contents/MacOS/" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if (substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == "service" || index(rest, "service ") == 1) next; if (rest ~ /(^|[[:space:]])--(server|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next; print pid; exit}' || true)"
+  GUI_PID="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$TARGET/Contents/MacOS/" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if (substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == "service" || index(rest, "service ") == 1 || rest == "kapidesk-daemon" || index(rest, "kapidesk-daemon ") == 1 || rest == "kapidesk-agent" || index(rest, "kapidesk-agent ") == 1 || rest == "kapidesk-tray" || index(rest, "kapidesk-tray ") == 1) next; if (rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next; print pid; exit}' || true)"
   if [ -n "$GUI_PID" ]; then
     /usr/bin/open -a "$TARGET" >/dev/null 2>&1 || true
   else
@@ -986,10 +987,11 @@ if [ -n "$AGENT_PLIST" ] || /bin/launchctl print "gui/${UID_NUM}/com.carriez.Rus
     AGENT_PID="$(printf '%s\n' "$INFO" | /usr/bin/awk '/^[[:space:]]*pid = / { print $3; exit }')"
     if printf '%s\n' "$INFO" | /usr/bin/grep -Eq '^[[:space:]]*state = running' \
        && [ -n "$AGENT_PID" ] \
-       && [ -S "/tmp/RustDesk-${UID_NUM}/ipc" ] \
-       && [ -f "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
-       && [ ! -L "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
-       && [ "$(/bin/cat "/tmp/RustDesk-${UID_NUM}/ipc.pid" 2>/dev/null)" = "$AGENT_PID" ]; then
+       && ( ( [ -n "$AGENT_PLIST" ] && /usr/bin/grep -q 'kapidesk-agent' "$AGENT_PLIST" 2>/dev/null ) \
+            || ( [ -S "/tmp/RustDesk-${UID_NUM}/ipc" ] \
+                 && [ -f "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
+                 && [ ! -L "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
+                 && [ "$(/bin/cat "/tmp/RustDesk-${UID_NUM}/ipc.pid" 2>/dev/null)" = "$AGENT_PID" ] ) ); then
       break
     fi
     /bin/sleep 0.1
@@ -1009,7 +1011,7 @@ if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ] && [ ! -L "$WORKDIR" ]; then
   /bin/rm -rf "$WORKDIR" >/dev/null 2>&1 || true
 fi
 
-GUI_PID="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$TARGET/Contents/MacOS/" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if (substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == "service" || index(rest, "service ") == 1) next; if (rest ~ /(^|[[:space:]])--(server|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next; print pid; exit}' || true)"
+GUI_PID="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$TARGET/Contents/MacOS/" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if (substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == "service" || index(rest, "service ") == 1 || rest == "kapidesk-daemon" || index(rest, "kapidesk-daemon ") == 1 || rest == "kapidesk-agent" || index(rest, "kapidesk-agent ") == 1 || rest == "kapidesk-tray" || index(rest, "kapidesk-tray ") == 1) next; if (rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next; print pid; exit}' || true)"
 if [ -n "$GUI_PID" ]; then
   /usr/bin/open -a "$TARGET" >/dev/null 2>&1 || true
 else
@@ -1040,24 +1042,25 @@ on run argv
     "EXPECTED_VER=" & quoted form of expectedVer & "; " & ¬
     "UID_NUM=" & quoted form of uidStr & "; " & ¬
     "AGENT_PLIST='/Library/LaunchAgents/com.carriez.RustDesk_server.plist'; " & ¬
-    "if [ ! -f \"$AGENT_PLIST\" ]; then " & ¬
-    "  USER_NAME=$(/usr/bin/id -un \"$UID_NUM\" 2>/dev/null || true); " & ¬
-    "  if [ -n \"$USER_NAME\" ]; then " & ¬
-    "    USER_HOME=$(/usr/bin/dscl . -read \"/Users/$USER_NAME\" NFSHomeDirectory 2>/dev/null | /usr/bin/sed -n 's/^NFSHomeDirectory:[[:space:]]*//p' || true); " & ¬
-    "    if [ -n \"$USER_HOME\" ] && [ -f \"$USER_HOME/Library/LaunchAgents/com.carriez.RustDesk_server.plist\" ] && [ ! -L \"$USER_HOME/Library/LaunchAgents/com.carriez.RustDesk_server.plist\" ]; then " & ¬
-    "      AGENT_PLIST=\"$USER_HOME/Library/LaunchAgents/com.carriez.RustDesk_server.plist\"; " & ¬
-    "    fi; " & ¬
+    "TRAY_PLIST='/Library/LaunchAgents/work.kapi.kapidesk.tray.plist'; " & ¬
+    "USER_AGENT_PLIST=''; " & ¬
+    "USER_NAME=$(/usr/bin/id -un \"$UID_NUM\" 2>/dev/null || true); " & ¬
+    "if [ -n \"$USER_NAME\" ]; then " & ¬
+    "  USER_HOME=$(/usr/bin/dscl . -read \"/Users/$USER_NAME\" NFSHomeDirectory 2>/dev/null | /usr/bin/sed -n 's/^NFSHomeDirectory:[[:space:]]*//p' || true); " & ¬
+    "  if [ -n \"$USER_HOME\" ] && [ \"$UID_NUM\" -ne 0 ] && [ -d \"$USER_HOME\" ] && [ ! -L \"$USER_HOME\" ] && [ -d \"$USER_HOME/Library\" ] && [ ! -L \"$USER_HOME/Library\" ] && [ -d \"$USER_HOME/Library/LaunchAgents\" ] && [ ! -L \"$USER_HOME/Library/LaunchAgents\" ] && [ -f \"$USER_HOME/Library/LaunchAgents/com.carriez.RustDesk_server.plist\" ] && [ ! -L \"$USER_HOME/Library/LaunchAgents/com.carriez.RustDesk_server.plist\" ]; then " & ¬
+    "    USER_AGENT_PLIST=\"$USER_HOME/Library/LaunchAgents/com.carriez.RustDesk_server.plist\"; " & ¬
+    "    if [ ! -f \"$AGENT_PLIST\" ]; then AGENT_PLIST=\"$USER_AGENT_PLIST\"; fi; " & ¬
     "  fi; " & ¬
     "fi; " & ¬
     "DAEMON_PLIST='/Library/LaunchDaemons/com.carriez.RustDesk_service.plist'; " & ¬
     "stop_bg_procs() { " & ¬
     "  PREFIX=\"$TARGET/Contents/MacOS/\"; " & ¬
-    "  PIDS=$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx=\"$PREFIX\" -v self=\"$$\" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, \"\"); if (pid == self || substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == \"service\" || index(rest, \"service \") == 1 || rest ~ /(^|[[:space:]])--(server|tray|cm)([[:space:]]|$)/) print pid}' || true); " & ¬
+    "  PIDS=$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx=\"$PREFIX\" -v self=\"$$\" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, \"\"); if (pid == self || substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == \"service\" || index(rest, \"service \") == 1 || rest == \"kapidesk-daemon\" || index(rest, \"kapidesk-daemon \") == 1 || rest == \"kapidesk-agent\" || index(rest, \"kapidesk-agent \") == 1 || rest == \"kapidesk-tray\" || index(rest, \"kapidesk-tray \") == 1 || rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm)([[:space:]]|$)/) print pid}' || true); " & ¬
     "  if [ -n \"$PIDS\" ]; then " & ¬
     "    /bin/kill -TERM $PIDS 2>/dev/null || true; " & ¬
     "    w=0; REM=\"$PIDS\"; " & ¬
     "    while [ \"$w\" -lt 20 ]; do " & ¬
-    "      REM=$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx=\"$PREFIX\" -v self=\"$$\" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, \"\"); if (pid == self || substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == \"service\" || index(rest, \"service \") == 1 || rest ~ /(^|[[:space:]])--(server|tray|cm)([[:space:]]|$)/) print pid}' || true); " & ¬
+    "      REM=$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx=\"$PREFIX\" -v self=\"$$\" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, \"\"); if (pid == self || substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == \"service\" || index(rest, \"service \") == 1 || rest == \"kapidesk-daemon\" || index(rest, \"kapidesk-daemon \") == 1 || rest == \"kapidesk-agent\" || index(rest, \"kapidesk-agent \") == 1 || rest == \"kapidesk-tray\" || index(rest, \"kapidesk-tray \") == 1 || rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm)([[:space:]]|$)/) print pid}' || true); " & ¬
     "      if [ -z \"$REM\" ]; then break; fi; " & ¬
     "      /bin/sleep 0.1; w=$((w + 1)); " & ¬
     "    done; " & ¬
@@ -1071,8 +1074,19 @@ on run argv
     "MNT=\"$VDIR/mnt\"; " & ¬
     "STAGING=\"$VDIR/KapiDesk.app\"; " & ¬
     "BACKUP=\"$VDIR/backup.app\"; " & ¬
-    "MOUNTED=0; SWAPPED=0; BACKED_UP=0; COMMITTED=0; " & ¬
-    "DAEMON_WAS=0; AGENT_WAS=0; " & ¬
+    "MOUNTED=0; SWAPPED=0; BACKED_UP=0; COMMITTED=0; PLISTS_MODIFIED=0; " & ¬
+    "DAEMON_WAS=0; AGENT_WAS=0; TRAY_WAS=0; " & ¬
+    "ORIG_AGENT_PLIST=\"$AGENT_PLIST\"; " & ¬
+    "PLIST_BAK_DIR=\"$VDIR/plist-bak\"; " & ¬
+    "DAEMON_PLIST_HAD=0; SYS_AGENT_PLIST_HAD=0; TRAY_PLIST_HAD=0; USER_AGENT_PLIST_HAD=0; " & ¬
+    "restore_plists() { " & ¬
+    "  if [ \"$PLISTS_MODIFIED\" -ne 1 ]; then return; fi; " & ¬
+    "  if [ \"$DAEMON_PLIST_HAD\" -eq 1 ] && [ -f \"$PLIST_BAK_DIR/daemon.plist\" ]; then /bin/cp -p \"$PLIST_BAK_DIR/daemon.plist\" \"$DAEMON_PLIST\" >/dev/null 2>&1 || true; else /bin/rm -f \"$DAEMON_PLIST\" >/dev/null 2>&1 || true; fi; " & ¬
+    "  if [ \"$SYS_AGENT_PLIST_HAD\" -eq 1 ] && [ -f \"$PLIST_BAK_DIR/agent.plist\" ]; then /bin/cp -p \"$PLIST_BAK_DIR/agent.plist\" '/Library/LaunchAgents/com.carriez.RustDesk_server.plist' >/dev/null 2>&1 || true; else /bin/rm -f '/Library/LaunchAgents/com.carriez.RustDesk_server.plist' >/dev/null 2>&1 || true; fi; " & ¬
+    "  if [ \"$TRAY_PLIST_HAD\" -eq 1 ] && [ -f \"$PLIST_BAK_DIR/tray.plist\" ]; then /bin/cp -p \"$PLIST_BAK_DIR/tray.plist\" \"$TRAY_PLIST\" >/dev/null 2>&1 || true; else /bin/rm -f \"$TRAY_PLIST\" >/dev/null 2>&1 || true; fi; " & ¬
+    "  if [ \"$USER_AGENT_PLIST_HAD\" -eq 1 ] && [ \"$UID_NUM\" -ne 0 ] && [ -n \"$USER_AGENT_PLIST\" ] && [ -f \"$PLIST_BAK_DIR/user_agent.plist\" ]; then /usr/bin/sudo -n -u \"#$UID_NUM\" /bin/sh -c 'd=$(/usr/bin/dirname \"$1\"); test -d \"$d\" && test ! -L \"$d\" && test ! -L \"$1\" && /bin/cat > \"$1\"' _ \"$USER_AGENT_PLIST\" < \"$PLIST_BAK_DIR/user_agent.plist\" >/dev/null 2>&1 || true; fi; " & ¬
+    "  AGENT_PLIST=\"$ORIG_AGENT_PLIST\"; " & ¬
+    "}; " & ¬
     "restore_services() { " & ¬
     "  if [ \"$DAEMON_WAS\" -eq 1 ] && [ -f \"$DAEMON_PLIST\" ]; then " & ¬
     "    /bin/launchctl enable system/com.carriez.RustDesk_service >/dev/null 2>&1 || true; " & ¬
@@ -1088,11 +1102,19 @@ on run argv
     "    fi; " & ¬
     "    /bin/launchctl kickstart -k \"gui/${UID_NUM}/com.carriez.RustDesk_server\" >/dev/null 2>&1 || true; " & ¬
     "  fi; " & ¬
+    "  if [ \"$TRAY_WAS\" -eq 1 ] && [ -f \"$TRAY_PLIST\" ]; then " & ¬
+    "    /bin/launchctl enable \"gui/${UID_NUM}/work.kapi.kapidesk.tray\" >/dev/null 2>&1 || true; " & ¬
+    "    if ! /bin/launchctl print \"gui/${UID_NUM}/work.kapi.kapidesk.tray\" >/dev/null 2>&1; then " & ¬
+    "      /bin/launchctl bootstrap \"gui/${UID_NUM}\" \"$TRAY_PLIST\" >/dev/null 2>&1 || true; " & ¬
+    "    fi; " & ¬
+    "    /bin/launchctl kickstart -k \"gui/${UID_NUM}/work.kapi.kapidesk.tray\" >/dev/null 2>&1 || true; " & ¬
+    "  fi; " & ¬
     "}; " & ¬
     "cleanup() { " & ¬
     "  RC=$?; trap - EXIT; set +e; " & ¬
     "  if [ \"$MOUNTED\" -eq 1 ]; then /usr/bin/hdiutil detach \"$MNT\" -force -quiet >/dev/null 2>&1 || true; fi; " & ¬
     "  if [ \"$COMMITTED\" -ne 1 ]; then " & ¬
+    "    restore_plists; " & ¬
     "    if [ \"$BACKED_UP\" -eq 1 ]; then " & ¬
     "      if [ \"$SWAPPED\" -eq 1 ]; then /bin/rm -rf \"$TARGET\" >/dev/null 2>&1 || true; fi; " & ¬
     "      if [ -e \"$BACKUP\" ] && [ ! -e \"$TARGET\" ]; then /bin/mv \"$BACKUP\" \"$TARGET\" >/dev/null 2>&1 || true; fi; " & ¬
@@ -1127,21 +1149,36 @@ on run argv
     "/bin/chmod -R go-w \"$STAGING\"; " & ¬
     "/usr/bin/xattr -dr com.apple.quarantine \"$STAGING\" >/dev/null 2>&1 || true; " & ¬
     "/usr/bin/codesign --verify --deep --strict -R \"$REQ\" \"$STAGING\"; " & ¬
-    "if /bin/launchctl print \"gui/${UID_NUM}/com.carriez.RustDesk_server\" >/dev/null 2>&1; then " & ¬
-    "  AGENT_WAS=1; " & ¬
-    "  /bin/launchctl bootout \"gui/${UID_NUM}/com.carriez.RustDesk_server\" >/dev/null 2>&1 || true; " & ¬
-    "  j=0; while [ \"$j\" -lt 10 ]; do if ! /bin/launchctl print \"gui/${UID_NUM}/com.carriez.RustDesk_server\" >/dev/null 2>&1; then break; fi; /bin/sleep 0.2; j=$((j + 1)); done; " & ¬
-    "fi; " & ¬
     "if [ -f \"$DAEMON_PLIST\" ] && /bin/launchctl print system/com.carriez.RustDesk_service >/dev/null 2>&1; then " & ¬
     "  DAEMON_WAS=1; " & ¬
     "  /bin/launchctl bootout system/com.carriez.RustDesk_service >/dev/null 2>&1 || /bin/launchctl unload \"$DAEMON_PLIST\" >/dev/null 2>&1 || true; " & ¬
     "  j=0; while [ \"$j\" -lt 10 ]; do if ! /bin/launchctl print system/com.carriez.RustDesk_service >/dev/null 2>&1; then break; fi; /bin/sleep 0.2; j=$((j + 1)); done; " & ¬
+    "fi; " & ¬
+    "if /bin/launchctl print \"gui/${UID_NUM}/work.kapi.kapidesk.tray\" >/dev/null 2>&1; then " & ¬
+    "  TRAY_WAS=1; " & ¬
+    "  /bin/launchctl bootout \"gui/${UID_NUM}/work.kapi.kapidesk.tray\" >/dev/null 2>&1 || true; " & ¬
+    "fi; " & ¬
+    "if /bin/launchctl print \"gui/${UID_NUM}/com.carriez.RustDesk_server\" >/dev/null 2>&1; then " & ¬
+    "  AGENT_WAS=1; " & ¬
+    "  /bin/launchctl bootout \"gui/${UID_NUM}/com.carriez.RustDesk_server\" >/dev/null 2>&1 || true; " & ¬
+    "  j=0; while [ \"$j\" -lt 10 ]; do if ! /bin/launchctl print \"gui/${UID_NUM}/com.carriez.RustDesk_server\" >/dev/null 2>&1; then break; fi; /bin/sleep 0.2; j=$((j + 1)); done; " & ¬
     "fi; " & ¬
     "stop_bg_procs; " & ¬
     "if [ -e \"$TARGET\" ]; then /bin/mv \"$TARGET\" \"$BACKUP\"; BACKED_UP=1; fi; " & ¬
     "/bin/mv \"$STAGING\" \"$TARGET\"; SWAPPED=1; " & ¬
     "if [ -L \"$TARGET\" ]; then echo 'Target became symlink after swap' >&2; exit 1; fi; " & ¬
     "/usr/bin/codesign --verify --deep --strict -R \"$REQ\" \"$TARGET\"; " & ¬
+    "if [ -x \"$TARGET/Contents/MacOS/kapidesk-daemon\" ] && ( [ \"$DAEMON_WAS\" -eq 1 ] || [ \"$AGENT_WAS\" -eq 1 ] || [ -f \"$DAEMON_PLIST\" ] || [ -f \"$AGENT_PLIST\" ] ); then " & ¬
+    "  /bin/mkdir -p \"$PLIST_BAK_DIR\"; /bin/chmod 0700 \"$PLIST_BAK_DIR\"; " & ¬
+    "  if [ -f \"$DAEMON_PLIST\" ] && [ ! -L \"$DAEMON_PLIST\" ]; then /bin/cp -p \"$DAEMON_PLIST\" \"$PLIST_BAK_DIR/daemon.plist\"; DAEMON_PLIST_HAD=1; fi; " & ¬
+    "  if [ -f '/Library/LaunchAgents/com.carriez.RustDesk_server.plist' ] && [ ! -L '/Library/LaunchAgents/com.carriez.RustDesk_server.plist' ]; then /bin/cp -p '/Library/LaunchAgents/com.carriez.RustDesk_server.plist' \"$PLIST_BAK_DIR/agent.plist\"; SYS_AGENT_PLIST_HAD=1; fi; " & ¬
+    "  if [ -f \"$TRAY_PLIST\" ] && [ ! -L \"$TRAY_PLIST\" ]; then /bin/cp -p \"$TRAY_PLIST\" \"$PLIST_BAK_DIR/tray.plist\"; TRAY_PLIST_HAD=1; fi; " & ¬
+    "  if [ -n \"$USER_AGENT_PLIST\" ] && [ \"$UID_NUM\" -ne 0 ] && /usr/bin/sudo -n -u \"#$UID_NUM\" /bin/sh -c 'test -f \"$1\" && test ! -L \"$1\" && /bin/cat \"$1\"' _ \"$USER_AGENT_PLIST\" > \"$PLIST_BAK_DIR/user_agent.plist\" 2>/dev/null; then USER_AGENT_PLIST_HAD=1; else /bin/rm -f \"$PLIST_BAK_DIR/user_agent.plist\" >/dev/null 2>&1 || true; fi; " & ¬
+    "  PLISTS_MODIFIED=1; " & ¬
+    "  \"$TARGET/Contents/MacOS/kapidesk-daemon\" --write-plists >/dev/null 2>&1 || true; " & ¬
+    "  AGENT_PLIST='/Library/LaunchAgents/com.carriez.RustDesk_server.plist'; " & ¬
+    "  if [ -n \"$USER_AGENT_PLIST\" ] && [ \"$UID_NUM\" -ne 0 ]; then /usr/bin/sudo -n -u \"#$UID_NUM\" /bin/sh -c 'test -f \"$1\" && test ! -L \"$1\" && /bin/rm -f \"$1\"' _ \"$USER_AGENT_PLIST\" >/dev/null 2>&1 || true; fi; " & ¬
+    "fi; " & ¬
     "if [ \"$DAEMON_WAS\" -eq 1 ] && [ -f \"$DAEMON_PLIST\" ]; then " & ¬
     "  /bin/launchctl enable system/com.carriez.RustDesk_service >/dev/null 2>&1 || true; " & ¬
     "  if ! /bin/launchctl print system/com.carriez.RustDesk_service >/dev/null 2>&1; then " & ¬
@@ -1155,6 +1192,13 @@ on run argv
     "    if ! /bin/launchctl bootstrap \"gui/${UID_NUM}\" \"$AGENT_PLIST\" >/dev/null 2>&1; then /bin/sleep 0.5; /bin/launchctl bootstrap \"gui/${UID_NUM}\" \"$AGENT_PLIST\" >/dev/null 2>&1 || /bin/launchctl asuser \"${UID_NUM}\" /bin/launchctl load \"$AGENT_PLIST\" >/dev/null 2>&1 || true; fi; " & ¬
     "  fi; " & ¬
     "  /bin/launchctl kickstart -k \"gui/${UID_NUM}/com.carriez.RustDesk_server\" >/dev/null 2>&1 || true; " & ¬
+    "fi; " & ¬
+    "if ( [ \"$TRAY_WAS\" -eq 1 ] || [ \"$AGENT_WAS\" -eq 1 ] ) && [ -f \"$TRAY_PLIST\" ]; then " & ¬
+    "  /bin/launchctl enable \"gui/${UID_NUM}/work.kapi.kapidesk.tray\" >/dev/null 2>&1 || true; " & ¬
+    "  if ! /bin/launchctl print \"gui/${UID_NUM}/work.kapi.kapidesk.tray\" >/dev/null 2>&1; then " & ¬
+    "    if ! /bin/launchctl bootstrap \"gui/${UID_NUM}\" \"$TRAY_PLIST\" >/dev/null 2>&1; then /bin/sleep 0.5; /bin/launchctl bootstrap \"gui/${UID_NUM}\" \"$TRAY_PLIST\" >/dev/null 2>&1 || true; fi; " & ¬
+    "  fi; " & ¬
+    "  /bin/launchctl kickstart -k \"gui/${UID_NUM}/work.kapi.kapidesk.tray\" >/dev/null 2>&1 || true; " & ¬
     "fi; " & ¬
     "COMMITTED=1"
 

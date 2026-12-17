@@ -12,5 +12,5 @@ path = "src/main.rs"
 [dependencies]
 kapidesk_xpc = { path = "../kapidesk_xpc" }
 
-[target.'cfg(target_os = "macos")'.build-dependencies]
+[build-dependencies]
 cc = "1"

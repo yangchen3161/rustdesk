@@ -438,7 +438,71 @@ pub fn test_nat_type() {
     });
 }
 
-pub fn test_rendezvous_server() {}
+pub fn is_public(url: &str) -> bool {
+    let parsed = url::Url::parse(url)
+        .ok()
+        .filter(|parsed| parsed.has_host())
+        .or_else(|| url::Url::parse(&format!("http://{url}")).ok());
+    let Some(host) = parsed.as_ref().and_then(url::Url::host_str) else {
+        return false;
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host == "rustdesk.com" || host.ends_with(".rustdesk.com")
+}
+
+pub fn get_api_server(api: String, custom: String) -> String {
+    if Config::no_register_device() {
+        return String::new();
+    }
+    let mut res = if !api.is_empty() {
+        api
+    } else {
+        let raw = if !custom.is_empty() {
+            custom
+        } else {
+            Config::get_rendezvous_server()
+        };
+        let stripped = raw
+            .trim()
+            .strip_prefix("wss://")
+            .or_else(|| raw.trim().strip_prefix("ws://"))
+            .or_else(|| raw.trim().strip_prefix("https://"))
+            .or_else(|| raw.trim().strip_prefix("http://"))
+            .unwrap_or_else(|| raw.trim());
+        let s0 = stripped.split('/').next().unwrap_or("").trim();
+        if s0.is_empty() || is_public(s0) {
+            String::new()
+        } else {
+            let s = increase_port(s0, -2);
+            if s == s0 {
+                let bracketed = if hbb_common::is_ipv6_str(&s) && !s.starts_with('[') {
+                    format!("[{s}]")
+                } else {
+                    s
+                };
+                format!("http://{bracketed}:21114")
+            } else {
+                format!("http://{s}")
+            }
+        }
+    };
+    while res.ends_with('/') {
+        res.pop();
+    }
+    if res.starts_with("https")
+        && res.ends_with(":21114")
+        && Config::get_option(base::config::keys::OPTION_ALLOW_HTTPS_21114) != "Y"
+    {
+        res = res.replace(":21114", "");
+    }
+    res
+}
+
+pub fn test_rendezvous_server() {
+    if !config::option2bool("stop-service", &Config::get_option("stop-service")) {
+        crate::rendezvous_mediator::RendezvousMediator::restart();
+    }
+}
 
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
     None
@@ -597,5 +661,37 @@ mod tests {
             .write()
             .unwrap()
             .remove("relay-server");
+    }
+
+    #[test]
+    fn get_api_server_matches_main_crate_port_scheme_and_ipv6_rules() {
+        // Explicit https API with default :21114 strips :21114 and trailing slashes
+        assert_eq!(
+            get_api_server(
+                "https://kapidesk-api.kapi.work:21114///".to_owned(),
+                "".to_owned()
+            ),
+            "https://kapidesk-api.kapi.work"
+        );
+        // Custom port subtracts 2 (31116 -> 31114) and strips ws/wss schemes + path
+        assert_eq!(
+            get_api_server("".to_owned(), "wss://rs.kapi.work:31116/ws".to_owned()),
+            "http://rs.kapi.work:31114"
+        );
+        // Bare hostname gets :21114
+        assert_eq!(
+            get_api_server("".to_owned(), "uu.kapi.work".to_owned()),
+            "http://uu.kapi.work:21114"
+        );
+        // Bare IPv6 gets bracketed
+        assert_eq!(
+            get_api_server("".to_owned(), "2001:db8::1".to_owned()),
+            "http://[2001:db8::1]:21114"
+        );
+        // Public rustdesk.com returns empty string
+        assert_eq!(
+            get_api_server("".to_owned(), "rs-ny.rustdesk.com".to_owned()),
+            ""
+        );
     }
 }

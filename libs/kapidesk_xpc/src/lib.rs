@@ -73,6 +73,30 @@ pub struct SessionHandoffDescriptor {
     /// salts, 2FA, keypairs, and security options on every session.
     #[serde(default)]
     pub sync_config_json: Option<String>,
+    /// Monotonic config revision in `kapidesk-agent` at handoff time so the
+    /// worker only pulls subsequent live config reloads.
+    #[serde(default)]
+    pub config_gen: u64,
+    /// Monotonic temporary-password generation so concurrent handoffs never
+    /// roll back a rotated one-time password.
+    #[serde(default)]
+    pub temp_password_gen: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerConfigReload {
+    pub config_gen: u64,
+    #[serde(default)]
+    pub temp_password_gen: u64,
+    /// Authoritative JSON snapshot of `(Config, Config2)` so `--media-worker`
+    /// never clobbers `RustDesk2.toml` with a half-stale in-memory `Config2`.
+    #[serde(default)]
+    pub sync_config_json: Option<String>,
+    /// Current `voice-call-input` setting (`""` explicitly clears device selection).
+    #[serde(default)]
+    pub voice_call_input: String,
+    #[serde(default)]
+    pub temporary_password: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,10 +110,42 @@ pub enum XpcRpcRequest {
     WorkerSessionCount {
         worker_pid: u32,
         active_sessions: usize,
+        #[serde(default)]
+        remote_video_sessions: Option<usize>,
     },
     WorkerPullSession {
         worker_pid: u32,
         wait_ms: u64,
+        #[serde(default)]
+        last_config_gen: u64,
+    },
+    WorkerTempPasswordRotated {
+        worker_pid: u32,
+        new_password: String,
+    },
+    WorkerRuntimeState {
+        worker_pid: u32,
+        mouse_move_time: i64,
+        click_time: i64,
+        remote_modify_perm: Option<bool>,
+        remote_video_sessions: usize,
+    },
+    WorkerKeyUnconfirmed {
+        worker_pid: u32,
+    },
+    /// Direction 1: Mac A `--media-worker` claims an outbound SwitchSides UUID
+    /// registered earlier by Mac A's GUI (`Data::SwitchSidesRequest`).
+    WorkerClaimOutboundSwitchSides {
+        worker_pid: u32,
+        id: String,
+        uuid: String,
+    },
+    /// Direction 2: Mac B `--media-worker` registers a pending SwitchSides UUID
+    /// into `kapidesk-agent` before spawning Mac B's GUI with `--switch_uuid`.
+    WorkerInsertPendingSwitchSides {
+        worker_pid: u32,
+        id: String,
+        uuid: String,
     },
     Ping,
 }
@@ -100,6 +156,9 @@ pub enum XpcRpcResponse {
     Status(AgentStatus),
     Ack { ok: bool, message: String },
     SessionHandoff(Option<SessionHandoffDescriptor>),
+    ConfigReload(WorkerConfigReload),
+    TempPasswordSynced { temp_password_gen: u64 },
+    BoolResult { allowed: bool },
     Pong { agent_pid: u32 },
 }
 

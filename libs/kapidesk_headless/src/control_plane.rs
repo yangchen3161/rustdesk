@@ -13,12 +13,13 @@ use std::{
         io::{AsRawFd, FromRawFd, OwnedFd},
         net::UnixStream as StdUnixStream,
     },
-    path::Path,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -41,8 +42,10 @@ use kapidesk_xpc::{
 };
 use serde_json::{json, Value};
 
-use crate::media_supervisor::MediaSupervisor;
+use crate::media_supervisor::{MediaSupervisor, WorkerPullOutcome};
 use crate::rendezvous_mediator::RendezvousMediator;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 pub const ALLOWED_BUNDLE_EXECUTABLES: &[&str] = &[
     "RustDesk",
@@ -58,8 +61,114 @@ const OPTION_KAPI_AUTO_UNLOCK_PASSWORD_SET: &str = "kapi-auto-unlock-password-se
 
 static CONTROLLING_SESSION_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ROOT_SYNC_NOTIFY: Notify = Notify::const_new();
+static HWCODEC_PROBE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 lazy_static::lazy_static! {
     static ref CACHED_HWCODEC_CONFIG: Mutex<Option<String>> = Mutex::new(None);
+    static ref LAST_HWCODEC_PROBE: Mutex<Option<Instant>> = Mutex::new(None);
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct HwCodecFileConfig {
+    #[serde(default)]
+    config: String,
+}
+
+fn load_cached_hwcodec_from_disk() -> Option<String> {
+    let loaded: HwCodecFileConfig = hbb_common::config::common_load("_hwcodec");
+    if loaded.config.trim().is_empty() {
+        None
+    } else {
+        Some(loaded.config)
+    }
+}
+
+fn resolve_sibling_rustdesk_binary() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("RustDesk");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    crate::plists::active_app_bundle().join("Contents/MacOS/RustDesk")
+}
+
+/// Spawns `Contents/MacOS/RustDesk --check-hwcodec-config` detached so
+/// VideoToolbox capabilities are probed without linking VideoToolbox into
+/// pure-headless `kapidesk-agent`. Single-flight with 30s cooldown.
+fn spawn_hwcodec_probe_if_needed() {
+    {
+        let mut last = LAST_HWCODEC_PROBE.lock().unwrap();
+        if let Some(t) = *last {
+            if t.elapsed() < Duration::from_secs(30) {
+                return;
+            }
+        }
+        if HWCODEC_PROBE_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let bin = resolve_sibling_rustdesk_binary();
+    if !bin.is_file() {
+        HWCODEC_PROBE_IN_FLIGHT.store(false, Ordering::Release);
+        return;
+    }
+    std::thread::Builder::new()
+        .name("kapidesk-hwcodec-probe".to_owned())
+        .spawn(move || {
+            let mut cmd = Command::new(&bin);
+            cmd.arg("--check-hwcodec-config")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Ok(svc) = std::env::var(kapidesk_xpc::ENV_AGENT_MACH_SERVICE) {
+                if !svc.trim().is_empty() {
+                    cmd.env(kapidesk_xpc::ENV_AGENT_MACH_SERVICE, svc);
+                }
+            }
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    let start = Instant::now();
+                    let exit_status = loop {
+                        match child.try_wait() {
+                            Ok(Some(st)) => break Some(st),
+                            Ok(None) => {
+                                if start.elapsed() >= Duration::from_secs(30) {
+                                    log::warn!(
+                                        "[agent-ipc] --check-hwcodec-config timed out after 30s; killing pid={}",
+                                        child.id()
+                                    );
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    break None;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                            Err(err) => {
+                                log::warn!("[agent-ipc] --check-hwcodec-config wait error: {err}");
+                                break None;
+                            }
+                        }
+                    };
+                    if let Some(st) = exit_status {
+                        log::info!("[agent-ipc] --check-hwcodec-config exited: {st}");
+                        if let Some(disk_cfg) = load_cached_hwcodec_from_disk() {
+                            *CACHED_HWCODEC_CONFIG.lock().unwrap() = Some(disk_cfg);
+                        }
+                    }
+                }
+                Err(err) => {
+                    log::warn!("[agent-ipc] failed spawning --check-hwcodec-config: {err}");
+                }
+            }
+            HWCODEC_PROBE_IN_FLIGHT.store(false, Ordering::Release);
+        })
+        .ok();
 }
 
 fn scrub_auto_unlock_secret_options(map: &mut HashMap<String, String>) {
@@ -162,24 +271,115 @@ impl XpcServerHandler for AgentXpcHandler {
                     message: "registered".to_owned(),
                 }))
             }
-            XpcRpcRequest::WorkerSessionCount { .. } => {
+            XpcRpcRequest::WorkerSessionCount {
+                remote_video_sessions,
+                ..
+            } => {
                 if !sup.is_authorized_worker_pid(peer.pid) {
                     return Err(format!("unauthorized worker pid={}", peer.pid));
+                }
+                if let Some(v) = remote_video_sessions {
+                    sup.set_remote_video_sessions(v);
                 }
                 Ok(XpcRpcReply::json_only(XpcRpcResponse::Ack {
                     ok: true,
                     message: "ok".to_owned(),
                 }))
             }
-            XpcRpcRequest::WorkerPullSession { wait_ms, .. } => {
+            XpcRpcRequest::WorkerTempPasswordRotated { new_password, .. } => {
+                if !sup.is_authorized_worker_pid(peer.pid) {
+                    return Err(format!("unauthorized worker pid={}", peer.pid));
+                }
+                if !new_password.is_empty() {
+                    if let Ok(mut guard) = password_security::TEMPORARY_PASSWORD.write() {
+                        *guard = new_password;
+                    }
+                } else {
+                    password_security::update_temporary_password();
+                }
+                let new_gen = sup.bump_temp_password_gen();
+                Ok(XpcRpcReply::json_only(XpcRpcResponse::TempPasswordSynced {
+                    temp_password_gen: new_gen,
+                }))
+            }
+            XpcRpcRequest::WorkerRuntimeState {
+                mouse_move_time,
+                click_time,
+                remote_modify_perm,
+                remote_video_sessions,
+                ..
+            } => {
+                if !sup.is_authorized_worker_pid(peer.pid) {
+                    return Err(format!("unauthorized worker pid={}", peer.pid));
+                }
+                sup.update_worker_runtime_state(
+                    mouse_move_time,
+                    click_time,
+                    remote_modify_perm,
+                    remote_video_sessions,
+                );
+                Ok(XpcRpcReply::json_only(XpcRpcResponse::Ack {
+                    ok: true,
+                    message: "runtime state synced".to_owned(),
+                }))
+            }
+            XpcRpcRequest::WorkerKeyUnconfirmed { .. } => {
+                if !sup.is_authorized_worker_pid(peer.pid) {
+                    return Err(format!("unauthorized worker pid={}", peer.pid));
+                }
+                log::info!(
+                    "[xpc-agent] worker pid={} requested key re-confirmation; resetting key_confirmed",
+                    peer.pid
+                );
+                Config::set_key_confirmed(false);
+                RendezvousMediator::restart();
+                Ok(XpcRpcReply::json_only(XpcRpcResponse::Ack {
+                    ok: true,
+                    message: "key reconfirm scheduled".to_owned(),
+                }))
+            }
+            XpcRpcRequest::WorkerClaimOutboundSwitchSides { id, uuid, .. } => {
+                if !sup.is_authorized_worker_pid(peer.pid) {
+                    return Err(format!("unauthorized worker pid={}", peer.pid));
+                }
+                let allowed = uuid
+                    .parse::<Uuid>()
+                    .map(|parsed| sup.claim_outbound_switch_sides_uuid(&id, &parsed))
+                    .unwrap_or(false);
+                Ok(XpcRpcReply::json_only(XpcRpcResponse::BoolResult {
+                    allowed,
+                }))
+            }
+            XpcRpcRequest::WorkerInsertPendingSwitchSides { id, uuid, .. } => {
+                if !sup.is_authorized_worker_pid(peer.pid) {
+                    return Err(format!("unauthorized worker pid={}", peer.pid));
+                }
+                let allowed = uuid
+                    .parse::<Uuid>()
+                    .map(|parsed| sup.insert_pending_switch_sides_uuid(id, parsed))
+                    .unwrap_or(false);
+                Ok(XpcRpcReply::json_only(XpcRpcResponse::BoolResult {
+                    allowed,
+                }))
+            }
+            XpcRpcRequest::WorkerPullSession {
+                wait_ms,
+                last_config_gen,
+                ..
+            } => {
                 // Strictly bind WorkerPullSession to the exact spawned worker PID;
                 // never trust caller-supplied worker_pid in the JSON payload.
-                match sup.pull_session_for_worker(peer.pid, wait_ms)? {
-                    Some((desc, client_fd)) => Ok(XpcRpcReply::with_fd(
+                match sup.pull_session_or_reload_for_worker(peer.pid, wait_ms, last_config_gen)? {
+                    WorkerPullOutcome::Session(desc, client_fd) => Ok(XpcRpcReply::with_fd(
                         XpcRpcResponse::SessionHandoff(Some(desc)),
                         client_fd,
                     )),
-                    None => Ok(XpcRpcReply::json_only(XpcRpcResponse::SessionHandoff(None))),
+                    WorkerPullOutcome::ConfigReload(reload) => {
+                        Ok(XpcRpcReply::json_only(XpcRpcResponse::ConfigReload(reload)))
+                    }
+                    WorkerPullOutcome::Empty => {
+                        Ok(XpcRpcReply::json_only(XpcRpcResponse::SessionHandoff(None)))
+                    }
                 }
             }
         }
@@ -296,11 +496,15 @@ fn check_restart_needed(
     prev_rs: &[String],
     prev_ws: &str,
     prev_disable_udp: &str,
+    prev_insecure_tls: &str,
     prev_api: &str,
     prev_key: &str,
     prev_relay: &str,
 ) {
-    if prev_stop != Config::get_option("stop-service")
+    let tls_changed = prev_insecure_tls
+        != Config::get_option(base::config::keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK);
+    if tls_changed
+        || prev_stop != Config::get_option("stop-service")
         || prev_rs != Config::get_rendezvous_servers().as_slice()
         || prev_ws != Config::get_option(base::config::keys::OPTION_ALLOW_WEBSOCKET)
         || prev_disable_udp != Config::get_option(base::config::keys::OPTION_DISABLE_UDP)
@@ -308,6 +512,9 @@ fn check_restart_needed(
         || prev_key != Config::get_option("key")
         || prev_relay != Config::get_option("relay-server")
     {
+        if tls_changed {
+            hbb_common::tls::reset_tls_cache();
+        }
         RendezvousMediator::restart();
     }
 }
@@ -349,7 +556,7 @@ async fn handle_ipc_json(
             send_json(framed, &json!({"t": "NatType", "c": Config::get_nat_type()})).await?;
         }
         "VideoConnCount" => {
-            let n = MediaSupervisor::global().active_sessions();
+            let n = MediaSupervisor::global().remote_video_sessions();
             send_json(framed, &json!({"t": "VideoConnCount", "c": n})).await?;
         }
         "ControllingSessionCount" => {
@@ -363,20 +570,34 @@ async fn handle_ipc_json(
             send_json(framed, &json!({"t": "HasNoActiveConns", "c": empty})).await?;
         }
         "ControlPermissionsRemoteModify" => {
+            let perm = MediaSupervisor::global().worker_remote_modify_perm();
             send_json(
                 framed,
-                &json!({"t": "ControlPermissionsRemoteModify", "c": null}),
+                &json!({"t": "ControlPermissionsRemoteModify", "c": perm}),
             )
             .await?;
         }
+        "CheckHwcodec" => {
+            spawn_hwcodec_probe_if_needed();
+        }
         "HwCodecConfig" => match content {
             None | Some(Value::Null) => {
-                let cfg = CACHED_HWCODEC_CONFIG.lock().unwrap().clone();
+                let mut cfg = CACHED_HWCODEC_CONFIG.lock().unwrap().clone();
+                if cfg.is_none() {
+                    if let Some(disk_cfg) = load_cached_hwcodec_from_disk() {
+                        *CACHED_HWCODEC_CONFIG.lock().unwrap() = Some(disk_cfg.clone());
+                        cfg = Some(disk_cfg);
+                    }
+                }
                 send_json(framed, &json!({"t": "HwCodecConfig", "c": cfg})).await?;
             }
             Some(v) => {
                 if let Some(s) = v.as_str() {
                     *CACHED_HWCODEC_CONFIG.lock().unwrap() = Some(s.to_owned());
+                    let disk = HwCodecFileConfig {
+                        config: s.to_owned(),
+                    };
+                    hbb_common::config::common_store(&disk, "_hwcodec");
                 }
             }
         },
@@ -402,6 +623,7 @@ async fn handle_ipc_json(
                 {
                     Ok(Ok(ok)) => {
                         if is_mutation {
+                            MediaSupervisor::global().notify_config_reload();
                             notify_root_sync();
                         }
                         Ok(ok)
@@ -414,10 +636,12 @@ async fn handle_ipc_json(
             send_json(framed, &json!({"t": "TrustedDeviceResponse", "c": result})).await?;
         }
         "ClickTime" => {
-            send_json(framed, &json!({"t": "ClickTime", "c": 0})).await?;
+            let t = MediaSupervisor::global().worker_click_time();
+            send_json(framed, &json!({"t": "ClickTime", "c": t})).await?;
         }
         "MouseMoveTime" => {
-            send_json(framed, &json!({"t": "MouseMoveTime", "c": 0})).await?;
+            let t = MediaSupervisor::global().worker_mouse_move_time();
+            send_json(framed, &json!({"t": "MouseMoveTime", "c": t})).await?;
         }
         "Socks" => match content {
             None | Some(Value::Null) => {
@@ -431,6 +655,7 @@ async fn handle_ipc_json(
                         Config::set_socks(Some(s));
                     }
                     RendezvousMediator::restart();
+                    MediaSupervisor::global().notify_config_reload();
                     notify_root_sync();
                 }
             }
@@ -453,21 +678,32 @@ async fn handle_ipc_json(
                     let prev_rs = Config::get_rendezvous_servers();
                     let prev_ws = Config::get_option(base::config::keys::OPTION_ALLOW_WEBSOCKET);
                     let prev_udp = Config::get_option(base::config::keys::OPTION_DISABLE_UDP);
+                    let prev_insecure_tls = Config::get_option(
+                        base::config::keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK,
+                    );
                     let prev_api = Config::get_option("api-server");
                     let prev_key = Config::get_option("key");
                     let prev_relay = Config::get_option("relay-server");
-                    if let Err(err) = crate::trusted_devices_store::apply_options_update(map.clone()) {
-                        log::warn!("[agent-ipc] trusted-devices option update fallback: {err}");
-                        Config::set_options(map);
+                    if let Err(err) = crate::trusted_devices_store::apply_options_update(map) {
+                        log::warn!("[agent-ipc] options update rejected: {err}");
+                        send_json(
+                            framed,
+                            &json!({"t": "SecurityConfigError", "c": err.to_string()}),
+                        )
+                        .await?;
+                        return Ok(());
                     }
                     if config::option2bool("stop-service", &Config::get_option("stop-service")) {
                         MediaSupervisor::global().terminate_worker_if_running();
+                    } else {
+                        MediaSupervisor::global().notify_config_reload();
                     }
                     check_restart_needed(
                         &prev_stop,
                         &prev_rs,
                         &prev_ws,
                         &prev_udp,
+                        &prev_insecure_tls,
                         &prev_api,
                         &prev_key,
                         &prev_relay,
@@ -520,6 +756,10 @@ async fn handle_ipc_json(
                                     }
                                 }
                                 "hide_cm" => Some(password_security::hide_cm().to_string()),
+                                "voice-call-input" => {
+                                    let v = Config::get_option("voice-call-input");
+                                    if v.is_empty() { None } else { Some(v) }
+                                }
                                 "unlock-pin" => Some(Config::get_unlock_pin()),
                                 _ => None,
                             };
@@ -533,6 +773,15 @@ async fn handle_ipc_json(
                                 notify_root_sync();
                             } else if name == "temporary-password" {
                                 password_security::update_temporary_password();
+                                MediaSupervisor::global().bump_temp_password_gen();
+                                MediaSupervisor::global().notify_config_reload();
+                            } else if name == "voice-call-input" {
+                                let _ = Config::set_option(
+                                    "voice-call-input".to_owned(),
+                                    new_val.to_owned(),
+                                );
+                                MediaSupervisor::global().notify_config_reload();
+                                notify_root_sync();
                             } else if name == "permanent-password" {
                                 let ok = if Config::is_disable_change_permanent_password() {
                                     false
@@ -546,6 +795,7 @@ async fn handle_ipc_json(
                                         {
                                             revoke_trusted_devices_on_auth_change();
                                         }
+                                        MediaSupervisor::global().notify_config_reload();
                                         notify_root_sync();
                                     }
                                     updated
@@ -560,9 +810,11 @@ async fn handle_ipc_json(
                                 if changed {
                                     revoke_trusted_devices_on_auth_change();
                                 }
+                                MediaSupervisor::global().notify_config_reload();
                                 notify_root_sync();
                             } else if name == "unlock-pin" {
                                 Config::set_unlock_pin(new_val);
+                                MediaSupervisor::global().notify_config_reload();
                                 notify_root_sync();
                             }
                         }
@@ -592,11 +844,49 @@ async fn handle_ipc_json(
                     {
                         RendezvousMediator::restart();
                     }
+                    MediaSupervisor::global().notify_config_reload();
                     notify_root_sync();
                     send_json(framed, &json!({"t": "SyncConfig", "c": null})).await?;
                 }
             }
         },
+        "SwitchSidesRequest" => {
+            if let Some(id) = content.and_then(Value::as_str) {
+                let uuid = Uuid::new_v4();
+                MediaSupervisor::global().insert_outbound_switch_sides_uuid(id.to_owned(), uuid);
+                crate::hbbs_sync::register_switch_grant(uuid.to_string());
+                send_json(
+                    framed,
+                    &json!({"t": "SwitchSidesRequest", "c": uuid.to_string()}),
+                )
+                .await?;
+            }
+        }
+        "SwitchSidesUuid" => {
+            if let Some(arr) = content.and_then(Value::as_array) {
+                if arr.len() >= 3 {
+                    let uuid_str = arr[0].as_str().unwrap_or("").to_owned();
+                    let id = arr[1].as_str().unwrap_or("").to_owned();
+                    let action_val = arr[2].clone();
+                    let consume = action_val.as_str() == Some("Consume");
+                    let allowed = uuid_str
+                        .parse::<Uuid>()
+                        .map(|u| {
+                            if consume {
+                                MediaSupervisor::global().claim_pending_switch_sides_uuid(&id, &u)
+                            } else {
+                                MediaSupervisor::global().has_pending_switch_sides_uuid(&id, &u)
+                            }
+                        })
+                        .unwrap_or(false);
+                    send_json(
+                        framed,
+                        &json!({"t": "SwitchSidesUuid", "c": [uuid_str, id, action_val, allowed]}),
+                    )
+                    .await?;
+                }
+            }
+        }
         "TestRendezvousServer" => {
             crate::test_rendezvous_server();
         }

@@ -2866,7 +2866,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           sink: _macDockSink,
           peerPlatform: gFFI.ffiModel.pi.platform,
           isKeyboardOpen: _macKeyboardPanelOpen,
-          onDisconnect: () => unawaited(_closeRemoteSessionWithThumbnail()),
           onOpenFileTransfer: gFFI.ffiModel.permissions['file'] != false
               ? _openInSessionFileTransfer
               : null,
@@ -3191,8 +3190,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                           ? _openInSessionFileTransfer
                                           : null,
                                   onToggleRotation: _toggleForcedRotation,
-                                  onDisconnect: () => unawaited(
-                                      _closeRemoteSessionWithThumbnail()),
                                 ),
                               ],
                             ),

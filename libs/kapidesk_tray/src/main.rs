@@ -11,8 +11,11 @@ fn main() {}
 mod macos_main {
     use kapidesk_xpc::{active_agent_mach_service, send_rpc, XpcRpcRequest, XpcRpcResponse};
     use std::ffi::c_char;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::time::Duration;
 
     const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../res/mac-tray-dark-x2.png");
 
@@ -21,6 +24,7 @@ mod macos_main {
 
     extern "C" {
         fn geteuid() -> u32;
+        fn kapi_tray_activate_pid(pid: i32);
         fn kapi_tray_run(
             icon_bytes: *const u8,
             icon_len: usize,
@@ -96,27 +100,39 @@ mod macos_main {
         )
     }
 
-    /// Returns `true` when a non-helper GUI instance of `RustDesk` from `bundle`
-    /// is already running for the current user. When only `--media-worker` is running,
-    /// `open -a` would activate the background worker instead of launching the GUI,
-    /// so we pass `-n` whenever no GUI instance exists.
-    fn has_running_gui_instance(bundle: &Path) -> bool {
+    /// Returns `Some(pid)` when a non-helper GUI instance of `RustDesk` from `bundle`
+    /// is already running for the current user. Never invokes `/usr/bin/open -a` when
+    /// a GUI is already running because LaunchServices may deliver reopen events back
+    /// to `kapidesk-tray` (oldest process under bundle ID `work.kapi.kapidesk`), which
+    /// would cause an infinite reopen loop.
+    fn find_running_gui_pid(bundle: &Path) -> Option<i32> {
         let main_exe = bundle.join("Contents/MacOS/RustDesk");
         let main_exe_str = main_exe.to_string_lossy();
         let uid = unsafe { geteuid() };
         let Ok(out) = Command::new("/bin/ps")
-            .args(["-u", &uid.to_string(), "-o", "args="])
+            .args(["-u", &uid.to_string(), "-o", "pid=,args="])
             .output()
         else {
-            return false;
+            return None;
         };
         if !out.status.success() {
-            return false;
+            return None;
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
         for line in stdout.lines() {
             let trimmed = line.trim();
-            let Some(rest) = trimmed.strip_prefix(main_exe_str.as_ref()) else {
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let Some(pid_str) = parts.next() else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<i32>() else {
+                continue;
+            };
+            if pid <= 0 {
+                continue;
+            }
+            let cmdline = parts.next().unwrap_or("").trim_start();
+            let Some(rest) = cmdline.strip_prefix(main_exe_str.as_ref()) else {
                 continue;
             };
             if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
@@ -126,10 +142,32 @@ mod macos_main {
                 .split_whitespace()
                 .any(|arg| is_background_helper_arg(arg))
             {
-                return true;
+                return Some(pid);
             }
         }
-        false
+        None
+    }
+
+    /// Sends an empty `UrlLink` wake frame (`{"t":"UrlLink","c":""}`) to the GUI
+    /// process's `_url` Unix socket so a hidden main window is un-hidden and focused.
+    fn wake_running_gui_via_url_ipc() {
+        let uid = unsafe { geteuid() };
+        let payload = br#"{"t":"UrlLink","c":""}"#;
+        // BytesCodec framing: 1-byte length prefix when len <= 63 (matches hbb_common::bytes_codec)
+        if payload.len() > 63 {
+            return;
+        }
+        let header = (payload.len() as u8) << 2;
+        for app in ["KapiDesk", "RustDesk"] {
+            let path = format!("/tmp/{app}-{uid}/ipc_url");
+            let Ok(mut stream) = UnixStream::connect(&path) else {
+                continue;
+            };
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+            if stream.write_all(&[header]).is_ok() && stream.write_all(payload).is_ok() {
+                return;
+            }
+        }
     }
 
     extern "C" fn on_poll_status(
@@ -175,13 +213,21 @@ mod macos_main {
 
     extern "C" fn on_open_app() {
         let bundle = resolve_app_bundle();
-        let mut cmd = Command::new("/usr/bin/open");
-        if !has_running_gui_instance(&bundle) {
-            cmd.arg("-n");
+        if let Some(pid) = find_running_gui_pid(&bundle) {
+            // Directly activate the existing GUI PID and send an empty _url wake
+            // instead of invoking `/usr/bin/open -a` (which could loop back to tray).
+            unsafe {
+                kapi_tray_activate_pid(pid);
+            }
+            wake_running_gui_via_url_ipc();
+            return;
         }
-        cmd.arg("-a").arg(&bundle);
         // Runs on GCD background queue; `.status()` reaps child immediately (zero zombies).
-        let _ = cmd.status();
+        let _ = Command::new("/usr/bin/open")
+            .arg("-n")
+            .arg("-a")
+            .arg(&bundle)
+            .status();
     }
 
     extern "C" fn on_stop_service() {

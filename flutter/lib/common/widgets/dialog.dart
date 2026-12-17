@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_connection_dialogs.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
@@ -1359,17 +1361,38 @@ void showWaitUacDialog(
   dialogManager.dismissAll();
   dialogManager.show(
       tag: '$sessionId-wait-uac',
-      (setState, close, context) => CustomAlertDialog(
-            title: null,
-            content: msgboxContent(type, 'Wait', 'wait_accept_uac_tip'),
-            actions: [
-              dialogButton(
-                'OK',
-                icon: Icon(Icons.done_rounded),
-                onPressed: close,
-              ),
-            ],
-          ));
+      (setState, close, context) {
+        if (isDesktop && shouldUseKapiMacDesktopUi()) {
+          return CustomAlertDialog(
+            content: const SizedBox.shrink(),
+            onCancel: close,
+            customDialog: KapiMinimalStatusDialog(
+              key: const Key('kapi_wait_uac_status_dialog'),
+              icon: Icons.hourglass_top_rounded,
+              title: translate('Wait'),
+              message: translate('wait_accept_uac_tip'),
+              actions: [
+                KapiStatusDialogAction(
+                  label: translate('OK'),
+                  primary: true,
+                  onPressed: close,
+                ),
+              ],
+            ),
+          );
+        }
+        return CustomAlertDialog(
+          title: null,
+          content: msgboxContent(type, 'Wait', 'wait_accept_uac_tip'),
+          actions: [
+            dialogButton(
+              'OK',
+              icon: Icon(Icons.done_rounded),
+              onPressed: close,
+            ),
+          ],
+        );
+      });
 }
 
 // Another username && password dialog?
@@ -1560,6 +1583,37 @@ void showOnBlockDialog(
       showRequestElevationDialog(sessionId, dialogManager);
     }
 
+    if (isDesktop && shouldUseKapiMacDesktopUi()) {
+      final resolvedTitle = translate(title).trim();
+      final conciseMsg = translate(text).trim();
+      return CustomAlertDialog(
+        content: const SizedBox.shrink(),
+        onSubmit: submit,
+        onCancel: close,
+        customDialog: KapiMinimalStatusDialog(
+          key: const Key('kapi_uac_block_status_dialog'),
+          icon: Icons.admin_panel_settings_rounded,
+          title: resolvedTitle.isNotEmpty
+              ? resolvedTitle
+              : translate('Request Elevation'),
+          message: conciseMsg.isNotEmpty && conciseMsg != resolvedTitle
+              ? conciseMsg
+              : null,
+          actions: [
+            KapiStatusDialogAction(
+              label: translate('Wait'),
+              onPressed: close,
+            ),
+            KapiStatusDialogAction(
+              label: translate('Request Elevation'),
+              primary: true,
+              onPressed: submit,
+            ),
+          ],
+        ),
+      );
+    }
+
     return CustomAlertDialog(
       title: null,
       content: msgboxContent(type, title,
@@ -1580,6 +1634,39 @@ void showElevationError(SessionID sessionId, String type, String title,
     void submit() {
       close();
       showRequestElevationDialog(sessionId, dialogManager);
+    }
+
+    if (isDesktop && shouldUseKapiMacDesktopUi()) {
+      final resolvedTitle = translate(title).trim();
+      final conciseMsg = translate(text).trim();
+      return CustomAlertDialog(
+        content: const SizedBox.shrink(),
+        onSubmit: text != 'No permission' ? submit : close,
+        onCancel: close,
+        customDialog: KapiMinimalStatusDialog(
+          key: const Key('kapi_elevation_error_status_dialog'),
+          icon: Icons.error_outline_rounded,
+          iconColor: KapiDesktopPalette.of(context).danger,
+          title:
+              resolvedTitle.isNotEmpty ? resolvedTitle : translate('Error'),
+          message: conciseMsg.isNotEmpty && conciseMsg != resolvedTitle
+              ? conciseMsg
+              : null,
+          actions: [
+            KapiStatusDialogAction(
+              label: translate('Cancel'),
+              primary: text == 'No permission',
+              onPressed: close,
+            ),
+            if (text != 'No permission')
+              KapiStatusDialogAction(
+                label: translate('Retry'),
+                primary: true,
+                onPressed: submit,
+              ),
+          ],
+        ),
+      );
     }
 
     return CustomAlertDialog(
@@ -1603,6 +1690,19 @@ void showWaitAcceptDialog(SessionID sessionId, String type, String title,
   dialogManager.show((setState, close, context) {
     onCancel() {
       dialogManager.closeSession();
+    }
+
+    if (isDesktop && shouldUseKapiMacDesktopUi()) {
+      final statusText = translate(text.trim().isNotEmpty ? text : title);
+      return CustomAlertDialog(
+        content: const SizedBox.shrink(),
+        onCancel: onCancel,
+        customDialog: KapiMinimalLoadingCard(
+          text: statusText,
+          showCancel: true,
+          onCancel: onCancel,
+        ),
+      );
     }
 
     return CustomAlertDialog(
