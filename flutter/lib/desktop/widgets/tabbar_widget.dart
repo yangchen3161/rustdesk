@@ -580,8 +580,12 @@ class _DesktopTabState extends State<DesktopTab>
   Widget build(BuildContext context) {
     return Column(children: [
       Obx(() {
+        // Read `stateGlobal.showTabBar` unconditionally before checking
+        // `widget.hideTabBar` so GetX Obx never throws on short-circuit in
+        // single-client CM / PiP fresh mounts (which renders a grey ErrorWidget).
+        final showTabBar = stateGlobal.showTabBar.isTrue;
         if (!widget.hideTabBar &&
-            stateGlobal.showTabBar.isTrue &&
+            showTabBar &&
             !(kUseCompatibleUiMode && isHideSingleItem())) {
           final isDropHighlighted = widget.dropHighlight?.value == true;
           if (widget.customBarBuilder != null) {

@@ -1373,6 +1373,97 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets(
+        'DesktopTab freshly mounted with hideTabBar=true (CM single-client / PiP) does not throw GetX Obx error and preserves page state across hideTabBar toggles',
+        (tester) async {
+      final ctrl = DesktopTabController(tabType: DesktopTabType.cm);
+      var pageInitCount = 0;
+      ctrl.add(TabInfo(
+        key: 'client-1',
+        label: 'MacBook Pro',
+        closable: false,
+        page: _MountCounterWidget(
+          key: const Key('cm_tab_page_marker'),
+          label: 'cm-ok',
+          onMount: () => pageInitCount++,
+        ),
+      ));
+
+      await tester.binding.setSurfaceSize(kKapiCmEdgeEarWindowSize);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      // Fresh mount directly with hideTabBar: true (mirrors single-client CM startup).
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DesktopTab(
+              controller: ctrl,
+              hideTabBar: true,
+              showTitle: false,
+              showMaximize: false,
+              showMinimize: true,
+              showClose: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(tester.takeException(), isNull);
+      expect(find.byType(ErrorWidget), findsNothing);
+      expect(find.byKey(const Key('cm_tab_page_marker')), findsOneWidget);
+      expect(pageInitCount, 1);
+
+      // Toggling hideTabBar true -> false -> true (e.g. opening/closing CM chat or PiP)
+      // must keep Expanded/PageView mounted at the same Column slot without recreating page state.
+      await tester.binding.setSurfaceSize(kConnectionManagerWindowSizeOpenChat);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DesktopTab(
+              controller: ctrl,
+              hideTabBar: false,
+              showTitle: false,
+              showMaximize: false,
+              showMinimize: true,
+              showClose: true,
+              customBarBuilder: (_) =>
+                  const SizedBox(key: Key('cm_test_custom_bar')),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(tester.takeException(), isNull);
+      expect(find.byType(ErrorWidget), findsNothing);
+      expect(find.byKey(const Key('cm_test_custom_bar')), findsOneWidget);
+      expect(find.byKey(const Key('cm_tab_page_marker')), findsOneWidget);
+      expect(pageInitCount, 1);
+
+      await tester.binding.setSurfaceSize(kKapiCmEdgeEarWindowSize);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DesktopTab(
+              controller: ctrl,
+              hideTabBar: true,
+              showTitle: false,
+              showMaximize: false,
+              showMinimize: true,
+              showClose: true,
+              customBarBuilder: (_) =>
+                  const SizedBox(key: Key('cm_test_custom_bar')),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(tester.takeException(), isNull);
+      expect(find.byType(ErrorWidget), findsNothing);
+      expect(find.byKey(const Key('cm_test_custom_bar')), findsNothing);
+      expect(find.byKey(const Key('cm_tab_page_marker')), findsOneWidget);
+      expect(pageInitCount, 1);
+    });
+
     test('OverlayDialogManager.closeSession routes to isolated callback', () {
       var isolatedClosed = 0;
       final mgr = OverlayDialogManager();
@@ -1892,6 +1983,7 @@ class _MountCounterWidget extends StatefulWidget {
   final VoidCallback onMount;
 
   const _MountCounterWidget({
+    super.key,
     required this.label,
     required this.onMount,
   });
