@@ -50,33 +50,38 @@ typedef PreferredOrientationsApplier = Future<void> Function(
   List<DeviceOrientation> orientations,
 );
 
-/// UU-aligned mobile rotation controller.
+/// Mobile remote rotation controller that respects OS rotation lock by default.
 ///
 /// Key capabilities:
-/// 1. `autoGravity`: tracks the native accelerometer/orientation sensor so the
-///    remote session smoothly rotates into landscape even when iOS/Android OS
-///    Portrait Orientation Lock is turned on.
+/// 1. `followSystem` (default): defers orientation to the OS (`const []`) and
+///    never activates hardware gravity/accelerometer bypass sensors, so iOS
+///    Portrait Orientation Lock and Android Auto-Rotate OFF are strictly obeyed.
 /// 2. Non-trapping one-shot manual rotation: tapping the "旋转" button in
-///    `autoGravity` applies a temporary override (showing a subtle `临时横屏` /
-///    `临时竖屏` badge) that automatically releases as soon as the user
-///    physically rotates the device into a different orientation, or when the
-///    user taps "旋转" again.
+///    `followSystem` applies a temporary override (showing a subtle `临时横屏` /
+///    `临时竖屏` badge) so users can rotate on demand even with OS rotation lock
+///    enabled. Tapping "旋转" again (or tapping the temporary badge) actively
+///    rotates back to the previous orientation and then hands control back to
+///    the OS (`const []`) after a brief settle delay.
 /// 3. Explicit `lockLandscape` / `lockPortrait` policies for users who prefer a
 ///    fixed screen orientation.
 class MacOrientationController extends ChangeNotifier {
   static const MethodChannel _defaultChannel =
       MethodChannel('com.orbilume.lumedesk/device_orientation');
+  static const Duration _defaultReleaseSettleDelay =
+      Duration(milliseconds: 350);
   static MacOrientationController? _activeDefaultOwner;
 
   final MethodChannel _channel;
   final PreferredOrientationsApplier _applyPreferredOrientations;
   final bool _enableNativeSensor;
   final bool _usesDefaultChannel;
+  final Duration _releaseSettleDelay;
 
   MacOrientationPolicy _policy;
-  PhysicalDeviceOrientation? _physicalOrientation;
   Orientation? _temporaryManualOverride;
-  PhysicalDeviceOrientation? _overrideOriginPhysical;
+  Orientation? _overrideOriginUi;
+  Orientation? _pendingReleaseTarget;
+  Timer? _releaseSettleTimer;
   List<DeviceOrientation>? _lastApplied;
   bool _started = false;
   bool _disposed = false;
@@ -84,23 +89,24 @@ class MacOrientationController extends ChangeNotifier {
   int _opGen = 0;
 
   MacOrientationController({
-    MacOrientationPolicy initialPolicy = MacOrientationPolicy.autoGravity,
+    MacOrientationPolicy initialPolicy = MacOrientationPolicy.followSystem,
     MethodChannel? channel,
     PreferredOrientationsApplier? applyPreferredOrientations,
     bool? enableNativeSensor,
+    Duration releaseSettleDelay = _defaultReleaseSettleDelay,
   })  : _policy = initialPolicy,
         _channel = channel ?? _defaultChannel,
         _usesDefaultChannel = channel == null,
         _applyPreferredOrientations =
             applyPreferredOrientations ?? SystemChrome.setPreferredOrientations,
         _enableNativeSensor =
-            enableNativeSensor ?? (!kIsWeb && (Platform.isIOS || Platform.isAndroid));
+            enableNativeSensor ?? (!kIsWeb && (Platform.isIOS || Platform.isAndroid)),
+        _releaseSettleDelay = releaseSettleDelay;
 
   bool get _ownsChannel =>
       !_usesDefaultChannel || identical(_activeDefaultOwner, this);
 
   MacOrientationPolicy get policy => _policy;
-  PhysicalDeviceOrientation? get physicalOrientation => _physicalOrientation;
   Orientation? get temporaryManualOverride => _temporaryManualOverride;
   bool get hasTemporaryOverride => _temporaryManualOverride != null;
   bool get isStarted => _started;
@@ -113,8 +119,8 @@ class MacOrientationController extends ChangeNotifier {
 
   String get policyLabel {
     switch (_policy) {
-      case MacOrientationPolicy.autoGravity:
-        return '自动重力';
+      case MacOrientationPolicy.followSystem:
+        return '跟随系统';
       case MacOrientationPolicy.lockLandscape:
         return '锁定横屏';
       case MacOrientationPolicy.lockPortrait:
@@ -122,19 +128,17 @@ class MacOrientationController extends ChangeNotifier {
     }
   }
 
-  /// Starts native sensor listening (when in `autoGravity`) and enforces the
+  /// Ensures any legacy native gravity sensor is stopped and enforces the
   /// initial preferred orientations.
   Future<void> start() async {
     if (_disposed || _started) return;
     _started = true;
     final gen = ++_opGen;
+    _cancelReleaseSettleTimer();
     if (_usesDefaultChannel) {
       _activeDefaultOwner = this;
     }
-    if (_enableNativeSensor) {
-      _channel.setMethodCallHandler(_handleNativeCall);
-    }
-    await _syncNativeSensorState(gen);
+    await _ensureNativeSensorStopped();
     if (_disposed || gen != _opGen || !_ownsChannel) return;
     await _applyCurrentEffectiveOrientations(force: true, expectedGen: gen);
   }
@@ -143,40 +147,49 @@ class MacOrientationController extends ChangeNotifier {
   Future<void> setPolicy(MacOrientationPolicy next) async {
     if (_disposed) return;
     final gen = ++_opGen;
+    _cancelReleaseSettleTimer();
+    final restoreUi =
+        next == MacOrientationPolicy.followSystem && _temporaryManualOverride != null
+            ? _overrideOriginUi
+            : null;
     final changed = _policy != next || _temporaryManualOverride != null;
     _policy = next;
     _temporaryManualOverride = null;
-    _overrideOriginPhysical = null;
-    if (next != MacOrientationPolicy.autoGravity) {
-      _physicalOrientation = null;
-    }
+    _overrideOriginUi = null;
     if (changed) {
       notifyListeners();
     }
-    await _syncNativeSensorState(gen);
-    if (_disposed || gen != _opGen || !_ownsChannel) return;
+    if (restoreUi != null) {
+      await _releaseToSystemViaNudge(restoreUi, expectedGen: gen);
+      return;
+    }
     await _applyCurrentEffectiveOrientations(expectedGen: gen);
   }
 
-  /// Clears any active one-shot manual override and returns immediately to
-  /// following physical gravity.
+  /// Clears any active one-shot manual override, rotates back to the pre-override
+  /// orientation if known (so iOS/Android with OS rotation lock enabled do not
+  /// remain stranded in landscape), and hands orientation control back to OS.
   Future<void> clearTemporaryOverride() async {
     if (_disposed || _temporaryManualOverride == null) return;
     final gen = ++_opGen;
+    _cancelReleaseSettleTimer();
+    final restoreUi = _overrideOriginUi;
     _temporaryManualOverride = null;
-    _overrideOriginPhysical = null;
+    _overrideOriginUi = null;
     notifyListeners();
+    if (restoreUi != null) {
+      await _releaseToSystemViaNudge(restoreUi, expectedGen: gen);
+      return;
+    }
     await _applyCurrentEffectiveOrientations(expectedGen: gen);
   }
 
   /// Handles tapping the quick "旋转" button on the portrait dock or landscape
   /// quick rail without trapping the user in a permanent lock.
   ///
-  /// - In `autoGravity`: toggles a one-shot temporary override against
-  ///   [currentUiOrientation]; tapping again when returning toward the device's
-  ///   confirmed physical orientation releases the override completely. When
-  ///   the device is flat (`_physicalOrientation == null`), enforces [target]
-  ///   actively so the screen actually rotates back instead of staying stuck.
+  /// - In `followSystem`: toggles a one-shot temporary override against the
+  ///   effective orientation; tapping again to return to the pre-override
+  ///   orientation actively rotates back and releases control to the OS.
   /// - In `lockLandscape` / `lockPortrait`: flips between the two locked modes
   ///   and returns the newly active [MacOrientationPolicy] so the caller can
   ///   persist it if desired.
@@ -194,62 +207,36 @@ class MacOrientationController extends ChangeNotifier {
     }
 
     final gen = ++_opGen;
-    // autoGravity: one-shot temporary manual override.
-    final target = currentUiOrientation == Orientation.portrait
+    final pendingRelease = _pendingReleaseTarget;
+    _cancelReleaseSettleTimer();
+    final effectiveCurrent =
+        _temporaryManualOverride ?? pendingRelease ?? currentUiOrientation;
+    final target = effectiveCurrent == Orientation.portrait
         ? Orientation.landscape
         : Orientation.portrait;
-    final physicalUi = _physicalOrientation?.uiOrientation;
-    if (_temporaryManualOverride != null &&
-        physicalUi != null &&
-        physicalUi == target) {
+    if (_temporaryManualOverride != null && _overrideOriginUi == target) {
       _temporaryManualOverride = null;
-      _overrideOriginPhysical = null;
-    } else {
-      _temporaryManualOverride = target;
-      _overrideOriginPhysical = _physicalOrientation;
+      _overrideOriginUi = null;
+      notifyListeners();
+      await _releaseToSystemViaNudge(target, expectedGen: gen);
+      return _policy;
     }
+
+    _temporaryManualOverride = target;
+    _overrideOriginUi = pendingRelease ?? currentUiOrientation;
     notifyListeners();
     await _applyCurrentEffectiveOrientations(expectedGen: gen);
     return _policy;
   }
 
-  /// Processes a confirmed physical orientation event from the native sensor
-  /// (also exposed for direct unit testing).
+  /// Legacy no-op hook retained only for compatibility; physical gravity sensor
+  /// events must never override OS rotation lock.
   @visibleForTesting
   Future<void> handlePhysicalOrientationChanged(
     PhysicalDeviceOrientation next,
   ) async {
-    if (_disposed) return;
-    final previousPhysical = _physicalOrientation;
-    _physicalOrientation = next;
-
-    if (_policy != MacOrientationPolicy.autoGravity) {
-      if (previousPhysical != next) {
-        notifyListeners();
-      }
-      return;
-    }
-
-    var stateChanged = previousPhysical != next;
-    if (_temporaryManualOverride != null) {
-      // Auto-release the temporary manual override as soon as the physical
-      // device meaningfully rotates away from the origin orientation (or aligns
-      // with the overridden axis after rotating physically).
-      final origin = _overrideOriginPhysical;
-      final movedAwayFromOrigin = origin != null && next != origin;
-      final alignedWithoutOrigin =
-          origin == null && next.uiOrientation == _temporaryManualOverride;
-      if (movedAwayFromOrigin || alignedWithoutOrigin) {
-        _temporaryManualOverride = null;
-        _overrideOriginPhysical = null;
-        stateChanged = true;
-      }
-    }
-
-    if (stateChanged) {
-      notifyListeners();
-    }
-    await _applyCurrentEffectiveOrientations();
+    // Intentionally ignored so iOS Portrait Orientation Lock and Android
+    // Auto-Rotate OFF are strictly respected.
   }
 
   /// Computes the target [DeviceOrientation] list for the current state.
@@ -265,7 +252,7 @@ class MacOrientationController extends ChangeNotifier {
         return const [
           DeviceOrientation.portraitUp,
         ];
-      case MacOrientationPolicy.autoGravity:
+      case MacOrientationPolicy.followSystem:
         final override = _temporaryManualOverride;
         if (override == Orientation.landscape) {
           return const [
@@ -278,42 +265,64 @@ class MacOrientationController extends ChangeNotifier {
             DeviceOrientation.portraitUp,
           ];
         }
-        final physical = _physicalOrientation;
-        if (physical == null) {
-          return const [];
-        }
-        return [physical.deviceOrientation];
+        return const [];
     }
   }
 
-  Future<dynamic> _handleNativeCall(MethodCall call) async {
-    if (_disposed) return null;
-    if (call.method == 'onOrientationChanged') {
-      final args = call.arguments;
-      final raw = args is Map ? args['orientation']?.toString() : null;
-      final parsed = parsePhysicalDeviceOrientation(raw);
-      if (parsed != null) {
-        await handlePhysicalOrientationChanged(parsed);
-      }
-    }
-    return null;
+  List<DeviceOrientation> _orientationsForUi(Orientation ui) {
+    return ui == Orientation.landscape
+        ? const [
+            DeviceOrientation.landscapeLeft,
+            DeviceOrientation.landscapeRight,
+          ]
+        : const [
+            DeviceOrientation.portraitUp,
+          ];
   }
 
-  Future<void> _syncNativeSensorState(int expectedGen) async {
-    if (!_started || !_enableNativeSensor || _disposed || !_ownsChannel) return;
+  void _cancelReleaseSettleTimer() {
+    _releaseSettleTimer?.cancel();
+    _releaseSettleTimer = null;
+    _pendingReleaseTarget = null;
+  }
+
+  Future<void> _releaseToSystemViaNudge(
+    Orientation targetUi, {
+    required int expectedGen,
+  }) async {
+    if (_disposed || expectedGen != _opGen || !_ownsChannel) return;
+    _pendingReleaseTarget = targetUi;
+    final nudge = _orientationsForUi(targetUi);
+    _lastApplied = List<DeviceOrientation>.unmodifiable(nudge);
     try {
-      if (_policy == MacOrientationPolicy.autoGravity) {
-        await _channel.invokeMethod<bool>('start');
-        if (_disposed || expectedGen != _opGen || !_ownsChannel) return;
-        final raw = await _channel.invokeMethod<String>('getLastOrientation');
-        if (_disposed || expectedGen != _opGen || !_ownsChannel) return;
-        final parsed = parsePhysicalDeviceOrientation(raw);
-        if (parsed != null) {
-          _physicalOrientation = parsed;
-        }
-      } else {
-        await _channel.invokeMethod<void>('stop');
+      await _applyPreferredOrientations(nudge);
+    } catch (_) {
+      // Ignore platform orientation failures in headless/test environments.
+    }
+    if (_disposed || expectedGen != _opGen || !_ownsChannel) {
+      if (expectedGen == _opGen && _pendingReleaseTarget == targetUi) {
+        _pendingReleaseTarget = null;
       }
+      return;
+    }
+    if (_releaseSettleDelay <= Duration.zero) {
+      _pendingReleaseTarget = null;
+      await _applyCurrentEffectiveOrientations(expectedGen: expectedGen);
+      return;
+    }
+    _releaseSettleTimer = Timer(_releaseSettleDelay, () {
+      _releaseSettleTimer = null;
+      _pendingReleaseTarget = null;
+      if (_disposed || expectedGen != _opGen || !_ownsChannel) return;
+      unawaited(_applyCurrentEffectiveOrientations(expectedGen: expectedGen));
+    });
+  }
+
+  Future<void> _ensureNativeSensorStopped() async {
+    if (!_started || !_enableNativeSensor || _disposed || !_ownsChannel) return;
+    _channel.setMethodCallHandler(null);
+    try {
+      await _channel.invokeMethod<void>('stop');
     } catch (_) {
       // Gracefully ignore when channel is unavailable (desktop/tests/simulators).
     }
@@ -337,18 +346,22 @@ class MacOrientationController extends ChangeNotifier {
     }
   }
 
-  /// Stops native sensor updates and optionally restores unrestricted system
+  /// Stops orientation overrides and optionally restores unrestricted system
   /// orientations when the owning remote session closes.
   Future<void> stopAndDispose({bool restoreSystemOrientations = true}) async {
     if (_disposed) return;
     _disposed = true;
     _opGen++;
+    final restoreOrigin =
+        _temporaryManualOverride != null ? _overrideOriginUi : null;
+    _cancelReleaseSettleTimer();
     final hadOwnership = _ownsChannel;
     if (_usesDefaultChannel && hadOwnership) {
       _activeDefaultOwner = null;
     }
     await _stopInternal(
       restoreSystemOrientations: restoreSystemOrientations && hadOwnership,
+      restoreOriginUi: restoreOrigin,
       hadOwnership: hadOwnership,
     );
     _disposeSuperOnce();
@@ -356,6 +369,7 @@ class MacOrientationController extends ChangeNotifier {
 
   Future<void> _stopInternal({
     required bool restoreSystemOrientations,
+    Orientation? restoreOriginUi,
     required bool hadOwnership,
   }) async {
     final wasStarted = _started;
@@ -368,9 +382,16 @@ class MacOrientationController extends ChangeNotifier {
     }
     if (restoreSystemOrientations &&
         (!_usesDefaultChannel || _activeDefaultOwner == null)) {
-      try {
-        await _applyPreferredOrientations(const []);
-      } catch (_) {}
+      if (restoreOriginUi != null) {
+        try {
+          await _applyPreferredOrientations(_orientationsForUi(restoreOriginUi));
+        } catch (_) {}
+      }
+      if (!_usesDefaultChannel || _activeDefaultOwner == null) {
+        try {
+          await _applyPreferredOrientations(const []);
+        } catch (_) {}
+      }
     }
   }
 
@@ -385,6 +406,7 @@ class MacOrientationController extends ChangeNotifier {
     if (!_disposed) {
       _disposed = true;
       _opGen++;
+      _cancelReleaseSettleTimer();
       final hadOwnership = _ownsChannel;
       if (_usesDefaultChannel && hadOwnership) {
         _activeDefaultOwner = null;

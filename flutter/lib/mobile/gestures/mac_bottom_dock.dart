@@ -1839,15 +1839,15 @@ Future<void> showMacActionDrawer({
                   child: Row(
                     children: [
                       _segmentTab(
-                        label: '自动重力',
+                        label: '跟随系统',
                         selected: cfg.orientationPolicy ==
-                            MacOrientationPolicy.autoGravity,
+                            MacOrientationPolicy.followSystem,
                         onTap: () {
                           unawaited(store.update(cfg.copyWith(
                               orientationPolicy:
-                                  MacOrientationPolicy.autoGravity)));
+                                  MacOrientationPolicy.followSystem)));
                           onSetOrientationPolicy
-                              ?.call(MacOrientationPolicy.autoGravity);
+                              ?.call(MacOrientationPolicy.followSystem);
                           setSheetState(() => localTempOrientationLabel = null);
                         },
                       ),

@@ -164,10 +164,10 @@ enum MacCursorVisibilityMode {
   alwaysVisible,
 }
 
-/// Mobile remote screen rotation policy aligned with UU Remote.
+/// Mobile remote screen rotation policy.
 enum MacOrientationPolicy {
-  /// Follow physical gravity sensor even when OS Portrait Orientation Lock is enabled.
-  autoGravity,
+  /// Follow OS orientation and strictly respect iOS/Android system rotation lock.
+  followSystem,
 
   /// Always hold landscape (supports both left/right landscape sides).
   lockLandscape,
@@ -265,7 +265,7 @@ class MacGestureConfig {
     this.showVirtualMouseButtons = false,
     this.enableDirectTouchMagnifier = false,
     this.autoCopyOnMagnifierSelectMacOs = false,
-    this.orientationPolicy = MacOrientationPolicy.autoGravity,
+    this.orientationPolicy = MacOrientationPolicy.followSystem,
     this.hapticsEnabled = true,
     this.showPerfCapsule = true,
     this.showFloatingMacros = false,
@@ -446,9 +446,11 @@ class MacGestureConfig {
       orElse: () => MacCursorVisibilityMode.smartAuto,
     );
     final policyName = json['orientationPolicy'];
+    // Legacy `autoGravity` configs automatically migrate to `followSystem` so
+    // existing users respect the OS rotation lock immediately.
     final orientationPolicy = MacOrientationPolicy.values.firstWhere(
       (e) => e.name == policyName,
-      orElse: () => MacOrientationPolicy.autoGravity,
+      orElse: () => MacOrientationPolicy.followSystem,
     );
     final keepaliveName = json['keepaliveMode'];
     final keepaliveMode = MobileKeepaliveMode.values.firstWhere(
@@ -796,14 +798,26 @@ const double kMobileImeBottomOverscrollLandscape = 72.0;
 
 /// Resolves the allowed vertical bottom overscroll for the current keyboard state.
 ///
-/// Only active when the unified keyboard panel is open on the system IME tab;
-/// returns `0.0` when closed or in virtual PC keyboard mode so no black gap appears.
+/// In portrait mode this is only active on the system IME tab (since the PC
+/// keyboard shrinks the viewport directly). In landscape overlay mode, when
+/// [landscapeOverlayHeight] > 0, the remote canvas stays full-height beneath the
+/// floating keyboard/IME bar so the overscroll unlocks panning up clear of the
+/// overlaid height.
 double mobileKeyboardBottomOverscroll({
   required bool isKeyboardPanelOpen,
   required bool isImeTab,
   required bool isLandscape,
+  double landscapeOverlayHeight = 0.0,
 }) {
-  if (!isKeyboardPanelOpen || !isImeTab) {
+  if (!isKeyboardPanelOpen) {
+    return 0.0;
+  }
+  if (isLandscape && landscapeOverlayHeight > 0.0) {
+    return isImeTab
+        ? landscapeOverlayHeight + kMobileImeBottomOverscrollLandscape
+        : landscapeOverlayHeight;
+  }
+  if (!isImeTab) {
     return 0.0;
   }
   return isLandscape

@@ -119,10 +119,29 @@ class _RecordingSink implements MacGestureActionSink {
       hints.add(message);
 }
 
+class _FixedInsetCanvasModel extends CanvasModel {
+  _FixedInsetCanvasModel(super.parent,
+      {required this.fullSize, required this.insetBottom});
+
+  final Size fullSize;
+  final double insetBottom;
+
+  @override
+  Size getSize({bool ignoreBottomInset = false}) {
+    return Size(
+      fullSize.width,
+      ignoreBottomInset ? fullSize.height : fullSize.height - insetBottom,
+    );
+  }
+}
+
 class _CanvasSession extends Fake implements FFI {
-  _CanvasSession(double displayHeight) {
+  _CanvasSession(double displayHeight, {CanvasModel Function(FFI)? buildCanvas}) {
     ffiModel = _CanvasPeer(this, displayHeight)
       ..pi.platform = kPeerPlatformMacOS;
+    canvasModel = buildCanvas != null
+        ? buildCanvas(this)
+        : CanvasModel(WeakReference(this));
   }
 
   @override
@@ -134,7 +153,7 @@ class _CanvasSession extends Fake implements FFI {
   @override
   late final cursorModel = CursorModel(WeakReference(this));
   @override
-  late final canvasModel = CanvasModel(WeakReference(this));
+  late final CanvasModel canvasModel;
 }
 
 class _CanvasPeer extends FfiModel {
@@ -1389,17 +1408,38 @@ void main() {
         await tester.tap(find.text('电脑键盘'));
         await tester.pumpAndSettle();
         final rect = tester.getRect(panel);
-        expect(rect.bottomRight, Offset(size.width, size.height));
-        expect(rect.width, size.width);
-        expect(rect.height - headerHeight - (landscape ? 186 : 278), bottom);
-        expect(tester.getBottomRight(find.byType(PageView)).dy,
-            lessThanOrEqualTo(size.height - bottom));
-        expect(
-            MacKeyboardPanel.estimatedPcKeyboardHeight(
-              MediaQuery.orientationOf(tester.element(panel)),
-              bottomSafeInset: bottom,
-            ),
-            rect.height);
+        if (landscape) {
+          final expectedHeight = MacKeyboardPanel.estimatedPcKeyboardHeight(
+            Orientation.landscape,
+            bottomSafeInset: bottom,
+            viewportHeight: size.height,
+          );
+          final expectedBottomPad =
+              MacKeyboardPanel.landscapeBottomPaddingFor(bottom);
+          expect(rect.height, closeTo(expectedHeight, 0.5));
+          expect(rect.bottom, closeTo(size.height, 0.5));
+          final cardRect = tester.getRect(
+            find.byKey(const ValueKey('mac-kb-landscape-floating-card')),
+          );
+          expect(cardRect.width,
+              lessThanOrEqualTo(MacKeyboardPanel.kLandscapePcMaxWidth));
+          expect(cardRect.left, greaterThanOrEqualTo(side));
+          expect(cardRect.right, lessThanOrEqualTo(size.width - side));
+          expect(tester.getBottomRight(find.byType(PageView)).dy,
+              lessThanOrEqualTo(size.height - expectedBottomPad + 0.5));
+        } else {
+          expect(rect.bottomRight, Offset(size.width, size.height));
+          expect(rect.width, size.width);
+          expect(rect.height - headerHeight - 278, bottom);
+          expect(tester.getBottomRight(find.byType(PageView)).dy,
+              lessThanOrEqualTo(size.height - bottom));
+          expect(
+              MacKeyboardPanel.estimatedPcKeyboardHeight(
+                MediaQuery.orientationOf(tester.element(panel)),
+                bottomSafeInset: bottom,
+              ),
+              rect.height);
+        }
       });
     }
 
@@ -1563,6 +1603,48 @@ void main() {
       canvas.panClamped(const Offset(0, -48));
       await tester.pump(const Duration(milliseconds: 40));
       expect(canvas.y, -48);
+    });
+
+    testWidgets(
+        'mobileFocusCanvasCursor subtracts landscape overlay height without double-subtracting viewInsets',
+        (tester) async {
+      final session = _CanvasSession(390);
+      final canvas = session.canvasModel;
+      // Full-height landscape viewport (overlay mode: LayoutBuilder sees full 390pt).
+      canvas.updateMobileViewportSize(const Size(844, 390));
+      session.cursorModel.moveLocal(200, 320);
+      canvas.mobileFocusCanvasCursor(
+        extraBottomInset: 32,
+        overlayBottomHeight: 222,
+        ignoreSystemBottomInset: true,
+        delay: Duration.zero,
+      );
+      await tester.pump(Duration.zero);
+      // visibleHeight = 390 - 222 = 168; cursor at y=320 must lift cleanly above y=168.
+      expect(canvas.y, lessThan(-150));
+
+      // Fallback path (empty _liveViewportSize) with active 190pt IME viewInset must
+      // NOT double-subtract viewInsets.bottom (otherwise visibleHeight would collapse to 0).
+      final fallbackSession = _CanvasSession(
+        390,
+        buildCanvas: (s) => _FixedInsetCanvasModel(
+          WeakReference(s),
+          fullSize: const Size(844, 390),
+          insetBottom: 190,
+        ),
+      );
+      final fallbackCanvas = fallbackSession.canvasModel;
+      expect(fallbackCanvas.getSize(ignoreBottomInset: false).height, 200.0);
+      expect(fallbackCanvas.getSize(ignoreBottomInset: true).height, 390.0);
+      fallbackSession.cursorModel.moveLocal(200, 320);
+      fallbackCanvas.mobileFocusCanvasCursor(
+        extraBottomInset: 32,
+        overlayBottomHeight: 222,
+        ignoreSystemBottomInset: false,
+        delay: Duration.zero,
+      );
+      await tester.pump(Duration.zero);
+      expect(fallbackCanvas.y, closeTo(-200.0, 0.5));
     });
 
     testWidgets('cursor focus repairs the left edge and clears the legacy toolbar',
@@ -1767,6 +1849,24 @@ void main() {
           isLandscape: true,
         ),
         72.0,
+      );
+      expect(
+        mobileKeyboardBottomOverscroll(
+          isKeyboardPanelOpen: true,
+          isImeTab: false,
+          isLandscape: true,
+          landscapeOverlayHeight: 160.0,
+        ),
+        160.0,
+      );
+      expect(
+        mobileKeyboardBottomOverscroll(
+          isKeyboardPanelOpen: true,
+          isImeTab: true,
+          isLandscape: true,
+          landscapeOverlayHeight: 222.0,
+        ),
+        294.0,
       );
 
       // Zoomed portrait IME: allows up to 88px extra upward pull beyond normal -180 bound.
@@ -3638,6 +3738,183 @@ void main() {
       ctrl.clearModifiers(notify: false);
       expect(ctrl.hasAnyModifier, isFalse);
       expect(notifications, countBeforeSilentClear);
+    });
+
+    testWidgets(
+        'landscape floating PC keyboard is compact, translucent, passes side taps through, and toggles opacity/pages cleanly',
+        (tester) async {
+      tester.view.physicalSize = const Size(844, 390);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final sink = _RecordingSink();
+      var canvasSideTaps = 0;
+      var activeTab = MacKeyboardTab.pcKeyboard;
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          resizeToAvoidBottomInset: false,
+          body: StatefulBuilder(
+            builder: (context, setState) => Stack(
+              fit: StackFit.expand,
+              children: [
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => canvasSideTaps++,
+                  child: const SizedBox.expand(),
+                ),
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: MacKeyboardPanel(
+                    activeTab: activeTab,
+                    showImeShortcutBar: true,
+                    sink: sink,
+                    onSelectTab: (t) => setState(() => activeTab = t),
+                    onClose: () {},
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      final cardFinder =
+          find.byKey(const ValueKey('mac-kb-landscape-floating-card'));
+      final cardRect = tester.getRect(cardFinder);
+      expect(cardRect.width, closeTo(MacKeyboardPanel.kLandscapePcMaxWidth, 0.5));
+      expect(cardRect.height, lessThan(170.0));
+      expect(tester.widget<Material>(cardFinder).color, const Color(0xB8101218));
+
+      // Tapping the exposed remote canvas beside the centered floating keyboard passes through.
+      await tester.tapAt(Offset(20, cardRect.center.dy));
+      await tester.pump();
+      expect(canvasSideTaps, 1);
+
+      // Toggle translucent -> solid -> translucent.
+      await tester.tap(find.byKey(const ValueKey('mac-kb-opacity-toggle')));
+      await tester.pump();
+      expect(tester.widget<Material>(cardFinder).color, const Color(0xF5101218));
+
+      // Toggle Page 1 (typing) -> Page 2 (function keys) via single-row top bar.
+      expect(find.text('功能键'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('mac-kb-page-toggle')));
+      await tester.pumpAndSettle();
+      expect(find.text('主键盘'), findsOneWidget);
+      expect(find.text('F1'), findsOneWidget);
+
+      // Switching to landscape IME merges tabs + shortcuts into a single 32pt strip.
+      await tester.tap(find.text('输入法'));
+      await tester.pumpAndSettle();
+      expect(
+        MacKeyboardPanel.imePanelHeightFor(
+          Orientation.landscape,
+          showShortcutBar: true,
+        ),
+        32.0,
+      );
+      expect(tester.getSize(find.byType(MacKeyboardPanel)).height, closeTo(32.0, 0.5));
+      expect(find.byKey(const ValueKey('mac-ime-shortcut-bar')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'MacKeyboardPanel rotation across portrait <-> landscape preserves Page 2 & modifiers via GlobalKey without deadlocking toggle, and fits 568x320',
+        (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final sink = _RecordingSink();
+      final ctrl = MacVirtualKeyboardController();
+      addTearDown(ctrl.dispose);
+      final panelKey = GlobalKey();
+      var size = const Size(390, 844);
+      var padding = const EdgeInsets.only(bottom: 34);
+      var activeTab = MacKeyboardTab.pcKeyboard;
+      late StateSetter outerSetState;
+
+      await tester.pumpWidget(MaterialApp(
+        home: StatefulBuilder(builder: (context, setState) {
+          outerSetState = setState;
+          final isLandscape = size.width > size.height;
+          final panel = MacKeyboardPanel(
+            key: panelKey,
+            activeTab: activeTab,
+            controller: ctrl,
+            showImeShortcutBar: true,
+            bottomSafeInset: padding.bottom,
+            sink: sink,
+            onSelectTab: (t) => setState(() => activeTab = t),
+            onClose: () {},
+          );
+          return MediaQuery(
+            data: MediaQueryData(
+              size: size,
+              padding: padding,
+              viewPadding: padding,
+            ),
+            child: Scaffold(
+              resizeToAvoidBottomInset: false,
+              body: Column(
+                children: [
+                  Expanded(
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        const SizedBox.expand(),
+                        if (isLandscape)
+                          Positioned(left: 0, right: 0, bottom: 0, child: panel),
+                      ],
+                    ),
+                  ),
+                  if (!isLandscape) panel,
+                ],
+              ),
+            ),
+          );
+        }),
+      ));
+      await tester.pumpAndSettle();
+
+      // In portrait: latch Shift + Command and swipe to Page 2 (F1-F12).
+      ctrl.toggleShift();
+      ctrl.toggleCommand();
+      await tester.drag(find.byType(PageView), const Offset(-320, 0));
+      await tester.pumpAndSettle();
+      expect(find.text('F1'), findsOneWidget);
+
+      // Rotate to narrow landscape (568x320 with safe insets): modifiers stay latched
+      // (no silent wipe from unmount) and Page 2 stays synced so toggle is never deadlocked!
+      tester.view.physicalSize = const Size(568, 320);
+      outerSetState(() {
+        size = const Size(568, 320);
+        padding = const EdgeInsets.fromLTRB(44, 0, 44, 21);
+      });
+      await tester.pumpAndSettle();
+      expect(ctrl.shift, isTrue);
+      expect(ctrl.command, isTrue);
+      expect(find.text('F1'), findsOneWidget);
+      expect(find.text('主键盘'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Toggle back to Page 1 -> must switch cleanly to QWERTY and show '功能键'.
+      await tester.tap(find.byKey(const ValueKey('mac-kb-page-toggle')));
+      await tester.pumpAndSettle();
+      expect(find.text('功能键'), findsOneWidget);
+      expect(find.text('Q'), findsOneWidget);
+
+      // Switch to narrow 568x320 landscape IME bar -> zero overflow.
+      await tester.tap(find.text('输入法'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('mac-ime-shortcut-bar')), findsOneWidget);
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('onSingleTap notifies in both direct-touch and trackpad presets',

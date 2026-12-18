@@ -4209,6 +4209,7 @@ class CanvasModel with ChangeNotifier {
   void focusAfterPcKeyboardLayout({
     required bool Function() isPcKeyboardOpen,
     required double estimatedPanelHeight,
+    double overlayBottomHeight = 0,
   }) {
     _timerMobileFocusCanvasCursor?.cancel();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -4217,6 +4218,7 @@ class CanvasModel with ChangeNotifier {
       if (!isMobileCanvasChanged) {
         mobileFocusCanvasCursor(
           extraBottomInset: estimatedPanelHeight,
+          overlayBottomHeight: overlayBottomHeight,
           ignoreSystemBottomInset: true,
           skipIfUserChanged: true,
           delay: Duration.zero,
@@ -4227,6 +4229,7 @@ class CanvasModel with ChangeNotifier {
 
   void mobileFocusCanvasCursor({
     double extraBottomInset = 0,
+    double overlayBottomHeight = 0,
     bool ignoreSystemBottomInset = false,
     bool skipIfUserChanged = false,
     Duration delay = const Duration(milliseconds: 100),
@@ -4241,9 +4244,13 @@ class CanvasModel with ChangeNotifier {
           final double visibleHeight;
           var nextX = _x;
           if (!_liveViewportSize.isEmpty) {
-            // Live viewport from LayoutBuilder already excludes the keyboard
-            // panel and any active Scaffold viewInsets.bottom.
-            visibleHeight = max(0.0, _liveViewportSize.height - getAdjustY());
+            // Live viewport from LayoutBuilder excludes docked portrait
+            // keyboards; subtract [overlayBottomHeight] when the keyboard sits
+            // as a floating landscape overlay on top of the full-screen canvas.
+            visibleHeight = max(
+              0.0,
+              _liveViewportSize.height - getAdjustY() - overlayBottomHeight,
+            );
             nextX = clampMobileCanvasOffset(
               currentOffset: Offset(_x, _y),
               viewportSize: _liveViewportSize,
@@ -4253,10 +4260,12 @@ class CanvasModel with ChangeNotifier {
               ),
             ).dx;
           } else {
-            final effectiveSize = ignoreSystemBottomInset
-                ? getSize(ignoreBottomInset: true)
-                : _size;
-            visibleHeight = max(0.0, effectiveSize.height - extraBottomInset);
+            final effectiveSize =
+                (ignoreSystemBottomInset || overlayBottomHeight > 0)
+                    ? getSize(ignoreBottomInset: true)
+                    : _size;
+            final bottomOcclusion = max(extraBottomInset, overlayBottomHeight);
+            visibleHeight = max(0.0, effectiveSize.height - bottomOcclusion);
           }
           final baseY = (!isMobileCanvasChanged &&
                   _offsetBeforeMobileSoftKeyboard != null)

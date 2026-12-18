@@ -147,46 +147,64 @@ PointerUpEvent _up(int pointer, Offset pos, int ms) => PointerUpEvent(
     );
 
 void main() {
-  group('MacOrientationController (UU auto-gravity & non-trapping rotate)', () {
-    test('follows physical gravity sensor in autoGravity mode', () async {
+  group('MacOrientationController (followSystem OS-lock respect & manual rotate)',
+      () {
+    test(
+        'followSystem defers to OS, never starts native gravity sensor, and ignores sensor tilts',
+        () async {
       final applied = <List<DeviceOrientation>>[];
+      final nativeCalls = <String>[];
+      const channel = MethodChannel('com.orbilume.lumedesk/device_orientation');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        nativeCalls.add(call.method);
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+      });
+
       final ctrl = MacOrientationController(
-        initialPolicy: MacOrientationPolicy.autoGravity,
-        enableNativeSensor: false,
+        initialPolicy: MacOrientationPolicy.followSystem,
+        enableNativeSensor: true,
         applyPreferredOrientations: (list) async => applied.add(list),
       );
+      expect(ctrl.policyLabel, '跟随系统');
       await ctrl.start();
       expect(applied.last, isEmpty);
+      expect(nativeCalls, isNot(contains('start')));
+      expect(nativeCalls, contains('stop'));
 
+      final applyCountAfterStart = applied.length;
       await ctrl.handlePhysicalOrientationChanged(
           PhysicalDeviceOrientation.landscapeLeft);
-      expect(applied.last, [DeviceOrientation.landscapeLeft]);
-
       await ctrl.handlePhysicalOrientationChanged(
           PhysicalDeviceOrientation.landscapeRight);
-      expect(applied.last, [DeviceOrientation.landscapeRight]);
-
       await ctrl
           .handlePhysicalOrientationChanged(PhysicalDeviceOrientation.portrait);
-      expect(applied.last, [DeviceOrientation.portraitUp]);
+      // Physical gravity events must never force rotation when OS lock may be on.
+      expect(applied.length, applyCountAfterStart);
+      expect(applied.last, isEmpty);
 
       await ctrl.stopAndDispose(restoreSystemOrientations: true);
       expect(applied.last, isEmpty);
     });
 
-    test('one-shot manual rotate auto-releases on physical rotation change',
+    test(
+        'one-shot manual rotate in followSystem forces landscape then nudges back and releases to OS',
         () async {
       final applied = <List<DeviceOrientation>>[];
       final ctrl = MacOrientationController(
-        initialPolicy: MacOrientationPolicy.autoGravity,
+        initialPolicy: MacOrientationPolicy.followSystem,
         enableNativeSensor: false,
+        releaseSettleDelay: const Duration(milliseconds: 20),
         applyPreferredOrientations: (list) async => applied.add(list),
       );
       await ctrl.start();
-      await ctrl
-          .handlePhysicalOrientationChanged(PhysicalDeviceOrientation.portrait);
+      expect(applied.last, isEmpty);
 
-      // User holds phone upright and taps rotate -> temporary landscape.
+      // User has OS portrait lock on and taps rotate -> temporary landscape.
       await ctrl.triggerManualRotate(Orientation.portrait);
       expect(ctrl.hasTemporaryOverride, isTrue);
       expect(ctrl.temporaryOverrideLabel, '临时横屏');
@@ -195,26 +213,58 @@ void main() {
         DeviceOrientation.landscapeRight,
       ]);
 
-      // User physically rotates phone to landscapeLeft -> override auto-releases!
-      await ctrl.handlePhysicalOrientationChanged(
-          PhysicalDeviceOrientation.landscapeLeft);
-      expect(ctrl.hasTemporaryOverride, isFalse);
-      expect(ctrl.temporaryOverrideLabel, isNull);
-      expect(applied.last, [DeviceOrientation.landscapeLeft]);
-
-      // Rotating back upright returns cleanly to portrait (no lock trap).
-      await ctrl
-          .handlePhysicalOrientationChanged(PhysicalDeviceOrientation.portrait);
-      expect(applied.last, [DeviceOrientation.portraitUp]);
-
-      // Tapping rotate twice while physically still upright toggles back cleanly.
-      await ctrl.triggerManualRotate(Orientation.portrait);
-      expect(ctrl.temporaryOverrideLabel, '临时横屏');
+      // Tapping rotate again actively nudges portraitUp immediately so iOS/Android
+      // with OS portrait lock rotate back instead of staying stuck in landscape,
+      // then settles back to const [] (OS control).
       await ctrl.triggerManualRotate(Orientation.landscape);
       expect(ctrl.hasTemporaryOverride, isFalse);
+      expect(ctrl.temporaryOverrideLabel, isNull);
       expect(applied.last, [DeviceOrientation.portraitUp]);
 
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(applied.last, isEmpty);
+
+      // Tapping temporary badge (`clearTemporaryOverride`) also nudges back & settles.
+      await ctrl.triggerManualRotate(Orientation.portrait);
+      expect(ctrl.temporaryOverrideLabel, '临时横屏');
+      await ctrl.clearTemporaryOverride();
+      expect(ctrl.hasTemporaryOverride, isFalse);
+      expect(applied.last, [DeviceOrientation.portraitUp]);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(applied.last, isEmpty);
+
+      // Switching policy during settle delay must cancel the stale settle timer.
+      await ctrl.triggerManualRotate(Orientation.portrait);
+      await ctrl.triggerManualRotate(Orientation.landscape);
+      expect(applied.last, [DeviceOrientation.portraitUp]);
+      await ctrl.setPolicy(MacOrientationPolicy.lockLandscape);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(applied.last, [
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+
       await ctrl.stopAndDispose(restoreSystemOrientations: false);
+    });
+
+    test('legacy autoGravity persisted config migrates cleanly to followSystem',
+        () {
+      final migrated = MacGestureConfig.fromJson(const {
+        'orientationPolicy': 'autoGravity',
+      });
+      expect(migrated.orientationPolicy, MacOrientationPolicy.followSystem);
+      expect(const MacGestureConfig().orientationPolicy,
+          MacOrientationPolicy.followSystem);
+      expect(
+        MacGestureConfig.fromJson(const {'orientationPolicy': 'lockLandscape'})
+            .orientationPolicy,
+        MacOrientationPolicy.lockLandscape,
+      );
+      expect(
+        MacGestureConfig.fromJson(const {'orientationPolicy': 'lockPortrait'})
+            .orientationPolicy,
+        MacOrientationPolicy.lockPortrait,
+      );
     });
 
     test('explicit lock policies ignore sensor and flip cleanly on manual tap',
@@ -372,8 +422,9 @@ void main() {
         'MacPerfCapsule displays RTT/FPS, temp orientation badge, and quick FPS popover',
         (tester) async {
       final ori = MacOrientationController(
-        initialPolicy: MacOrientationPolicy.autoGravity,
+        initialPolicy: MacOrientationPolicy.followSystem,
         enableNativeSensor: false,
+        releaseSettleDelay: Duration.zero,
         applyPreferredOrientations: (_) async {},
       );
       await ori.start();
@@ -749,6 +800,8 @@ void main() {
         // Display subpage: orientation policy + FPS + Fill view style.
         await tester.tap(find.byKey(const ValueKey('drawer-entry-display')));
         await tester.pumpAndSettle();
+        expect(find.text('跟随系统'), findsOneWidget);
+        expect(find.text('自动重力'), findsNothing);
         await tester.ensureVisible(find.text('锁定横屏'));
         await tester.tap(find.text('锁定横屏'));
         await tester.pump();
@@ -936,42 +989,87 @@ void main() {
   });
 
   group('Round 1 adversarial review regression coverage', () {
-    test('flat-device 2nd manual rotate enforces target orientation cleanly',
+    test('rapid double-tap manual rotate before layout rotates cancels cleanly',
         () async {
       final applied = <List<DeviceOrientation>>[];
       final ctrl = MacOrientationController(
-        initialPolicy: MacOrientationPolicy.autoGravity,
+        initialPolicy: MacOrientationPolicy.followSystem,
         enableNativeSensor: false,
+        releaseSettleDelay: Duration.zero,
         applyPreferredOrientations: (list) async => applied.add(list),
       );
       await ctrl.start();
-      // Device flat on desk -> _physicalOrientation stays null.
+      // Tap 1 while UI is portrait -> temporary landscape.
       await ctrl.triggerManualRotate(Orientation.portrait);
       expect(ctrl.hasTemporaryOverride, isTrue);
+      expect(ctrl.temporaryOverrideLabel, '临时横屏');
       expect(applied.last, [
         DeviceOrientation.landscapeLeft,
         DeviceOrientation.landscapeRight,
       ]);
 
-      // Second tap while still flat must actively enforce portraitUp (not empty list)
-      // via a temporary portrait override that auto-clears once the user picks up the device.
-      await ctrl.triggerManualRotate(Orientation.landscape);
-      expect(ctrl.hasTemporaryOverride, isTrue);
-      expect(ctrl.temporaryOverrideLabel, '临时竖屏');
-      expect(applied.last, [DeviceOrientation.portraitUp]);
-      // Picking up & holding upright clears the temporary override cleanly.
-      await ctrl.handlePhysicalOrientationChanged(
-          PhysicalDeviceOrientation.portrait);
+      // Tap 2 before MediaQuery finishes switching to landscape (still reports
+      // portrait): must cancel temporary landscape, nudge portraitUp, and settle
+      // back to const [] instead of re-entering landscape.
+      await ctrl.triggerManualRotate(Orientation.portrait);
       expect(ctrl.hasTemporaryOverride, isFalse);
+      expect(applied[applied.length - 2], [DeviceOrientation.portraitUp]);
+      expect(applied.last, isEmpty);
 
       await ctrl.stopAndDispose(restoreSystemOrientations: false);
+    });
+
+    test(
+        'rapid 3rd tap during 350ms release settle re-enters temporary landscape (never inverted portrait) and setPolicy/stopAndDispose nudge back',
+        () async {
+      final applied = <List<DeviceOrientation>>[];
+      final ctrl = MacOrientationController(
+        initialPolicy: MacOrientationPolicy.followSystem,
+        enableNativeSensor: false,
+        releaseSettleDelay: const Duration(milliseconds: 40),
+        applyPreferredOrientations: (list) async => applied.add(list),
+      );
+      await ctrl.start();
+
+      // Tap 1: portrait -> temporary landscape.
+      await ctrl.triggerManualRotate(Orientation.portrait);
+      expect(ctrl.temporaryOverrideLabel, '临时横屏');
+
+      // Tap 2: landscape -> nudges portraitUp and starts 40ms settle timer.
+      await ctrl.triggerManualRotate(Orientation.landscape);
+      expect(ctrl.hasTemporaryOverride, isFalse);
+      expect(applied.last, [DeviceOrientation.portraitUp]);
+
+      // Tap 3 during settle window while MediaQuery still reports stale landscape:
+      // must treat effective orientation as pending portrait and re-enter 临时横屏.
+      await ctrl.triggerManualRotate(Orientation.landscape);
+      expect(ctrl.hasTemporaryOverride, isTrue);
+      expect(ctrl.temporaryOverrideLabel, '临时横屏');
+      expect(applied.last, [
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+
+      // setPolicy(followSystem) while in temporary landscape nudges portraitUp then releases.
+      await ctrl.setPolicy(MacOrientationPolicy.followSystem);
+      expect(ctrl.hasTemporaryOverride, isFalse);
+      expect(applied.last, [DeviceOrientation.portraitUp]);
+      await Future<void>.delayed(const Duration(milliseconds: 70));
+      expect(applied.last, isEmpty);
+
+      // Disconnecting while in temporary landscape nudges portraitUp before const [].
+      await ctrl.triggerManualRotate(Orientation.portrait);
+      expect(ctrl.temporaryOverrideLabel, '临时横屏');
+      await ctrl.stopAndDispose(restoreSystemOrientations: true);
+      expect(applied[applied.length - 2], [DeviceOrientation.portraitUp]);
+      expect(applied.last, isEmpty);
     });
 
     test('overlapping MacOrientationController stopAndDispose cannot clobber replacement',
         () async {
       final applied = <List<DeviceOrientation>>[];
       final first = MacOrientationController(
-        initialPolicy: MacOrientationPolicy.autoGravity,
+        initialPolicy: MacOrientationPolicy.followSystem,
         enableNativeSensor: false,
         applyPreferredOrientations: (list) async => applied.add(list),
       );
@@ -2271,10 +2369,11 @@ void main() {
         () async {
       final applied = <List<DeviceOrientation>>[];
       final stopGate = Completer<void>();
+      var blockStop = false;
       const channel = MethodChannel('com.orbilume.lumedesk/device_orientation');
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, (call) async {
-        if (call.method == 'stop') {
+        if (call.method == 'stop' && blockStop) {
           await stopGate.future;
         }
         return null;
@@ -2285,13 +2384,14 @@ void main() {
       });
 
       final ctrl1 = MacOrientationController(
-        initialPolicy: MacOrientationPolicy.autoGravity,
+        initialPolicy: MacOrientationPolicy.followSystem,
         enableNativeSensor: true,
         applyPreferredOrientations: (list) async => applied.add(list),
       );
       await ctrl1.start();
 
       // Begin disposing ctrl1 while native 'stop' is still in-flight.
+      blockStop = true;
       final stopFuture = ctrl1.stopAndDispose(restoreSystemOrientations: true);
 
       // Successor claims ownership before ctrl1's native 'stop' resolves.

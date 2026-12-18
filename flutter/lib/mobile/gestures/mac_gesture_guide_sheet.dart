@@ -78,8 +78,8 @@ Future<void> showMacGestureGuideSheet(BuildContext context) {
                 const SizedBox(height: 8),
                 const _GuideRow(
                   icon: Icons.screen_rotation_rounded,
-                  title: '自动重力横屏 & 悬浮球',
-                  detail: '横握手机自动切换横屏（无视系统竖屏锁）；横屏侧边悬浮球可上下拖动并贴边吸附，点击展开快捷操作栏。',
+                  title: '屏幕旋转 & 悬浮球',
+                  detail: '默认跟随系统方向并遵守系统旋转锁定；点击工具栏「旋转」可随时手动切换横竖屏，横屏侧边悬浮球可上下拖动并贴边吸附。',
                 ),
               ],
             ),
