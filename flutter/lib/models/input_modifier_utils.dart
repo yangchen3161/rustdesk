@@ -45,6 +45,36 @@ bool shouldReleaseStaleMobileShift({
   return true;
 }
 
+/// Valid `KEY_MAP` modifier key names (`src/client.rs`) sent when exiting
+/// relative mouse mode so remote modifier keys are never left stuck.
+const List<String> kRelativeMouseExitModifierKeys = <String>[
+  'VK_CONTROL',
+  'RControl',
+  'VK_MENU',
+  'RAlt',
+  'VK_SHIFT',
+  'RShift',
+  'Meta',
+  'RWin',
+];
+
+/// Returns true when a cached desktop modifier in Flutter Input Source 2 is
+/// stale (`cachedPressed == true`, while `HardwareKeyboard` reports it as
+/// released) and should be self-healed before processing [logicalKey].
+bool shouldReleaseStaleDesktopModifier({
+  required bool isDesktop,
+  required bool cachedPressed,
+  required bool actualPressed,
+  required LogicalKeyboardKey logicalKey,
+  required bool hasTrackedKeyDown,
+  required Iterable<LogicalKeyboardKey> modifierKeys,
+}) {
+  if (!isDesktop || !cachedPressed || actualPressed || !hasTrackedKeyDown) {
+    return false;
+  }
+  return !modifierKeys.contains(logicalKey);
+}
+
 /// Applies the terminal Ctrl/Alt one-shot modifiers to a single input payload.
 ///
 String applyTerminalInputModifiers(

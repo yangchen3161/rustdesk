@@ -187,6 +187,9 @@ class _RemotePageState extends State<RemotePage>
       WidgetsBinding.instance.addObserver(this);
       _tabStateSubscription =
           widget.tabController?.state.listen(_onMacOSTabStateChanged);
+    } else if (isWindows) {
+      _tabStateSubscription =
+          widget.tabController?.state.listen(_onWindowsTabStateChanged);
     }
     Get.put<FFI>(_ffi, tag: widget.id);
     // Defer notification past the current build/layout pass: DesktopTab builds
@@ -355,6 +358,23 @@ class _RemotePageState extends State<RemotePage>
     scheduleMicrotask(() {
       if (mounted) {
         _syncMacOSKeyboardGrab(reassert: true);
+      }
+    });
+  }
+
+  void _onWindowsTabStateChanged(DesktopTabState _) {
+    if (!_isSelectedTab) {
+      _rawKeyFocusNode.unfocus();
+      _ffi.inputModel.enterOrLeave(false);
+      return;
+    }
+    scheduleMicrotask(() {
+      if (mounted &&
+          !_isWindowBlur &&
+          _cursorOverImage.value &&
+          _windowsCanFocusRemoteInput &&
+          !_rawKeyFocusNode.hasFocus) {
+        _rawKeyFocusNode.requestFocus();
       }
     });
   }
@@ -545,6 +565,7 @@ class _RemotePageState extends State<RemotePage>
       // unfocus the primary-focus when the whole window is lost focus,
       // and let OS to handle events instead.
       _rawKeyFocusNode.unfocus();
+      _ffi.inputModel.enterOrLeave(false);
     }
     stateGlobal.isFocused.value = false;
     _syncMacOSKeyboardGrab();
@@ -747,6 +768,12 @@ class _RemotePageState extends State<RemotePage>
       _cursorOverImage.value = false;
       stateGlobal.isFocused.value = false;
       _syncMacOSKeyboardGrab();
+    } else if (isWindows) {
+      _isWindowBlur = true;
+      _cursorOverImage.value = false;
+      stateGlobal.isFocused.value = false;
+      _rawKeyFocusNode.unfocus();
+      _ffi.inputModel.enterOrLeave(false);
     }
     // Release cursor constraints when minimized
     if (_ffi.inputModel.relativeMouseMode.value) {
@@ -800,6 +827,8 @@ class _RemotePageState extends State<RemotePage>
       }
       _tabStateSubscription?.cancel();
       WidgetsBinding.instance.removeObserver(this);
+    } else if (isWindows) {
+      _tabStateSubscription?.cancel();
     }
     super.dispose();
     debugPrint("REMOTE PAGE dispose session $sessionId ${widget.id}");

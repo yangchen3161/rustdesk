@@ -440,6 +440,7 @@ pub enum DataPortableService {
     Mouse((Vec<u8>, i32, String, u32, bool, bool)),
     Pointer((Vec<u8>, i32)),
     Key(Vec<u8>),
+    ResetInput,
     RequestStart,
     WillClose,
     CmShowElevation(bool),

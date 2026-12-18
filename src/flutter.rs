@@ -2464,6 +2464,8 @@ pub mod sessions {
 
     #[inline]
     pub fn remove_session_by_session_id(id: &SessionID) -> Option<FlutterSession> {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        crate::keyboard::client::release_session_keys(id.as_u128());
         let mut remove_peer_key = None;
         for (peer_key, s) in SESSIONS.write().unwrap().iter_mut() {
             let mut write_lock = s.ui_handler.session_handlers.write().unwrap();

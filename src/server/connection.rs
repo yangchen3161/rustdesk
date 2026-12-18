@@ -1823,6 +1823,8 @@ impl Connection<'_> {
                 }
             }
         }
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        crate::input_service::reset_input_on_disconnect();
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();
         log::debug!("Input thread exited");

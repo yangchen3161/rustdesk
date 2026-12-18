@@ -66,6 +66,7 @@ static IS_RDEV_ENABLED: AtomicBool = AtomicBool::new(false);
 
 lazy_static::lazy_static! {
     static ref TO_RELEASE: Arc<Mutex<HashMap<Key, Event>>> = Arc::new(Mutex::new(HashMap::new()));
+    static ref TO_RELEASE_OWNER: Mutex<Option<(u128, String)>> = Mutex::new(None);
     static ref MODIFIERS_STATE: Mutex<HashMap<Key, bool>> = {
         let mut m = HashMap::new();
         m.insert(Key::ShiftLeft, false);
@@ -78,6 +79,212 @@ lazy_static::lazy_static! {
         m.insert(Key::MetaRight, false);
         Mutex::new(m)
     };
+}
+
+#[inline]
+fn current_session_key() -> u128 {
+    #[cfg(feature = "flutter")]
+    {
+        flutter::get_cur_session_id().as_u128()
+    }
+    #[cfg(not(feature = "flutter"))]
+    {
+        0
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+fn is_macos_modifier_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::ShiftLeft
+            | Key::ShiftRight
+            | Key::ControlLeft
+            | Key::ControlRight
+            | Key::Alt
+            | Key::AltGr
+            | Key::MetaLeft
+            | Key::MetaRight
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn normalize_macos_modifier_event_with(
+    mut event: Event,
+    key: Key,
+    is_press: bool,
+    is_down: impl FnOnce(Key) -> Option<bool>,
+) -> (Event, bool) {
+    if is_macos_modifier_key(key) {
+        if let Some(actual_down) = is_down(key) {
+            if actual_down != is_press {
+                event.event_type = if actual_down {
+                    EventType::KeyPress(key)
+                } else {
+                    EventType::KeyRelease(key)
+                };
+                return (event, actual_down);
+            }
+        }
+    }
+    (event, is_press)
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn is_os_modifier_physically_down(key: Key) -> Option<bool> {
+    extern "C" {
+        fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+    }
+    // kCGEventSourceStateHIDSystemState = 1 (upstream of Session CGEventTap)
+    const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+    let keycode: u16 = match key {
+        Key::ShiftLeft => 0x38,
+        Key::ShiftRight => 0x3C,
+        Key::ControlLeft => 0x3B,
+        Key::ControlRight => 0x3E,
+        Key::Alt => 0x3A,
+        Key::AltGr => 0x3D,
+        Key::MetaLeft => 0x37,
+        Key::MetaRight => 0x36,
+        _ => return None,
+    };
+    Some(unsafe { CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, keycode) })
+}
+
+#[cfg(all(target_os = "windows", not(test)))]
+fn is_os_modifier_physically_down(key: Key) -> Option<bool> {
+    // While WH_KEYBOARD_LL swallows KeyPress events (returning 1), Windows skips
+    // updating gafAsyncKeyState, so GetAsyncKeyState would return 0 for actively
+    // held modifiers. Only query GetAsyncKeyState when the hook is not active.
+    if KEYBOARD_HOOKED.load(Ordering::SeqCst) {
+        return None;
+    }
+    use winapi::um::winuser::{
+        GetAsyncKeyState, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
+        VK_RSHIFT, VK_RWIN,
+    };
+    let vk = match key {
+        Key::ShiftLeft => VK_LSHIFT,
+        Key::ShiftRight => VK_RSHIFT,
+        Key::ControlLeft => VK_LCONTROL,
+        Key::ControlRight => VK_RCONTROL,
+        Key::Alt => VK_LMENU,
+        Key::AltGr => VK_RMENU,
+        Key::MetaLeft => VK_LWIN,
+        Key::MetaRight => VK_RWIN,
+        _ => return None,
+    };
+    let state = unsafe { GetAsyncKeyState(vk) };
+    Some((state as u16 & 0x8000) != 0)
+}
+
+#[cfg(not(all(any(target_os = "windows", target_os = "macos"), not(test))))]
+fn is_os_modifier_physically_down(_key: Key) -> Option<bool> {
+    None
+}
+
+fn reconcile_modifiers_map(
+    mods: &mut HashMap<Key, bool>,
+    mut is_down: impl FnMut(Key) -> Option<bool>,
+) -> Vec<Key> {
+    let mut stale = Vec::new();
+    for (&key, state) in mods.iter_mut() {
+        if *state && matches!(is_down(key), Some(false)) {
+            *state = false;
+            stale.push(key);
+        }
+    }
+    stale
+}
+
+#[cfg(target_os = "windows")]
+fn clear_windows_rdev_modifier(key: Key) {
+    rdev::set_modifier(key, false);
+    if key == Key::ControlLeft || key == Key::AltGr {
+        unsafe {
+            IS_0X021D_DOWN = false;
+            IS_ALT_GR = false;
+        }
+    }
+}
+
+fn reset_modifiers_state() {
+    {
+        let mut keys = MODIFIERS_STATE.lock().unwrap();
+        for state in keys.values_mut() {
+            *state = false;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for key in [
+            Key::ControlLeft,
+            Key::ControlRight,
+            Key::ShiftLeft,
+            Key::ShiftRight,
+            Key::Alt,
+            Key::AltGr,
+            Key::MetaLeft,
+            Key::MetaRight,
+        ] {
+            rdev::set_modifier(key, false);
+        }
+        unsafe {
+            IS_0X021D_DOWN = false;
+            IS_ALT_GR = false;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        IS_LEFT_OPTION_DOWN = false;
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn reconcile_stale_modifiers() {}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn reconcile_stale_modifiers() {
+    let stale = {
+        let mut mods = MODIFIERS_STATE.lock().unwrap();
+        reconcile_modifiers_map(&mut mods, is_os_modifier_physically_down)
+    };
+    if stale.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    for &key in &stale {
+        clear_windows_rdev_modifier(key);
+    }
+    #[cfg(target_os = "macos")]
+    if stale.contains(&Key::Alt) {
+        unsafe {
+            IS_LEFT_OPTION_DOWN = false;
+        }
+    }
+    let to_release = {
+        let mut owner_lock = TO_RELEASE_OWNER.lock().unwrap();
+        let mut tracked = TO_RELEASE.lock().unwrap();
+        let mut extracted = HashMap::new();
+        for key in stale {
+            if let Some(evt) = tracked.remove(&key) {
+                extracted.insert(key, evt);
+            }
+        }
+        let owner_info = owner_lock.clone();
+        if tracked.is_empty() {
+            *owner_lock = None;
+        }
+        (owner_info, extracted)
+    };
+    if !to_release.1.is_empty() {
+        let (sid, mode) = match to_release.0 {
+            Some((sid, mode)) => (Some(sid), mode),
+            None => (None, get_keyboard_mode()),
+        };
+        release_remote_keys_for_session(sid, &mode, to_release.1, false);
+    }
 }
 
 pub mod shortcuts;
@@ -158,14 +365,64 @@ pub mod client {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn release_session_keys(session_id: u128) {
+        let mut release_after_unlock = None;
+        #[cfg(target_os = "linux")]
+        let mut disable_after_unlock = false;
+        {
+            let mut gs = GRAB_STATE.lock().unwrap();
+            let is_owner = gs.owner == Some(session_id);
+            if is_owner {
+                #[cfg(windows)]
+                rdev::set_get_key_unicode(false);
+                #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+                KEYBOARD_HOOKED.store(false, Ordering::SeqCst);
+                gs.owner = None;
+                gs.last_grab = None;
+                gs.deferred_pending = false;
+                #[cfg(target_os = "linux")]
+                {
+                    disable_after_unlock = true;
+                }
+            }
+            if let Some((mode, keys)) = take_remote_keys_if_session(session_id, &get_keyboard_mode())
+            {
+                if is_owner || !keys.is_empty() {
+                    reset_modifiers_state();
+                }
+                if !keys.is_empty() {
+                    release_after_unlock = Some((Some(session_id), mode, keys));
+                }
+            } else if is_owner {
+                reset_modifiers_state();
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if disable_after_unlock {
+            disable_grab_if_released();
+        }
+        if let Some((sid, mode, to_release)) = release_after_unlock {
+            release_remote_keys_for_session(sid, &mode, to_release, true);
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn change_grab_status(state: GrabState, keyboard_mode: &str, session_id: u128) {
         #[cfg(feature = "flutter")]
         if !IS_RDEV_ENABLED.load(Ordering::SeqCst) {
+            if matches!(state, GrabState::Wait) {
+                if let Some((mode, keys)) = take_remote_keys_if_session(session_id, keyboard_mode) {
+                    reset_modifiers_state();
+                    if !keys.is_empty() {
+                        release_remote_keys_for_session(Some(session_id), &mode, keys, true);
+                    }
+                }
+            }
             return;
         }
         // Serialize transitions so a stale `Wait` from a previous owner cannot
         // clobber a fresh `Run` from a different session window.
-        let mut release_after_unlock = None;
+        let mut release_after_unlock: Option<(Option<u128>, String, HashMap<Key, Event>)> = None;
         #[cfg(target_os = "linux")]
         let mut run_grab_after_unlock = None;
         #[cfg(target_os = "linux")]
@@ -192,19 +449,33 @@ pub mod client {
                     return;
                 }
 
+                let prev_owner = gs.owner;
                 log::debug!(
                     "[grab] Run(0x{:x}): prev_owner={}, mode={}",
                     session_id,
-                    gs.owner
+                    prev_owner
                         .map_or("none".to_string(), |id| format!("0x{:x}", id)),
                     keyboard_mode,
                 );
+
+                // Flush held keys belonging to a previous owner directly to that
+                // previous session before transferring grab ownership.
+                if let Some((old_sid, old_mode, old_keys)) =
+                    take_remote_keys_for_other_session(session_id, prev_owner, keyboard_mode)
+                {
+                    reset_modifiers_state();
+                    if !old_keys.is_empty() {
+                        release_after_unlock = Some((old_sid, old_mode, old_keys));
+                    }
+                } else if prev_owner.is_some() {
+                    reset_modifiers_state();
+                }
 
                 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
                 KEYBOARD_HOOKED.store(true, Ordering::SeqCst);
 
                 #[cfg(target_os = "linux")]
-                let had_owner = gs.owner.is_some();
+                let had_owner = prev_owner.is_some();
                 gs.owner = Some(session_id);
                 gs.last_grab = Some(std::time::Instant::now());
                 // Invalidate any in-flight deferred release from the previous
@@ -216,16 +487,34 @@ pub mod client {
                 }
             }
             GrabState::Wait => {
-                // Drop stale `Wait` events that do not correspond to the
-                // current grab owner. This prevents a late PointerExit from
-                // session A from releasing session B's freshly acquired grab.
+                // Drop stale `Wait` grab transitions that do not correspond to the
+                // current grab owner, so a late PointerExit from session A cannot
+                // release session B's freshly acquired grab. Still flush any keys
+                // explicitly tracked under session A so they never stay stuck.
                 if gs.owner != Some(session_id) {
                     log::debug!(
-                        "[grab] Wait(0x{:x}): ignored, owner={}",
+                        "[grab] Wait(0x{:x}): ignored grab release, owner={}",
                         session_id,
                         gs.owner
                             .map_or("none".to_string(), |id| format!("0x{:x}", id)),
                     );
+                    let no_owner = gs.owner.is_none();
+                    if let Some((mode, keys)) =
+                        take_remote_keys_if_session(session_id, keyboard_mode)
+                    {
+                        if no_owner {
+                            reset_modifiers_state();
+                        }
+                        if !keys.is_empty() {
+                            release_after_unlock = Some((Some(session_id), mode, keys));
+                        }
+                    } else if no_owner {
+                        reset_modifiers_state();
+                    }
+                    drop(gs);
+                    if let Some((sid, mode, to_release)) = release_after_unlock {
+                        release_remote_keys_for_session(sid, &mode, to_release, true);
+                    }
                     return;
                 }
 
@@ -255,6 +544,7 @@ pub mod client {
                                     // Release only if no new Run has refreshed the grab since.
                                     if gs.owner == Some(session_id) && gs.last_grab == snapshot {
                                         let to_release = take_remote_keys();
+                                        reset_modifiers_state();
                                         gs.deferred_pending = false;
                                         log::debug!(
                                             "[grab] Wait(0x{:x}): deferred release",
@@ -274,7 +564,12 @@ pub mod client {
                                 };
                                 if let Some(to_release) = release_keys {
                                     disable_grab_if_released();
-                                    release_remote_keys_for_events(&mode, to_release);
+                                    release_remote_keys_for_session(
+                                        Some(session_id),
+                                        &mode,
+                                        to_release,
+                                        true,
+                                    );
                                 }
                             });
                         } else {
@@ -298,7 +593,13 @@ pub mod client {
                 gs.owner = None;
                 gs.last_grab = None;
                 gs.deferred_pending = false;
-                release_after_unlock = Some(take_remote_keys());
+                reset_modifiers_state();
+                let (mode, to_release) =
+                    take_remote_keys_if_session(session_id, keyboard_mode)
+                        .unwrap_or_else(|| (keyboard_mode.to_string(), take_remote_keys()));
+                if !to_release.is_empty() {
+                    release_after_unlock = Some((Some(session_id), mode, to_release));
+                }
                 #[cfg(target_os = "linux")]
                 {
                     disable_after_unlock = true;
@@ -316,8 +617,8 @@ pub mod client {
                 apply_run_grab_if_owner(session_id, disable_first);
             }
         }
-        if let Some(to_release) = release_after_unlock {
-            release_remote_keys_for_events(keyboard_mode, to_release);
+        if let Some((sid, mode, to_release)) = release_after_unlock {
+            release_remote_keys_for_session(sid, &mode, to_release, true);
         }
     }
 
@@ -354,12 +655,15 @@ pub mod client {
             return;
         }
 
-        let keyboard_mode = get_keyboard_mode_enum(keyboard_mode);
+        let keyboard_mode_enum = get_keyboard_mode_enum(keyboard_mode);
         if is_long_press(&event) {
             return;
         }
+        if matches!(event.event_type, EventType::KeyPress(_)) {
+            switch_to_release_owner(current_session_key(), keyboard_mode);
+        }
         let peer = get_peer_platform().to_lowercase();
-        for key_event in event_to_key_events(peer, &event, keyboard_mode, lock_modes) {
+        for key_event in event_to_key_events(peer, &event, keyboard_mode_enum, lock_modes) {
             send_key_event(&key_event);
         }
     }
@@ -386,15 +690,17 @@ pub mod client {
         ) {
             return;
         }
-        #[cfg(not(feature = "flutter"))]
-        let _ = session_id;
+        let sid_u128 = session_id.as_u128();
 
-        let keyboard_mode = get_keyboard_mode_enum(keyboard_mode);
+        let keyboard_mode_enum = get_keyboard_mode_enum(keyboard_mode);
         if is_long_press(&event) {
             return;
         }
+        if matches!(event.event_type, EventType::KeyPress(_)) {
+            switch_to_release_owner(sid_u128, keyboard_mode);
+        }
         let peer = session.peer_platform().to_lowercase();
-        for key_event in event_to_key_events(peer, &event, keyboard_mode, lock_modes) {
+        for key_event in event_to_key_events(peer, &event, keyboard_mode_enum, lock_modes) {
             session.send_key_event(&key_event);
         }
     }
@@ -405,6 +711,7 @@ pub mod client {
         shift: bool,
         command: bool,
     ) -> (bool, bool, bool, bool) {
+        reconcile_stale_modifiers();
         let modifiers_lock = MODIFIERS_STATE.lock().unwrap();
         let ctrl = *modifiers_lock.get(&Key::ControlLeft).unwrap()
             || *modifiers_lock.get(&Key::ControlRight).unwrap()
@@ -673,12 +980,20 @@ fn start_grab_loop() {
                 return Some(event);
             }
 
+            #[cfg(target_os = "macos")]
+            let (event, is_press) = normalize_macos_modifier_event_with(
+                event,
+                key,
+                is_press,
+                is_os_modifier_physically_down,
+            );
+
             let _scan_code = event.position_code;
             let _code = event.platform_code as KeyCode;
 
             #[cfg(feature = "flutter")]
             if should_block_relative_mouse_shortcut(key, is_press) {
-                return None;
+                return if is_press { None } else { Some(event) };
             }
 
             let res = if KEYBOARD_HOOKED.load(Ordering::SeqCst) {
@@ -731,7 +1046,10 @@ fn start_grab_loop() {
         #[cfg(target_os = "macos")]
         rdev::set_is_main_thread(false);
         #[cfg(target_os = "windows")]
-        rdev::set_event_popup(false);
+        {
+            rdev::set_get_key_unicode(false);
+            rdev::set_event_popup(false);
+        }
         if let Err(error) = rdev::grab(func) {
             log::error!("rdev Error: {:?}", error)
         }
@@ -769,40 +1087,195 @@ fn stop_grab_loop() -> Result<(), rdev::GrabError> {
 }
 
 pub fn is_long_press(event: &Event) -> bool {
-    let keys = MODIFIERS_STATE.lock().unwrap();
     match event.event_type {
         EventType::KeyPress(k) => {
+            reconcile_stale_modifiers();
+            let keys = MODIFIERS_STATE.lock().unwrap();
             if let Some(&state) = keys.get(&k) {
-                if state == true {
+                if state {
                     return true;
                 }
             }
         }
         _ => {}
     };
-    return false;
+    false
 }
 
-fn take_remote_keys() -> HashMap<Key, Event> {
+fn take_remote_keys_with_owner() -> (Option<u128>, HashMap<Key, Event>) {
+    let mut owner_lock = TO_RELEASE_OWNER.lock().unwrap();
     let mut to_release = TO_RELEASE.lock().unwrap();
-    std::mem::take(&mut *to_release)
+    let sid = owner_lock.take().map(|(sid, _)| sid);
+    (sid, std::mem::take(&mut *to_release))
 }
 
-fn release_remote_keys_for_events(keyboard_mode: &str, to_release: HashMap<Key, Event>) {
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn take_remote_keys() -> HashMap<Key, Event> {
+    take_remote_keys_with_owner().1
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn take_session_keys_inner(
+    owner: &mut Option<(u128, String)>,
+    to_release: &mut HashMap<Key, Event>,
+    session_id: u128,
+    fallback_mode: &str,
+) -> Option<(String, HashMap<Key, Event>)> {
+    let matches = match owner.as_ref() {
+        Some((owner_sid, _)) => *owner_sid == session_id,
+        None => true,
+    };
+    if !matches {
+        return None;
+    }
+    let mode = owner
+        .take()
+        .map(|(_, m)| m)
+        .unwrap_or_else(|| fallback_mode.to_string());
+    Some((mode, std::mem::take(to_release)))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn take_remote_keys_if_session(
+    session_id: u128,
+    fallback_mode: &str,
+) -> Option<(String, HashMap<Key, Event>)> {
+    let mut owner_lock = TO_RELEASE_OWNER.lock().unwrap();
+    let mut to_release = TO_RELEASE.lock().unwrap();
+    take_session_keys_inner(&mut owner_lock, &mut to_release, session_id, fallback_mode)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn take_other_session_keys_inner(
+    owner: &mut Option<(u128, String)>,
+    to_release: &mut HashMap<Key, Event>,
+    new_session_id: u128,
+    prev_grab_owner: Option<u128>,
+    fallback_mode: &str,
+) -> Option<(Option<u128>, String, HashMap<Key, Event>)> {
+    if to_release.is_empty() {
+        if let Some((owner_sid, _)) = owner.as_ref() {
+            if *owner_sid != new_session_id {
+                *owner = None;
+            }
+        }
+        return None;
+    }
+    let (old_sid, old_mode) = match owner.as_ref() {
+        Some((owner_sid, mode)) if *owner_sid != new_session_id => {
+            (Some(*owner_sid), mode.clone())
+        }
+        Some(_) => return None,
+        None => match prev_grab_owner {
+            Some(prev_sid) if prev_sid != new_session_id => {
+                (Some(prev_sid), fallback_mode.to_string())
+            }
+            _ => return None,
+        },
+    };
+    *owner = None;
+    Some((old_sid, old_mode, std::mem::take(to_release)))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn take_remote_keys_for_other_session(
+    new_session_id: u128,
+    prev_grab_owner: Option<u128>,
+    fallback_mode: &str,
+) -> Option<(Option<u128>, String, HashMap<Key, Event>)> {
+    let mut owner_lock = TO_RELEASE_OWNER.lock().unwrap();
+    let mut to_release = TO_RELEASE.lock().unwrap();
+    take_other_session_keys_inner(
+        &mut owner_lock,
+        &mut to_release,
+        new_session_id,
+        prev_grab_owner,
+        fallback_mode,
+    )
+}
+
+fn switch_to_release_owner(session_id: u128, keyboard_mode: &str) {
+    let prev = {
+        let mut owner_lock = TO_RELEASE_OWNER.lock().unwrap();
+        let mut to_release = TO_RELEASE.lock().unwrap();
+        let flush = match owner_lock.as_ref() {
+            Some((prev_sid, prev_mode)) if *prev_sid != session_id && !to_release.is_empty() => {
+                Some((*prev_sid, prev_mode.clone(), std::mem::take(&mut *to_release)))
+            }
+            _ => None,
+        };
+        *owner_lock = Some((session_id, keyboard_mode.to_string()));
+        flush
+    };
+    if let Some((prev_sid, prev_mode, prev_keys)) = prev {
+        reset_modifiers_state();
+        release_remote_keys_for_session(Some(prev_sid), &prev_mode, prev_keys, true);
+    }
+}
+
+#[allow(unused_variables)]
+fn release_remote_keys_for_session(
+    session_id: Option<u128>,
+    keyboard_mode: &str,
+    to_release: HashMap<Key, Event>,
+    synthetic_alt_tap: bool,
+) {
+    #[cfg(feature = "flutter")]
+    let explicit_sid = session_id.filter(|&sid| sid != 0);
+    #[cfg(feature = "flutter")]
+    let target_session = explicit_sid
+        .and_then(|sid| flutter::sessions::get_session_by_session_id(&SessionID::from_u128(sid)));
+    #[cfg(feature = "flutter")]
+    if explicit_sid.is_some() && target_session.is_none() {
+        return;
+    }
+    let kb_mode = get_keyboard_mode_enum(keyboard_mode);
+
+    let send_direct = |evt: &Event| {
+        #[cfg(feature = "flutter")]
+        if let Some(ref session) = target_session {
+            let peer = session.peer_platform().to_lowercase();
+            for key_event in encode_event_to_key_events(peer, evt, kb_mode, None) {
+                session.send_key_event(&key_event);
+            }
+            return;
+        }
+        let peer = get_peer_platform().to_lowercase();
+        for key_event in encode_event_to_key_events(peer, evt, kb_mode, None) {
+            send_key_event(&key_event);
+        }
+    };
+
     for (key, mut event) in to_release.into_iter() {
         #[cfg(feature = "flutter")]
-        if get_peer_platform() == "Windows" && shortcuts::release_modifier_on_leave(key) {
-            continue;
+        {
+            let peer_platform = target_session
+                .as_ref()
+                .map(|s| s.peer_platform())
+                .unwrap_or_else(get_peer_platform);
+            if peer_platform == "Windows" {
+                let skip = if let Some(sid) = explicit_sid {
+                    shortcuts::release_modifier_on_leave_for_session(
+                        &SessionID::from_u128(sid),
+                        key,
+                    )
+                } else {
+                    shortcuts::release_modifier_on_leave(key)
+                };
+                if skip {
+                    continue;
+                }
+            }
         }
         event.event_type = EventType::KeyRelease(key);
-        client::process_event(keyboard_mode, &event, None);
-        // If Alt or AltGr is pressed, we need to send another key stoke to release it.
+        send_direct(&event);
+        // If Alt or AltGr is pressed, we need to send another key stroke to release it.
         // Because the controlled side may hold the alt state, if local window is switched by [Alt + Tab].
-        if key == Key::Alt || key == Key::AltGr {
+        if synthetic_alt_tap && (key == Key::Alt || key == Key::AltGr) {
             event.event_type = EventType::KeyPress(key);
-            client::process_event(keyboard_mode, &event, None);
+            send_direct(&event);
             event.event_type = EventType::KeyRelease(key);
-            client::process_event(keyboard_mode, &event, None);
+            send_direct(&event);
         }
     }
 }
@@ -810,7 +1283,9 @@ fn release_remote_keys_for_events(keyboard_mode: &str, to_release: HashMap<Key, 
 #[allow(dead_code)]
 pub fn release_remote_keys(keyboard_mode: &str) {
     // todo!: client quit suddenly, how to release keys?
-    release_remote_keys_for_events(keyboard_mode, take_remote_keys());
+    let (sid, to_release) = take_remote_keys_with_owner();
+    reset_modifiers_state();
+    release_remote_keys_for_session(sid, keyboard_mode, to_release, true);
 }
 
 pub fn get_keyboard_mode_enum(keyboard_mode: &str) -> KeyboardMode {
@@ -995,25 +1470,13 @@ fn update_modifiers_state(event: &Event) {
     };
 }
 
-pub fn event_to_key_events(
+fn encode_event_to_key_events(
     mut peer: String,
     event: &Event,
     keyboard_mode: KeyboardMode,
     _lock_modes: Option<i32>,
 ) -> Vec<KeyEvent> {
     peer.retain(|c| !c.is_whitespace());
-
-    update_modifiers_state(event);
-
-    match event.event_type {
-        EventType::KeyPress(key) => {
-            TO_RELEASE.lock().unwrap().insert(key, event.clone());
-        }
-        EventType::KeyRelease(key) => {
-            TO_RELEASE.lock().unwrap().remove(&key);
-        }
-        _ => {}
-    }
 
     let mut key_event = KeyEvent::new();
     key_event.mode = keyboard_mode.into();
@@ -1046,6 +1509,27 @@ pub fn event_to_key_events(
         }
     }
     key_events
+}
+
+pub fn event_to_key_events(
+    peer: String,
+    event: &Event,
+    keyboard_mode: KeyboardMode,
+    lock_modes: Option<i32>,
+) -> Vec<KeyEvent> {
+    update_modifiers_state(event);
+
+    match event.event_type {
+        EventType::KeyPress(key) => {
+            TO_RELEASE.lock().unwrap().insert(key, event.clone());
+        }
+        EventType::KeyRelease(key) => {
+            TO_RELEASE.lock().unwrap().remove(&key);
+        }
+        _ => {}
+    }
+
+    encode_event_to_key_events(peer, event, keyboard_mode, lock_modes)
 }
 
 pub fn send_key_event(key_event: &KeyEvent) {
@@ -1695,5 +2179,95 @@ pub mod input_source {
                 CONFIG_INPUT_SOURCE_2_TIP.to_string(),
             ),
         ]
+    }
+}
+
+#[cfg(test)]
+mod sticky_modifier_tests {
+    use super::*;
+
+    fn test_event(event_type: EventType) -> Event {
+        Event {
+            event_type,
+            time: std::time::SystemTime::UNIX_EPOCH,
+            unicode: None,
+            platform_code: 0,
+            position_code: 0,
+            usb_hid: 0,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            extra_data: 0,
+        }
+    }
+
+    #[test]
+    fn macos_modifier_normalization_fixes_inverted_press_and_release() {
+        let press_evt = test_event(EventType::KeyPress(Key::MetaLeft));
+        let (fixed_evt, fixed_press) =
+            normalize_macos_modifier_event_with(press_evt, Key::MetaLeft, true, |_| Some(false));
+        assert!(!fixed_press);
+        assert!(matches!(
+            fixed_evt.event_type,
+            EventType::KeyRelease(Key::MetaLeft)
+        ));
+
+        let release_evt = test_event(EventType::KeyRelease(Key::ControlLeft));
+        let (fixed_evt2, fixed_press2) =
+            normalize_macos_modifier_event_with(release_evt, Key::ControlLeft, false, |_| {
+                Some(true)
+            });
+        assert!(fixed_press2);
+        assert!(matches!(
+            fixed_evt2.event_type,
+            EventType::KeyPress(Key::ControlLeft)
+        ));
+
+        // Non-modifier keys must not be altered.
+        let non_mod = test_event(EventType::KeyPress(Key::KeyA));
+        let (same_evt, same_press) =
+            normalize_macos_modifier_event_with(non_mod, Key::KeyA, true, |_| Some(false));
+        assert!(same_press);
+        assert!(matches!(same_evt.event_type, EventType::KeyPress(Key::KeyA)));
+    }
+
+    #[test]
+    fn reconcile_modifiers_map_clears_only_physically_released_modifiers() {
+        let mut mods = HashMap::from([
+            (Key::ControlLeft, true),
+            (Key::MetaLeft, true),
+            (Key::ShiftLeft, false),
+            (Key::Alt, true),
+        ]);
+        let stale = reconcile_modifiers_map(&mut mods, |k| match k {
+            Key::ControlLeft => Some(false),
+            Key::MetaLeft => Some(true),
+            Key::Alt => None,
+            _ => Some(false),
+        });
+        assert_eq!(stale, vec![Key::ControlLeft]);
+        assert_eq!(mods.get(&Key::ControlLeft), Some(&false));
+        assert_eq!(mods.get(&Key::MetaLeft), Some(&true));
+        assert_eq!(mods.get(&Key::Alt), Some(&true));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn session_scoped_to_release_does_not_clobber_other_session() {
+        let mut owner = Some((1001u128, "map".to_string()));
+        let mut tracked = HashMap::from([(
+            Key::ControlLeft,
+            test_event(EventType::KeyPress(Key::ControlLeft)),
+        )]);
+
+        assert!(take_session_keys_inner(&mut owner, &mut tracked, 2002, "map").is_none());
+        assert!(tracked.contains_key(&Key::ControlLeft));
+
+        let (old_sid, old_mode, old_keys) =
+            take_other_session_keys_inner(&mut owner, &mut tracked, 2002, Some(1001), "translate")
+                .expect("handoff from 1001 to 2002 must extract 1001 keys");
+        assert_eq!(old_sid, Some(1001));
+        assert_eq!(old_mode, "map");
+        assert!(old_keys.contains_key(&Key::ControlLeft));
+        assert!(tracked.is_empty());
+        assert!(owner.is_none());
     }
 }

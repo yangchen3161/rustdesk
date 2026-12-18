@@ -50,7 +50,43 @@ fn to_absolute(v: i32, origin: i32, extent: i32) -> Option<i32> {
     Some(abs.clamp(0, 65535) as i32)
 }
 
-fn keybd_event(mut flags: u32, vk: u16, scan: u16) -> DWORD {
+fn is_extended_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        EVK_LWIN
+            | EVK_RWIN
+            | EVK_RCONTROL
+            | EVK_RMENU
+            | EVK_APPS
+            | EVK_INSERT
+            | EVK_DELETE
+            | EVK_HOME
+            | EVK_END
+            | EVK_PRIOR
+            | EVK_NEXT
+            | EVK_LEFT
+            | EVK_UP
+            | EVK_RIGHT
+            | EVK_DOWN
+            | EVK_DIVIDE
+            | EVK_NUMLOCK
+    )
+}
+
+fn normalize_keybd_flags_and_scan(mut flags: u32, vk: u16, mut scan: u16) -> (u32, u16) {
+    if flags & KEYEVENTF_UNICODE == 0 {
+        let prefix = scan >> 8;
+        if prefix == 0xE0 || prefix == 0xE1 || is_extended_vk(vk) {
+            flags |= winapi::um::winuser::KEYEVENTF_EXTENDEDKEY;
+            if prefix == 0xE0 || prefix == 0xE1 {
+                scan &= 0xFF;
+            }
+        }
+    }
+    (flags, scan)
+}
+
+fn keybd_event(flags: u32, vk: u16, scan: u16) -> DWORD {
     let mut scan = scan;
     unsafe {
         // https://github.com/rustdesk/rustdesk/issues/366
@@ -60,15 +96,14 @@ fn keybd_event(mut flags: u32, vk: u16, scan: u16) -> DWORD {
                     GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
                 LAYOUT = GetKeyboardLayout(current_window_thread_id);
             }
-            scan = MapVirtualKeyExW(vk as _, 0, LAYOUT) as _;
+            scan = MapVirtualKeyExW(vk as _, MAPVK_VK_TO_VSC_EX, LAYOUT) as _;
+            if scan == 0 {
+                scan = MapVirtualKeyExW(vk as _, MAPVK_VK_TO_VSC, LAYOUT) as _;
+            }
         }
     }
 
-    if flags & KEYEVENTF_UNICODE == 0 {
-        if scan >> 8 == 0xE0 || scan >> 8 == 0xE1 {
-            flags |= winapi::um::winuser::KEYEVENTF_EXTENDEDKEY;
-        }
-    }
+    let (flags, scan) = normalize_keybd_flags_and_scan(flags, vk, scan);
     let mut union: INPUT_u = unsafe { std::mem::zeroed() };
     unsafe {
         *union.ki_mut() = KEYBDINPUT {
@@ -340,11 +375,12 @@ impl KeyboardControllable for Enigo {
 
     fn get_key_state(&mut self, key: Key) -> bool {
         let keycode = self.key_to_keycode(key);
-        let x = unsafe { GetKeyState(keycode as _) };
         if key == Key::CapsLock || key == Key::NumLock || key == Key::Scroll {
+            let x = unsafe { GetKeyState(keycode as _) };
             return (x & 0x1) == 0x1;
         }
-        return (x as u16 & 0x8000) == 0x8000;
+        let x = unsafe { GetAsyncKeyState(keycode as _) };
+        (x as u16 & 0x8000) == 0x8000
     }
 }
 
@@ -500,5 +536,36 @@ impl Enigo {
             unsafe { GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut()) };
         unsafe { LAYOUT = GetKeyboardLayout(current_window_thread_id) };
         unsafe { VkKeyScanExW(chr as _, LAYOUT) as _ }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_modifiers_always_get_extended_flag_and_low_scancode() {
+        for (vk, scan, expected_scan) in [
+            (EVK_LWIN, 0xE05B, 0x5B),
+            (EVK_RWIN, 0xE05C, 0x5C),
+            (EVK_RCONTROL, 0xE01D, 0x1D),
+            (EVK_RMENU, 0xE038, 0x38),
+            (EVK_LWIN, 0x005B, 0x5B),
+        ] {
+            let (flags, out_scan) = normalize_keybd_flags_and_scan(KEYEVENTF_KEYUP, vk, scan);
+            assert_ne!(flags & KEYEVENTF_EXTENDEDKEY, 0);
+            assert_eq!(out_scan, expected_scan);
+        }
+    }
+
+    #[test]
+    fn non_extended_and_unicode_events_are_not_marked_extended() {
+        let (flags, scan) = normalize_keybd_flags_and_scan(KEYEVENTF_KEYUP, EVK_LCONTROL, 0x1D);
+        assert_eq!(flags & KEYEVENTF_EXTENDEDKEY, 0);
+        assert_eq!(scan, 0x1D);
+
+        let (uflags, uscan) = normalize_keybd_flags_and_scan(KEYEVENTF_UNICODE, 0, 0xE05B);
+        assert_eq!(uflags & KEYEVENTF_EXTENDEDKEY, 0);
+        assert_eq!(uscan, 0xE05B);
     }
 }
