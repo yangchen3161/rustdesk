@@ -388,6 +388,62 @@ class KapiPeerThumbnailStore {
     return _enqueueDiskOp(() => _loadIndexLocked(startGlobalGen));
   }
 
+  /// Pre-decodes up to [maxEntries] most-recent cached thumbnails into
+  /// [PaintingBinding.instance.imageCache] before `runApp()` so Frame 1 paints
+  /// cached device previews synchronously with zero blank/fallback pop-in.
+  Future<void> prewarmImageCache({int maxEntries = 8}) async {
+    if (_entries.isEmpty || maxEntries <= 0) return;
+    try {
+      PaintingBinding.instance.imageCache;
+    } catch (_) {
+      return;
+    }
+    final sorted = _entries.values.toList()
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    final targets = sorted.take(maxEntries).toList(growable: false);
+    await Future.wait(targets.map((meta) {
+      final completer = Completer<void>();
+      try {
+        final provider = KapiVersionedFileImage(
+          File(meta.filePath),
+          version: meta.version,
+        );
+        final stream = provider.resolve(ImageConfiguration.empty);
+        late final ImageStreamListener listener;
+        var detached = false;
+        listener = ImageStreamListener(
+          (ImageInfo image, bool sync) {
+            if (!completer.isCompleted) {
+              completer.complete();
+            }
+            Future<void>.microtask(() {
+              image.dispose();
+              if (!detached) {
+                detached = true;
+                stream.removeListener(listener);
+              }
+            });
+          },
+          onError: (Object _, StackTrace? __) {
+            if (!completer.isCompleted) {
+              completer.complete();
+            }
+            if (!detached) {
+              detached = true;
+              stream.removeListener(listener);
+            }
+          },
+        );
+        stream.addListener(listener);
+      } catch (_) {
+        if (!completer.isCompleted) {
+          completer.complete();
+        }
+      }
+      return completer.future;
+    }));
+  }
+
   /// Re-scans the thumbnail directory to pick up JPEGs written by other
   /// desktop multi-window engines (e.g. a remote session sub-window).
   Future<void> refreshFromDisk() {

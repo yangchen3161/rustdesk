@@ -444,6 +444,7 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
 
   bool _showPassword = false;
   bool _permanentPasswordSet = false;
+  bool _isPresetPassword = false;
   Timer? _statusTimer;
   Timer? _graceExpiryTimer;
   bool _statusTimerInFlight = false;
@@ -616,23 +617,43 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     _graceExpiryTimer?.cancel();
     final delay = expiry.difference(DateTime.now());
     if (delay <= Duration.zero) {
-      if (mounted) setState(() {});
+      if (mounted && stateGlobal.svcStatus.value == SvcStatus.notReady) {
+        setState(() {});
+      }
       return;
     }
     _graceExpiryTimer = Timer(delay, () {
-      if (mounted) setState(() {});
+      if (mounted && stateGlobal.svcStatus.value == SvcStatus.notReady) {
+        setState(() {});
+      }
     });
   }
 
   Future<void> _refreshPermanentPasswordState() async {
+    var nextPermanentSet = _permanentPasswordSet;
+    var nextIsPreset = _isPresetPassword;
     try {
-      final isSet =
+      nextPermanentSet =
           (await bind.mainGetCommon(key: 'permanent-password-set')) == 'true';
-      if (mounted && isSet != _permanentPasswordSet) {
-        setState(() => _permanentPasswordSet = isSet);
-      }
     } catch (_) {
       // Ignore transient bridge errors during startup/teardown.
+    }
+    if (!bind.isOutgoingOnly()) {
+      try {
+        nextIsPreset = await bind.isPresetPassword();
+      } catch (_) {
+        // Ignore transient bridge errors during startup/teardown.
+      }
+    } else {
+      nextIsPreset = false;
+    }
+    if (mounted &&
+        (nextPermanentSet != _permanentPasswordSet ||
+            nextIsPreset != _isPresetPassword)) {
+      setState(() {
+        _permanentPasswordSet = nextPermanentSet;
+        _isPresetPassword = nextIsPreset;
+      });
     }
   }
 
@@ -1140,8 +1161,9 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
                 serviceStopped: svcStopped,
                 serviceStatus: svcStatus,
                 systemError: widget.systemError,
-                presetPasswordWarning:
-                    isOutgoingOnly ? null : buildPresetPasswordWarning(),
+                presetPasswordWarning: (!isOutgoingOnly && _isPresetPassword)
+                    ? buildPresetPasswordWarningBanner()
+                    : null,
                 updateNotice: updateNotice,
                 needsInstallInApplications: needsInstallInApplications,
                 onOpenApplicationsGuide: appBundlePath != null
@@ -1483,16 +1505,25 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
         }
       }
       if (current != null) {
-        // If we auto-selected a fallback device while online status was still
-        // probing and it turned out to be confirmed offline while another
-        // personal device is online, promote the first online device once.
+        // If we auto-selected a fallback device while online status or self-ID
+        // was still probing and it turned out to be the local device or
+        // confirmed offline while another personal device is available,
+        // promote the preferred remote device once.
         if (!_userSelectedPeer &&
-            !current.online &&
-            current.onlineStatusKnown) {
+            (current.isSelf ||
+                (!current.online && current.onlineStatusKnown))) {
           for (final e in widget.myDevices) {
             if (e.online && !e.isSelf) {
               _selectedPeerId = trimID(e.peer.id);
               return;
+            }
+          }
+          if (current.isSelf) {
+            for (final e in widget.myDevices) {
+              if (!e.isSelf) {
+                _selectedPeerId = trimID(e.peer.id);
+                return;
+              }
             }
           }
         }
@@ -1841,6 +1872,7 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                             const SizedBox(height: 10),
                           ],
                           Expanded(
+                            key: const Key('kapi_home_primary_body'),
                             child: _focusedDeviceEntry != null
                                 ? _buildFocusedDeviceDetailView(
                                     context,

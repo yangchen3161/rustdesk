@@ -552,6 +552,14 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   Set<String> _lastQueriedIds = const <String>{};
   String _myPeerId = '';
 
+  static String _normalizePeerId(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed == translate('Generating ...')) {
+      return '';
+    }
+    return trimID(trimmed);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -578,9 +586,9 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     KapiPeerThumbnailStore.instance.revision.addListener(_onThumbnailsChanged);
     unawaited(KapiPeerThumbnailStore.instance.ensureInitialized());
     _loadCustomOrders();
-    _myPeerId = trimID(widget.myId.trim());
+    _myPeerId = _normalizePeerId(widget.myId);
     unawaited(bind.mainGetMyId().then((id) {
-      final clean = trimID(id.trim());
+      final clean = _normalizePeerId(id);
       if (mounted && clean.isNotEmpty && clean != _myPeerId) {
         setState(() => _myPeerId = clean);
       }
@@ -647,7 +655,7 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
   @override
   void didUpdateWidget(covariant KapiDesktopPeersPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final updatedId = trimID(widget.myId.trim());
+    final updatedId = _normalizePeerId(widget.myId);
     if (updatedId.isNotEmpty && updatedId != _myPeerId) {
       _myPeerId = updatedId;
     }
@@ -908,7 +916,8 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     bool isZh,
     SvcStatus svcStatus,
   ) {
-    final myCleanId = trimID(widget.myId);
+    final myCleanId =
+        _myPeerId.isNotEmpty ? _myPeerId : _normalizePeerId(widget.myId);
     final isLoggedIn = gFFI.userModel.isLogin;
     final personalAb = _findPersonalAb();
     final personalCleanIds = personalAb?.peers
@@ -3032,6 +3041,12 @@ class KapiPeerThumbnailPreview extends StatelessWidget {
         fit: BoxFit.cover,
         gaplessPlayback: true,
         filterQuality: FilterQuality.medium,
+        frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+          if (wasSynchronouslyLoaded || frame != null) {
+            return child;
+          }
+          return _buildOsFallback();
+        },
         errorBuilder: (_, __, ___) => _buildOsFallback(),
       );
     }
