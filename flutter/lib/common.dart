@@ -3503,6 +3503,7 @@ Widget buildRemoteBlock(
     {required Widget child,
     required RxBool block,
     required bool mask,
+    bool absorbPointer = true,
     WhetherUseRemoteBlock? use}) {
   return Obx(() => MouseRegion(
         onEnter: (_) async {
@@ -3511,7 +3512,11 @@ Widget buildRemoteBlock(
         onExit: (event) => block.value = false,
         child: Stack(children: [
           // scope block tab
-          preventMouseKeyBuilder(child: child, block: block.value),
+          preventMouseKeyBuilder(
+            child: child,
+            block: block.value,
+            absorbPointer: absorbPointer,
+          ),
           // mask block click, cm not block click and still use check_click_time to avoid block local click
           if (mask)
             Offstage(
@@ -3523,9 +3528,17 @@ Widget buildRemoteBlock(
       ));
 }
 
-Widget preventMouseKeyBuilder({required Widget child, required bool block}) {
+Widget preventMouseKeyBuilder({
+  required Widget child,
+  required bool block,
+  bool absorbPointer = true,
+}) {
   return ExcludeFocus(
-      excluding: block, child: AbsorbPointer(child: child, absorbing: block));
+    excluding: block,
+    child: absorbPointer
+        ? AbsorbPointer(child: child, absorbing: block)
+        : child,
+  );
 }
 
 Widget unreadMessageCountBuilder(RxInt? count,

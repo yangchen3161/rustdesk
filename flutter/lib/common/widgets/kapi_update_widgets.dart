@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/kapi_app_updater.dart';
+import 'package:flutter_hbb/common/widgets/kapi_brand_logo.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 
 bool _kapiUpdateUseZh(BuildContext context, {bool? forceZh}) {
@@ -998,26 +999,10 @@ class _KapiAboutUpdateDialogState extends State<KapiAboutUpdateDialog> {
                     Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Container(
-                          width: 40,
-                          height: 40,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(10),
-                            gradient: const LinearGradient(
-                              begin: Alignment.topLeft,
-                              end: Alignment.bottomRight,
-                              colors: [Color(0xFF3B82F6), Color(0xFF1D4ED8)],
-                            ),
-                          ),
-                          alignment: Alignment.center,
-                          child: const Text(
-                            'K',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 19,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
+                        const KapiBrandLogo(
+                          size: 40,
+                          borderRadius: 10,
+                          showShadow: true,
                         ),
                         const SizedBox(width: 12),
                         Expanded(

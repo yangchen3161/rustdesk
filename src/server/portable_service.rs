@@ -482,6 +482,9 @@ pub mod server {
                 return;
             }
         };
+        rdev::set_mouse_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
+        rdev::set_keyboard_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
+        crate::input_service::start_key_down_timeout_thread();
         let shmem1 = shmem.clone();
         let shmem2 = shmem.clone();
         let mut threads = vec![];
@@ -796,6 +799,9 @@ pub mod server {
                                             crate::input_service::handle_key_(&evt);
                                         }
                                     }
+                                    ResetInput => {
+                                        crate::input_service::reset_input_local();
+                                    }
                                     _ => {}
                                 },
                                 _ => {}
@@ -812,6 +818,7 @@ pub mod server {
                         }
                     }
                 }
+                crate::input_service::reset_input_local();
             }
             Err(e) => {
                 log::error!("Failed to connect portable service ipc: {:?}", e);
@@ -1570,6 +1577,14 @@ pub mod client {
             handle_key_(evt).ok();
         } else {
             crate::input_service::handle_key_(evt);
+        }
+    }
+
+    pub fn reset_input() {
+        if RUNNING.lock().unwrap().clone() {
+            ipc_send(Data::DataPortableService(DataPortableService::ResetInput)).ok();
+        } else {
+            crate::input_service::reset_input_local();
         }
     }
 

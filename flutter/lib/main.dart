@@ -449,6 +449,9 @@ showCmWindow({bool isStartup = false}) async {
           size: kConnectionManagerWindowSizeClosedChat, alwaysOnTop: true);
       await windowManager.waitUntilReadyToShow(windowOptions, null);
       bind.mainHideDock();
+      if (isWindows) {
+        await RdPlatformChannel.instance.setExcludeFromCapture(true);
+      }
       await Future.wait([
         windowManager.show(),
         windowManager.focus(),
@@ -474,6 +477,9 @@ showCmWindow({bool isStartup = false}) async {
       if (await windowManager.getOpacity() != 1) {
         if (shouldUseKapiMacDesktopUi()) {
           KapiCmWindowSizeController.shared.resetTrackedState();
+        }
+        if (isWindows) {
+          await RdPlatformChannel.instance.setExcludeFromCapture(true);
         }
         await windowManager.setOpacity(1);
         await windowManager.focus();

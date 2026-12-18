@@ -160,9 +160,6 @@ class ConnectionManagerState extends State<ConnectionManager>
   final RxBool _controlPageBlock = false.obs;
   final RxBool _sidePageBlock = false.obs;
   bool? _lastMacWindowButtonsVisible;
-  bool _localDragVerified = false;
-  Timer? _localDragVerifyTimer;
-  int _localDragVerifySeq = 0;
 
   ConnectionManagerState() {
     gFFI.serverModel.tabController.onSelected = (client_id_str) {
@@ -217,7 +214,6 @@ class ConnectionManagerState extends State<ConnectionManager>
   @override
   void dispose() {
     kapiCmWindowReadyEpoch.removeListener(_onCmWindowReadyChanged);
-    _localDragVerifyTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -245,41 +241,6 @@ class ConnectionManagerState extends State<ConnectionManager>
         } catch (_) {}
       }());
     });
-  }
-
-  void _beginLocalDragVerification() {
-    _localDragVerifyTimer?.cancel();
-    _localDragVerified = false;
-    final seq = ++_localDragVerifySeq;
-    final enterMs = DateTime.now().millisecondsSinceEpoch;
-    unawaited(() async {
-      try {
-        await bind.mainCheckMouseTime();
-      } catch (_) {
-        return;
-      }
-      if (!mounted || seq != _localDragVerifySeq) return;
-      _localDragVerifyTimer = Timer(const Duration(milliseconds: 130), () {
-        unawaited(() async {
-          if (!mounted || seq != _localDragVerifySeq) return;
-          try {
-            final d = enterMs - await bind.mainGetMouseTime();
-            if (mounted &&
-                seq == _localDragVerifySeq &&
-                d >= 120 &&
-                !_controlPageBlock.value) {
-              _localDragVerified = true;
-            }
-          } catch (_) {}
-        }());
-      });
-    }());
-  }
-
-  void _cancelLocalDragVerification() {
-    _localDragVerifyTimer?.cancel();
-    _localDragVerifySeq++;
-    _localDragVerified = false;
   }
 
   @override
@@ -357,27 +318,6 @@ class ConnectionManagerState extends State<ConnectionManager>
                       : constrains.maxWidth;
                   final realChatPageWidth =
                       constrains.maxWidth - realClosedWidth;
-                  final wrappedPageView = singleFramelessCm
-                      ? MouseRegion(
-                          onEnter: (_) {
-                            if (!allowRemoteCMModification()) {
-                              _beginLocalDragVerification();
-                            }
-                          },
-                          onExit: (_) => _cancelLocalDragVerification(),
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.translucent,
-                            onPanStart: (_) {
-                              if (allowRemoteCMModification() ||
-                                  (_localDragVerified &&
-                                      !_controlPageBlock.value)) {
-                                windowManager.startDragging();
-                              }
-                            },
-                            child: pageView,
-                          ),
-                        )
-                      : pageView;
                   final row = Row(children: [
                     if (isOpenChatWidth)
                       Consumer<ChatModel>(
@@ -393,11 +333,15 @@ class ConnectionManagerState extends State<ConnectionManager>
                     SizedBox(
                         width: realClosedWidth,
                         child: allowRemoteCMModification()
-                            ? wrappedPageView
+                            ? pageView
                             : buildRemoteBlock(
-                                child: _buildKeyEventBlock(wrappedPageView),
+                                child: _buildKeyEventBlock(pageView),
                                 block: _controlPageBlock,
                                 mask: false,
+                                // CM actions each guard themselves via
+                                // `checkClickTime`; do not latch a blanket
+                                // AbsorbPointer over local clicks.
+                                absorbPointer: false,
                               )),
                   ]);
                   return Container(

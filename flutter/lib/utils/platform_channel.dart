@@ -53,4 +53,20 @@ class RdPlatformChannel {
       // Ignore in unit tests or headless environments without native plugins.
     }
   }
+
+  /// Exclude the current top-level window from remote screen capture on
+  /// Windows (Win10 2004+ via `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`).
+  Future<bool> setExcludeFromCapture(bool enabled) async {
+    if (!isWindows) return false;
+    try {
+      final result = await _hostMethodChannel.invokeMethod<bool>(
+        "setExcludeFromCapture",
+        {"enabled": enabled},
+      );
+      return result ?? false;
+    } catch (_) {
+      // Ignore in unit tests or environments without the native plugin.
+      return false;
+    }
+  }
 }

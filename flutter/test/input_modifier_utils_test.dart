@@ -233,4 +233,71 @@ void main() {
       );
     });
   });
+
+  group('shouldReleaseStaleDesktopModifier', () {
+    test('releases stale desktop ctrl/meta/alt/shift when hardware is up', () {
+      expect(
+        shouldReleaseStaleDesktopModifier(
+          isDesktop: true,
+          cachedPressed: true,
+          actualPressed: false,
+          logicalKey: LogicalKeyboardKey.keyA,
+          hasTrackedKeyDown: true,
+          modifierKeys: const [
+            LogicalKeyboardKey.controlLeft,
+            LogicalKeyboardKey.controlRight,
+          ],
+        ),
+        isTrue,
+      );
+      expect(
+        shouldReleaseStaleDesktopModifier(
+          isDesktop: true,
+          cachedPressed: true,
+          actualPressed: true,
+          logicalKey: LogicalKeyboardKey.keyA,
+          hasTrackedKeyDown: true,
+          modifierKeys: const [
+            LogicalKeyboardKey.controlLeft,
+            LogicalKeyboardKey.controlRight,
+          ],
+        ),
+        isFalse,
+      );
+      expect(
+        shouldReleaseStaleDesktopModifier(
+          isDesktop: true,
+          cachedPressed: true,
+          actualPressed: false,
+          logicalKey: LogicalKeyboardKey.controlLeft,
+          hasTrackedKeyDown: true,
+          modifierKeys: const [
+            LogicalKeyboardKey.controlLeft,
+            LogicalKeyboardKey.controlRight,
+          ],
+        ),
+        isFalse,
+      );
+    });
+  });
+
+  group('kRelativeMouseExitModifierKeys', () {
+    test('uses valid Rust KEY_MAP modifier names instead of X11 names', () {
+      expect(
+        kRelativeMouseExitModifierKeys,
+        containsAll(<String>[
+          'VK_CONTROL',
+          'RControl',
+          'VK_MENU',
+          'RAlt',
+          'VK_SHIFT',
+          'RShift',
+          'Meta',
+          'RWin',
+        ]),
+      );
+      expect(kRelativeMouseExitModifierKeys, isNot(contains('Control_L')));
+      expect(kRelativeMouseExitModifierKeys, isNot(contains('Meta_L')));
+    });
+  });
 }

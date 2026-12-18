@@ -931,11 +931,27 @@ pub fn handle_pointer(evt: &PointerDeviceEvent, conn: i32) {
     handle_pointer_(evt, conn);
 }
 
-pub fn fix_key_down_timeout_loop() {
+static KEY_DOWN_TIMEOUT_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "windows", test))]
+const SCALE_CTRL_TIMEOUT_MS: u128 = 1_500;
+#[cfg(target_os = "windows")]
+static SCALE_CTRL_LAST_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub fn start_key_down_timeout_thread() {
+    if KEY_DOWN_TIMEOUT_THREAD_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
     std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(10_000));
+        std::thread::sleep(std::time::Duration::from_millis(1_000));
         fix_key_down_timeout(false);
     });
+}
+
+pub fn fix_key_down_timeout_loop() {
+    start_key_down_timeout_thread();
     if let Err(err) = ctrlc::set_handler(move || {
         fix_key_down_timeout_at_exit();
         std::process::exit(0); // will call atexit on posix, but not on Windows
@@ -1019,7 +1035,45 @@ fn release_record_key(record_key: KeysDown) {
     func();
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+fn is_scale_ctrl_timed_out(elapsed_ms: u128) -> bool {
+    elapsed_ms >= SCALE_CTRL_TIMEOUT_MS
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+fn should_skip_windows_altgr_control_release(
+    key0: ControlKey,
+    modifiers: &[EnumOrUnknown<ControlKey>],
+    right_alt_down: bool,
+) -> bool {
+    key0 == ControlKey::Control
+        && right_alt_down
+        && (modifiers.contains(&EnumOrUnknown::new(ControlKey::Alt))
+            || modifiers.contains(&EnumOrUnknown::new(ControlKey::RAlt)))
+}
+
 fn fix_key_down_timeout(force: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        let should_release_scale_ctrl = {
+            let mut last = SCALE_CTRL_LAST_AT.lock().unwrap();
+            match *last {
+                Some(t) if force || is_scale_ctrl_timed_out(t.elapsed().as_millis()) => {
+                    *last = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if should_release_scale_ctrl {
+            record_pressed_key(KeysDown::EnigoKey(ControlKey::Control.value() as u64), false);
+            ENIGO.lock().unwrap().key_up(Key::Control);
+            log::debug!("Released Windows pinch-scale Control key");
+        }
+    }
+
     let key_down = KEYS_DOWN.lock().unwrap();
     if key_down.is_empty() {
         return;
@@ -1045,7 +1099,11 @@ fn fix_modifier(
 ) {
     if get_modifier_state(key1, en) && !modifiers.contains(&EnumOrUnknown::new(key0)) {
         #[cfg(windows)]
-        if key0 == ControlKey::Control && get_modifier_state(Key::Alt, en) {
+        if should_skip_windows_altgr_control_release(
+            key0,
+            modifiers,
+            get_modifier_state(Key::RightAlt, en),
+        ) {
             // AltGr case
             return;
         }
@@ -1475,6 +1533,10 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
         }
         _ => {}
     }
+    #[cfg(target_os = "macos")]
+    if evt_type == MOUSE_TYPE_UP {
+        en.reset_flag();
+    }
     #[cfg(not(target_os = "macos"))]
     for key in to_release {
         en.key_up(key.clone());
@@ -1531,11 +1593,14 @@ pub fn handle_mouse_show_cursor_(evt: &MouseEvent, conn: i32, username: String, 
 fn handle_scale(scale: i32) {
     let mut en = ENIGO.lock().unwrap();
     if scale == 0 {
-        en.key_up(Key::Control);
-    } else {
-        if en.key_down(Key::Control).is_ok() {
-            en.mouse_scroll_y(scale);
+        if SCALE_CTRL_LAST_AT.lock().unwrap().take().is_some() {
+            record_pressed_key(KeysDown::EnigoKey(ControlKey::Control.value() as u64), false);
+            en.key_up(Key::Control);
         }
+    } else if en.key_down(Key::Control).is_ok() {
+        *SCALE_CTRL_LAST_AT.lock().unwrap() = Some(Instant::now());
+        record_pressed_key(KeysDown::EnigoKey(ControlKey::Control.value() as u64), true);
+        en.mouse_scroll_y(scale);
     }
 }
 
@@ -1633,14 +1698,44 @@ pub fn reset_input_ondisconn() {
     QUEUE.exec_async(reset_input);
 }
 
+/// Release any held keys and modifier state in the current input-handling process.
+pub fn reset_input_local() {
+    fix_key_down_timeout(true);
+    let release = || {
+        #[cfg(target_os = "macos")]
+        {
+            reset_input();
+            ENIGO.lock().unwrap().reset_flag();
+        }
+        release_device_modifiers();
+    };
+    #[cfg(target_os = "macos")]
+    QUEUE.exec_async(release);
+    #[cfg(not(target_os = "macos"))]
+    release();
+}
+
+/// Release held keys and modifiers when a remote input thread exits.
+pub fn reset_input_on_disconnect() {
+    #[cfg(windows)]
+    crate::portable_service::client::reset_input();
+    #[cfg(not(windows))]
+    reset_input_local();
+}
+
 /// Cross-platform desktop input hygiene invoked during KapiDesk remote takeover so
 /// keys, modifiers, or mouse buttons held by the displaced controller never stay stuck.
 pub fn reset_input_on_takeover() {
+    #[cfg(windows)]
+    crate::portable_service::client::reset_input();
     fix_key_down_timeout(true);
     let held_buttons = MOUSE_BUTTONS_DOWN.swap(0, std::sync::atomic::Ordering::AcqRel);
     let release_all = move || {
         #[cfg(target_os = "macos")]
-        reset_input();
+        {
+            reset_input();
+            ENIGO.lock().unwrap().reset_flag();
+        }
         release_device_modifiers();
         if held_buttons != 0 {
             let mut en = ENIGO.lock().unwrap();
@@ -2275,6 +2370,8 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
     match evt.union {
         Some(key_event::Union::ControlKey(ck)) => {
             if is_function_key(&ck) {
+                #[cfg(target_os = "macos")]
+                en.reset_flag();
                 return;
             }
             let record_key = ck.value() as u64;
@@ -2304,6 +2401,8 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
         _ => {}
     }
 
+    #[cfg(target_os = "macos")]
+    en.reset_flag();
     #[cfg(not(target_os = "macos"))]
     release_keys(&mut en, &to_release);
 }
@@ -2908,6 +3007,44 @@ mod hotkey_modifier_tests {
             assert!(!has_hotkey_modifiers(&chr_event('@', &[ControlKey::Alt])));
             assert!(!has_hotkey_modifiers(&chr_event('™', &[ControlKey::Alt])));
         }
+    }
+
+    #[test]
+    fn windows_altgr_guard_only_skips_control_when_alt_modifier_is_active() {
+        let none: Vec<EnumOrUnknown<ControlKey>> = vec![];
+        let alt = vec![ControlKey::Alt.into()];
+        let ralt = vec![ControlKey::RAlt.into()];
+        assert!(!should_skip_windows_altgr_control_release(
+            ControlKey::Control,
+            &none,
+            true,
+        ));
+        assert!(!should_skip_windows_altgr_control_release(
+            ControlKey::Control,
+            &alt,
+            false,
+        ));
+        assert!(should_skip_windows_altgr_control_release(
+            ControlKey::Control,
+            &alt,
+            true,
+        ));
+        assert!(should_skip_windows_altgr_control_release(
+            ControlKey::Control,
+            &ralt,
+            true,
+        ));
+        assert!(!should_skip_windows_altgr_control_release(
+            ControlKey::Meta,
+            &alt,
+            true,
+        ));
+    }
+
+    #[test]
+    fn windows_scale_ctrl_timeout_boundary() {
+        assert!(!is_scale_ctrl_timed_out(SCALE_CTRL_TIMEOUT_MS - 1));
+        assert!(is_scale_ctrl_timed_out(SCALE_CTRL_TIMEOUT_MS));
     }
 }
 

@@ -498,6 +498,7 @@ void main() {
         feedback: bus,
         configProvider: () => const MacGestureConfig(
           preset: MacGesturePreset.directTouchScroll,
+          enableDirectTouchMagnifier: true,
           pureHoverOnMagnifierRelease: true,
         ),
       );
@@ -784,6 +785,13 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('drawer-entry-more')));
         await tester.pumpAndSettle();
+        await tester.ensureVisible(
+            find.byKey(const ValueKey('switch-direct-touch-magnifier')));
+        await tester
+            .tap(find.byKey(const ValueKey('switch-direct-touch-magnifier')));
+        await tester.pump();
+        expect(store.config.enableDirectTouchMagnifier, isTrue);
+
         await tester.ensureVisible(
             find.byKey(const ValueKey('switch-pure-hover')));
         await tester.tap(find.byKey(const ValueKey('switch-pure-hover')));

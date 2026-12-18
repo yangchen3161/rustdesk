@@ -184,8 +184,7 @@ class _MacMagnifierOverlayState extends State<MacMagnifierOverlay> {
   MacTouchFeedbackBus get _bus => widget.bus ?? MacTouchFeedbackBus.instance;
   MacGestureConfigStore get _store =>
       widget.configStore ?? MacGestureConfigStore.instance;
-  bool get _isTrackpadPreset =>
-      _store.config.preset == MacGesturePreset.enhancedTrackpad;
+  bool get _isMagnifierEnabled => _store.config.isDirectTouchMagnifierActive;
 
   static ImageModel? _tryGetImageModel(FFI ffi) {
     try {
@@ -237,7 +236,7 @@ class _MacMagnifierOverlayState extends State<MacMagnifierOverlay> {
   }
 
   void _syncVirtualLeftReveal() {
-    if (_isTrackpadPreset) {
+    if (!_isMagnifierEnabled) {
       _virtualLeftRevealTimer?.cancel();
       _virtualLeftRevealTimer = null;
       _virtualLeftRevealed = false;
@@ -252,7 +251,7 @@ class _MacMagnifierOverlayState extends State<MacMagnifierOverlay> {
         _virtualLeftRevealTimer = Timer(_kVirtualLeftRevealDelay, () {
           _virtualLeftRevealTimer = null;
           if (!mounted) return;
-          if (_bus.virtualLeftButtonHeld && !_isTrackpadPreset) {
+          if (_bus.virtualLeftButtonHeld && _isMagnifierEnabled) {
             setState(() => _virtualLeftRevealed = true);
           }
         });
@@ -265,7 +264,7 @@ class _MacMagnifierOverlayState extends State<MacMagnifierOverlay> {
   }
 
   MacMagnifierState? _effectiveMagnifierState() {
-    if (_isTrackpadPreset) {
+    if (!_isMagnifierEnabled) {
       return null;
     }
     final direct = _bus.magnifier;

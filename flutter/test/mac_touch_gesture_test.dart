@@ -32,15 +32,19 @@ class _RecordingSink implements MacGestureActionSink {
   final List<MacHapticType> haptics = [];
   final List<String?> hints = [];
   int resetCount = 0;
+  bool Function(Offset)? inRemoteRectPredicate;
+  bool Function(Offset)? blockedPredicate;
 
   @override
   void setCanvasLocked(bool locked) => isCanvasLocked = locked;
 
   @override
-  bool isBlocked(Offset localPosition) => false;
+  bool isBlocked(Offset localPosition) =>
+      blockedPredicate?.call(localPosition) ?? false;
 
   @override
-  bool isInRemoteRect(Offset localPosition) => true;
+  bool isInRemoteRect(Offset localPosition) =>
+      inRemoteRectPredicate?.call(localPosition) ?? true;
 
   @override
   Future<bool> moveCursorToLocal(Offset localPosition) async {
@@ -397,14 +401,13 @@ void main() {
         sink.cursorMovesTo.clear();
         sink.cursorDeltas.clear();
 
-        // Long press -> move => Stage 1 locating, dwell 1.0s => Stage 2 left-button drag/selection
+        // Long press -> move => immediate left-button drag/selection (no 1.0s dwell)
         controller.handlePointerDown(_down(2, const Offset(150, 150), 600));
         await tester.pump(const Duration(milliseconds: 450));
         controller.handlePointerMove(_move(2, const Offset(170, 150), 1060));
-        await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
         await tester.pump();
-        controller.handlePointerMove(_move(2, const Offset(190, 150), 1580));
-        controller.handlePointerUp(_up(2, const Offset(190, 150), 1600));
+        controller.handlePointerMove(_move(2, const Offset(190, 150), 1080));
+        controller.handlePointerUp(_up(2, const Offset(190, 150), 1100));
         await tester.pump();
 
         expect(
@@ -494,6 +497,194 @@ void main() {
         );
       } finally {
         controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'two-finger right click survives staggered landing, finger-pad roll, staggered lift, bounce, and edge letterbox',
+        (tester) async {
+      final sink = _RecordingSink();
+      var inRectMinX = 0.0;
+      final edgeSink = _RecordingSink();
+      final controller = MacTouchGestureController(
+        sink: sink,
+        configProvider: () => const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+        ),
+      );
+      try {
+        // 1. Staggered landing: finger 1 lands 40ms early and shifts 20px
+        // (>16px kTouchSlop, <=32px stagger slop) before finger 2 lands.
+        controller.handlePointerDown(_down(1, const Offset(100, 200), 0));
+        controller.handlePointerMove(_move(1, const Offset(120, 200), 25));
+        controller.handlePointerDown(_down(2, const Offset(180, 200), 40));
+        controller.handlePointerUp(_up(1, const Offset(120, 200), 110));
+        controller.handlePointerUp(_up(2, const Offset(180, 200), 130));
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(
+          sink.mouseEvents,
+          [('down', MouseButtons.right), ('up', MouseButtons.right)],
+        );
+        sink.mouseEvents.clear();
+
+        // 2. Sustained single-finger pan (80px) before 2nd finger drops must
+        // stay suppressed (no accidental right click).
+        controller.handlePointerDown(_down(3, const Offset(100, 200), 200));
+        controller.handlePointerMove(_move(3, const Offset(180, 200), 420));
+        controller.handlePointerDown(_down(4, const Offset(220, 200), 440));
+        controller.handlePointerUp(_up(3, const Offset(180, 200), 500));
+        controller.handlePointerUp(_up(4, const Offset(220, 200), 510));
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(sink.mouseEvents, isEmpty);
+
+        // 3. Natural 18px same-direction finger-pad roll during a 2-finger tap
+        // must stay undecided (<22px tap slop) and trigger right click, not scroll.
+        controller.handlePointerDown(_down(5, const Offset(100, 200), 600));
+        controller.handlePointerDown(_down(6, const Offset(160, 200), 615));
+        controller.handlePointerMove(_move(5, const Offset(100, 218), 660));
+        controller.handlePointerMove(_move(6, const Offset(160, 218), 665));
+        controller.handlePointerUp(_up(5, const Offset(100, 218), 720));
+        controller.handlePointerUp(_up(6, const Offset(160, 218), 735));
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(sink.trackpadScrolls, isEmpty);
+        expect(
+          sink.mouseEvents,
+          [('down', MouseButtons.right), ('up', MouseButtons.right)],
+        );
+        sink.mouseEvents.clear();
+
+        // 4. Staggered lift: 2nd finger lifts at 90ms overlap, 1st finger lifts
+        // at 430ms with minor drift -> still triggers right click.
+        controller.handlePointerDown(_down(7, const Offset(100, 200), 800));
+        controller.handlePointerDown(_down(8, const Offset(160, 200), 810));
+        controller.handlePointerUp(_up(8, const Offset(160, 200), 900));
+        controller.handlePointerMove(_move(7, const Offset(106, 204), 1050));
+        controller.handlePointerUp(_up(7, const Offset(106, 204), 1240));
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(
+          sink.mouseEvents,
+          [('down', MouseButtons.right), ('up', MouseButtons.right)],
+        );
+        sink.mouseEvents.clear();
+
+        // 5. Post-lift drag guard: if remaining finger drags 50px after 2nd
+        // finger lifts, suppress right click.
+        controller.handlePointerDown(_down(9, const Offset(100, 200), 1400));
+        controller.handlePointerDown(_down(10, const Offset(160, 200), 1410));
+        controller.handlePointerUp(_up(10, const Offset(160, 200), 1480));
+        controller.handlePointerMove(_move(9, const Offset(150, 200), 1560));
+        controller.handlePointerUp(_up(9, const Offset(150, 200), 1600));
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(sink.mouseEvents, isEmpty);
+
+        // 6. Brief 2nd-finger bounce (2 -> 1 -> 2) preserves right click.
+        controller.handlePointerDown(_down(11, const Offset(100, 200), 1800));
+        controller.handlePointerDown(_down(12, const Offset(160, 200), 1815));
+        controller.handlePointerUp(_up(12, const Offset(160, 200), 1845));
+        controller.handlePointerDown(_down(13, const Offset(160, 200), 1865));
+        controller.handlePointerUp(_up(11, const Offset(100, 200), 1920));
+        controller.handlePointerUp(_up(13, const Offset(160, 200), 1930));
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(
+          sink.mouseEvents,
+          [('down', MouseButtons.right), ('up', MouseButtons.right)],
+        );
+      } finally {
+        controller.dispose();
+      }
+
+      // 7. Edge letterbox fallback: finger 1 inside remote rect, finger 2 in
+      // letterbox -> midpoint outside rect falls back cleanly to finger 1.
+      edgeSink.inRemoteRectPredicate = (pos) => pos.dx >= inRectMinX;
+      inRectMinX = 10.0;
+      final edgeController = MacTouchGestureController(
+        sink: edgeSink,
+        configProvider: () => const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+        ),
+      );
+      try {
+        edgeController.handlePointerDown(_down(21, const Offset(20, 200), 0));
+        edgeController.handlePointerDown(_down(22, const Offset(-30, 200), 15));
+        edgeController.handlePointerUp(_up(21, const Offset(20, 200), 75));
+        edgeController.handlePointerUp(_up(22, const Offset(-30, 200), 85));
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(
+          edgeSink.mouseEvents,
+          [('down', MouseButtons.right), ('up', MouseButtons.right)],
+        );
+        expect(edgeSink.cursorMovesTo.last, const Offset(20, 200));
+      } finally {
+        edgeController.dispose();
+      }
+
+      // 8. Negative guards from review:
+      // (a) Bounce after 120px post-lift drag must NOT fire right click.
+      // (b) Bounce after 1.5s stationary 2-finger hold must NOT fire right click.
+      // (c) Partial PointerCancel on finger 2 must NOT fire right click on finger 1 up.
+      // (d) Two-finger tap while Virtual Left button is held must NOT fire right click or jump cursor.
+      final guardSink = _RecordingSink();
+      final bus = MacTouchFeedbackBus();
+      final guardController = MacTouchGestureController(
+        sink: guardSink,
+        feedback: bus,
+        configProvider: () => const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+        ),
+      );
+      try {
+        // (a) Drag 120px after F2 lift, then F3 touches down and both lift.
+        guardController.handlePointerDown(_down(31, const Offset(100, 200), 0));
+        guardController.handlePointerDown(_down(32, const Offset(160, 200), 10));
+        guardController.handlePointerUp(_up(32, const Offset(160, 200), 50));
+        guardController.handlePointerMove(_move(31, const Offset(220, 200), 200));
+        guardController.handlePointerDown(_down(33, const Offset(280, 200), 220));
+        guardController.handlePointerUp(_up(31, const Offset(220, 200), 260));
+        guardController.handlePointerUp(_up(33, const Offset(280, 200), 270));
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(guardSink.mouseEvents, isEmpty);
+
+        // (b) 1.5s stationary 2-finger hold + brief bounce lift/retouch.
+        guardController.handlePointerDown(_down(41, const Offset(100, 200), 1000));
+        guardController.handlePointerDown(_down(42, const Offset(160, 200), 1010));
+        guardController.handlePointerUp(_up(42, const Offset(160, 200), 2500));
+        guardController.handlePointerDown(_down(43, const Offset(160, 200), 2530));
+        guardController.handlePointerUp(_up(41, const Offset(100, 200), 2570));
+        guardController.handlePointerUp(_up(43, const Offset(160, 200), 2580));
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(guardSink.mouseEvents, isEmpty);
+
+        // (c) Partial PointerCancel on finger 2 -> lifting finger 1 emits nothing.
+        guardController.handlePointerDown(_down(51, const Offset(100, 200), 3000));
+        guardController.handlePointerDown(_down(52, const Offset(160, 200), 3015));
+        guardController.handlePointerCancel(
+          const PointerCancelEvent(
+            pointer: 52,
+            position: Offset(160, 200),
+            timeStamp: Duration(milliseconds: 3040),
+            kind: PointerDeviceKind.touch,
+          ),
+        );
+        guardController.handlePointerUp(_up(51, const Offset(100, 200), 3080));
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(guardSink.mouseEvents, isEmpty);
+
+        // (d) Virtual Left held -> 2-finger tap emits zero right clicks and zero cursor jumps.
+        bus.acquireLeftHold(MacLeftHolder.virtualLeft, guardSink);
+        await tester.pump(const Duration(milliseconds: 10));
+        guardSink.mouseEvents.clear();
+        guardSink.cursorMovesTo.clear();
+        guardController.handlePointerDown(_down(61, const Offset(100, 200), 4000));
+        guardController.handlePointerDown(_down(62, const Offset(160, 200), 4020));
+        guardController.handlePointerUp(_up(61, const Offset(100, 200), 4080));
+        guardController.handlePointerUp(_up(62, const Offset(160, 200), 4090));
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(guardSink.mouseEvents, isEmpty);
+        expect(guardSink.cursorMovesTo, isEmpty);
+        bus.forceReleaseLeftHold(MacLeftHolder.virtualLeft, guardSink);
+      } finally {
+        guardController.dispose();
+        bus.dispose();
       }
     });
 
@@ -664,21 +855,20 @@ void main() {
         expect(bus.ripples.last.kind, MacTouchRippleKind.leftTap);
         expect(bus.reticleVisible, isFalse);
 
-        // Long press -> move enters Stage 1 white magnifier locating; 1.0s dwell
-        // promotes to Stage 2 blue drag halo, holds left button, and releases once on lift.
+        // Long press -> move immediately enters direct drag halo with left button
+        // held (no magnifier), and releases once on lift.
         sink.cursorMovesTo.clear();
         sink.mouseEvents.clear();
         controller.handlePointerDown(_down(2, const Offset(200, 300), 600));
         await tester.pump(const Duration(milliseconds: 450));
         expect(bus.holdArmed, isTrue);
+        expect(bus.magnifier, isNull);
 
         controller.handlePointerMove(_move(2, const Offset(215, 300), 1070));
         expect(bus.holdOrigin, isNull);
-        expect(bus.magnifier?.mode, MacMagnifierMode.locating);
+        expect(bus.magnifier, isNull);
         expect(bus.reticleVisible, isFalse);
-        await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
         expect(bus.dragPosition, const Offset(215, 300));
-        expect(bus.magnifier?.mode, MacMagnifierMode.selecting);
         await tester.pump();
         expect(
           sink.cursorMovesTo,
@@ -686,7 +876,7 @@ void main() {
         );
         expect(sink.mouseEvents, [('down', MouseButtons.left)]);
 
-        controller.handlePointerUp(_up(2, const Offset(215, 300), 1600));
+        controller.handlePointerUp(_up(2, const Offset(215, 300), 1100));
         await tester.pump(const Duration(milliseconds: 40));
         expect(bus.dragPosition, isNull);
         expect(bus.magnifier, isNull);

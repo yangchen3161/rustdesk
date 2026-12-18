@@ -523,6 +523,7 @@ class InputModel {
   double _mobileDeltaRemainderY = 0.0;
 
   var _lastScale = 1.0;
+  bool _isTrackpadScaling = false;
 
   bool _pointerMovedAfterEnter = false;
   bool _pointerInsideImage = false;
@@ -720,7 +721,7 @@ class InputModel {
       if (!alt) {
         alt = true;
       }
-      toReleaseKeys.lastLAltKeyEvent = upEvent(e);
+      toReleaseKeys.lastRAltKeyEvent = upEvent(e);
     } else if (e.logicalKey == LogicalKeyboardKey.controlLeft) {
       if (!ctrl) {
         ctrl = true;
@@ -800,6 +801,111 @@ class InputModel {
     }
     if (rightShift != null) {
       handleKeyEvent(rightShift);
+    }
+  }
+
+  void _releaseTrackedModifierEvents(List<KeyEvent?> events) {
+    for (final evt in events) {
+      if (evt != null) {
+        handleKeyEvent(evt);
+      }
+    }
+  }
+
+  void _reconcileStaleDesktopModifiersIfNeeded(KeyDownEvent e) {
+    if (!isDesktop || !isInputSourceFlutter) return;
+    final hw = HardwareKeyboard.instance;
+    if (shouldReleaseStaleDesktopModifier(
+      isDesktop: isDesktop,
+      cachedPressed: shift,
+      actualPressed: hw.isShiftPressed,
+      logicalKey: e.logicalKey,
+      hasTrackedKeyDown: toReleaseKeys.lastLShiftKeyEvent != null ||
+          toReleaseKeys.lastRShiftKeyEvent != null,
+      modifierKeys: const [
+        LogicalKeyboardKey.shiftLeft,
+        LogicalKeyboardKey.shiftRight,
+      ],
+    )) {
+      _releaseTrackedShiftKeyEventIfNeeded();
+    } else if (shift &&
+        !hw.isShiftPressed &&
+        e.logicalKey != LogicalKeyboardKey.shiftLeft &&
+        e.logicalKey != LogicalKeyboardKey.shiftRight) {
+      shift = false;
+    }
+
+    if (shouldReleaseStaleDesktopModifier(
+      isDesktop: isDesktop,
+      cachedPressed: ctrl,
+      actualPressed: hw.isControlPressed,
+      logicalKey: e.logicalKey,
+      hasTrackedKeyDown: toReleaseKeys.lastLCtrlKeyEvent != null ||
+          toReleaseKeys.lastRCtrlKeyEvent != null,
+      modifierKeys: const [
+        LogicalKeyboardKey.controlLeft,
+        LogicalKeyboardKey.controlRight,
+      ],
+    )) {
+      _releaseTrackedModifierEvents([
+        toReleaseKeys.lastLCtrlKeyEvent,
+        toReleaseKeys.lastRCtrlKeyEvent,
+      ]);
+    } else if (ctrl &&
+        !hw.isControlPressed &&
+        e.logicalKey != LogicalKeyboardKey.controlLeft &&
+        e.logicalKey != LogicalKeyboardKey.controlRight) {
+      ctrl = false;
+    }
+
+    if (shouldReleaseStaleDesktopModifier(
+      isDesktop: isDesktop,
+      cachedPressed: alt,
+      actualPressed: hw.isAltPressed,
+      logicalKey: e.logicalKey,
+      hasTrackedKeyDown: toReleaseKeys.lastLAltKeyEvent != null ||
+          toReleaseKeys.lastRAltKeyEvent != null,
+      modifierKeys: const [
+        LogicalKeyboardKey.altLeft,
+        LogicalKeyboardKey.altRight,
+      ],
+    )) {
+      _releaseTrackedModifierEvents([
+        toReleaseKeys.lastLAltKeyEvent,
+        toReleaseKeys.lastRAltKeyEvent,
+      ]);
+    } else if (alt &&
+        !hw.isAltPressed &&
+        e.logicalKey != LogicalKeyboardKey.altLeft &&
+        e.logicalKey != LogicalKeyboardKey.altRight) {
+      alt = false;
+    }
+
+    if (shouldReleaseStaleDesktopModifier(
+      isDesktop: isDesktop,
+      cachedPressed: command,
+      actualPressed: hw.isMetaPressed,
+      logicalKey: e.logicalKey,
+      hasTrackedKeyDown: toReleaseKeys.lastLCommandKeyEvent != null ||
+          toReleaseKeys.lastRCommandKeyEvent != null ||
+          toReleaseKeys.lastSuperKeyEvent != null,
+      modifierKeys: const [
+        LogicalKeyboardKey.metaLeft,
+        LogicalKeyboardKey.metaRight,
+        LogicalKeyboardKey.superKey,
+      ],
+    )) {
+      _releaseTrackedModifierEvents([
+        toReleaseKeys.lastLCommandKeyEvent,
+        toReleaseKeys.lastRCommandKeyEvent,
+        toReleaseKeys.lastSuperKeyEvent,
+      ]);
+    } else if (command &&
+        !hw.isMetaPressed &&
+        e.logicalKey != LogicalKeyboardKey.metaLeft &&
+        e.logicalKey != LogicalKeyboardKey.metaRight &&
+        e.logicalKey != LogicalKeyboardKey.superKey) {
+      command = false;
     }
   }
 
@@ -1042,6 +1148,8 @@ class InputModel {
               toReleaseKeys.lastRShiftKeyEvent != null,
         )) {
       _releaseTrackedShiftKeyEventIfNeeded();
+    } else if (e is KeyDownEvent) {
+      _reconcileStaleDesktopModifiersIfNeeded(e);
     }
 
     final isDesktopAndMapMode =
@@ -2117,11 +2225,12 @@ class InputModel {
 
     // Fix status
     if (!enter) {
+      _endTrackpadScalingIfNeeded();
       resetModifiers();
     }
     _relativeMouse.onEnterOrLeaveImage(enter);
     _flingTimer?.cancel();
-    if (!isInputSourceFlutter) {
+    if (!isInputSourceFlutter || !enter) {
       bind.sessionEnterOrLeave(sessionId: sessionId, enter: enter);
     }
     if (!isWeb && enter) {
@@ -2199,18 +2308,7 @@ class InputModel {
     // First, send release events for all modifier keys to the remote.
     // This ensures the remote doesn't have stuck modifier keys after exiting.
     // Use press: false, down: false to send key-up events without modifiers attached.
-    final modifiersToRelease = [
-      'Control_L',
-      'Control_R',
-      'Alt_L',
-      'Alt_R',
-      'Shift_L',
-      'Shift_R',
-      'Meta_L', // Command/Super left
-      'Meta_R', // Command/Super right
-    ];
-
-    for (final key in modifiersToRelease) {
+    for (final key in kRelativeMouseExitModifierKeys) {
       bind.sessionInputKey(
         sessionId: sessionId,
         name: key,
@@ -2281,8 +2379,19 @@ class InputModel {
     }
   }
 
+  void _endTrackpadScalingIfNeeded() {
+    if (!_isTrackpadScaling) return;
+    _isTrackpadScaling = false;
+    if (isViewCamera || peerPlatform == kPeerPlatformAndroid) return;
+    bind.sessionSendPointer(
+        sessionId: sessionId,
+        msg: json.encode(
+            PointerEventToRust(kPointerEventKindTouch, 'scale', 0).toJson()));
+  }
+
   void interruptTrackpadGesture() {
     _trackpadInterrupted = true;
+    _endTrackpadScalingIfNeeded();
     _trackpadLastDelta = Offset.zero;
     _trackpadScrollUnsent = Offset.zero;
     waitLastFlingDone();
@@ -2291,6 +2400,7 @@ class InputModel {
   void onPointerPanZoomStart(PointerPanZoomStartEvent e) {
     _trackpadInterrupted = false;
     _lastScale = 1.0;
+    _isTrackpadScaling = false;
     _stopFling = true;
     if (isViewOnly) return;
     if (isViewCamera) return;
@@ -2308,6 +2418,7 @@ class InputModel {
       _lastScale = e.scale;
 
       if (scale != 0) {
+        _isTrackpadScaling = true;
         bind.sessionSendPointer(
             sessionId: sessionId,
             msg: json.encode(
@@ -2427,10 +2538,7 @@ class InputModel {
       return;
     }
 
-    bind.sessionSendPointer(
-        sessionId: sessionId,
-        msg: json.encode(
-            PointerEventToRust(kPointerEventKindTouch, 'scale', 0).toJson()));
+    _endTrackpadScalingIfNeeded();
 
     waitLastFlingDone();
     _stopFling = false;

@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
+import 'package:flutter_hbb/common/widgets/kapi_brand_logo.dart';
+import 'package:flutter_hbb/common/widgets/kapi_pure_sso_dialog.dart';
 import 'package:flutter_hbb/common/widgets/kapi_takeover_ui.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_home_view.dart';
@@ -3059,6 +3061,351 @@ void main() {
       await tester.tap(find.byKey(const Key('kapi_peer_menu_item_copyId')));
       await tester.pumpAndSettle();
       expect(cardActions, [('20108820', KapiPeerCardAction.copyId)]);
+      expect(tester.takeException(), isNull);
+    });
+
+    test('shouldAutoOpenKapiMacPermissionsModal opens once only for required macOS gaps', () {
+      expect(
+        shouldAutoOpenKapiMacPermissionsModal(
+          isMacOs: true,
+          isOutgoingOnly: false,
+          hideHelpCards: false,
+          needsInstallInApplications: false,
+          hasMissingRequiredPermissions: true,
+          alreadyShownBefore: false,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldAutoOpenKapiMacPermissionsModal(
+          isMacOs: true,
+          isOutgoingOnly: false,
+          hideHelpCards: false,
+          needsInstallInApplications: true,
+          hasMissingRequiredPermissions: false,
+          alreadyShownBefore: false,
+        ),
+        isTrue,
+      );
+      // Never re-opens once already shown.
+      expect(
+        shouldAutoOpenKapiMacPermissionsModal(
+          isMacOs: true,
+          isOutgoingOnly: false,
+          hideHelpCards: false,
+          needsInstallInApplications: true,
+          hasMissingRequiredPermissions: true,
+          alreadyShownBefore: true,
+        ),
+        isFalse,
+      );
+      // Optional-only gap (all required granted) does not auto-open.
+      expect(
+        shouldAutoOpenKapiMacPermissionsModal(
+          isMacOs: true,
+          isOutgoingOnly: false,
+          hideHelpCards: false,
+          needsInstallInApplications: false,
+          hasMissingRequiredPermissions: false,
+          alreadyShownBefore: false,
+        ),
+        isFalse,
+      );
+      // Windows / outgoing-only / hideHelpCards never auto-open.
+      expect(
+        shouldAutoOpenKapiMacPermissionsModal(
+          isMacOs: false,
+          isOutgoingOnly: false,
+          hideHelpCards: false,
+          needsInstallInApplications: false,
+          hasMissingRequiredPermissions: true,
+          alreadyShownBefore: false,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldAutoOpenKapiMacPermissionsModal(
+          isMacOs: true,
+          isOutgoingOnly: true,
+          hideHelpCards: false,
+          needsInstallInApplications: false,
+          hasMissingRequiredPermissions: true,
+          alreadyShownBefore: false,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldAutoOpenKapiMacPermissionsModal(
+          isMacOs: true,
+          isOutgoingOnly: false,
+          isIncomingOnly: true,
+          hideHelpCards: false,
+          needsInstallInApplications: false,
+          hasMissingRequiredPermissions: true,
+          alreadyShownBefore: false,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldAutoOpenKapiMacPermissionsModal(
+          isMacOs: true,
+          isOutgoingOnly: false,
+          hideHelpCards: true,
+          needsInstallInApplications: false,
+          hasMissingRequiredPermissions: true,
+          alreadyShownBefore: false,
+        ),
+        isFalse,
+      );
+    });
+
+    testWidgets(
+        'UU-aligned permissions modal orders Accessibility before Screen Recording, handles optional Input Monitoring, and fits narrow windows',
+        (tester) async {
+      kapiTranslateOverride = (key) => key == 'Login' ? '登录' : key;
+      var accTapped = 0;
+      var screenTapped = 0;
+      var inputTapped = 0;
+      var closedCount = 0;
+
+      // 1. Fresh state: Accessibility + Screen Recording ungranted -> UU order & Allow Control guides acc first.
+      await tester.pumpWidget(
+        _wrapTheme(
+          Center(
+            child: KapiPermissionsDialogContent(
+              brandName: 'KapiDesk',
+              permissions: [
+                KapiSystemPermissionItem(
+                  id: 'screen',
+                  label: '录屏与系统录音',
+                  granted: false,
+                  actionLabel: '去开启',
+                  onAction: () => screenTapped++,
+                ),
+                KapiSystemPermissionItem(
+                  id: 'acc',
+                  label: '辅助功能',
+                  granted: false,
+                  actionLabel: '去开启',
+                  onAction: () => accTapped++,
+                ),
+                KapiSystemPermissionItem(
+                  id: 'input',
+                  label: '输入监控',
+                  granted: false,
+                  actionLabel: '去开启',
+                  onAction: () => inputTapped++,
+                ),
+              ],
+              onRevealAppInFinder: () {},
+              onClose: () => closedCount++,
+            ),
+          ),
+          size: const Size(800, 600),
+        ),
+      );
+
+      expect(find.text('系统权限配置'), findsOneWidget);
+      expect(find.text('允许观看本设备屏幕'), findsOneWidget);
+      expect(find.text('允许控制本设备'), findsOneWidget);
+      expect(find.byKey(const Key('kapi_perms_spotlight')), findsOneWidget);
+      expect(find.byKey(const Key('kapi_brand_logo_svg')), findsOneWidget);
+      expect(find.text('可选'), findsOneWidget);
+
+      // Accessibility row must render ABOVE Screen Recording (UU order).
+      final accRect =
+          tester.getRect(find.byKey(const Key('kapi_perm_action_acc')));
+      final screenRect =
+          tester.getRect(find.byKey(const Key('kapi_perm_action_screen')));
+      expect(accRect.top, lessThan(screenRect.top));
+
+      // Clicking "允许被控" while ungranted triggers the first missing required item (acc).
+      await tester.tap(find.byKey(const Key('kapi_perms_confirm_btn')));
+      expect(accTapped, 1);
+      expect(screenTapped, 0);
+      expect(inputTapped, 0);
+      expect(closedCount, 0);
+
+      // 2. When required (acc + screen) are granted, optional input does NOT block "允许被控".
+      await tester.pumpWidget(
+        _wrapTheme(
+          Center(
+            child: KapiPermissionsDialogContent(
+              brandName: 'KapiDesk',
+              permissions: [
+                KapiSystemPermissionItem(
+                  id: 'screen',
+                  label: '录屏与系统录音',
+                  granted: true,
+                  actionLabel: '去开启',
+                  onAction: () => screenTapped++,
+                ),
+                KapiSystemPermissionItem(
+                  id: 'acc',
+                  label: '辅助功能',
+                  granted: true,
+                  actionLabel: '去开启',
+                  onAction: () => accTapped++,
+                ),
+                KapiSystemPermissionItem(
+                  id: 'input',
+                  label: '输入监控',
+                  granted: false,
+                  actionLabel: '去开启',
+                  onAction: () => inputTapped++,
+                ),
+              ],
+              onClose: () => closedCount++,
+            ),
+          ),
+          size: const Size(800, 600),
+        ),
+      );
+      expect(find.text('已授权'), findsNWidgets(2));
+      await tester.tap(find.byKey(const Key('kapi_perms_confirm_btn')));
+      expect(closedCount, 1);
+
+      // 3. Narrow 280px incoming-only window inside real Dialog with Finder reveal
+      //    and optional Input Monitoring row must render cleanly in BOTH Zh and En.
+      for (final isZhCase in [true, false]) {
+        kapiTranslateOverride =
+            (key) => isZhCase && key == 'Login' ? '登录' : key;
+        await tester.pumpWidget(
+          _wrapTheme(
+            Dialog(
+              backgroundColor: Colors.transparent,
+              elevation: 0,
+              insetPadding: const EdgeInsets.all(10),
+              child: KapiPermissionsDialogContent(
+                brandName: 'KapiDesk',
+                permissions: [
+                  KapiSystemPermissionItem(
+                    id: 'acc',
+                    label: isZhCase ? '辅助功能' : 'Accessibility',
+                    granted: false,
+                    actionLabel: isZhCase ? '去开启' : 'Configure',
+                    onAction: () {},
+                  ),
+                  KapiSystemPermissionItem(
+                    id: 'screen',
+                    label: isZhCase ? '录屏与系统录音' : 'Screen Recording',
+                    granted: true,
+                    actionLabel: isZhCase ? '去开启' : 'Configure',
+                    onAction: () {},
+                  ),
+                  KapiSystemPermissionItem(
+                    id: 'input',
+                    label: isZhCase ? '输入监控' : 'Input Monitoring',
+                    granted: !isZhCase,
+                    actionLabel: isZhCase ? '去开启' : 'Configure',
+                    onAction: () {},
+                  ),
+                ],
+                onRevealAppInFinder: () {},
+                onClose: () {},
+              ),
+            ),
+            size: const Size(280, 420),
+          ),
+        );
+        expect(find.byKey(const Key('kapi_perms_spotlight')), findsNothing);
+        expect(find.byKey(const Key('kapi_perms_reveal_app_btn')), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+
+      // 4. Outgoing-only mode (only optional Input Monitoring present): confirm guides input.
+      var outgoingInputTapped = 0;
+      var outgoingClosed = 0;
+      kapiTranslateOverride = (key) => key;
+      await tester.pumpWidget(
+        _wrapTheme(
+          Center(
+            child: KapiPermissionsDialogContent(
+              brandName: 'KapiDesk',
+              permissions: [
+                KapiSystemPermissionItem(
+                  id: 'input',
+                  label: 'Input Monitoring',
+                  granted: false,
+                  actionLabel: 'Configure',
+                  onAction: () => outgoingInputTapped++,
+                ),
+              ],
+              onClose: () => outgoingClosed++,
+            ),
+          ),
+          size: const Size(680, 600),
+        ),
+      );
+      expect(find.text('Done'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('kapi_perms_confirm_btn')));
+      expect(outgoingInputTapped, 1);
+      expect(outgoingClosed, 0);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'KapiBrandLogo renders mobile ring SVG on desktop sidebar and SSO dialogs, falling back for custom brands',
+        (tester) async {
+      final prevPureSsoTranslate = kapiPureSsoTranslateOverride;
+      kapiPureSsoTranslateOverride = (key) => key;
+      addTearDown(() => kapiPureSsoTranslateOverride = prevPureSsoTranslate);
+
+      await tester.pumpWidget(
+        _wrapTheme(
+          Column(
+            children: const [
+              KapiBrandLogo(brandName: 'KapiDesk', size: 26),
+              KapiBrandLogo(brandName: 'AcmeRemote', size: 26),
+            ],
+          ),
+        ),
+      );
+      expect(find.byKey(const Key('kapi_brand_logo_svg')), findsOneWidget);
+      expect(find.text('A'), findsOneWidget);
+      expect(find.text('K'), findsNothing);
+
+      // Desktop SSO dialog uses KapiBrandLogo SVG rather than letter K.
+      await tester.pumpWidget(
+        _wrapTheme(
+          Center(
+            child: KapiSsoLoginDialogContent(
+              brandName: 'KapiDesk',
+              providers: const [
+                KapiOidcProvider(op: 'oidc/feishu', displayName: 'Feishu'),
+              ],
+              isLoadingOptions: false,
+              onSelectProvider: (_) {},
+              onCancelAuth: () {},
+              onRetryLoad: () {},
+              onClose: () {},
+            ),
+          ),
+        ),
+      );
+      expect(find.byKey(const Key('kapi_brand_logo_svg')), findsOneWidget);
+      expect(find.text('K'), findsNothing);
+
+      // Shared Pure SSO dialog also uses KapiBrandLogo SVG.
+      await tester.pumpWidget(
+        _wrapTheme(
+          Center(
+            child: KapiPureSsoDialogContent(
+              brandName: 'KapiDesk',
+              providers: const [
+                KapiPureSsoProvider(op: 'oidc/feishu', displayName: 'Feishu'),
+              ],
+              isLoadingOptions: false,
+              onSelectProvider: (_) {},
+              onCancelAuth: () {},
+              onRetryLoad: () {},
+              onClose: () {},
+            ),
+          ),
+        ),
+      );
+      expect(find.byKey(const Key('kapi_brand_logo_svg')), findsOneWidget);
+      expect(find.text('K'), findsNothing);
       expect(tester.takeException(), isNull);
     });
   });

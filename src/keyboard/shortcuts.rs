@@ -423,19 +423,27 @@ pub fn clear_session_state(session_id: &hbb_common::SessionID) {
 
 /// Clear local state on focus loss when the shortcut already released the remote key.
 #[cfg(feature = "flutter")]
-pub(super) fn release_modifier_on_leave(key: rdev::Key) -> bool {
-    let sid = crate::flutter::get_cur_session_id();
+pub(super) fn release_modifier_on_leave_for_session(
+    sid: &hbb_common::SessionID,
+    key: rdev::Key,
+) -> bool {
     let mut released = RELEASED_MODIFIERS.lock().unwrap();
-    let Some(held) = released.get_mut(&sid) else { return false };
+    let Some(held) = released.get_mut(sid) else { return false };
     if held.remove(&key).is_none() {
         return false;
     }
     if held.is_empty() {
-        released.remove(&sid);
+        released.remove(sid);
     }
     drop(released);
     super::MODIFIERS_STATE.lock().unwrap().insert(key, false);
     true
+}
+
+#[cfg(feature = "flutter")]
+pub(super) fn release_modifier_on_leave(key: rdev::Key) -> bool {
+    let sid = crate::flutter::get_cur_session_id();
+    release_modifier_on_leave_for_session(&sid, key)
 }
 
 #[cfg(feature = "flutter")]

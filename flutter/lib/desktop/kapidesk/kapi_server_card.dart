@@ -63,7 +63,12 @@ Future<void> _defaultResizeKapiCmWindow(Size size) async {
     if (isWindows) {
       await setWindowsCmWindowBounds(size);
     } else if (isMacOS) {
-      await windowManager.setSizeAlignment(size, Alignment.topRight);
+      // Resize and top-right align in one atomic native setFrame call so the
+      // floating pill never jumps off-screen or emits spurious exit/enter events.
+      final position = await calcWindowPosition(size, Alignment.topRight);
+      await windowManager.setBounds(
+        Rect.fromLTWH(position.dx, position.dy, size.width, size.height),
+      );
     }
   } catch (_) {
     // Window resize may be unavailable in headless tests or during teardown.
@@ -315,6 +320,7 @@ class _KapiConnectionCardState extends State<KapiConnectionCard>
   Timer? _hoverRevealVerifyTimer;
   int _hoverRevealSeq = 0;
   bool _hovered = false;
+  bool _localPointerVerified = false;
   bool _didAutoCollapseForSession = false;
   bool _canModifyPermission = true;
   bool _canElevate = false;
@@ -444,14 +450,18 @@ class _KapiConnectionCardState extends State<KapiConnectionCard>
     }
   }
 
-  void _handleMouseEnterEdgeReveal(int expectedClientId) {
+  void _handleMouseEnterVerify(int expectedClientId) {
     _hoverRevealVerifyTimer?.cancel();
+    _localPointerVerified = false;
     final seq = ++_hoverRevealSeq;
     if (_allowRemoteCmModification()) {
-      unawaited(_setEdgeHidden(false, expectedClientId: expectedClientId));
+      _localPointerVerified = true;
+      if (_windowController.collapsed && _windowController.edgeHidden) {
+        unawaited(_setEdgeHidden(false, expectedClientId: expectedClientId));
+      }
       return;
     }
-    // Anti-clickjacking: verify the pointer entering the edge ear is a local
+    // Anti-clickjacking: verify the pointer entering the CM window is a local
     // mouse rather than remote input (matching `shouldBeBlocked`'s 120ms check).
     final enterMs = DateTime.now().millisecondsSinceEpoch;
     unawaited(() async {
@@ -466,8 +476,7 @@ class _KapiConnectionCardState extends State<KapiConnectionCard>
           if (!mounted ||
               !_hovered ||
               seq != _hoverRevealSeq ||
-              widget.client.id != expectedClientId ||
-              !_windowController.edgeHidden) {
+              widget.client.id != expectedClientId) {
             return;
           }
           try {
@@ -479,14 +488,26 @@ class _KapiConnectionCardState extends State<KapiConnectionCard>
           if (!mounted ||
               !_hovered ||
               seq != _hoverRevealSeq ||
-              widget.client.id != expectedClientId ||
-              !_windowController.edgeHidden) {
+              widget.client.id != expectedClientId) {
             return;
           }
-          await _setEdgeHidden(false, expectedClientId: expectedClientId);
+          _localPointerVerified = true;
+          if (_windowController.collapsed && _windowController.edgeHidden) {
+            await _setEdgeHidden(false, expectedClientId: expectedClientId);
+          }
         }());
       });
     }());
+  }
+
+  void _handleDragWindowStart() {
+    if (_allowRemoteCmModification() || _localPointerVerified) {
+      try {
+        windowManager.startDragging();
+      } catch (_) {
+        // Window drag may be unavailable in headless tests or teardown.
+      }
+    }
   }
 
   Future<void> _setEdgeHidden(
@@ -789,17 +810,19 @@ class _KapiConnectionCardState extends State<KapiConnectionCard>
             _canElevate && serverModel.showElevation && type == ClientType.remote;
         final showUnauthElevation = showElevation && !_hideUnauthElevate;
         final showAccept = serverModel.approveMode != 'password';
+        final singleFramelessCm = shouldUseKapiMacDesktopUi() &&
+            serverModel.clients.length == 1 &&
+            !chatModel.isShowCMSidePage;
 
         return MouseRegion(
           onEnter: (_) {
             _hovered = true;
             _autoEdgeHideTimer?.cancel();
-            if (_windowController.collapsed && _windowController.edgeHidden) {
-              _handleMouseEnterEdgeReveal(client.id);
-            }
+            _handleMouseEnterVerify(client.id);
           },
           onExit: (_) {
             _hovered = false;
+            _localPointerVerified = false;
             _hoverRevealVerifyTimer?.cancel();
             _hoverRevealSeq++;
             if (_windowController.collapsed && !_windowController.edgeHidden) {
@@ -834,6 +857,8 @@ class _KapiConnectionCardState extends State<KapiConnectionCard>
                 client.incomingVoiceCall,
             fromSwitch:
                 client.authorized && !client.disconnected && client.fromSwitch,
+            onDragWindowStart:
+                singleFramelessCm ? _handleDragWindowStart : null,
             onRevealFromEdge: () {
               final expectedClientId = client.id;
               widget.onCheckClick(() {
@@ -943,6 +968,7 @@ class KapiConnectionCardContent extends StatelessWidget {
   final bool inVoiceCall;
   final bool incomingVoiceCall;
   final bool fromSwitch;
+  final VoidCallback? onDragWindowStart;
   final VoidCallback? onRevealFromEdge;
   final VoidCallback onToggleCollapsed;
   final VoidCallback onOpenChat;
@@ -982,6 +1008,7 @@ class KapiConnectionCardContent extends StatelessWidget {
     this.inVoiceCall = false,
     this.incomingVoiceCall = false,
     this.fromSwitch = false,
+    this.onDragWindowStart,
     this.onRevealFromEdge,
     required this.onToggleCollapsed,
     required this.onOpenChat,
@@ -1114,6 +1141,19 @@ class KapiConnectionCardContent extends StatelessWidget {
     );
   }
 
+  Widget _wrapWindowDragRegion({Key? key, required Widget child}) {
+    final onDrag = onDragWindowStart;
+    if (onDrag == null) return child;
+    // Scope window dragging strictly to non-button label/header regions so
+    // Flutter's 2px mouse pan slop never competes with or cancels button taps.
+    return GestureDetector(
+      key: key,
+      behavior: HitTestBehavior.opaque,
+      onPanStart: (_) => onDrag(),
+      child: child,
+    );
+  }
+
   Widget _buildCollapsedPill(KapiDesktopPalette p) {
     return ColoredBox(
       color: p.windowBg,
@@ -1129,33 +1169,42 @@ class KapiConnectionCardContent extends StatelessWidget {
           ),
           child: Row(
             children: [
-              Container(
-                width: 7,
-                height: 7,
-                decoration: BoxDecoration(
-                  color: p.green,
-                  shape: BoxShape.circle,
-                ),
-              ),
-              const SizedBox(width: 7),
               Expanded(
-                child: Text(
-                  peerName.isEmpty ? peerId : peerName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: p.textPrimary,
+                child: _wrapWindowDragRegion(
+                  key: const Key('kapi_cm_pill_drag_area'),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          color: p.green,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Text(
+                          peerName.isEmpty ? peerId : peerName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: p.textPrimary,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      _buildDurationText(
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: p.textSecondary,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
                   ),
-                ),
-              ),
-              const SizedBox(width: 6),
-              _buildDurationText(
-                style: TextStyle(
-                  fontSize: 11,
-                  color: p.textSecondary,
-                  fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
               const SizedBox(width: 6),
@@ -1211,100 +1260,124 @@ class KapiConnectionCardContent extends StatelessWidget {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          avatarWidget ??
-              Container(
-                width: 42,
-                height: 42,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(11),
-                  gradient: const LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [Color(0xFF3B82F6), Color(0xFF1D4ED8)],
-                  ),
-                ),
-                alignment: Alignment.center,
-                child: Text(
-                  initial,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-          const SizedBox(width: 10),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  peerName.isEmpty ? peerId : peerName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: p.textPrimary,
-                  ),
-                ),
-                // Security invariant: always show true peerId on unauthorized
-                // requests so callers cannot spoof a trusted name before Accept.
-                if (!authorized && peerName.isNotEmpty && peerId.isNotEmpty) ...[
-                  const SizedBox(height: 2),
-                  Text(
-                    peerId,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: p.textSecondary,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ],
-                if (sessionTypeTag != null) ...[
-                  const SizedBox(height: 3),
-                  Text(
-                    sessionTypeTag!,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 11, color: p.textSecondary),
-                  ),
-                ],
-                const SizedBox(height: 6),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: statusBg,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: authorized && !disconnected
-                      ? _buildDurationText(
-                          prefix: '${kapiTranslate('Connected')} ',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: statusColor,
-                            fontFeatures: const [FontFeature.tabularFigures()],
+            child: _wrapWindowDragRegion(
+              key: const Key('kapi_cm_card_drag_area'),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  avatarWidget ??
+                      Container(
+                        width: 42,
+                        height: 42,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(11),
+                          gradient: const LinearGradient(
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                            colors: [Color(0xFF3B82F6), Color(0xFF1D4ED8)],
                           ),
-                        )
-                      : Text(
-                          statusText,
+                        ),
+                        alignment: Alignment.center,
+                        child: Text(
+                          initial,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 18,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          peerName.isEmpty ? peerId : peerName,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontSize: 11,
+                            fontSize: 14,
                             fontWeight: FontWeight.w600,
-                            color: statusColor,
-                            fontFeatures: const [FontFeature.tabularFigures()],
+                            color: p.textPrimary,
                           ),
                         ),
-                ),
-              ],
+                        // Security invariant: always show true peerId on unauthorized
+                        // requests so callers cannot spoof a trusted name before Accept.
+                        if (!authorized &&
+                            peerName.isNotEmpty &&
+                            peerId.isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            peerId,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: p.textSecondary,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ],
+                        if (sessionTypeTag != null) ...[
+                          const SizedBox(height: 3),
+                          Text(
+                            sessionTypeTag!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: p.textSecondary,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: statusBg,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: authorized && !disconnected
+                              ? _buildDurationText(
+                                  prefix: '${kapiTranslate('Connected')} ',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: statusColor,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                )
+                              : Text(
+                                  statusText,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: statusColor,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
+          const SizedBox(width: 6),
           Column(
             children: [
               if (showChatButton)

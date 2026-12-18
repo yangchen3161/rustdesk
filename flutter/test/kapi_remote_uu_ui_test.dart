@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_connection_dialogs.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
@@ -8,6 +10,7 @@ import 'package:flutter_hbb/desktop/kapidesk/kapi_remote_control_center.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_server_card.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
 
 class _FakeFfi extends Fake implements FFI {}
 
@@ -536,6 +539,234 @@ void main() {
       await tester.pumpWidget(_wrap(const SizedBox.shrink()));
       await tester.pump();
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'CM buttons fire under mouse micro-drift while dedicated drag regions still start window drag',
+        (tester) async {
+      Future<void> mouseSloppyClick(Finder target) async {
+        final center = tester.getCenter(target);
+        final gesture = await tester.startGesture(
+          center,
+          kind: PointerDeviceKind.mouse,
+        );
+        // 4px exceeds Flutter desktop's 2px kPrecisePointerPanSlop: previously
+        // the whole-card GestureDetector(onPanStart) stole every click here.
+        await gesture.moveBy(const Offset(4, 2));
+        await tester.pump();
+        await gesture.up();
+        await tester.pump();
+      }
+
+      var dragStarts = 0;
+      var revealed = 0;
+      var expanded = 0;
+      var collapsed = 0;
+      var chatOpened = 0;
+      var disconnected = 0;
+      String? toggledPerm;
+
+      // 1. Edge ear (48x52): sloppy mouse click must reveal, never drag.
+      await tester.pumpWidget(
+        _wrap(
+          KapiConnectionCardContent(
+            peerName: 'MacBook Pro',
+            peerId: '123456789',
+            authorized: true,
+            disconnected: false,
+            collapsed: true,
+            edgeHidden: true,
+            canCollapse: true,
+            sessionTypeTag: null,
+            durationText: '00:08:42',
+            avatarWidget: null,
+            showChatButton: true,
+            isFileTransferChat: false,
+            showPermissions: true,
+            canModifyPermissions: true,
+            permissions: const [],
+            showAccept: false,
+            showElevation: false,
+            onDragWindowStart: () => dragStarts++,
+            onRevealFromEdge: () => revealed++,
+            onToggleCollapsed: () {},
+            onOpenChat: () {},
+            onTogglePermission: (_, __) {},
+            onDisconnect: () {},
+            onAccept: () {},
+            onAcceptAndElevate: () {},
+            onElevate: () {},
+            onCloseDisconnected: () {},
+          ),
+          size: kKapiCmEdgeEarWindowSize,
+        ),
+      );
+      await mouseSloppyClick(find.byKey(const Key('kapi_cm_edge_ear')));
+      expect(revealed, 1);
+      expect(dragStarts, 0);
+
+      // 2. Collapsed capsule (268x52): sloppy mouse click on Permissions &
+      // Disconnect buttons must trigger actions, while dragging the label area
+      // triggers window dragging.
+      await tester.pumpWidget(
+        _wrap(
+          KapiConnectionCardContent(
+            peerName: 'MacBook Pro',
+            peerId: '123456789',
+            authorized: true,
+            disconnected: false,
+            collapsed: true,
+            edgeHidden: false,
+            canCollapse: true,
+            sessionTypeTag: null,
+            durationText: '00:08:42',
+            avatarWidget: null,
+            showChatButton: true,
+            isFileTransferChat: false,
+            showPermissions: true,
+            canModifyPermissions: true,
+            permissions: const [],
+            showAccept: false,
+            showElevation: false,
+            onDragWindowStart: () => dragStarts++,
+            onToggleCollapsed: () => expanded++,
+            onOpenChat: () {},
+            onTogglePermission: (_, __) {},
+            onDisconnect: () => disconnected++,
+            onAccept: () {},
+            onAcceptAndElevate: () {},
+            onElevate: () {},
+            onCloseDisconnected: () {},
+          ),
+          size: kKapiCmCapsuleWindowSize,
+        ),
+      );
+      await mouseSloppyClick(find.byKey(const Key('kapi_cm_expand_btn')));
+      await mouseSloppyClick(
+          find.byKey(const Key('kapi_cm_mini_disconnect_btn')));
+      expect(expanded, 1);
+      expect(disconnected, 1);
+      expect(dragStarts, 0);
+
+      final pillDragGesture = await tester.startGesture(
+        tester.getCenter(find.byKey(const Key('kapi_cm_pill_drag_area'))),
+        kind: PointerDeviceKind.mouse,
+      );
+      await pillDragGesture.moveBy(const Offset(16, 0));
+      await tester.pump();
+      await pillDragGesture.up();
+      await tester.pump();
+      expect(dragStarts, 1);
+
+      // 3. Expanded card (300x490): sloppy mouse clicks on Chat, Minimize,
+      // Permission chip, and Disconnect must all fire; dragging peer header
+      // still triggers window drag.
+      await tester.pumpWidget(
+        _wrap(
+          KapiConnectionCardContent(
+            peerName: 'MacBook Pro',
+            peerId: '123456789',
+            authorized: true,
+            disconnected: false,
+            collapsed: false,
+            canCollapse: true,
+            sessionTypeTag: null,
+            durationText: '00:08:42',
+            avatarWidget: null,
+            showChatButton: true,
+            isFileTransferChat: false,
+            showPermissions: true,
+            canModifyPermissions: true,
+            permissions: const [
+              KapiCmPermissionItem(
+                name: 'keyboard',
+                label: 'Keyboard',
+                tooltip: 'Keyboard',
+                icon: Icons.keyboard_outlined,
+                enabled: true,
+              ),
+            ],
+            showAccept: false,
+            showElevation: false,
+            onDragWindowStart: () => dragStarts++,
+            onToggleCollapsed: () => collapsed++,
+            onOpenChat: () => chatOpened++,
+            onTogglePermission: (name, _) => toggledPerm = name,
+            onDisconnect: () => disconnected++,
+            onAccept: () {},
+            onAcceptAndElevate: () {},
+            onElevate: () {},
+            onCloseDisconnected: () {},
+          ),
+          size: kConnectionManagerWindowSizeClosedChat,
+        ),
+      );
+      await mouseSloppyClick(find.byKey(const Key('kapi_cm_chat_btn')));
+      await mouseSloppyClick(find.byKey(const Key('kapi_cm_collapse_btn')));
+      await mouseSloppyClick(find.byKey(const Key('kapi_cm_perm_keyboard')));
+      await mouseSloppyClick(find.byKey(const Key('kapi_cm_disconnect_btn')));
+      expect(chatOpened, 1);
+      expect(collapsed, 1);
+      expect(toggledPerm, 'keyboard');
+      expect(disconnected, 2);
+      expect(dragStarts, 1);
+
+      final cardDragGesture = await tester.startGesture(
+        tester.getCenter(find.byKey(const Key('kapi_cm_card_drag_area'))),
+        kind: PointerDeviceKind.mouse,
+      );
+      await cardDragGesture.moveBy(const Offset(18, 4));
+      await tester.pump();
+      await cardDragGesture.up();
+      await tester.pump();
+      expect(dragStarts, 2);
+    });
+
+    testWidgets(
+        'buildRemoteBlock(absorbPointer: false) never latches AbsorbPointer over CM clicks while default still absorbs',
+        (tester) async {
+      final cmBlock = true.obs;
+      var cmClicks = 0;
+      await tester.pumpWidget(
+        _wrap(
+          buildRemoteBlock(
+            block: cmBlock,
+            mask: false,
+            absorbPointer: false,
+            child: ElevatedButton(
+              key: const Key('cm_unblocked_btn'),
+              onPressed: () => cmClicks++,
+              child: const Text('Click'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('cm_unblocked_btn')));
+      await tester.pump();
+      expect(cmClicks, 1);
+
+      // Default absorbPointer: true (used by Settings / Chat) still blocks.
+      final settingsBlock = true.obs;
+      var settingsClicks = 0;
+      await tester.pumpWidget(
+        _wrap(
+          buildRemoteBlock(
+            block: settingsBlock,
+            mask: false,
+            child: ElevatedButton(
+              key: const Key('settings_blocked_btn'),
+              onPressed: () => settingsClicks++,
+              child: const Text('Locked'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(
+        find.byKey(const Key('settings_blocked_btn')),
+        warnIfMissed: false,
+      );
+      await tester.pump();
+      expect(settingsClicks, 0);
     });
   });
 }

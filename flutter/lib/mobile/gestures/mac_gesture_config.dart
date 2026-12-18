@@ -226,6 +226,9 @@ class MacGestureConfig {
   final bool enableThreeFingerSwipeDown;
   // Optional floating Left/Right virtual mouse buttons (default off).
   final bool showVirtualMouseButtons;
+  // Optional two-stage HD hold magnifier in direct-touch mode (default off so
+  // long-press + drag immediately holds left mouse button to drag windows).
+  final bool enableDirectTouchMagnifier;
   // Optional auto-copy (⌘C) right after magnifier drag-select releases on macOS peers (default off).
   final bool autoCopyOnMagnifierSelectMacOs;
   // UU-aligned mobile experience settings.
@@ -260,6 +263,7 @@ class MacGestureConfig {
     this.enableThreeFingerSwipeUp = true,
     this.enableThreeFingerSwipeDown = false,
     this.showVirtualMouseButtons = false,
+    this.enableDirectTouchMagnifier = false,
     this.autoCopyOnMagnifierSelectMacOs = false,
     this.orientationPolicy = MacOrientationPolicy.autoGravity,
     this.hapticsEnabled = true,
@@ -300,6 +304,11 @@ class MacGestureConfig {
   bool get shouldHideLegacyArrow =>
       cursorVisibility != MacCursorVisibilityMode.alwaysVisible;
 
+  /// Whether the two-stage HD hold magnifier is active for the current config.
+  bool get isDirectTouchMagnifierActive =>
+      preset == MacGesturePreset.directTouchScroll &&
+      enableDirectTouchMagnifier;
+
   MacGestureConfig copyWith({
     bool? enabledOverride,
     bool clearEnabledOverride = false,
@@ -318,6 +327,7 @@ class MacGestureConfig {
     bool? enableThreeFingerSwipeUp,
     bool? enableThreeFingerSwipeDown,
     bool? showVirtualMouseButtons,
+    bool? enableDirectTouchMagnifier,
     bool? autoCopyOnMagnifierSelectMacOs,
     MacOrientationPolicy? orientationPolicy,
     bool? hapticsEnabled,
@@ -359,6 +369,8 @@ class MacGestureConfig {
           enableThreeFingerSwipeDown ?? this.enableThreeFingerSwipeDown,
       showVirtualMouseButtons:
           showVirtualMouseButtons ?? this.showVirtualMouseButtons,
+      enableDirectTouchMagnifier:
+          enableDirectTouchMagnifier ?? this.enableDirectTouchMagnifier,
       autoCopyOnMagnifierSelectMacOs:
           autoCopyOnMagnifierSelectMacOs ?? this.autoCopyOnMagnifierSelectMacOs,
       orientationPolicy: orientationPolicy ?? this.orientationPolicy,
@@ -401,6 +413,7 @@ class MacGestureConfig {
         'enableThreeFingerSwipeUp': enableThreeFingerSwipeUp,
         'enableThreeFingerSwipeDown': enableThreeFingerSwipeDown,
         'showVirtualMouseButtons': showVirtualMouseButtons,
+        'enableDirectTouchMagnifier': enableDirectTouchMagnifier,
         'autoCopyOnMagnifierSelectMacOs': autoCopyOnMagnifierSelectMacOs,
         'orientationPolicy': orientationPolicy.name,
         'hapticsEnabled': hapticsEnabled,
@@ -481,6 +494,9 @@ class MacGestureConfig {
       showVirtualMouseButtons: json['showVirtualMouseButtons'] is bool
           ? json['showVirtualMouseButtons'] as bool
           : false,
+      enableDirectTouchMagnifier: json['enableDirectTouchMagnifier'] is bool
+          ? json['enableDirectTouchMagnifier'] as bool
+          : false,
       autoCopyOnMagnifierSelectMacOs:
           json['autoCopyOnMagnifierSelectMacOs'] is bool
               ? json['autoCopyOnMagnifierSelectMacOs'] as bool
@@ -560,6 +576,7 @@ class MacGestureConfig {
             other.enableThreeFingerSwipeUp == enableThreeFingerSwipeUp &&
             other.enableThreeFingerSwipeDown == enableThreeFingerSwipeDown &&
             other.showVirtualMouseButtons == showVirtualMouseButtons &&
+            other.enableDirectTouchMagnifier == enableDirectTouchMagnifier &&
             other.autoCopyOnMagnifierSelectMacOs ==
                 autoCopyOnMagnifierSelectMacOs &&
             other.orientationPolicy == orientationPolicy &&
@@ -595,6 +612,7 @@ class MacGestureConfig {
         enableThreeFingerSwipeUp,
         enableThreeFingerSwipeDown,
         showVirtualMouseButtons,
+        enableDirectTouchMagnifier,
         autoCopyOnMagnifierSelectMacOs,
         orientationPolicy,
         hapticsEnabled,
