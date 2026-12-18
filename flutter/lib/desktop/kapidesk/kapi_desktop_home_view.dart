@@ -2214,27 +2214,6 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
     );
   }
 
-  bool _canMoveSidebarEntry(KapiPeerEntry entry, int delta) {
-    if (entry.isSelf) return false;
-    final cleanId = trimID(entry.peer.id);
-    if (cleanId.isEmpty) return false;
-    bool checkList(
-      List<KapiPeerEntry> list,
-      void Function(String, String)? reorderCb,
-    ) {
-      if (reorderCb == null) return false;
-      final idx = list.indexWhere((e) => trimID(e.peer.id) == cleanId);
-      if (idx < 0) return false;
-      final targetIdx = idx + delta;
-      if (targetIdx < 0 || targetIdx >= list.length) return false;
-      final target = list[targetIdx];
-      return !target.isSelf;
-    }
-
-    return checkList(widget.myDevices, widget.onReorderMyDevices) ||
-        checkList(widget.sharedDevices, widget.onReorderSharedDevices);
-  }
-
   Widget _buildSidebarDeviceRow(
     KapiDesktopPalette p,
     KapiPeerEntry entry,
@@ -4709,24 +4688,6 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
 
     final selfDisabledTip = isZh ? '当前为本机设备' : 'Unavailable for this device';
     final detailActionItems = <PopupMenuEntry<KapiPeerCardAction>>[
-      if (_canMoveSidebarEntry(entry, -1))
-        PopupMenuItem(
-          value: KapiPeerCardAction.moveUp,
-          height: 32,
-          child: Text(
-            isZh ? '上移一位' : 'Move up',
-            style: TextStyle(fontSize: 12.5, color: p.textPrimary),
-          ),
-        ),
-      if (_canMoveSidebarEntry(entry, 1))
-        PopupMenuItem(
-          value: KapiPeerCardAction.moveDown,
-          height: 32,
-          child: Text(
-            isZh ? '下移一位' : 'Move down',
-            style: TextStyle(fontSize: 12.5, color: p.textPrimary),
-          ),
-        ),
       if (entry.canRename)
         PopupMenuItem(
           value: KapiPeerCardAction.rename,
