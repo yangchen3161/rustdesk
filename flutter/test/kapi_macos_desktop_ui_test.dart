@@ -2697,7 +2697,7 @@ void main() {
     });
 
     testWidgets(
-        'UU sidebar supports unrestricted vertical drag-reorder across all non-self peers and moveUp/moveDown in More menu',
+        'UU sidebar supports unrestricted vertical drag-reorder across all non-self peers without redundant moveUp/moveDown in More menu',
         (tester) async {
       kapiTranslateOverride = (key) => key;
       final idController = IDTextEditingController();
@@ -2811,16 +2811,16 @@ void main() {
       await tester.pumpAndSettle();
       expect(sharedReorders, [('555333444', '555111222')]);
 
-      // 5. Single tap on draggable sidebar row selects it cleanly and More menu exposes Move up.
+      // 5. Single tap on draggable sidebar row selects it cleanly and More menu omits redundant Move up/Move down items.
       await tester.tap(find.byKey(const Key('kapi_sidebar_peer_999888777')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('kapi_detail_action_more')));
       await tester.pumpAndSettle();
-      expect(find.text('Move up'), findsOneWidget);
+      expect(find.text('Move up'), findsNothing);
       expect(find.text('Move down'), findsNothing);
-      await tester.tap(find.text('Move up'));
-      await tester.pumpAndSettle();
-      expect(actions, [('999888777', KapiPeerCardAction.moveUp)]);
+      expect(find.text('上移一位'), findsNothing);
+      expect(find.text('下移一位'), findsNothing);
+      expect(actions, isEmpty);
       expect(tester.takeException(), isNull);
     });
 

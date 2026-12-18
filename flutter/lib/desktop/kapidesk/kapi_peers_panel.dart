@@ -30,8 +30,6 @@ enum KapiPeerCardAction {
   connect,
   fileTransfer,
   shareDevice,
-  moveUp,
-  moveDown,
   addToMyDevices,
   rename,
   forgetPassword,
@@ -1296,13 +1294,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
           showToast(_isZhUi ? '已解绑设备' : 'Device unbound');
         }
         break;
-      case KapiPeerCardAction.moveUp:
-      case KapiPeerCardAction.moveDown:
-        _movePeerByStep(
-          entry.peer.id,
-          delta: action == KapiPeerCardAction.moveUp ? -1 : 1,
-        );
-        break;
       case KapiPeerCardAction.addToMyDevices:
         final personalName = gFFI.abModel.personalAddressBookName();
         final err =
@@ -1380,34 +1371,6 @@ class _KapiDesktopPeersPanelState extends State<KapiDesktopPeersPanel>
     } else {
       await bind.mainSetPeerAlias(id: entry.peer.id, alias: newAlias);
       bind.mainLoadRecentPeers();
-    }
-  }
-
-  void _movePeerByStep(String peerId, {required int delta}) {
-    final cleanId = trimID(peerId);
-    if (cleanId.isEmpty) return;
-    final candidateTabs = <KapiPeerTabKind>[
-      _activeTab,
-      if (widget.builder != null) ...[
-        if (_activeTab != KapiPeerTabKind.myDevices) KapiPeerTabKind.myDevices,
-        if (_activeTab != KapiPeerTabKind.shared) KapiPeerTabKind.shared,
-      ],
-    ];
-    for (final tab in candidateTabs) {
-      final entries = _collectEntries(tab, _isZhUi, stateGlobal.svcStatus.value);
-      final ids = entries.map((e) => trimID(e.peer.id)).toList();
-      final idx = ids.indexOf(cleanId);
-      if (idx < 0) continue;
-      final targetIdx = idx + delta;
-      if (targetIdx < 0 || targetIdx >= entries.length) return;
-      if (entries[idx].isSelf || entries[targetIdx].isSelf) return;
-      final updated = reorderKapiDesktopPeerIds(
-        currentIds: ids,
-        draggedId: ids[idx],
-        targetId: ids[targetIdx],
-      );
-      _saveCustomOrder(tab, updated);
-      return;
     }
   }
 
@@ -2069,9 +2032,6 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
             filtered[idx],
             isZh,
             isDark,
-            filtered: filtered,
-            idx: idx,
-            canReorder: canReorder,
           ),
         ),
       );
@@ -2102,9 +2062,6 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
               filtered[idx],
               isZh,
               isDark,
-              filtered: filtered,
-              idx: idx,
-              canReorder: canReorder,
             ),
           ),
         );
@@ -2194,15 +2151,6 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     );
   }
 
-  bool _canMoveStep(List<KapiPeerEntry> filtered, int idx, int delta) {
-    final targetIdx = idx + delta;
-    if (targetIdx < 0 || targetIdx >= filtered.length) return false;
-    final current = filtered[idx];
-    final target = filtered[targetIdx];
-    if (current.isSelf || target.isSelf) return false;
-    return true;
-  }
-
   /// Demo 3 default desktop view: UU-inspired desktop screen thumbnail preview card
   /// with hover quick actions, star pinning, takeover highlight, and footer controls.
   List<KapiActiveSessionInfo> _sessionsForPeer(String peerId) {
@@ -2217,11 +2165,8 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     KapiDesktopPalette p,
     KapiPeerEntry entry,
     bool isZh,
-    bool isDark, {
-    required List<KapiPeerEntry> filtered,
-    required int idx,
-    required bool canReorder,
-  }) {
+    bool isDark,
+  ) {
     final peer = entry.peer;
     final activeSessions = _sessionsForPeer(peer.id);
     final activeSession =
@@ -2495,9 +2440,6 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                           p: p,
                           entry: entry,
                           isZh: isZh,
-                          canMoveUp: canReorder && _canMoveStep(filtered, idx, -1),
-                          canMoveDown:
-                              canReorder && _canMoveStep(filtered, idx, 1),
                         ),
                       ],
                     ),
@@ -2517,11 +2459,8 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     KapiDesktopPalette p,
     KapiPeerEntry entry,
     bool isZh,
-    bool isDark, {
-    required List<KapiPeerEntry> filtered,
-    required int idx,
-    required bool canReorder,
-  }) {
+    bool isDark,
+  ) {
     final peer = entry.peer;
     final activeSessions = _sessionsForPeer(peer.id);
     final activeSession =
@@ -2708,8 +2647,6 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
                 p: p,
                 entry: entry,
                 isZh: isZh,
-                canMoveUp: canReorder && _canMoveStep(filtered, idx, -1),
-                canMoveDown: canReorder && _canMoveStep(filtered, idx, 1),
               ),
             ],
           ),
@@ -2763,16 +2700,12 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
     required KapiDesktopPalette p,
     required KapiPeerEntry entry,
     required bool isZh,
-    required bool canMoveUp,
-    required bool canMoveDown,
   }) {
     final peer = entry.peer;
     final items = _buildPeerMenuItems(
       p,
       entry,
       isZh,
-      canMoveUp: canMoveUp,
-      canMoveDown: canMoveDown,
     );
     if (items.isEmpty) {
       return const SizedBox.shrink();
@@ -2810,10 +2743,8 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
   List<PopupMenuEntry<KapiPeerCardAction>> _buildPeerMenuItems(
     KapiDesktopPalette p,
     KapiPeerEntry entry,
-    bool isZh, {
-    bool canMoveUp = false,
-    bool canMoveDown = false,
-  }) {
+    bool isZh,
+  ) {
     PopupMenuItem<KapiPeerCardAction> item(
       KapiPeerCardAction value,
       String label, {
@@ -2845,16 +2776,6 @@ class KapiDesktopPeersPanelContent extends StatelessWidget {
         item(
           KapiPeerCardAction.addToMyDevices,
           isZh ? '保存到我的设备' : 'Add to My Devices',
-        ),
-      if (canMoveUp)
-        item(
-          KapiPeerCardAction.moveUp,
-          isZh ? '上移一位' : 'Move up',
-        ),
-      if (canMoveDown)
-        item(
-          KapiPeerCardAction.moveDown,
-          isZh ? '下移一位' : 'Move down',
         ),
       if (entry.canRename)
         item(KapiPeerCardAction.rename, isZh ? '重命名' : kapiTranslate('Rename')),
