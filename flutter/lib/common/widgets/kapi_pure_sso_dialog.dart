@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
+import 'package:flutter_hbb/common/widgets/kapi_brand_logo.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
 import 'package:flutter_hbb/models/kapi_client_bootstrap.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -262,9 +263,6 @@ class KapiPureSsoDialogContent extends StatelessWidget {
 
     final isZh = _isZhUi;
     final isWaiting = activeOp != null && activeOp!.isNotEmpty;
-    final badgeLetter = brandName.trim().isNotEmpty
-        ? brandName.trim().characters.first.toUpperCase()
-        : 'K';
 
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 340),
@@ -314,33 +312,11 @@ class KapiPureSsoDialogContent extends StatelessWidget {
             Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Container(
-                  width: 48,
-                  height: 48,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(13),
-                    gradient: const LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: [Color(0xFF3B82F6), Color(0xFF1D4ED8)],
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: const Color(0xFF2563EB).withOpacity(0.28),
-                        blurRadius: 16,
-                        offset: const Offset(0, 6),
-                      ),
-                    ],
-                  ),
-                  alignment: Alignment.center,
-                  child: Text(
-                    badgeLetter,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 22,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
+                KapiBrandLogo(
+                  brandName: brandName,
+                  size: 48,
+                  borderRadius: 13,
+                  showShadow: true,
                 ),
                 const SizedBox(height: 10),
                 Text(
