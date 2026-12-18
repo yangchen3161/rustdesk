@@ -1736,6 +1736,333 @@ void main() {
     });
 
     testWidgets(
+        'buildPresetPasswordWarning caches future across rebuilds without CircularProgressIndicator or hero layout shift',
+        (tester) async {
+      kapiTranslateOverride = (key) => key == 'Configure' ? '配置' : key;
+      addTearDown(() => kapiTranslateOverride = null);
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final idCtrl = IDTextEditingController();
+      addTearDown(idCtrl.dispose);
+      final peer = Peer.fromJson({
+        'id': '484637620',
+        'hostname': "Yomi's iMac",
+        'platform': 'macOS',
+      });
+
+      final completer = Completer<bool>();
+      var loaderCalls = 0;
+      Future<bool> loader() {
+        loaderCalls++;
+        return completer.future;
+      }
+
+      Widget buildApp(int tick) {
+        return MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 1080,
+              height: 680,
+              child: KapiDesktopHomeContent(
+                brandName: 'KapiDesk',
+                serverId: '999999',
+                password: '',
+                showOneTimePassword: false,
+                approveMode: 'password',
+                verificationMethod: kUsePermanentPassword,
+                permanentPasswordSet: true,
+                passwordVisible: false,
+                isIncomingOnly: false,
+                isOutgoingOnly: false,
+                disableSettings: false,
+                disableAccount: false,
+                isLoggedIn: true,
+                accountDisplayName: 'miyongpeng',
+                serviceStopped: false,
+                serviceStatus: SvcStatus.ready,
+                systemError: '',
+                presetPasswordWarning: buildPresetPasswordWarning(
+                  loader: loader,
+                  warningBuilder: () => const Text('Preset Warning Banner'),
+                ),
+                myDevices: [
+                  KapiPeerEntry(
+                    peer: peer,
+                    sourceTab: PeerTabIndex.ab,
+                    tag: 'Cloud',
+                    online: true,
+                    onlineStatusKnown: true,
+                  ),
+                ],
+                sharedDevices: const [],
+                myPeerId: '999999',
+                idController: idCtrl,
+                currentVersion: '1.5.3-kapi.$tick',
+                onCopyId: () {},
+                onCopyPassword: () {},
+                onTogglePasswordVisible: () {},
+                onRefreshPassword: () {},
+                onOpenSettings: () {},
+                onOpenSafetySettings: () {},
+                onStartService: () {},
+                onConnect: (_, __) {},
+              ),
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildApp(1));
+      expect(loaderCalls, 1);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      final initialHeroTop =
+          tester.getTopLeft(find.byKey(const Key('kapi_detail_hero_stage'))).dy;
+
+      // Simulate repeated startup rebuilds while the IPC check is still pending.
+      for (var tick = 2; tick <= 5; tick++) {
+        await tester.pumpWidget(buildApp(tick));
+        expect(loaderCalls, 1);
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(
+          tester.getTopLeft(find.byKey(const Key('kapi_detail_hero_stage'))).dy,
+          initialHeroTop,
+        );
+      }
+
+      // Resolve false -> hero stage stays pinned at the exact same Y offset.
+      completer.complete(false);
+      await tester.pump();
+      await tester.pump();
+      expect(loaderCalls, 1);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.text('Preset Warning Banner'), findsNothing);
+      expect(
+        tester.getTopLeft(find.byKey(const Key('kapi_detail_hero_stage'))).dy,
+        initialHeroTop,
+      );
+
+      // When true, the warning banner is rendered cleanly without any spinner.
+      final trueCompleter = Completer<bool>();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: buildPresetPasswordWarning(
+              loader: () => trueCompleter.future,
+              warningBuilder: () => const Text('Preset Warning Banner'),
+            ),
+          ),
+        ),
+      );
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.text('Preset Warning Banner'), findsNothing);
+      trueCompleter.complete(true);
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Preset Warning Banner'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'KapiDesktopHomeContent promotes remote peer when initially selected entry resolves isSelf and keys primary body',
+        (tester) async {
+      kapiTranslateOverride = (key) => key == 'Configure' ? '配置' : key;
+      addTearDown(() => kapiTranslateOverride = null);
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final selfPeer = Peer.fromJson({
+        'id': '100001',
+        'hostname': "Yomi's Mac",
+        'platform': 'macOS',
+      });
+      final remotePeer = Peer.fromJson({
+        'id': '100002',
+        'hostname': "Yomi's iMac",
+        'platform': 'macOS',
+      });
+      final idCtrl = IDTextEditingController();
+      addTearDown(idCtrl.dispose);
+
+      Widget buildHome(List<KapiPeerEntry> myDevices, {KapiHomeUpdateNotice? notice}) {
+        return MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 1080,
+              height: 680,
+              child: KapiDesktopHomeContent(
+                brandName: 'KapiDesk',
+                serverId: '100001',
+                password: '',
+                showOneTimePassword: false,
+                approveMode: 'password',
+                verificationMethod: kUsePermanentPassword,
+                permanentPasswordSet: true,
+                passwordVisible: false,
+                isIncomingOnly: false,
+                isOutgoingOnly: false,
+                disableSettings: false,
+                disableAccount: false,
+                isLoggedIn: true,
+                accountDisplayName: 'miyongpeng',
+                serviceStopped: false,
+                serviceStatus: SvcStatus.ready,
+                systemError: '',
+                updateNotice: notice,
+                myDevices: myDevices,
+                sharedDevices: const [],
+                myPeerId: '100001',
+                idController: idCtrl,
+                onCopyId: () {},
+                onCopyPassword: () {},
+                onTogglePasswordVisible: () {},
+                onRefreshPassword: () {},
+                onOpenSettings: () {},
+                onOpenSafetySettings: () {},
+                onStartService: () {},
+                onConnect: (_, __) {},
+              ),
+            ),
+          ),
+        );
+      }
+
+      // Frame 1 before self-ID finishes resolving: first device appears non-self.
+      await tester.pumpWidget(buildHome([
+        KapiPeerEntry(
+          peer: selfPeer,
+          sourceTab: PeerTabIndex.ab,
+          tag: 'Cloud',
+          online: true,
+          onlineStatusKnown: true,
+          isSelf: false,
+        ),
+        KapiPeerEntry(
+          peer: remotePeer,
+          sourceTab: PeerTabIndex.ab,
+          tag: 'Cloud',
+          online: true,
+          onlineStatusKnown: true,
+          isSelf: false,
+        ),
+      ]));
+      expect(find.byKey(const Key('kapi_home_primary_body')), findsOneWidget);
+
+      // Self-ID resolves -> auto-selection advances from self to remote device.
+      await tester.pumpWidget(buildHome(
+        [
+          KapiPeerEntry(
+            peer: selfPeer,
+            sourceTab: PeerTabIndex.ab,
+            tag: '本机',
+            online: true,
+            onlineStatusKnown: true,
+            isSelf: true,
+          ),
+          KapiPeerEntry(
+            peer: remotePeer,
+            sourceTab: PeerTabIndex.ab,
+            tag: 'Cloud',
+            online: true,
+            onlineStatusKnown: true,
+            isSelf: false,
+          ),
+        ],
+        notice: KapiHomeUpdateNotice(
+          label: '发现新版本',
+          actionLabel: '立即更新',
+          onAction: () {},
+          onDismiss: () {},
+        ),
+      ));
+      await tester.pump();
+      expect(
+        tester
+            .widget<Text>(find.byKey(const Key('kapi_home_header_title')))
+            .data,
+        "Yomi's iMac",
+      );
+      expect(find.byKey(const Key('kapi_home_primary_body')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'KapiPeerThumbnailPreview defines frameBuilder fallback and prewarmImageCache populates ImageCache',
+        (tester) async {
+      final tempDir =
+          Directory.systemTemp.createTempSync('kapi_thumb_prewarm_test_');
+      addTearDown(() {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+
+      final store = KapiPeerThumbnailStore.forTesting(tempDir);
+      final rgba = Uint8List(32 * 32 * 4);
+      for (var i = 0; i < 32 * 32; i++) {
+        rgba[i * 4] = 80;
+        rgba[i * 4 + 1] = 140;
+        rgba[i * 4 + 2] = 220;
+        rgba[i * 4 + 3] = 255;
+      }
+
+      late final bool saved;
+      ImageCacheStatus? status;
+      await tester.runAsync(() async {
+        saved = await store.saveRgba(
+          peerId: '484637620',
+          rgba: rgba,
+          width: 32,
+          height: 32,
+          runInIsolate: false,
+        );
+        await store.prewarmImageCache();
+        final meta = store.thumbnailFor('484637620')!;
+        final provider = KapiVersionedFileImage(
+          File(meta.filePath),
+          version: meta.version,
+        );
+        status = await provider.obtainCacheStatus(
+          configuration: ImageConfiguration.empty,
+        );
+      });
+      expect(saved, isTrue);
+      expect(status?.keepAlive ?? false, isTrue);
+
+      final meta = store.thumbnailFor('484637620')!;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 320,
+              height: 200,
+              child: KapiPeerThumbnailPreview(
+                platform: 'macOS',
+                meta: meta,
+                online: true,
+                isDark: false,
+                compact: false,
+                showCenterEmblem: false,
+              ),
+            ),
+          ),
+        ),
+      );
+      final imageWidget = tester.widget<Image>(find.byType(Image));
+      expect(imageWidget.gaplessPlayback, isTrue);
+      expect(imageWidget.frameBuilder, isNotNull);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
         'BlockableOverlay updates underlying content via scope without unmounting child state',
         (tester) async {
       final overlayState = BlockableOverlayState();

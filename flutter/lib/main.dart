@@ -228,8 +228,9 @@ void runMainApp(bool startService) async {
         .timeout(const Duration(milliseconds: 300), onTimeout: () {}),
     KapiPeerThumbnailStore.instance
         .ensureInitialized()
+        .then((_) => KapiPeerThumbnailStore.instance.prewarmImageCache())
         .catchError((_) {})
-        .timeout(const Duration(milliseconds: 200), onTimeout: () {}),
+        .timeout(const Duration(milliseconds: 250), onTimeout: () {}),
     prewarmKapiDesktopVersionMetadata()
         .catchError((_) {})
         .timeout(const Duration(milliseconds: 150), onTimeout: () {}),

@@ -4311,23 +4311,58 @@ Widget buildPresetPasswordWarningMobile() {
   }
 }
 
-Widget buildPresetPasswordWarning() {
-  return FutureBuilder<bool>(
-    future: bind.isPresetPassword(),
-    builder: (BuildContext context, AsyncSnapshot<bool> snapshot) {
-      if (snapshot.connectionState == ConnectionState.waiting) {
-        return CircularProgressIndicator(); // Show a loading spinner while waiting for the Future to complete
-      } else if (snapshot.hasError) {
-        return Text(
-            'Error: ${snapshot.error}'); // Show an error message if the Future completed with an error
-      } else if (snapshot.hasData && snapshot.data == true) {
-        return _buildPresetPasswordWarning();
-      } else {
-        return SizedBox
-            .shrink(); // Show nothing if the Future completed with false or null
-      }
-    },
+Widget buildPresetPasswordWarningBanner() => _buildPresetPasswordWarning();
+
+Widget buildPresetPasswordWarning({
+  @visibleForTesting Future<bool> Function()? loader,
+  @visibleForTesting Widget Function()? warningBuilder,
+}) {
+  if (loader == null && warningBuilder == null) {
+    return const _PresetPasswordWarning();
+  }
+  return _PresetPasswordWarning(
+    loader: loader,
+    warningBuilder: warningBuilder,
   );
+}
+
+class _PresetPasswordWarning extends StatefulWidget {
+  final Future<bool> Function()? loader;
+  final Widget Function()? warningBuilder;
+
+  const _PresetPasswordWarning({
+    this.loader,
+    this.warningBuilder,
+  });
+
+  @override
+  State<_PresetPasswordWarning> createState() => _PresetPasswordWarningState();
+}
+
+class _PresetPasswordWarningState extends State<_PresetPasswordWarning> {
+  late final Future<bool> _future = _resolve();
+
+  Future<bool> _resolve() {
+    try {
+      final fn = widget.loader ?? bind.isPresetPassword;
+      return fn().catchError((_) => false);
+    } catch (_) {
+      return Future<bool>.value(false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<bool>(
+      future: _future,
+      builder: (BuildContext context, AsyncSnapshot<bool> snapshot) {
+        if (snapshot.hasData && snapshot.data == true) {
+          return (widget.warningBuilder ?? _buildPresetPasswordWarning)();
+        }
+        return const SizedBox.shrink();
+      },
+    );
+  }
 }
 
 // https://github.com/leanflutter/window_manager/blob/87dd7a50b4cb47a375b9fc697f05e56eea0a2ab3/lib/src/widgets/virtual_window_frame.dart#L44
