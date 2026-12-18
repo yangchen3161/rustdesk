@@ -105,6 +105,29 @@ HWND ResolveTopLevelWindow(HWND fallback_hwnd, flutter::FlutterView* view) {
   return root != nullptr ? root : child;
 }
 
+// Returns true only on Windows 10 2004 (Build 19041) or later, where
+// WDA_EXCLUDEFROMCAPTURE (0x11) omits the window from screen capture instead
+// of falling back to WDA_MONITOR (0x01) opaque black-box rendering.
+bool SupportsWdaExcludeFromCapture() {
+  using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  if (!ntdll) {
+    return false;
+  }
+  auto rtl_get_version = reinterpret_cast<RtlGetVersionFn>(
+      GetProcAddress(ntdll, "RtlGetVersion"));
+  if (!rtl_get_version) {
+    return false;
+  }
+  OSVERSIONINFOW osvi{};
+  osvi.dwOSVersionInfoSize = sizeof(osvi);
+  if (rtl_get_version(&osvi) != 0) {
+    return false;
+  }
+  return osvi.dwMajorVersion > 10 ||
+         (osvi.dwMajorVersion == 10 && osvi.dwBuildNumber >= 19041);
+}
+
 void RegisterHostMethodChannel(flutter::BinaryMessenger* messenger,
                                HWND target_hwnd) {
   if (!messenger) {
@@ -171,6 +194,37 @@ void RegisterHostMethodChannel(flutter::BinaryMessenger* messenger,
           BOOL ok = SetWindowPos(
               target_hwnd, enabled ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+          result->Success(flutter::EncodableValue(ok != FALSE));
+          return;
+        }
+        if (call.method_name() == "setExcludeFromCapture") {
+          bool enabled = false;
+          const auto* arguments = call.arguments();
+          if (arguments != nullptr &&
+              std::holds_alternative<flutter::EncodableMap>(*arguments)) {
+            const auto& argsMap = std::get<flutter::EncodableMap>(*arguments);
+            auto it = argsMap.find(flutter::EncodableValue("enabled"));
+            if (it != argsMap.end() &&
+                std::holds_alternative<bool>(it->second)) {
+              enabled = std::get<bool>(it->second);
+            }
+          }
+          if (!target_hwnd || !IsWindow(target_hwnd)) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          // WDA_EXCLUDEFROMCAPTURE (0x11) requires Windows 10 2004+ (Build
+          // 19041+). Earlier Windows builds treat 0x11 as WDA_MONITOR (0x01),
+          // rendering an opaque black box in remote capture, so fail closed to
+          // false without calling SetWindowDisplayAffinity on older builds.
+          if (enabled && !SupportsWdaExcludeFromCapture()) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          constexpr DWORD kWdaNone = 0x00000000;
+          constexpr DWORD kWdaExcludeFromCapture = 0x00000011;
+          BOOL ok = SetWindowDisplayAffinity(
+              target_hwnd, enabled ? kWdaExcludeFromCapture : kWdaNone);
           result->Success(flutter::EncodableValue(ok != FALSE));
           return;
         }

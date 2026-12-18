@@ -9230,6 +9230,99 @@ pub fn claim_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
     false
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct CmPidExclusionRegistry {
+    counts: HashMap<i32, usize>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl CmPidExclusionRegistry {
+    fn snapshot(&self) -> Vec<i32> {
+        let mut pids: Vec<i32> = self.counts.keys().copied().collect();
+        pids.sort_unstable();
+        pids
+    }
+
+    /// Registers `raw_pid` for a single CM IPC session slot (`slot`) and returns
+    /// the updated sorted active PID list to push to ScreenCaptureKit.
+    /// Returns `None` if `raw_pid` is invalid (`0` or `> i32::MAX`).
+    fn register(&mut self, slot: &mut Option<i32>, raw_pid: u32) -> Option<Vec<i32>> {
+        let pid = i32::try_from(raw_pid).ok().filter(|&p| p > 0)?;
+        if *slot != Some(pid) {
+            if let Some(old_pid) = slot.take() {
+                if let Some(cnt) = self.counts.get_mut(&old_pid) {
+                    if *cnt <= 1 {
+                        self.counts.remove(&old_pid);
+                    } else {
+                        *cnt -= 1;
+                    }
+                }
+            }
+            *self.counts.entry(pid).or_insert(0) += 1;
+            *slot = Some(pid);
+        }
+        Some(self.snapshot())
+    }
+
+    fn unregister(&mut self, slot: &mut Option<i32>) -> Option<Vec<i32>> {
+        let old_pid = slot.take()?;
+        if let Some(cnt) = self.counts.get_mut(&old_pid) {
+            if *cnt <= 1 {
+                self.counts.remove(&old_pid);
+            } else {
+                *cnt -= 1;
+            }
+        }
+        Some(self.snapshot())
+    }
+}
+
+#[cfg(target_os = "macos")]
+lazy_static::lazy_static! {
+    static ref CM_EXCLUDED_PIDS: Mutex<CmPidExclusionRegistry> =
+        Mutex::new(CmPidExclusionRegistry::default());
+}
+
+#[cfg(target_os = "macos")]
+struct CmPidExclusionGuard {
+    registered_pid: Option<i32>,
+}
+
+#[cfg(target_os = "macos")]
+impl CmPidExclusionGuard {
+    fn new() -> Self {
+        Self {
+            registered_pid: None,
+        }
+    }
+
+    fn register(&mut self, raw_pid: u32) {
+        // Hold CM_EXCLUDED_PIDS across set_best_effort_excluded_pids so a
+        // concurrent drop() from a displaced session can never publish a stale
+        // snapshot after a newer session registers (lock order: CM_EXCLUDED_PIDS
+        // -> leaf g_sckStateMutex + non-blocking dispatch_async).
+        let mut reg = CM_EXCLUDED_PIDS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(pids) = reg.register(&mut self.registered_pid, raw_pid) {
+            scrap::quartz::set_best_effort_excluded_pids(&pids);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for CmPidExclusionGuard {
+    fn drop(&mut self) {
+        let mut reg = CM_EXCLUDED_PIDS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(pids) = reg.unregister(&mut self.registered_pid) {
+            scrap::quartz::set_best_effort_excluded_pids(&pids);
+        }
+    }
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 // IPC bootstrap summary:
 // - Start CM when missing, then bridge bidirectional messages between this task and CM IPC.
@@ -9298,6 +9391,8 @@ async fn start_ipc(
     }
 
     let mut stream = stream.ok_or(anyhow!("none stream"))?;
+    #[cfg(target_os = "macos")]
+    let mut cm_pid_guard = CmPidExclusionGuard::new();
     loop {
         tokio::select! {
             res = stream.next() => {
@@ -9311,6 +9406,12 @@ async fn start_ipc(
                                 let ct = CLICK_TIME.load(Ordering::SeqCst);
                                 let data = ipc::Data::ClickTime(ct);
                                 stream.send(&data).await?;
+                            }
+                            ipc::Data::CmPid(_pid) => {
+                                #[cfg(target_os = "macos")]
+                                {
+                                    cm_pid_guard.register(_pid);
+                                }
                             }
                             // FileBlockFromCM: data is always sent separately via send_raw.
                             // The data field has #[serde(skip)], so it's empty after deserialization.
@@ -11477,5 +11578,36 @@ mod test {
             super::format_kapi_cm_peer_name("MacBook Pro", ""),
             "MacBook Pro"
         );
+    }
+
+    #[test]
+    fn cm_pid_exclusion_registry_refcounts_and_rejects_invalid_pids() {
+        let mut reg = super::CmPidExclusionRegistry::default();
+        let mut s1 = None;
+        let mut s2 = None;
+
+        // Invalid PIDs (0 or > i32::MAX) are rejected without mutating state.
+        assert_eq!(reg.register(&mut s1, 0), None);
+        assert_eq!(reg.register(&mut s1, (i32::MAX as u32) + 1), None);
+        assert_eq!(s1, None);
+        assert!(reg.snapshot().is_empty());
+
+        // First session registers CM PID 99901; re-registering same PID on the
+        // same session is idempotent (refcount stays 1, still returns snapshot
+        // so ScreenCaptureKit refreshes on window re-show).
+        assert_eq!(reg.register(&mut s1, 99901), Some(vec![99901]));
+        assert_eq!(reg.register(&mut s1, 99901), Some(vec![99901]));
+
+        // Second concurrent session shares the same CM PID; dropping s1 keeps
+        // 99901 excluded until s2 also drops.
+        assert_eq!(reg.register(&mut s2, 99901), Some(vec![99901]));
+        assert_eq!(reg.unregister(&mut s1), Some(vec![99901]));
+        assert_eq!(s1, None);
+        assert_eq!(reg.unregister(&mut s1), None);
+
+        // Replacing s2 with a new CM PID swaps refcounts cleanly.
+        assert_eq!(reg.register(&mut s2, 42000), Some(vec![42000]));
+        assert_eq!(reg.unregister(&mut s2), Some(vec![]));
+        assert!(reg.snapshot().is_empty());
     }
 }

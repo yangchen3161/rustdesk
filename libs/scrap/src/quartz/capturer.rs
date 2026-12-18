@@ -23,6 +23,7 @@ extern "C" {
     ) -> *mut c_void;
     fn ScrapSckCapturerDestroy(handle: *mut c_void);
     fn ScrapSckSetExcludedWindowIDs(window_ids: *const u32, count: u32) -> bool;
+    fn ScrapSckSetBestEffortExcludedPids(pids: *const i32, count: u32);
 }
 
 static ACTIVE_CG_CAPTURERS: AtomicUsize = AtomicUsize::new(0);
@@ -62,6 +63,20 @@ pub fn set_excluded_window_ids(window_ids: &[u32]) -> bool {
         return false;
     }
     unsafe { ScrapSckSetExcludedWindowIDs(window_ids.as_ptr(), window_ids.len() as u32) }
+}
+
+/// Registers process IDs whose windows (such as the host Connection Manager
+/// floating status bar) should be best-effort excluded from ScreenCaptureKit
+/// capture without affecting fail-closed Privacy Wallpaper semantics.
+pub fn set_best_effort_excluded_pids(pids: &[i32]) {
+    if !is_sck_supported() {
+        return;
+    }
+    if pids.is_empty() {
+        unsafe { ScrapSckSetBestEffortExcludedPids(ptr::null(), 0) };
+    } else {
+        unsafe { ScrapSckSetBestEffortExcludedPids(pids.as_ptr(), pids.len() as u32) };
+    }
 }
 
 struct SckCallbackContext {
