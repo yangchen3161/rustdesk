@@ -8,6 +8,7 @@ import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_magnifier_overlay.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_controller.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_surface.dart';
 import 'package:flutter_hbb/models/desktop_render_texture.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -173,6 +174,18 @@ class _FakeCanvasModel extends ChangeNotifier implements CanvasModel {
   double getAdjustY() => 0.0;
 
   @override
+  bool get locked => false;
+
+  @override
+  Size get liveViewportSize => const Size(390, 700);
+
+  @override
+  int getDisplayWidth() => 1920;
+
+  @override
+  int getDisplayHeight() => 1080;
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
@@ -185,7 +198,36 @@ class _FakeCursorModel extends ChangeNotifier implements CursorModel {
   _FakeCursorModel({required this.x, required this.y});
 
   @override
+  bool shouldBlock(double localX, double localY) => false;
+
+  @override
+  bool isInRemoteRect(Offset localPosition) => true;
+
+  @override
+  Future<bool> move(double localX, double localY) async {
+    x = localX;
+    y = localY;
+    return true;
+  }
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeInputModel extends Fake implements InputModel {
+  final List<(String, MouseButtons)> mouseCalls = [];
+
+  @override
+  Future<void> runRemotePointerSequence(Future<void> Function() action) =>
+      action();
+
+  @override
+  Future<void> sendMouse(String type, MouseButtons button) async {
+    mouseCalls.add((type, button));
+  }
+
+  @override
+  Future<void> moveMouse(double x, double y, {bool touchMove = false}) async {}
 }
 
 class _FakeImageModel extends ChangeNotifier implements ImageModel {
@@ -227,6 +269,8 @@ class _FakeFFI extends Fake implements FFI {
   final ImageModel imageModel;
   @override
   final TextureModel textureModel;
+  @override
+  final InputModel inputModel;
 
   _FakeFFI({
     required this.ffiModel,
@@ -234,7 +278,8 @@ class _FakeFFI extends Fake implements FFI {
     required this.cursorModel,
     required this.imageModel,
     required this.textureModel,
-  });
+    InputModel? inputModel,
+  }) : inputModel = inputModel ?? _FakeInputModel();
 }
 
 PointerDownEvent _down(int pointer, Offset pos, int ms) => PointerDownEvent(
@@ -290,6 +335,7 @@ void main() {
           feedback: bus,
           configProvider: () => const MacGestureConfig(
             preset: MacGesturePreset.directTouchScroll,
+            enableDirectTouchMagnifier: true,
           ),
         );
         try {
@@ -329,6 +375,7 @@ void main() {
           feedback: bus,
           configProvider: () => const MacGestureConfig(
             preset: MacGesturePreset.directTouchScroll,
+            enableDirectTouchMagnifier: true,
           ),
         );
         try {
@@ -406,6 +453,7 @@ void main() {
           feedback: bus,
           configProvider: () => const MacGestureConfig(
             preset: MacGesturePreset.directTouchScroll,
+            enableDirectTouchMagnifier: true,
           ),
         );
         try {
@@ -441,6 +489,7 @@ void main() {
             feedback: bus,
             configProvider: () => const MacGestureConfig(
               preset: MacGesturePreset.directTouchScroll,
+              enableDirectTouchMagnifier: true,
             ),
           );
           try {
@@ -511,6 +560,7 @@ void main() {
           feedback: bus,
           configProvider: () => const MacGestureConfig(
             preset: MacGesturePreset.directTouchScroll,
+            enableDirectTouchMagnifier: true,
           ),
         );
         try {
@@ -549,6 +599,7 @@ void main() {
           feedback: bus,
           configProvider: () => const MacGestureConfig(
             preset: MacGesturePreset.directTouchScroll,
+            enableDirectTouchMagnifier: true,
           ),
         );
         try {
@@ -582,6 +633,7 @@ void main() {
           feedback: bus,
           configProvider: () => const MacGestureConfig(
             preset: MacGesturePreset.directTouchScroll,
+            enableDirectTouchMagnifier: true,
           ),
         );
         try {
@@ -620,6 +672,7 @@ void main() {
           feedback: bus,
           configProvider: () => const MacGestureConfig(
             preset: MacGesturePreset.directTouchScroll,
+            enableDirectTouchMagnifier: true,
           ),
         );
         try {
@@ -680,6 +733,7 @@ void main() {
           feedback: bus,
           configProvider: () => const MacGestureConfig(
             preset: MacGesturePreset.directTouchScroll,
+            enableDirectTouchMagnifier: true,
           ),
         );
         try {
@@ -820,6 +874,13 @@ void main() {
     testWidgets(
       'renders native GPU Texture centered on focal point in Stage 1 and switches cleanly to Stage 2 blue tag with zero progress indicator',
       (tester) async {
+        final store = MacGestureConfigStore.instance;
+        final saved = store.config;
+        await store.update(const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+          enableDirectTouchMagnifier: true,
+        ));
+        addTearDown(() => store.update(saved));
         final bus = MacTouchFeedbackBus();
         final ffi = _FakeFFI(
           ffiModel: _FakeFfiModel(
@@ -885,6 +946,13 @@ void main() {
     testWidgets(
       'B5 regression: rebuilds on first GPU frame arrival and never paints a disposed ui.Image when textureId < 0 falls back to software',
       (tester) async {
+        final store = MacGestureConfigStore.instance;
+        final saved = store.config;
+        await store.update(const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+          enableDirectTouchMagnifier: true,
+        ));
+        addTearDown(() => store.update(saved));
         final img1 = await _createDummyImage(640, 360);
         final img2 = await _createDummyImage(640, 360);
         addTearDown(img2.dispose);
@@ -959,6 +1027,13 @@ void main() {
     testWidgets(
       'falls back to software ui.Image painter when texture render is off and suppresses virtualLeft quick-tap flash (<150ms)',
       (tester) async {
+        final store = MacGestureConfigStore.instance;
+        final saved = store.config;
+        await store.update(const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+          enableDirectTouchMagnifier: true,
+        ));
+        addTearDown(() => store.update(saved));
         final img = await _createDummyImage(640, 360);
         addTearDown(img.dispose);
 
@@ -1110,6 +1185,277 @@ void main() {
           await tester.pump(const Duration(milliseconds: 1500));
         } finally {
           controller.dispose();
+          bus.resetAll();
+          await store.update(saved);
+        }
+      },
+    );
+
+    testWidgets(
+      'directTouchScroll default (enableDirectTouchMagnifier: false) drags windows immediately on long-press and suppresses magnifier overlay',
+      (tester) async {
+        const defaults = MacGestureConfig();
+        expect(defaults.enableDirectTouchMagnifier, isFalse);
+        final enabled = defaults.copyWith(enableDirectTouchMagnifier: true);
+        expect(enabled.enableDirectTouchMagnifier, isTrue);
+        expect(
+          MacGestureConfig.fromJson(enabled.toJson())
+              .enableDirectTouchMagnifier,
+          isTrue,
+        );
+        expect(
+          MacGestureConfig.fromJson(const {'preset': 'directTouchScroll'})
+              .enableDirectTouchMagnifier,
+          isFalse,
+        );
+
+        final store = MacGestureConfigStore.instance;
+        final saved = store.config;
+        await store.update(const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+          autoCopyOnMagnifierSelectMacOs: true,
+        ));
+        final sink = _RecordingSink();
+        final bus = MacTouchFeedbackBus();
+        final controller = MacTouchGestureController(
+          sink: sink,
+          feedback: bus,
+          configProvider: () => store.config,
+        );
+        final ffi = _FakeFFI(
+          ffiModel: _FakeFfiModel(
+            pi: _FakePeerInfo([_FakeDisplay(1920, 1080)]),
+            rect: const Rect.fromLTWH(0, 0, 1920, 1080),
+          ),
+          canvasModel: _FakeCanvasModel(x: 0, y: 120, scale: 0.2),
+          cursorModel: _FakeCursorModel(x: 960, y: 540),
+          imageModel: _FakeImageModel(
+            useTextureRender: true,
+            hasTextureFrame: true,
+          ),
+          textureModel: _FakeTextureModel(42),
+        );
+        try {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: SizedBox(
+                width: 390,
+                height: 700,
+                child: MacMagnifierOverlay(
+                  ffi: ffi,
+                  bus: bus,
+                  configStore: store,
+                ),
+              ),
+            ),
+          );
+
+          // 1. Long-press + slide drags window immediately anchored at titlebar (150, 200) with no magnifier or selection pill.
+          controller.handlePointerDown(_down(1, const Offset(150, 200), 0));
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(controller.phase, MacGesturePhase.singlePending);
+          expect(bus.magnifier, isNull);
+          expect(find.byKey(const ValueKey('mac-magnifier-loupe')), findsNothing);
+
+          await tester.pump(const Duration(milliseconds: 200));
+          expect(controller.phase, MacGesturePhase.longPressArmed);
+          expect(bus.magnifier, isNull);
+          expect(sink.hints.last, '松手右键 · 拖动左键拖拽');
+          expect(find.byKey(const ValueKey('mac-magnifier-loupe')), findsNothing);
+          sink.clear();
+
+          controller.handlePointerMove(_move(1, const Offset(175, 210), 470));
+          await tester.pump();
+          expect(controller.phase, MacGesturePhase.dragging);
+          expect(controller.isLeftButtonHeld, isTrue);
+          expect(bus.magnifier, isNull);
+          expect(sink.hints.last, '拖拽中');
+          expect(find.byKey(const ValueKey('mac-magnifier-loupe')), findsNothing);
+          expect(sink.downPositions, [const Offset(150, 200)]);
+          expect(
+            sink.cursorMovesTo,
+            [const Offset(150, 200), const Offset(175, 210)],
+          );
+          expect(sink.mouseEvents, [('down', MouseButtons.left)]);
+
+          controller.handlePointerMove(_move(1, const Offset(230, 260), 500));
+          await tester.pump();
+          expect(bus.magnifier, isNull);
+          expect(find.byKey(const ValueKey('mac-magnifier-loupe')), findsNothing);
+          expect(sink.cursorMovesTo.last, const Offset(230, 260));
+
+          controller.handlePointerUp(_up(1, const Offset(230, 260), 530));
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(bus.selectionMenu, isNull);
+          expect(
+            sink.mouseEvents,
+            [('down', MouseButtons.left), ('up', MouseButtons.left)],
+          );
+
+          // 2. Double-tap-and-drag drags freely with no magnifier.
+          sink.clear();
+          controller.handlePointerDown(_down(2, const Offset(150, 200), 800));
+          controller.handlePointerUp(_up(2, const Offset(150, 200), 840));
+          await tester.pump(const Duration(milliseconds: 40));
+          controller.handlePointerDown(_down(3, const Offset(152, 200), 900));
+          controller.handlePointerMove(_move(3, const Offset(190, 210), 930));
+          await tester.pump();
+          expect(controller.phase, MacGesturePhase.dragging);
+          expect(bus.magnifier, isNull);
+          expect(find.byKey(const ValueKey('mac-magnifier-loupe')), findsNothing);
+          controller.handlePointerUp(_up(3, const Offset(190, 210), 960));
+          await tester.pump(const Duration(milliseconds: 40));
+
+          // 3. Sustained virtual Left hold in default direct-touch mode does NOT pop up magnifier.
+          bus.setVirtualLeftButtonHeld(true);
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(find.byKey(const ValueKey('mac-magnifier-loupe')), findsNothing);
+          controller.handlePointerDown(_down(4, const Offset(150, 200), 1300));
+          controller.handlePointerMove(_move(4, const Offset(200, 200), 1340));
+          await tester.pump();
+          expect(bus.magnifier, isNull);
+          expect(find.byKey(const ValueKey('mac-magnifier-loupe')), findsNothing);
+          controller.handlePointerUp(_up(4, const Offset(200, 200), 1370));
+          bus.setVirtualLeftButtonHeld(false);
+          await tester.pump(const Duration(milliseconds: 1500));
+        } finally {
+          controller.dispose();
+          bus.resetAll();
+          await store.update(saved);
+        }
+      },
+    );
+
+    testWidgets(
+      'mid-gesture enableDirectTouchMagnifier true -> false hides loupe and quick-select button, unblocks hints, and blocks dwell promotion',
+      (tester) async {
+        final store = MacGestureConfigStore.instance;
+        final saved = store.config;
+        await store.update(const MacGestureConfig(
+          preset: MacGesturePreset.directTouchScroll,
+          enableDirectTouchMagnifier: true,
+        ));
+        final bus = MacTouchFeedbackBus();
+        final inputModel = _FakeInputModel();
+        final ffi = _FakeFFI(
+          ffiModel: _FakeFfiModel(
+            pi: _FakePeerInfo([_FakeDisplay(1920, 1080)]),
+            rect: const Rect.fromLTWH(0, 0, 1920, 1080),
+          ),
+          canvasModel: _FakeCanvasModel(x: 0, y: 120, scale: 0.2),
+          cursorModel: _FakeCursorModel(x: 960, y: 540),
+          imageModel: _FakeImageModel(
+            useTextureRender: true,
+            hasTextureFrame: true,
+          ),
+          textureModel: _FakeTextureModel(42),
+          inputModel: inputModel,
+        );
+        try {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: SizedBox(
+                width: 390,
+                height: 700,
+                child: MacTouchGestureSurface(
+                  ffi: ffi,
+                  configStore: store,
+                  feedbackBus: bus,
+                  child: const ColoredBox(color: Colors.black),
+                ),
+              ),
+            ),
+          );
+
+          // 1. Hold 450ms in magnifier-enabled mode -> loupe & quick-select visible,
+          //    status hint suppressed while loupe is visible.
+          final armedFinger = await tester.startGesture(const Offset(180, 240));
+          await tester.pump(const Duration(milliseconds: 450));
+          expect(
+            find.byKey(const ValueKey('mac-magnifier-loupe')),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const ValueKey('mac-magnifier-quick-select-btn')),
+            findsOneWidget,
+          );
+          expect(find.text('松手右键 · 滑动定位光标'), findsNothing);
+
+          // Disable magnifier while armed -> loupe & quick-select hide immediately
+          // and status hint is no longer stuck suppressed.
+          await store.update(
+            store.config.copyWith(enableDirectTouchMagnifier: false),
+          );
+          await tester.pump();
+          expect(
+            find.byKey(const ValueKey('mac-magnifier-loupe')),
+            findsNothing,
+          );
+          expect(
+            find.byKey(const ValueKey('mac-magnifier-quick-select-btn')),
+            findsNothing,
+          );
+          expect(find.text('松手右键 · 滑动定位光标'), findsOneWidget);
+          await armedFinger.cancel();
+          await tester.pump();
+
+          // 2. Re-enable magnifier, enter active magnifierLocating, then disable
+          //    mid-locating -> loupe & quick-select hide immediately and 1.0s dwell
+          //    never promotes to an invisible left-button selection drag.
+          inputModel.mouseCalls.clear();
+          await store.update(
+            store.config.copyWith(enableDirectTouchMagnifier: true),
+          );
+          await tester.pump();
+
+          final finger = await tester.startGesture(const Offset(180, 240));
+          await tester.pump(const Duration(milliseconds: 220));
+          await finger.moveTo(const Offset(210, 240));
+          await tester.pump();
+          expect(
+            find.byKey(const ValueKey('mac-magnifier-loupe')),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const ValueKey('mac-magnifier-quick-select-btn')),
+            findsOneWidget,
+          );
+
+          await store.update(
+            store.config.copyWith(enableDirectTouchMagnifier: false),
+          );
+          await tester.pump();
+          expect(
+            find.byKey(const ValueKey('mac-magnifier-loupe')),
+            findsNothing,
+          );
+          expect(
+            find.byKey(const ValueKey('mac-magnifier-quick-select-btn')),
+            findsNothing,
+          );
+
+          await finger.moveTo(const Offset(225, 240));
+          await tester.pump(
+            MacTouchGestureController.kMagnifierDwellSelectTimeout +
+                const Duration(milliseconds: 100),
+          );
+          expect(bus.magnifier, isNull);
+          expect(bus.leftButtonHeld, isFalse);
+          expect(inputModel.mouseCalls, isEmpty);
+          expect(
+            find.byKey(const ValueKey('mac-magnifier-loupe')),
+            findsNothing,
+          );
+          expect(
+            find.byKey(const ValueKey('mac-magnifier-quick-select-btn')),
+            findsNothing,
+          );
+
+          await finger.cancel();
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(bus.selectionMenu, isNull);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
           bus.resetAll();
           await store.update(saved);
         }

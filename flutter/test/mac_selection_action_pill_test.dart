@@ -196,7 +196,7 @@ void main() {
         (tester) async {
       final sink = _FakeActionSink();
       final bus = MacTouchFeedbackBus();
-      var config = const MacGestureConfig();
+      var config = const MacGestureConfig(enableDirectTouchMagnifier: true);
       final ctrl = MacTouchGestureController(
         sink: sink,
         configProvider: () => config,
@@ -263,7 +263,10 @@ void main() {
       final sink = _FakeActionSink();
       final bus = MacTouchFeedbackBus();
       var platform = kPeerPlatformMacOS;
-      const config = MacGestureConfig(autoCopyOnMagnifierSelectMacOs: true);
+      const config = MacGestureConfig(
+        enableDirectTouchMagnifier: true,
+        autoCopyOnMagnifierSelectMacOs: true,
+      );
       final ctrl = MacTouchGestureController(
         sink: sink,
         configProvider: () => config,
@@ -328,7 +331,8 @@ void main() {
       final bus = MacTouchFeedbackBus();
       final ctrl = MacTouchGestureController(
         sink: sink,
-        configProvider: () => const MacGestureConfig(),
+        configProvider: () =>
+            const MacGestureConfig(enableDirectTouchMagnifier: true),
         peerPlatformProvider: () => kPeerPlatformMacOS,
         feedback: bus,
         clickPulseDuration: Duration.zero,
@@ -390,7 +394,8 @@ void main() {
       final bus = MacTouchFeedbackBus();
       final ctrl = MacTouchGestureController(
         sink: sink,
-        configProvider: () => const MacGestureConfig(),
+        configProvider: () =>
+            const MacGestureConfig(enableDirectTouchMagnifier: true),
         peerPlatformProvider: () => kPeerPlatformMacOS,
         feedback: bus,
         clickPulseDuration: Duration.zero,
@@ -450,7 +455,8 @@ void main() {
       final bus = MacTouchFeedbackBus();
       final ctrl = MacTouchGestureController(
         sink: sink,
-        configProvider: () => const MacGestureConfig(),
+        configProvider: () =>
+            const MacGestureConfig(enableDirectTouchMagnifier: true),
         peerPlatformProvider: () => kPeerPlatformMacOS,
         feedback: bus,
         clickPulseDuration: Duration.zero,

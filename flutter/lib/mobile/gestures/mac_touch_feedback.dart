@@ -942,7 +942,8 @@ class _MacTouchVisualOverlayState extends State<MacTouchVisualOverlay>
               holdStartedAt: _bus.holdStartedAt,
               holdArmed: _bus.holdArmed,
               dragPosition: _bus.dragPosition,
-              magnifier: _bus.magnifier,
+              magnifier:
+                  cfg.isDirectTouchMagnifierActive ? _bus.magnifier : null,
               now: DateTime.now(),
             ),
           ),

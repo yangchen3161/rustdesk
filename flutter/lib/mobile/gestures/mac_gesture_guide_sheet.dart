@@ -66,8 +66,8 @@ Future<void> showMacGestureGuideSheet(BuildContext context) {
                 const SizedBox(height: 8),
                 const _GuideRow(
                   icon: Icons.open_with_rounded,
-                  title: '拖拽窗口 / 放大镜选字',
-                  detail: '快速双击并按住拖动可自由拖拽图标与窗口；直觉触屏下长按滑动进入放大镜定位，停顿 1 秒或副手轻点进入选字拖拽。',
+                  title: '拖拽窗口 / 框选文字',
+                  detail: '长按停顿后直接拖动（或快速双击并按住拖动）即可按住左键自由拖拽窗口与框选；如需长按放大镜定位，可在「更多设置」开启。',
                 ),
                 const SizedBox(height: 8),
                 const _GuideRow(

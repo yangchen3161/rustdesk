@@ -694,25 +694,23 @@ void main() {
       addTearDown(controller.dispose);
       controller.handlePointerDown(_down(1, const Offset(100, 50), 0));
       await tester.pump(const Duration(milliseconds: 450));
-      controller.handlePointerMove(_move(1, const Offset(112, 50), 460));
-      await tester.pump();
       sink.clear();
       final originGate = sink.absoluteGate = Completer<void>();
       final downGate = sink.downGate = Completer<void>();
-      await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
-      controller.handlePointerMove(_move(1, const Offset(120, 50), 970));
-      controller.handlePointerUp(_up(1, const Offset(120, 50), 970));
+      controller.handlePointerMove(_move(1, const Offset(112, 50), 460));
+      controller.handlePointerMove(_move(1, const Offset(120, 50), 460));
+      controller.handlePointerUp(_up(1, const Offset(120, 50), 460));
       await tester.pump();
-      expect(sink.cursorMovesTo, [const Offset(112, 50)]);
+      expect(sink.cursorMovesTo, [const Offset(100, 50)]);
       expect(sink.mouseEvents, isEmpty);
       sink.absoluteGate = null;
       originGate.complete();
       await tester.pump();
       expect(sink.mouseEvents, [('down', MouseButtons.left)]);
-      expect(sink.downPositions.last, const Offset(112, 50));
+      expect(sink.downPositions.last, const Offset(100, 50));
       downGate.complete();
       await tester.pump();
-      expect(sink.cursorMovesTo, [const Offset(112, 50), const Offset(120, 50)]);
+      expect(sink.cursorMovesTo, [const Offset(100, 50), const Offset(120, 50)]);
       expect(sink.cursor, const Offset(120, 50));
       expect(sink.mouseEvents,
           [('down', MouseButtons.left), ('up', MouseButtons.left)]);
@@ -735,18 +733,17 @@ void main() {
       controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
       await tester.pump(const Duration(milliseconds: 450));
       controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
-      await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
       await tester.pump();
       expect(sink.cursor, const Offset(120, 100));
       expect(sink.mouseEvents, [('down', MouseButtons.left)]);
 
       bus.acquireLeftHold(MacLeftHolder.virtualLeft, sink);
-      controller.handlePointerMove(_move(1, const Offset(180, 100), 970));
+      controller.handlePointerMove(_move(1, const Offset(180, 100), 470));
       bus.cancelLeftHold(MacLeftHolder.virtualLeft, sink);
-      controller.handlePointerUp(_up(1, const Offset(180, 100), 970));
+      controller.handlePointerUp(_up(1, const Offset(180, 100), 470));
       await tester.pump(const Duration(milliseconds: 250));
       expect(sink.cursor, const Offset(180, 100));
-      expect(sink.downPositions.last, const Offset(120, 100));
+      expect(sink.downPositions.last, const Offset(100, 100));
       expect(sink.mouseEvents,
           [('down', MouseButtons.left), ('up', MouseButtons.left)]);
     });
@@ -1612,12 +1609,10 @@ void main() {
       );
       controller.handlePointerDown(_down(1, const Offset(100, 100), 0));
       await tester.pump(const Duration(milliseconds: 450));
-      controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
-      await tester.pump();
       sink.clear();
       final anchor = sink.absoluteGate = Completer<void>();
-      await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
-      controller.handlePointerUp(_up(1, const Offset(120, 100), 970));
+      controller.handlePointerMove(_move(1, const Offset(120, 100), 460));
+      controller.handlePointerUp(_up(1, const Offset(120, 100), 470));
       controller.dispose();
       anchor.complete();
       await tester.pump();
@@ -1950,34 +1945,31 @@ void main() {
           await tester.pump(const Duration(milliseconds: 450));
 
           expect(controller.phase, MacGesturePhase.longPressArmed);
-          expect(sink.hints.last, '松手右键 · 滑动定位光标');
+          expect(sink.hints.last, '松手右键 · 拖动左键拖拽');
+          expect(bus.magnifier, isNull);
           sink.clear();
 
           controller.handlePointerMove(_move(1, const Offset(170, 200), 470));
-          expect(controller.phase, MacGesturePhase.magnifierLocating);
-          expect(controller.isLeftButtonHeld, isFalse);
-          expect(bus.holdOrigin, isNull);
-          expect(bus.magnifier?.mode, MacMagnifierMode.locating);
-          await tester.pump();
-          sink.clear();
-
-          await tester.pump(MacTouchGestureController.kMagnifierDwellSelectTimeout);
           expect(controller.phase, MacGesturePhase.dragging);
           expect(controller.isLeftButtonHeld, isTrue);
+          expect(bus.holdOrigin, isNull);
           expect(bus.dragPosition, const Offset(170, 200));
-          expect(bus.magnifier?.mode, MacMagnifierMode.selecting);
+          expect(bus.magnifier, isNull);
           await tester.pump();
-          expect(sink.cursorMovesTo, [const Offset(170, 200)]);
-          expect(sink.downPositions.last, const Offset(170, 200));
+          expect(
+            sink.cursorMovesTo,
+            [const Offset(150, 200), const Offset(170, 200)],
+          );
+          expect(sink.downPositions.last, const Offset(150, 200));
           expect(sink.mouseEvents, [('down', MouseButtons.left)]);
           expect(sink.cursorDeltas, isEmpty);
 
-          controller.handlePointerMove(_move(1, const Offset(190, 200), 990));
+          controller.handlePointerMove(_move(1, const Offset(190, 200), 490));
           await tester.pump();
           expect(sink.cursorMovesTo.last, const Offset(190, 200));
           expect(sink.mouseEvents, [('down', MouseButtons.left)]);
 
-          controller.handlePointerUp(_up(1, const Offset(190, 200), 1010));
+          controller.handlePointerUp(_up(1, const Offset(190, 200), 510));
           await tester.pump(const Duration(milliseconds: 50));
           expect(controller.phase, MacGesturePhase.idle);
           expect(controller.isLeftButtonHeld, isFalse);
@@ -1990,7 +1982,7 @@ void main() {
           );
           expect(
             sink.eventLog,
-            ['moveTo', 'down:left', 'moveTo', 'up:left'],
+            ['moveTo', 'down:left', 'moveTo', 'moveTo', 'up:left'],
           );
         } finally {
           controller.dispose();

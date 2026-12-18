@@ -2468,6 +2468,18 @@ Future<void> showMacActionDrawer({
                       ),
                       _divider(),
                       _switchTile(
+                        switchKey:
+                            const ValueKey('switch-direct-touch-magnifier'),
+                        title: '触屏长按放大镜定位/选字',
+                        value: cfg.enableDirectTouchMagnifier,
+                        onChanged: (v) {
+                          unawaited(store.update(
+                              cfg.copyWith(enableDirectTouchMagnifier: v)));
+                          setSheetState(() {});
+                        },
+                      ),
+                      _divider(),
+                      _switchTile(
                         switchKey: const ValueKey(
                             'mac-gesture-auto-copy-macos-switch'),
                         title: '放大镜选字自动复制',

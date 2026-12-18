@@ -35,6 +35,7 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface>
     with WidgetsBindingObserver {
   late final MacTouchGestureController _controller;
   late final FfiMacGestureActionSink _sink;
+  late Listenable _overlayListenable;
   String? _hintMessage;
   Timer? _hintTimer;
 
@@ -47,6 +48,7 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _overlayListenable = Listenable.merge([_bus, _store]);
     _sink = FfiMacGestureActionSink(
       widget.ffi,
       onHint: _handleStatusHint,
@@ -68,6 +70,16 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface>
         return w > vp.width + 2.0 || h > vp.height + 2.0;
       },
     );
+  }
+
+  @override
+  void didUpdateWidget(covariant MacTouchGestureSurface oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final oldBus = oldWidget.feedbackBus ?? MacTouchFeedbackBus.instance;
+    final oldStore = oldWidget.configStore ?? MacGestureConfigStore.instance;
+    if (!identical(oldBus, _bus) || !identical(oldStore, _store)) {
+      _overlayListenable = Listenable.merge([_bus, _store]);
+    }
   }
 
   @override
@@ -128,9 +140,11 @@ class _MacTouchGestureSurfaceState extends State<MacTouchGestureSurface>
           ),
         ),
         ListenableBuilder(
-          listenable: _bus,
+          listenable: _overlayListenable,
           builder: (context, _) {
-            final mag = _bus.magnifier;
+            final mag = _store.config.isDirectTouchMagnifierActive
+                ? _bus.magnifier
+                : null;
             final selectionMenu = _bus.selectionMenu;
             final showQuickSelect = mag != null &&
                 !mag.isSelecting &&
