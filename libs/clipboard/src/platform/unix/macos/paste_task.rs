@@ -3,7 +3,7 @@ use crate::{
     send_data, ClipboardFile, CliprdrError, ProgressPercent,
 };
 use base::fs::join_validated_path;
-use hbb_common::{allow_err, log, tokio::time::Instant};
+use hbb_common::{log, tokio::time::Instant};
 use objc2::rc::Id;
 use objc2_foundation::NSProgress;
 use std::{
@@ -13,6 +13,7 @@ use std::{
     os::macos::fs::FileTimesExt,
     path::{Path, PathBuf},
     sync::{
+        atomic::{AtomicI32, Ordering},
         mpsc::{Receiver, RecvTimeoutError},
         Arc, Mutex,
     },
@@ -24,6 +25,24 @@ const RECV_RETRY_TIMES: usize = 3;
 
 const DOWNLOAD_EXTENSION: &str = "rddownload";
 const RECEIVE_WAIT_TIMEOUT: Duration = Duration::from_millis(5_000);
+
+static NEXT_STREAM_ID: AtomicI32 = AtomicI32::new(1);
+
+fn allocate_stream_id() -> i32 {
+    loop {
+        let current = NEXT_STREAM_ID.load(Ordering::Relaxed);
+        let next = if current == i32::MAX { 1 } else { current + 1 };
+        if NEXT_STREAM_ID
+            .compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return current;
+        }
+    }
+}
+
+pub(super) type PasteCompleteCallback = Box<dyn FnOnce(Result<(), CliprdrError>) + Send>;
+pub(super) type SendDataFn = Arc<dyn Fn(i32, ClipboardFile) -> Result<(), CliprdrError> + Send + Sync>;
 
 fn create_new_file(path: impl AsRef<Path>) -> std::io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
@@ -44,9 +63,8 @@ pub struct FileContentsResponse {
 
 #[derive(Debug)]
 struct PasteTaskProgress {
-    // Use list index to identify the file
-    // `list_index` is also used as the stream id
     list_index: i32,
+    expected_stream_id: i32,
     offset: u64,
     total_size: u64,
     current_size: u64,
@@ -57,6 +75,7 @@ struct PasteTaskProgress {
     download_file_current_size: u64,
     file_handle: Option<BufWriter<File>>,
     finder_progress: Option<Id<NSProgress>>,
+    publish_finder_progress: bool,
     error: Option<CliprdrError>,
     is_canceled: bool,
 }
@@ -65,16 +84,20 @@ struct PasteTaskHandle {
     progress: PasteTaskProgress,
     target_dir: PathBuf,
     files: Vec<FileDescription>,
+    send_fn: SendDataFn,
+    on_complete: Option<PasteCompleteCallback>,
 }
 
 pub struct PasteTask {
     exit: Arc<Mutex<bool>>,
     handle: Arc<Mutex<Option<PasteTaskHandle>>>,
     handle_worker: Option<thread::JoinHandle<()>>,
+    send_fn: SendDataFn,
 }
 
 impl Drop for PasteTask {
     fn drop(&mut self) {
+        self.cancel();
         *self.exit.lock().unwrap() = true;
         if let Some(handle_worker) = self.handle_worker.take() {
             handle_worker.join().ok();
@@ -85,7 +108,15 @@ impl Drop for PasteTask {
 impl PasteTask {
     const INVALID_FILE_INDEX: i32 = -1;
 
+    #[allow(dead_code)]
     pub fn new(rx_file_contents: Receiver<FileContentsResponse>) -> Self {
+        Self::new_with_sender(rx_file_contents, Arc::new(send_data))
+    }
+
+    pub(super) fn new_with_sender(
+        rx_file_contents: Receiver<FileContentsResponse>,
+        send_fn: SendDataFn,
+    ) -> Self {
         let exit = Arc::new(Mutex::new(false));
         let handle = Arc::new(Mutex::new(None));
         let handle_worker =
@@ -94,64 +125,108 @@ impl PasteTask {
             handle,
             exit,
             handle_worker: Some(handle_worker),
+            send_fn,
         }
     }
 
+    #[allow(dead_code)]
     pub fn start(&mut self, target_dir: PathBuf, files: Vec<FileDescription>) {
-        let mut task_lock = self.handle.lock().unwrap();
-        if task_lock
-            .as_ref()
-            .map(|x| !x.is_finished())
-            .unwrap_or(false)
-        {
-            log::error!("Previous paste task is not finished, ignore new request.");
-            return;
-        }
-        let total_size = files.iter().map(|f| f.size).sum();
-        let mut task_handle = PasteTaskHandle {
-            progress: PasteTaskProgress {
-                list_index: -1,
-                offset: 0,
-                total_size,
-                current_size: 0,
-                last_sent_time: Instant::now(),
-                download_file_index: Self::INVALID_FILE_INDEX,
-                download_file_size: 0,
-                download_file_path: "".to_owned(),
-                download_file_current_size: 0,
-                file_handle: None,
-                finder_progress: None,
-                error: None,
-                is_canceled: false,
-            },
-            target_dir,
-            files,
-        };
-        // Path validation and creation are not atomic. Local filesystem changes can
-        // invalidate checked paths, and entries created before an error are not rolled back.
-        if let Err(error) = task_handle
-            .validate_paths()
-            .and_then(|_| task_handle.update_next(0))
-        {
-            log::error!("Failed to initialize paste task: {}", &error);
-            task_handle.on_error(error);
-        }
-        if task_handle.is_finished() {
-            task_handle.on_finished();
-        } else {
-            if let Err(e) = task_handle.send_file_contents_request() {
+        self.start_with_callback(target_dir, files, true, None);
+    }
+
+    pub(super) fn start_with_callback(
+        &mut self,
+        target_dir: PathBuf,
+        files: Vec<FileDescription>,
+        publish_finder_progress: bool,
+        on_complete: Option<PasteCompleteCallback>,
+    ) {
+        let completion = {
+            let mut task_lock = self.handle.lock().unwrap();
+            if task_lock
+                .as_ref()
+                .map(|x| !x.is_finished())
+                .unwrap_or(false)
+            {
+                log::error!("Previous paste task is not finished, ignore new request.");
+                drop(task_lock);
+                if let Some(cb) = on_complete {
+                    cb(Err(CliprdrError::CommonError {
+                        description: "previous file paste task is not finished".to_string(),
+                    }));
+                }
+                return;
+            }
+            let total_size = files
+                .iter()
+                .filter(|f| f.kind == FileType::File)
+                .map(|f| f.size)
+                .sum();
+            let mut task_handle = PasteTaskHandle {
+                progress: PasteTaskProgress {
+                    list_index: -1,
+                    expected_stream_id: 0,
+                    offset: 0,
+                    total_size,
+                    current_size: 0,
+                    last_sent_time: Instant::now(),
+                    download_file_index: Self::INVALID_FILE_INDEX,
+                    download_file_size: 0,
+                    download_file_path: "".to_owned(),
+                    download_file_current_size: 0,
+                    file_handle: None,
+                    finder_progress: None,
+                    publish_finder_progress,
+                    error: None,
+                    is_canceled: false,
+                },
+                target_dir,
+                files,
+                send_fn: self.send_fn.clone(),
+                on_complete,
+            };
+            // Path validation and creation are not atomic. Local filesystem changes can
+            // invalidate checked paths, and entries created before an error are not rolled back.
+            if let Err(error) = task_handle
+                .validate_paths()
+                .and_then(|_| task_handle.update_next(0))
+            {
+                log::error!("Failed to initialize paste task: {}", &error);
+                task_handle.on_error(error);
+            }
+            let completion = if task_handle.is_finished() {
+                task_handle.on_finished();
+                task_handle.take_completion()
+            } else if let Err(e) = task_handle.send_file_contents_request() {
                 log::error!("Failed to send file contents request, error: {}", &e);
                 task_handle.on_error(e);
-            }
+                task_handle.take_completion()
+            } else {
+                None
+            };
+            *task_lock = Some(task_handle);
+            completion
+        };
+        if let Some((cb, result)) = completion {
+            cb(result);
         }
-        *task_lock = Some(task_handle);
     }
 
     pub fn cancel(&self) {
-        let mut task_handle = self.handle.lock().unwrap();
-        if let Some(task_handle) = task_handle.as_mut() {
-            task_handle.progress.is_canceled = true;
-            task_handle.on_cancelled();
+        let completion = {
+            let mut task_lock = self.handle.lock().unwrap();
+            if let Some(mut task_handle) = task_lock.take() {
+                if !task_handle.is_finished() {
+                    task_handle.progress.is_canceled = true;
+                    task_handle.on_cancelled();
+                }
+                task_handle.take_completion()
+            } else {
+                None
+            }
+        };
+        if let Some((cb, result)) = completion {
+            cb(result);
         }
     }
 
@@ -169,34 +244,21 @@ impl PasteTask {
 
                 match rx_file_contents.recv_timeout(Duration::from_millis(300)) {
                     Ok(file_contents) => {
-                        let mut task_lock = handle.lock().unwrap();
-                        let Some(task_handle) = task_lock.as_mut() else {
-                            continue;
-                        };
-                        if task_handle.is_finished() {
-                            continue;
-                        }
-
-                        if file_contents.stream_id != task_handle.progress.list_index {
-                            // ignore invalid stream id
-                            continue;
-                        } else if file_contents.msg_flags != 0x01 {
-                            retry_count += 1;
-                            if retry_count > RECV_RETRY_TIMES {
-                                task_handle.progress.error = Some(CliprdrError::InvalidRequest {
-                                    description: format!(
-                                        "Failed to read file contents, stream id: {}, msg_flags: {}",
-                                        file_contents.stream_id,
-                                        file_contents.msg_flags
-                                    ),
-                                });
+                        let completion = {
+                            let mut task_lock = handle.lock().unwrap();
+                            let Some(task_handle) = task_lock.as_mut() else {
+                                continue;
+                            };
+                            if task_handle.is_finished() {
+                                continue;
                             }
-                        } else {
-                            let resp_list_index = file_contents.stream_id;
-                            let Some(file) = &task_handle.files.get(resp_list_index as usize)
-                            else {
-                                // unreachable
-                                // Because `task_handle.progress.list_index >= task_handle.files.len()` should always be false
+
+                            if file_contents.stream_id != task_handle.progress.expected_stream_id {
+                                // ignore stale or invalid stream id
+                                continue;
+                            }
+                            let resp_list_index = task_handle.progress.list_index;
+                            let Some(file) = task_handle.files.get(resp_list_index as usize) else {
                                 log::warn!(
                                     "Invalid response list index: {}, file length: {}",
                                     resp_list_index,
@@ -205,8 +267,6 @@ impl PasteTask {
                                 continue;
                             };
                             if file.conn_id != file_contents.conn_id {
-                                // unreachable
-                                // We still add log here to make sure we can see the error message when it happens.
                                 log::error!(
                                     "Invalid response conn id: {}, expected: {}",
                                     file_contents.conn_id,
@@ -215,30 +275,62 @@ impl PasteTask {
                                 continue;
                             }
 
-                            if let Err(e) = task_handle.handle_file_contents_response(file_contents)
-                            {
-                                log::error!("Failed to handle file contents response: {}", &e);
-                                task_handle.on_error(e);
+                            if file_contents.msg_flags != 0x01 {
+                                retry_count += 1;
+                                if retry_count > RECV_RETRY_TIMES {
+                                    task_handle.progress.error = Some(CliprdrError::InvalidRequest {
+                                        description: format!(
+                                            "Failed to read file contents, stream id: {}, msg_flags: {}",
+                                            file_contents.stream_id,
+                                            file_contents.msg_flags
+                                        ),
+                                    });
+                                }
+                            } else {
+                                retry_count = 0;
+                                if let Err(e) =
+                                    task_handle.handle_file_contents_response(file_contents)
+                                {
+                                    log::error!("Failed to handle file contents response: {}", &e);
+                                    task_handle.on_error(e);
+                                }
                             }
-                        }
 
-                        if !task_handle.is_finished() {
-                            if let Err(e) = task_handle.send_file_contents_request() {
-                                log::error!("Failed to send file contents request: {}", &e);
-                                task_handle.on_error(e);
+                            if !task_handle.is_finished() {
+                                if let Err(e) = task_handle.send_file_contents_request() {
+                                    log::error!("Failed to send file contents request: {}", &e);
+                                    task_handle.on_error(e);
+                                    task_handle.take_completion()
+                                } else {
+                                    None
+                                }
+                            } else {
+                                retry_count = 0;
+                                task_handle.on_finished();
+                                task_handle.take_completion()
                             }
-                        } else {
-                            retry_count = 0;
-                            task_handle.on_finished();
+                        };
+                        if let Some((cb, result)) = completion {
+                            cb(result);
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {
-                        let mut task_lock = handle.lock().unwrap();
-                        if let Some(task_handle) = task_lock.as_mut() {
-                            if task_handle.check_receive_timemout() {
-                                retry_count = 0;
-                                task_handle.on_finished();
+                        let completion = {
+                            let mut task_lock = handle.lock().unwrap();
+                            if let Some(task_handle) = task_lock.as_mut() {
+                                if task_handle.check_receive_timemout() {
+                                    retry_count = 0;
+                                    task_handle.on_finished();
+                                    task_handle.take_completion()
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
                             }
+                        };
+                        if let Some((cb, result)) = completion {
+                            cb(result);
                         }
                     }
                     Err(RecvTimeoutError::Disconnected) => {
@@ -249,6 +341,7 @@ impl PasteTask {
         })
     }
 
+    #[allow(dead_code)]
     pub fn is_finished(&self) -> bool {
         self.handle
             .lock()
@@ -335,6 +428,9 @@ impl PasteTaskHandle {
     }
 
     fn start_progress_completed(&mut self) -> Result<(), CliprdrError> {
+        if !self.progress.publish_finder_progress {
+            return Ok(());
+        }
         use objc2::rc::autoreleasepool;
         use objc2_foundation::{
             NSProgressFileOperationKindDownloading, NSProgressKindFile, NSString, NSURL,
@@ -486,12 +582,32 @@ impl PasteTaskHandle {
     }
 
     fn progress_percent(&self) -> ProgressPercent {
-        let percent = self.progress.current_size as f64 / self.progress.total_size as f64;
+        let percent = if self.progress.total_size == 0 {
+            1.0
+        } else {
+            self.progress.current_size as f64 / self.progress.total_size as f64
+        };
         ProgressPercent {
             percent,
             is_canceled: self.progress.is_canceled,
             is_failed: self.progress.error.is_some(),
         }
+    }
+
+    fn take_completion(&mut self) -> Option<(PasteCompleteCallback, Result<(), CliprdrError>)> {
+        let cb = self.on_complete.take()?;
+        let result = if self.progress.is_canceled {
+            Err(CliprdrError::CommonError {
+                description: "paste task cancelled".to_string(),
+            })
+        } else if let Some(err) = self.progress.error.as_ref() {
+            Err(CliprdrError::CommonError {
+                description: err.to_string(),
+            })
+        } else {
+            Ok(())
+        };
+        Some((cb, result))
     }
 
     fn is_finished(&self) -> bool {
@@ -623,7 +739,7 @@ impl PasteTaskHandle {
             return Ok(());
         }
 
-        let stream_id = self.progress.list_index;
+        let stream_id = allocate_stream_id();
         let list_index = self.progress.list_index;
         let Some(file) = &self.files.get(list_index as usize) else {
             // unreachable
@@ -649,7 +765,8 @@ impl PasteTaskHandle {
             have_clip_data_id: true,
             clip_data_id,
         };
-        allow_err!(send_data(conn_id, request));
+        self.progress.expected_stream_id = stream_id;
+        (self.send_fn)(conn_id, request)?;
         self.progress.last_sent_time = Instant::now();
 
         Ok(())
@@ -659,8 +776,21 @@ impl PasteTaskHandle {
         &mut self,
         file_contents: FileContentsResponse,
     ) -> Result<(), CliprdrError> {
+        let remaining = self
+            .progress
+            .download_file_size
+            .saturating_sub(self.progress.offset);
+        let data = file_contents.requested_data.as_slice();
+        if data.is_empty() || (data.len() as u64) > remaining {
+            return Err(CliprdrError::InvalidRequest {
+                description: format!(
+                    "Invalid clipboard file chunk length: {}, remaining: {}",
+                    data.len(),
+                    remaining
+                ),
+            });
+        }
         if let Some(file) = self.progress.file_handle.as_mut() {
-            let data = file_contents.requested_data.as_slice();
             let mut write_len = 0;
             while write_len < data.len() {
                 match file.write(&data[write_len..]) {
@@ -734,8 +864,13 @@ mod tests {
         PasteTaskHandle {
             progress: PasteTaskProgress {
                 list_index: -1,
+                expected_stream_id: 0,
                 offset: 0,
-                total_size: files.iter().map(|file| file.size).sum(),
+                total_size: files
+                    .iter()
+                    .filter(|file| file.kind == FileType::File)
+                    .map(|file| file.size)
+                    .sum(),
                 current_size: 0,
                 last_sent_time: Instant::now(),
                 download_file_index: PasteTask::INVALID_FILE_INDEX,
@@ -744,11 +879,14 @@ mod tests {
                 download_file_current_size: 0,
                 file_handle: None,
                 finder_progress: None,
+                publish_finder_progress: true,
                 error: None,
                 is_canceled: false,
             },
             target_dir,
             files,
+            send_fn: Arc::new(|_, _| Ok(())),
+            on_complete: None,
         }
     }
 
@@ -853,5 +991,46 @@ mod tests {
         ));
         assert!(!download_path.exists());
         assert!(!outside.join("file.txt").exists());
+    }
+
+    #[test]
+    fn rejects_empty_and_oversized_file_chunks() {
+        let (_temp, target, _) = test_directories();
+        let file = file_description("bounded.bin", FileType::File, 4);
+        let mut task = paste_task_handle(target, vec![file]);
+        task.update_next(0).unwrap();
+
+        let empty_err = task.handle_file_contents_response(FileContentsResponse {
+            conn_id: 0,
+            msg_flags: 1,
+            stream_id: 0,
+            requested_data: vec![],
+        });
+        assert!(matches!(empty_err, Err(CliprdrError::InvalidRequest { .. })));
+
+        let oversized_err = task.handle_file_contents_response(FileContentsResponse {
+            conn_id: 0,
+            msg_flags: 1,
+            stream_id: 0,
+            requested_data: vec![1, 2, 3, 4, 5],
+        });
+        assert!(matches!(
+            oversized_err,
+            Err(CliprdrError::InvalidRequest { .. })
+        ));
+        task.on_cancelled();
+    }
+
+    #[test]
+    fn zero_byte_total_progress_is_finite_and_complete() {
+        let (_temp, target, _) = test_directories();
+        let file = file_description("zero.txt", FileType::File, 0);
+        let mut task = paste_task_handle(target.clone(), vec![file]);
+        task.update_next(0).unwrap();
+        assert!(task.is_finished());
+        let pct = task.progress_percent();
+        assert!(!pct.percent.is_nan());
+        assert_eq!(pct.percent, 1.0);
+        assert!(target.join("zero.txt").exists());
     }
 }
