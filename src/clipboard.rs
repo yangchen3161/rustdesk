@@ -149,20 +149,10 @@ fn read_clipboard_message(
 
 #[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
 pub fn is_file_url_set_by_rustdesk(url: &Vec<String>) -> bool {
-    if url.len() != 1 {
-        return false;
-    }
-    url.iter()
-        .next()
-        .map(|s| {
-            for prefix in &["file:///tmp/.rustdesk_", "//tmp/.rustdesk_"] {
-                if s.starts_with(prefix) {
-                    return s[prefix.len()..].parse::<uuid::Uuid>().is_ok();
-                }
-            }
-            false
+    !url.is_empty()
+        && url.iter().any(|s| {
+            clipboard::platform::unix::macos::pasteboard_context::is_managed_clipboard_path(s)
         })
-        .unwrap_or(false)
 }
 
 #[cfg(feature = "unix-file-copy-paste")]
@@ -232,7 +222,11 @@ pub fn try_empty_clipboard_files_sync(_side: ClipboardSide, _conn_id: i32) -> Re
         }
         #[cfg(target_os = "macos")]
         {
-            ctx.try_empty_clipboard_files(_side);
+            if _conn_id == 0
+                || clipboard::platform::unix::macos::pasteboard_context::is_active_conn(_conn_id)
+            {
+                ctx.try_empty_clipboard_files(_side);
+            }
             // No need to make sure the context is enabled.
             clipboard::ContextSend::proc(|context| -> ResultType<()> {
                 if !context.empty_clipboard(_conn_id)? {
@@ -491,6 +485,12 @@ impl ClipboardContext {
         side: ClipboardSide,
         force: bool,
     ) -> ResultType<Vec<ClipboardData>> {
+        #[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
+        if !force
+            && clipboard::platform::unix::macos::pasteboard_context::is_current_change_count_owned()
+        {
+            return Ok(vec![]);
+        }
         let _lock = ARBOARD_MTX.lock().unwrap();
         let data = self.get_formats(formats)?;
         if data.is_empty() {
@@ -524,8 +524,8 @@ impl ClipboardContext {
     ) -> ResultType<Option<Vec<String>>> {
         let data = self.get_formats_filter(
             &[
-                ClipboardFormat::FileUrl,
                 ClipboardFormat::Special(RUSTDESK_CLIPBOARD_OWNER_FORMAT),
+                ClipboardFormat::FileUrl,
             ],
             side,
             force,
@@ -1078,6 +1078,32 @@ mod rgba_tests {
         assert_eq!(valid_rgba_dimensions(i32::MAX, i32::MAX, 4), None);
         #[cfg(target_pointer_width = "32")]
         assert_eq!(valid_rgba_dimensions(i32::MAX, 2, 0), None);
+    }
+}
+
+#[cfg(all(test, target_os = "macos", feature = "unix-file-copy-paste"))]
+mod macos_file_url_tests {
+    use super::is_file_url_set_by_rustdesk;
+
+    #[test]
+    fn recognizes_cached_multi_file_urls_and_legacy_placeholders() {
+        let root = clipboard::platform::unix::macos::pasteboard_context::clipboard_cache_root();
+        let cached_a = root.join("batch-1").join("a.pdf").to_string_lossy().into_owned();
+        let cached_b = root.join("batch-1").join("b.png").to_string_lossy().into_owned();
+        assert!(is_file_url_set_by_rustdesk(&vec![cached_a, cached_b]));
+
+        let id = uuid::Uuid::new_v4();
+        assert!(is_file_url_set_by_rustdesk(&vec![format!(
+            "/private/tmp/.rustdesk_{id}"
+        )]));
+        assert!(is_file_url_set_by_rustdesk(&vec![format!(
+            "file:////tmp/.rustdesk_{id}"
+        )]));
+
+        assert!(!is_file_url_set_by_rustdesk(&vec![]));
+        assert!(!is_file_url_set_by_rustdesk(&vec![
+            "/Users/alice/Desktop/real.pdf".to_owned()
+        ]));
     }
 }
 
