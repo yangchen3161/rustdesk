@@ -18,7 +18,7 @@ pub use common_shim as common;
 pub use common_shim::*;
 pub use media_supervisor as server;
 pub(crate) use media_supervisor::accept_connection;
-pub use media_supervisor::create_relay_connection;
+pub use media_supervisor::{connect_relay_stream, create_relay_connection, create_tcp_connection};
 
 pub mod platform {
     pub fn is_installed() -> bool {
