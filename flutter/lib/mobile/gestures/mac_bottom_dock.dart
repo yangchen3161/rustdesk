@@ -49,11 +49,12 @@ Future<void> applyMacOrientationLock(MacOrientationLock lock) {
 bool shouldUsePortraitDock(Orientation orientation) =>
     orientation == Orientation.portrait;
 
-/// Minimal black 4-button bottom dock for portrait mode (inspired by UU Remote).
+/// Minimal dark bottom dock for portrait mode (aligned with UU Remote and
+/// sharing the exact same 6-button order/labels as [MacLandscapeEdgeHandle]).
 ///
 /// Sits naturally inside the portrait bottom letterbox area with zero occlusion
-/// of the macOS desktop, while integrating single-thumb swipe gestures on the
-/// dock itself (swipe left/right to switch Spaces, swipe up for Mission Control,
+/// of the desktop, while integrating single-thumb swipe gestures on the top
+/// strip (swipe left/right to switch Spaces, swipe up for Mission Control,
 /// swipe down for App Exposé, long-press & drag for one-handed trackpad).
 class MacPortraitBottomDock extends StatefulWidget {
   final MacGestureActionSink sink;
@@ -61,13 +62,14 @@ class MacPortraitBottomDock extends StatefulWidget {
   final String peerPlatform;
   final bool isKeyboardOpen;
   /// Deprecated compatibility hook; exit remote control now lives inside the
-  /// action drawer (`showMacActionDrawer`), while the dock's leading button
-  /// expands all windows (`Mission Control` / `Win+Tab`).
+  /// action drawer (`showMacActionDrawer`), while the dock exposes `所有窗口`
+  /// (`Mission Control` / `Win+Tab`).
   final VoidCallback? onDisconnect;
   final VoidCallback? onShowAllWindows;
   final VoidCallback onToggleRotation;
   final VoidCallback onToggleKeyboard;
   final VoidCallback onOpenActions;
+  final VoidCallback? onOpenMonitors;
   final VoidCallback? onOpenFileTransfer;
 
   const MacPortraitBottomDock({
@@ -81,6 +83,7 @@ class MacPortraitBottomDock extends StatefulWidget {
     required this.onToggleRotation,
     required this.onToggleKeyboard,
     required this.onOpenActions,
+    this.onOpenMonitors,
     this.onOpenFileTransfer,
   });
 
@@ -316,6 +319,41 @@ class _MacPortraitBottomDockState extends State<MacPortraitBottomDock> {
             child: Row(
               children: [
                 _dockButton(
+                  key: const ValueKey('portrait-dock-keyboard-btn'),
+                  icon: Icons.keyboard_outlined,
+                  label: '键盘',
+                  active: widget.isKeyboardOpen,
+                  onTap: widget.onToggleKeyboard,
+                ),
+                _dockButton(
+                  key: const ValueKey('portrait-dock-actions-btn'),
+                  icon: Icons.tune_rounded,
+                  label: '操作',
+                  onTap: widget.onOpenActions,
+                ),
+                _dockButton(
+                  key: const ValueKey('portrait-dock-monitors-btn'),
+                  iconWidget: MultiDisplayIcon(
+                    size: 20,
+                    color: Colors.white.withOpacity(0.88),
+                  ),
+                  label: '显示器',
+                  onTap: widget.onOpenMonitors ?? widget.onOpenActions,
+                ),
+                if (widget.onOpenFileTransfer != null)
+                  _dockButton(
+                    key: const ValueKey('portrait-dock-file-btn'),
+                    icon: Icons.folder_open_rounded,
+                    label: '传文件',
+                    onTap: widget.onOpenFileTransfer!,
+                  ),
+                _dockButton(
+                  key: const ValueKey('portrait-dock-rotate-btn'),
+                  icon: Icons.screen_rotation_rounded,
+                  label: '旋转',
+                  onTap: widget.onToggleRotation,
+                ),
+                _dockButton(
                   key: const ValueKey('portrait-dock-all-windows-btn'),
                   icon: Icons.grid_view_rounded,
                   label: '所有窗口',
@@ -323,28 +361,6 @@ class _MacPortraitBottomDockState extends State<MacPortraitBottomDock> {
                       () {
                         unawaited(_shortcuts.missionControl());
                       },
-                ),
-                if (widget.onOpenFileTransfer != null)
-                  _dockButton(
-                    icon: Icons.folder_open_rounded,
-                    label: '传文件',
-                    onTap: widget.onOpenFileTransfer!,
-                  ),
-                _dockButton(
-                  icon: Icons.screen_rotation_rounded,
-                  label: '旋转屏幕',
-                  onTap: widget.onToggleRotation,
-                ),
-                _dockButton(
-                  icon: Icons.keyboard_outlined,
-                  label: '键盘',
-                  active: widget.isKeyboardOpen,
-                  onTap: widget.onToggleKeyboard,
-                ),
-                _dockButton(
-                  icon: Icons.tune_rounded,
-                  label: '操作',
-                  onTap: widget.onOpenActions,
                 ),
               ],
             ),
@@ -356,7 +372,8 @@ class _MacPortraitBottomDockState extends State<MacPortraitBottomDock> {
 
   Widget _dockButton({
     Key? key,
-    required IconData icon,
+    IconData? icon,
+    Widget? iconWidget,
     required String label,
     required VoidCallback onTap,
     bool active = false,
@@ -375,16 +392,23 @@ class _MacPortraitBottomDockState extends State<MacPortraitBottomDock> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, color: fg, size: 21),
+              SizedBox(
+                height: 21,
+                child: Center(
+                  child: iconWidget ?? Icon(icon, color: fg, size: 20),
+                ),
+              ),
               const SizedBox(height: 3),
-              Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: fg,
-                  fontSize: 10.5,
-                  fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  style: TextStyle(
+                    color: fg,
+                    fontSize: 10.5,
+                    fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                  ),
                 ),
               ),
             ],
@@ -447,7 +471,7 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
   static const Duration _kIdleDimDelay = Duration(seconds: 3);
   static const double _kSwipeThreshold = 32.0;
 
-  bool _expanded = false;
+  bool _expanded = true;
   bool _trackpadMode = false;
   bool _repositioning = false;
   bool _idleDimmed = false;
@@ -461,6 +485,7 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
   Timer? _badgeTimer;
   Offset? _dragStart;
   Offset? _lastDragPos;
+  double _dragStartRatio = 0.5;
   bool _movedBeyondTap = false;
 
   bool get _supportsDragReposition =>
@@ -504,7 +529,7 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
   void _scheduleIdleDim() {
     _idleTimer?.cancel();
     _idleTimer = Timer(_kIdleDimDelay, () {
-      if (mounted && !_expanded && !_trackpadMode) {
+      if (mounted && !_trackpadMode && !_repositioning) {
         setState(() => _idleDimmed = true);
       }
     });
@@ -532,6 +557,7 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
     _wakeUp();
     _dragStart = event.position;
     _lastDragPos = event.position;
+    _dragStartRatio = _localVerticalRatio;
     _movedBeyondTap = false;
     _previewDir = CapsuleSwipeDirection.none;
     _longPressTimer?.cancel();
@@ -541,7 +567,6 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
       MacTouchFeedbackBus.instance.showReticle(sticky: true);
       setState(() {
         _trackpadMode = true;
-        _expanded = false;
       });
       _showBadge('单手触控板', transient: false);
     });
@@ -562,26 +587,26 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
     }
 
     final total = event.position - _dragStart!;
-    if (total.distance > 10.0) {
+    if (!_movedBeyondTap && total.distance > 10.0) {
       _movedBeyondTap = true;
       _longPressTimer?.cancel();
-      if (_supportsDragReposition) {
-        final mediaSize = MediaQuery.sizeOf(context);
-        if (mediaSize.height > 0 && mediaSize.width > 0) {
-          final nextRatio =
-              (event.position.dy / mediaSize.height).clamp(0.15, 0.85).toDouble();
-          final nextLeft = event.position.dx < mediaSize.width * 0.5;
-          setState(() {
-            _repositioning = true;
-            _expanded = false;
-            _localVerticalRatio = nextRatio;
-            if (widget.onDockSideChanged != null) {
-              _localDockOnLeft = nextLeft;
-            }
-          });
-        }
-        return;
+    }
+    if (_movedBeyondTap && _supportsDragReposition) {
+      final mediaSize = MediaQuery.sizeOf(context);
+      if (mediaSize.height > 0 && mediaSize.width > 0) {
+        final nextRatio = (_dragStartRatio + total.dy / mediaSize.height)
+            .clamp(0.15, 0.85)
+            .toDouble();
+        final nextLeft = event.position.dx < mediaSize.width * 0.5;
+        setState(() {
+          _repositioning = true;
+          _localVerticalRatio = nextRatio;
+          if (widget.onDockSideChanged != null) {
+            _localDockOnLeft = nextLeft;
+          }
+        });
       }
+      return;
     }
 
     if (_repositioning) {
@@ -627,7 +652,7 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
       widget.sink.triggerHaptic(MacHapticType.selection);
       setState(() => _expanded = !_expanded);
       _resetDrag();
-      if (!_expanded) _scheduleIdleDim();
+      _scheduleIdleDim();
       return;
     }
 
@@ -686,199 +711,265 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
     final align = Alignment(onLeft ? -1.0 : 1.0, alignY);
 
     return Positioned.fill(
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          if (_expanded)
-            Positioned.fill(
-              child: GestureDetector(
-                key: const ValueKey('landscape-edge-dismiss-scrim'),
-                behavior: HitTestBehavior.opaque,
-                onTap: () {
-                  setState(() => _expanded = false);
-                  _scheduleIdleDim();
-                },
-              ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final availH = constraints.maxHeight.isFinite
+              ? constraints.maxHeight
+              : MediaQuery.sizeOf(context).height;
+          final topPad = (!onLeft && _expanded && availH >= 260.0) ? 34.0 : 4.0;
+          const bottomPad = 4.0;
+
+          return Padding(
+            padding: EdgeInsets.only(
+              left: onLeft ? 4 : 0,
+              right: onLeft ? 0 : 4,
+              top: topPad,
+              bottom: bottomPad,
             ),
-          Align(
-            alignment: align,
-            child: Padding(
-              padding: EdgeInsets.only(
-                left: onLeft ? 4 : 0,
-                right: onLeft ? 0 : 4,
-              ),
-              child: Row(
+            child: Align(
+              alignment: align,
+              child: Column(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment:
+                    onLeft ? CrossAxisAlignment.start : CrossAxisAlignment.end,
                 children: [
-                  if (!onLeft && _expanded) _buildQuickRail(),
-                  Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (_badge != null)
-                        Container(
-                          margin: const EdgeInsets.only(bottom: 6),
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 3),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withOpacity(0.8),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Text(
-                            _badge!,
-                            style: const TextStyle(
-                                color: Colors.white, fontSize: 10),
-                          ),
-                        ),
-                      AnimatedOpacity(
-                        duration: const Duration(milliseconds: 220),
-                        opacity: _idleDimmed &&
-                                !_expanded &&
-                                !_trackpadMode &&
-                                !_repositioning
-                            ? 0.36
-                            : 0.92,
-                        child: Listener(
-                          behavior: HitTestBehavior.opaque,
-                          onPointerDown: _onPointerDown,
-                          onPointerMove: _onPointerMove,
-                          onPointerUp: _onPointerUp,
-                          onPointerCancel: _onPointerCancel,
-                          child: Container(
-                            key: const ValueKey('landscape-edge-handle-pill'),
-                            width: 26,
-                            height: 68,
-                            decoration: BoxDecoration(
-                              color: (_trackpadMode || _repositioning)
-                                  ? Colors.blueAccent.withOpacity(0.9)
-                                  : const Color(0xFF14161D).withOpacity(0.82),
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(
-                                color: (_trackpadMode || _repositioning)
-                                    ? Colors.white.withOpacity(0.75)
-                                    : Colors.white.withOpacity(0.2),
-                                width: 0.9,
-                              ),
-                              boxShadow: const [
-                                BoxShadow(
-                                  color: Colors.black38,
-                                  blurRadius: 6,
-                                ),
-                              ],
-                            ),
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(
-                                  _trackpadMode
-                                      ? Icons.control_camera
-                                      : (_expanded
-                                          ? Icons.close
-                                          : (onLeft
-                                              ? Icons.chevron_right
-                                              : Icons.chevron_left)),
-                                  color: Colors.white,
-                                  size: 16,
-                                ),
-                                const SizedBox(height: 3),
-                                Container(
-                                  width: 3,
-                                  height: 16,
-                                  decoration: BoxDecoration(
-                                    color: Colors.white.withOpacity(0.45),
-                                    borderRadius: BorderRadius.circular(2),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
+                  if (_badge != null)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 6),
+                      padding:
+                          const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withOpacity(0.82),
+                        borderRadius: BorderRadius.circular(10),
                       ),
-                    ],
-                  ),
-                  if (onLeft && _expanded) _buildQuickRail(),
+                      child: Text(
+                        _badge!,
+                        style: const TextStyle(color: Colors.white, fontSize: 10),
+                      ),
+                    ),
+                  if (_expanded)
+                    Flexible(
+                      child: _buildPersistentSideDock(onLeft: onLeft),
+                    )
+                  else
+                    _buildCollapsedEdgePill(onLeft: onLeft),
                 ],
               ),
             ),
-          ),
-        ],
+          );
+        },
       ),
     );
   }
 
-  Widget _buildQuickRail() {
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 6),
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-      decoration: BoxDecoration(
-        color: const Color(0xFF14161D).withOpacity(0.92),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Colors.white.withOpacity(0.16), width: 0.8),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _railAction(
-            icon: Icons.keyboard_outlined,
-            label: '键盘',
-            onTap: () {
-              setState(() => _expanded = false);
-              _scheduleIdleDim();
-              widget.onToggleKeyboard();
-            },
-          ),
-          _railAction(
-            icon: Icons.tune_rounded,
-            label: '操作',
-            onTap: () {
-              setState(() => _expanded = false);
-              _scheduleIdleDim();
-              widget.onOpenActions();
-            },
-          ),
-          _railAction(
-            iconWidget: const MultiDisplayIcon(size: 16, color: Colors.white),
-            label: '显示器',
-            onTap: () {
-              setState(() => _expanded = false);
-              _scheduleIdleDim();
-              (widget.onOpenMonitors ?? widget.onOpenActions)();
-            },
-          ),
-          if (widget.onOpenFileTransfer != null)
-            _railAction(
-              key: const ValueKey('landscape-edge-file-btn'),
-              icon: Icons.folder_open_rounded,
-              label: '传文件',
-              onTap: () {
-                setState(() => _expanded = false);
-                _scheduleIdleDim();
-                widget.onOpenFileTransfer!();
-              },
+  Widget _buildCollapsedEdgePill({required bool onLeft}) {
+    return AnimatedOpacity(
+      duration: const Duration(milliseconds: 220),
+      opacity:
+          _idleDimmed && !_trackpadMode && !_repositioning ? 0.40 : 0.92,
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: _onPointerDown,
+        onPointerMove: _onPointerMove,
+        onPointerUp: _onPointerUp,
+        onPointerCancel: _onPointerCancel,
+        child: Container(
+          key: const ValueKey('landscape-edge-handle-pill'),
+          width: 26,
+          height: 62,
+          decoration: BoxDecoration(
+            color: (_trackpadMode || _repositioning)
+                ? Colors.blueAccent.withOpacity(0.9)
+                : const Color(0xFF14161D).withOpacity(0.84),
+            borderRadius: BorderRadius.circular(13),
+            border: Border.all(
+              color: (_trackpadMode || _repositioning)
+                  ? Colors.white.withOpacity(0.75)
+                  : Colors.white.withOpacity(0.22),
+              width: 0.9,
             ),
-          _railAction(
-            icon: Icons.screen_rotation_outlined,
-            label: '旋转',
-            onTap: () {
-              setState(() => _expanded = false);
-              _scheduleIdleDim();
-              widget.onToggleRotation();
-            },
+            boxShadow: const [
+              BoxShadow(color: Colors.black38, blurRadius: 6),
+            ],
           ),
-          _railAction(
-            key: const ValueKey('landscape-edge-all-windows-btn'),
-            icon: Icons.grid_view_rounded,
-            label: '所有窗口',
-            onTap: () {
-              setState(() => _expanded = false);
-              _scheduleIdleDim();
-              if (widget.onShowAllWindows != null) {
-                widget.onShowAllWindows!();
-              } else {
-                unawaited(_shortcuts.missionControl());
-              }
-            },
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                _trackpadMode
+                    ? Icons.control_camera
+                    : (onLeft ? Icons.chevron_right : Icons.chevron_left),
+                color: Colors.white,
+                size: 16,
+              ),
+              const SizedBox(height: 3),
+              Container(
+                width: 3,
+                height: 14,
+                decoration: BoxDecoration(
+                  color: Colors.white.withOpacity(0.45),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
+      ),
+    );
+  }
+
+  /// Persistent slim 52pt vertical side dock for landscape mode, aligned 1:1
+  /// with [MacPortraitBottomDock]'s 6-button order (`键盘 · 操作 · 显示器 ·
+  /// 传文件 · 旋转 · 所有窗口`). Sits inside the side pillarbox of 16:9 / 16:10
+  /// remote screens with zero blocking scrim so the desktop stays directly
+  /// interactive; tapping the top handle still collapses to a slim pill and
+  /// dragging switches left/right edge.
+  Widget _buildPersistentSideDock({required bool onLeft}) {
+    final activeDragOrTrackpad = _trackpadMode || _repositioning;
+
+    return AnimatedOpacity(
+      duration: const Duration(milliseconds: 220),
+      opacity: _idleDimmed && !activeDragOrTrackpad ? 0.78 : 0.94,
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        child: Container(
+          key: const ValueKey('landscape-edge-quick-rail'),
+          width: 52,
+          decoration: BoxDecoration(
+            color: const Color(0xFF0E1016).withOpacity(0.90),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: activeDragOrTrackpad
+                  ? Colors.blueAccent.withOpacity(0.75)
+                  : Colors.white.withOpacity(0.16),
+              width: 0.85,
+            ),
+            boxShadow: const [
+              BoxShadow(
+                color: Colors.black45,
+                blurRadius: 10,
+                offset: Offset(0, 3),
+              ),
+            ],
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Listener(
+                behavior: HitTestBehavior.opaque,
+                onPointerDown: _onPointerDown,
+                onPointerMove: _onPointerMove,
+                onPointerUp: _onPointerUp,
+                onPointerCancel: _onPointerCancel,
+                child: Container(
+                  key: const ValueKey('landscape-edge-handle-pill'),
+                  width: 52,
+                  height: 24,
+                  color: activeDragOrTrackpad
+                      ? Colors.blueAccent.withOpacity(0.32)
+                      : Colors.white.withOpacity(0.05),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        _trackpadMode
+                            ? Icons.control_camera
+                            : (onLeft
+                                ? Icons.chevron_left
+                                : Icons.chevron_right),
+                        color: Colors.white.withOpacity(0.82),
+                        size: 15,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Container(
+                height: 0.6,
+                width: double.infinity,
+                color: Colors.white.withOpacity(0.10),
+              ),
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const SizedBox(height: 2),
+                      _railAction(
+                        key: const ValueKey('landscape-edge-keyboard-btn'),
+                        icon: Icons.keyboard_outlined,
+                        label: '键盘',
+                        onTap: () {
+                          _wakeUp();
+                          _scheduleIdleDim();
+                          widget.onToggleKeyboard();
+                        },
+                      ),
+                      _railAction(
+                        key: const ValueKey('landscape-edge-actions-btn'),
+                        icon: Icons.tune_rounded,
+                        label: '操作',
+                        onTap: () {
+                          _wakeUp();
+                          _scheduleIdleDim();
+                          widget.onOpenActions();
+                        },
+                      ),
+                      _railAction(
+                        key: const ValueKey('landscape-edge-monitors-btn'),
+                        iconWidget: const MultiDisplayIcon(
+                            size: 18, color: Colors.white),
+                        label: '显示器',
+                        onTap: () {
+                          _wakeUp();
+                          _scheduleIdleDim();
+                          (widget.onOpenMonitors ?? widget.onOpenActions)();
+                        },
+                      ),
+                      if (widget.onOpenFileTransfer != null)
+                        _railAction(
+                          key: const ValueKey('landscape-edge-file-btn'),
+                          icon: Icons.folder_open_rounded,
+                          label: '传文件',
+                          onTap: () {
+                            _wakeUp();
+                            _scheduleIdleDim();
+                            widget.onOpenFileTransfer!();
+                          },
+                        ),
+                      _railAction(
+                        key: const ValueKey('landscape-edge-rotate-btn'),
+                        icon: Icons.screen_rotation_rounded,
+                        label: '旋转',
+                        onTap: () {
+                          _wakeUp();
+                          _scheduleIdleDim();
+                          widget.onToggleRotation();
+                        },
+                      ),
+                      _railAction(
+                        key: const ValueKey('landscape-edge-all-windows-btn'),
+                        icon: Icons.grid_view_rounded,
+                        label: '所有窗口',
+                        onTap: () {
+                          _wakeUp();
+                          _scheduleIdleDim();
+                          if (widget.onShowAllWindows != null) {
+                            widget.onShowAllWindows!();
+                          } else {
+                            unawaited(_shortcuts.missionControl());
+                          }
+                        },
+                      ),
+                      const SizedBox(height: 2),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -891,36 +982,49 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
     required VoidCallback onTap,
     bool danger = false,
   }) {
-    final fg = danger ? const Color(0xFFFF7B88) : Colors.white;
-    return InkWell(
-      key: key,
-      onTap: () {
-        widget.sink.triggerHaptic(MacHapticType.selection);
-        onTap();
-      },
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        decoration: danger
-            ? BoxDecoration(
-                color: const Color(0xFFFF5D6C).withOpacity(0.12),
-                borderRadius: BorderRadius.circular(8),
-              )
-            : null,
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            iconWidget ?? Icon(icon, color: fg, size: 16),
-            const SizedBox(width: 5),
-            Text(
-              label,
-              style: TextStyle(
-                color: fg,
-                fontSize: 11.5,
-                fontWeight: danger ? FontWeight.w600 : FontWeight.w400,
+    final fg = danger ? const Color(0xFFFF7B88) : Colors.white.withOpacity(0.92);
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        key: key,
+        onTap: () {
+          widget.sink.triggerHaptic(MacHapticType.selection);
+          onTap();
+        },
+        borderRadius: BorderRadius.circular(8),
+        child: Container(
+          width: 46,
+          decoration: danger
+              ? BoxDecoration(
+                  color: const Color(0xFFFF5D6C).withOpacity(0.12),
+                  borderRadius: BorderRadius.circular(8),
+                )
+              : null,
+          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 3),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                height: 18,
+                child: Center(
+                  child: iconWidget ?? Icon(icon, color: fg, size: 17.5),
+                ),
               ),
-            ),
-          ],
+              const SizedBox(height: 1.5),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  style: TextStyle(
+                    color: fg,
+                    fontSize: 9.5,
+                    fontWeight: danger ? FontWeight.w600 : FontWeight.w400,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

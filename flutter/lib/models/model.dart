@@ -4206,6 +4206,10 @@ class CanvasModel with ChangeNotifier {
         .isEffectiveForPeer(ffiModel.pi.platform);
   }
 
+  void cancelPendingMobileCursorFocus() {
+    _timerMobileFocusCanvasCursor?.cancel();
+  }
+
   void focusAfterPcKeyboardLayout({
     required bool Function() isPcKeyboardOpen,
     required double estimatedPanelHeight,
@@ -4271,14 +4275,18 @@ class CanvasModel with ChangeNotifier {
                   _offsetBeforeMobileSoftKeyboard != null)
               ? _offsetBeforeMobileSoftKeyboard!.dy
               : _y;
-          // Auto-avoidance uses 0px overscroll so accurately-reported keyboards
-          // sit flush without an artificial gap.
+          // Auto-avoidance keeps 0px overscroll for docked portrait keyboards;
+          // for floating landscape overlays add a small breathing clearance so
+          // the remote desktop's bottom-most row clears the keyboard top edge.
           final nextY = computeKeyboardAvoidanceOffsetY(
             currentCanvasY: baseY,
             cursorY: cursor.y,
             scale: _scale,
             visibleHeight: visibleHeight,
             displayHeight: getDisplayHeight().toDouble(),
+            bottomOverscroll: overlayBottomHeight > 0
+                ? kMobileLandscapeKeyboardBottomClearance
+                : 0.0,
           );
           if (nextX != _x || nextY != _y) {
             _x = nextX;

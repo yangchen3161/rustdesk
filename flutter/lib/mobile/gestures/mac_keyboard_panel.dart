@@ -150,6 +150,11 @@ class MacKeyboardPanel extends StatefulWidget {
   final String peerPlatform;
   final double? bottomSafeInset;
   final bool showImeShortcutBar;
+  /// When true in landscape PC keyboard mode, the floating panel is docked at
+  /// the top of the screen so the remote desktop's bottom-most row stays 100%
+  /// unobstructed.
+  final bool landscapeFloatingAtTop;
+  final VoidCallback? onToggleLandscapeFloatingPosition;
 
   const MacKeyboardPanel({
     super.key,
@@ -161,6 +166,8 @@ class MacKeyboardPanel extends StatefulWidget {
     this.peerPlatform = kPeerPlatformMacOS,
     this.bottomSafeInset,
     this.showImeShortcutBar = false,
+    this.landscapeFloatingAtTop = false,
+    this.onToggleLandscapeFloatingPosition,
   });
 
   /// Header strip height adapted per orientation (36pt portrait, 32pt landscape).
@@ -178,9 +185,10 @@ class MacKeyboardPanel extends StatefulWidget {
   /// Maximum logical width of the centered floating landscape PC keyboard card.
   static const double kLandscapePcMaxWidth = 580.0;
 
-  /// Compact bottom clearance under the floating landscape PC keyboard.
+  /// Compact bottom clearance under the floating landscape PC keyboard so the
+  /// bottom row (`Space`/`Enter`) clears the iOS landscape Home Indicator.
   static double landscapeBottomPaddingFor(double bottomSafeInset) {
-    return bottomSafeInset > 0 ? math.min(bottomSafeInset, 10.0) : 4.0;
+    return bottomSafeInset > 0 ? math.min(bottomSafeInset, 16.0) : 4.0;
   }
 
   /// Total height of the IME-mode accessory header (plus optional shortcut bar).
@@ -213,7 +221,7 @@ class MacKeyboardPanel extends StatefulWidget {
     if (orientation == Orientation.landscape) {
       final bottomPad = landscapeBottomPaddingFor(bottomSafeInset);
       if (viewportHeight != null && viewportHeight > 0) {
-        return (viewportHeight * 0.41).clamp(148.0, 178.0);
+        return (viewportHeight * 0.41).clamp(150.0, 180.0);
       }
       return 154.0 + bottomPad;
     }
@@ -554,22 +562,26 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
       bottomSafeInset: bottomInset,
       viewportHeight: viewportHeight,
     );
-    final bottomPad = MacKeyboardPanel.landscapeBottomPaddingFor(bottomInset);
-    final cardHeight = math.max(120.0, totalHeight - bottomPad);
+    final edgePad = widget.landscapeFloatingAtTop
+        ? 4.0
+        : MacKeyboardPanel.landscapeBottomPaddingFor(bottomInset);
+    final cardHeight = math.max(120.0, totalHeight - edgePad);
     final shellColor =
         _landscapeTranslucent ? const Color(0xB8101218) : const Color(0xF5101218);
     final headerColor =
         _landscapeTranslucent ? const Color(0xCC1B1E27) : const Color(0xFA1F222B);
 
     return Align(
-      alignment: Alignment.bottomCenter,
+      alignment: widget.landscapeFloatingAtTop
+          ? Alignment.topCenter
+          : Alignment.bottomCenter,
       heightFactor: 1.0,
       child: Padding(
         padding: EdgeInsets.fromLTRB(
           leftSafe + 8.0,
-          0,
+          widget.landscapeFloatingAtTop ? edgePad : 0,
           rightSafe + 8.0,
-          bottomPad,
+          widget.landscapeFloatingAtTop ? 0 : edgePad,
         ),
         child: ConstrainedBox(
           constraints: const BoxConstraints(
@@ -800,6 +812,30 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
             ),
           ),
           const SizedBox(width: 2),
+          if (widget.onToggleLandscapeFloatingPosition != null)
+            InkWell(
+              key: const ValueKey('mac-kb-position-toggle'),
+              onTap: () {
+                widget.sink.triggerHaptic(MacHapticType.selection);
+                widget.onToggleLandscapeFloatingPosition!();
+              },
+              borderRadius: BorderRadius.circular(5),
+              child: SizedBox(
+                width: 26,
+                height: MacKeyboardPanel.kLandscapePcHeaderHeight,
+                child: Center(
+                  child: Icon(
+                    widget.landscapeFloatingAtTop
+                        ? Icons.vertical_align_bottom_rounded
+                        : Icons.vertical_align_top_rounded,
+                    color: widget.landscapeFloatingAtTop
+                        ? const Color(0xFF4C8DFF)
+                        : Colors.white.withOpacity(0.76),
+                    size: 16.0,
+                  ),
+                ),
+              ),
+            ),
           InkWell(
             key: const ValueKey('mac-kb-opacity-toggle'),
             onTap: () {
@@ -904,7 +940,55 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
         ),
         child: Row(
           children: [
-            const SizedBox(width: 40.0),
+            SizedBox(
+              width: widget.activeTab == MacKeyboardTab.pcKeyboard ? 56.0 : 40.0,
+              child: widget.activeTab == MacKeyboardTab.pcKeyboard
+                  ? Center(
+                      child: Material(
+                        color: const Color(0xFF282D3A),
+                        borderRadius: BorderRadius.circular(6),
+                        child: InkWell(
+                          key: const ValueKey('mac-kb-page-toggle'),
+                          onTap: () {
+                            widget.sink.triggerHaptic(MacHapticType.selection);
+                            final activePage = (_pageController.hasClients &&
+                                    _pageController.page != null)
+                                ? _pageController.page!.round()
+                                : _currentPage;
+                            final nextPage = activePage == 0 ? 1 : 0;
+                            if (_pageController.hasClients) {
+                              _pageController.animateToPage(
+                                nextPage,
+                                duration: const Duration(milliseconds: 160),
+                                curve: Curves.easeOut,
+                              );
+                            } else {
+                              setState(() => _currentPage = nextPage);
+                            }
+                          },
+                          borderRadius: BorderRadius.circular(6),
+                          child: Container(
+                            height: 24,
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            alignment: Alignment.center,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                _currentPage == 0 ? '功能键' : '主键盘',
+                                maxLines: 1,
+                                style: TextStyle(
+                                  color: Colors.white.withOpacity(0.9),
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            ),
             Expanded(
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.center,

@@ -730,14 +730,17 @@ double computeKeyboardAvoidanceOffsetY({
   required double displayHeight,
   double topMargin = 28.0,
   double bottomMargin = 48.0,
+  double bottomOverscroll = 0.0,
 }) {
   if (visibleHeight <= 0 || scale <= 0 || displayHeight <= 0) {
     return currentCanvasY;
   }
 
+  final overscroll =
+      bottomOverscroll > 0 && bottomOverscroll.isFinite ? bottomOverscroll : 0.0;
   final scaledDisplayHeight = displayHeight * scale;
   final boundA = 0.0;
-  final boundB = visibleHeight - scaledDisplayHeight;
+  final boundB = visibleHeight - scaledDisplayHeight - overscroll;
   final lowerBound = math.min(boundA, boundB);
   final upperBound = math.max(boundA, boundB);
 
@@ -796,13 +799,18 @@ double computeKeyboardAvoidanceOffsetY({
 const double kMobileImeBottomOverscrollPortrait = 88.0;
 const double kMobileImeBottomOverscrollLandscape = 72.0;
 
+/// Extra vertical breathing clearance above the floating landscape PC keyboard
+/// so the remote desktop's bottom-most row (Dock / Taskbar / terminal prompt)
+/// lifts cleanly clear of the keyboard top edge.
+const double kMobileLandscapeKeyboardBottomClearance = 28.0;
+
 /// Resolves the allowed vertical bottom overscroll for the current keyboard state.
 ///
 /// In portrait mode this is only active on the system IME tab (since the PC
 /// keyboard shrinks the viewport directly). In landscape overlay mode, when
 /// [landscapeOverlayHeight] > 0, the remote canvas stays full-height beneath the
 /// floating keyboard/IME bar so the overscroll unlocks panning up clear of the
-/// overlaid height.
+/// overlaid height with extra breathing clearance for the bottom-most row.
 double mobileKeyboardBottomOverscroll({
   required bool isKeyboardPanelOpen,
   required bool isImeTab,
@@ -815,7 +823,7 @@ double mobileKeyboardBottomOverscroll({
   if (isLandscape && landscapeOverlayHeight > 0.0) {
     return isImeTab
         ? landscapeOverlayHeight + kMobileImeBottomOverscrollLandscape
-        : landscapeOverlayHeight;
+        : landscapeOverlayHeight + kMobileLandscapeKeyboardBottomClearance;
   }
   if (!isImeTab) {
     return 0.0;

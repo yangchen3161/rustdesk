@@ -637,10 +637,11 @@ void main() {
 
   group('Mobile 5-button dock, draggable edge handle, and upgraded drawer', () {
     testWidgets(
-        'MacPortraitBottomDock exposes 所有窗口 and 传文件 without 退出远控 (Windows dispatches Win+Tab)',
+        'MacPortraitBottomDock exposes 6 unified actions including 显示器, 所有窗口 and 传文件 without 退出远控 (Windows dispatches Win+Tab)',
         (tester) async {
       final sink = _TestSink();
       var fileTaps = 0;
+      var monitorTaps = 0;
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
@@ -648,6 +649,7 @@ void main() {
               sink: sink,
               peerPlatform: kPeerPlatformWindows,
               isKeyboardOpen: false,
+              onOpenMonitors: () => monitorTaps++,
               onOpenFileTransfer: () => fileTaps++,
               onToggleRotation: () {},
               onToggleKeyboard: () {},
@@ -657,8 +659,12 @@ void main() {
         ),
       );
       expect(find.text('退出远控'), findsNothing);
+      expect(find.text('显示器'), findsOneWidget);
       expect(find.text('所有窗口'), findsOneWidget);
       expect(find.text('传文件'), findsOneWidget);
+      await tester.tap(find.text('显示器'));
+      await tester.pump();
+      expect(monitorTaps, 1);
       await tester.tap(find.text('所有窗口'));
       await tester.pump();
       expect(sink.combos.last.vk, 'VK_TAB');
@@ -669,7 +675,7 @@ void main() {
     });
 
     testWidgets(
-        'MacLandscapeEdgeHandle supports outside-tap dismiss and drag repositioning',
+        'MacLandscapeEdgeHandle stays persistently expanded, toggles collapse via handle, and supports drag repositioning',
         (tester) async {
       tester.view.physicalSize = const Size(844, 390);
       tester.view.devicePixelRatio = 1.0;
@@ -706,37 +712,64 @@ void main() {
         ),
       );
 
-      // Tap to open quick rail -> verify 传文件 present -> tap outside scrim to dismiss.
-      await tester.tap(find.byIcon(Icons.chevron_left));
-      await tester.pump();
+      // Persistent by default: 传文件 is immediately visible with no blocking dismiss scrim.
+      expect(find.byKey(const ValueKey('landscape-edge-dismiss-scrim')),
+          findsNothing);
       expect(find.byKey(const ValueKey('landscape-edge-file-btn')),
           findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('landscape-edge-file-btn')));
       await tester.pump();
       expect(fileTaps, 1);
-
-      // Re-open rail and tap outside scrim.
-      await tester.tap(find.byIcon(Icons.chevron_left));
-      await tester.pump();
-      expect(find.byKey(const ValueKey('landscape-edge-dismiss-scrim')),
+      // Tapping action keeps side dock persistently expanded.
+      expect(find.byKey(const ValueKey('landscape-edge-quick-rail')),
           findsOneWidget);
-      await tester.tapAt(const Offset(100, 100));
-      await tester.pump();
-      expect(find.byKey(const ValueKey('landscape-edge-dismiss-scrim')),
-          findsNothing);
 
-      // Drag handle from right side toward top-left -> updates ratio and snaps left.
-      final pill = find.byKey(const ValueKey('landscape-edge-handle-pill'));
-      final start = tester.getCenter(pill);
-      final gesture = await tester.startGesture(start);
-      await gesture.moveTo(const Offset(120, 100));
+      // Tapping top handle collapses to slim pill; tapping again restores persistent dock.
+      final handle = find.byKey(const ValueKey('landscape-edge-handle-pill'));
+      await tester.tap(handle);
+      await tester.pump();
+      expect(find.byKey(const ValueKey('landscape-edge-quick-rail')),
+          findsNothing);
+      await tester.tap(handle);
+      await tester.pump();
+      expect(find.byKey(const ValueKey('landscape-edge-quick-rail')),
+          findsOneWidget);
+
+      // 1) Pure horizontal drag right->left snaps left WITHOUT vertical teleport.
+      var start = tester.getCenter(handle);
+      var gesture = await tester.startGesture(start);
+      await gesture.moveTo(Offset(120, start.dy));
+      await tester.pump();
+      await gesture.up();
+      await tester.pump();
+
+      expect(savedLeft, isTrue);
+      expect(savedRatio, closeTo(0.5, 0.02));
+      expect(find.byKey(const ValueKey('landscape-edge-quick-rail')),
+          findsOneWidget);
+
+      // 2) Dragging downward increases ratio (moves down, never jumps up).
+      start = tester.getCenter(handle);
+      gesture = await tester.startGesture(start);
+      await gesture.moveTo(Offset(start.dx, start.dy + 60));
       await tester.pump();
       await gesture.up();
       await tester.pump();
 
       expect(savedRatio, isNotNull);
+      expect(savedRatio!, greaterThan(0.6));
+
+      // 3) Dragging upward decreases ratio cleanly.
+      start = tester.getCenter(handle);
+      gesture = await tester.startGesture(start);
+      await gesture.moveTo(Offset(start.dx, start.dy - 140));
+      await tester.pump();
+      await gesture.up();
+      await tester.pump();
+
       expect(savedRatio!, lessThan(0.4));
-      expect(savedLeft, isTrue);
+      expect(find.byKey(const ValueKey('landscape-edge-quick-rail')),
+          findsOneWidget);
 
       await tester.pump(const Duration(seconds: 4));
     });
@@ -1142,7 +1175,7 @@ void main() {
     });
 
     testWidgets(
-        'MacPerfCapsule and MacLandscapeEdgeHandle dismiss scrims block underlying Listener taps',
+        'MacPerfCapsule backdrop blocks underlying taps while persistent MacLandscapeEdgeHandle passes outside taps through and blocks taps on itself',
         (tester) async {
       tester.view.physicalSize = const Size(844, 390);
       tester.view.devicePixelRatio = 1.0;
@@ -1165,6 +1198,13 @@ void main() {
                   onPointerDown: (_) => leakedDowns++,
                   child: const ColoredBox(color: Colors.black),
                 ),
+                MacLandscapeEdgeHandle(
+                  sink: sink,
+                  dockOnLeft: false,
+                  onToggleKeyboard: () {},
+                  onOpenActions: () {},
+                  onToggleRotation: () {},
+                ),
                 MacPerfCapsule(
                   metrics: const MacPerfCapsuleMetrics(
                     rttMs: 12,
@@ -1172,13 +1212,6 @@ void main() {
                     targetFps: 60,
                   ),
                   onSelectFps: (_) {},
-                ),
-                MacLandscapeEdgeHandle(
-                  sink: sink,
-                  dockOnLeft: false,
-                  onToggleKeyboard: () {},
-                  onOpenActions: () {},
-                  onToggleRotation: () {},
                 ),
               ],
             ),
@@ -1196,14 +1229,22 @@ void main() {
           findsNothing);
       expect(leakedDowns, 0);
 
-      // Expand MacLandscapeEdgeHandle and tap outside -> must dismiss WITHOUT leaking to Listener.
-      await tester.tap(find.byIcon(Icons.chevron_left));
-      await tester.pump();
+      // Persistent MacLandscapeEdgeHandle has no blocking scrim: outside canvas tap passes through.
+      expect(find.byKey(const ValueKey('landscape-edge-quick-rail')),
+          findsOneWidget);
       leakedDowns = 0;
       await tester.tapAt(const Offset(120, 120));
       await tester.pump();
-      expect(find.byKey(const ValueKey('landscape-edge-dismiss-scrim')),
-          findsNothing);
+      expect(leakedDowns, 1);
+
+      // Tapping inside the 52pt side dock (both edge margin and action button) must NOT leak to canvas.
+      final railRect = tester
+          .getRect(find.byKey(const ValueKey('landscape-edge-quick-rail')));
+      leakedDowns = 0;
+      await tester.tapAt(Offset(railRect.left + 1.5, railRect.bottom - 2.0));
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('landscape-edge-rotate-btn')));
+      await tester.pump();
       expect(leakedDowns, 0);
 
       await tester.pump(const Duration(seconds: 4));

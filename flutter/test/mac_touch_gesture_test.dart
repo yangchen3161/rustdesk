@@ -7,6 +7,7 @@ import 'package:flutter_hbb/mobile/gestures/mac_gesture_actions.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_capsule.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_gesture_config.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_keyboard_panel.dart';
+import 'package:flutter_hbb/mobile/gestures/mac_perf_capsule.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_feedback.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_touch_gesture_controller.dart';
 import 'package:flutter_hbb/mobile/gestures/mac_virtual_mouse_overlay.dart';
@@ -1121,17 +1122,19 @@ void main() {
         ),
       );
 
-      // Exit remote control lives in the action drawer; dock exposes 所有窗口 instead.
+      // Exit remote control lives in the action drawer; dock exposes the exact
+      // same 6-button order as landscape: 键盘 · 操作 · 显示器 · (传文件) · 旋转 · 所有窗口.
       expect(find.text('退出远控'), findsNothing);
       final allWindowsBtn =
           find.byKey(const ValueKey('portrait-dock-all-windows-btn'));
       expect(allWindowsBtn, findsOneWidget);
       expect(find.text('所有窗口'), findsOneWidget);
+      expect(find.text('显示器'), findsOneWidget);
       await tester.tap(allWindowsBtn);
       await tester.pump();
       expect(sink.combos.last, 'Ctrl+VK_UP');
 
-      await tester.tap(find.text('旋转屏幕'));
+      await tester.tap(find.text('旋转'));
       await tester.pump();
       expect(rotateTapped, 1);
 
@@ -1142,6 +1145,17 @@ void main() {
       await tester.tap(find.text('操作'));
       await tester.pump();
       expect(actionsTapped, 1);
+
+      // Verify exact left-to-right button order matches landscape quick rail.
+      final kbX = tester.getCenter(find.text('键盘')).dx;
+      final actX = tester.getCenter(find.text('操作')).dx;
+      final monX = tester.getCenter(find.text('显示器')).dx;
+      final rotX = tester.getCenter(find.text('旋转')).dx;
+      final winX = tester.getCenter(find.text('所有窗口')).dx;
+      expect(kbX, lessThan(actX));
+      expect(actX, lessThan(monX));
+      expect(monX, lessThan(rotX));
+      expect(rotX, lessThan(winX));
 
       // Swipe right on the top gesture strip switches to the previous Space.
       final dockRect = tester.getRect(find.byType(MacPortraitBottomDock));
@@ -1155,11 +1169,20 @@ void main() {
     });
 
     testWidgets(
-        'MacLandscapeEdgeHandle expands quick rail on tap and invokes keyboard/actions/rotation',
+        'MacLandscapeEdgeHandle stays persistently expanded as slim vertical side dock matching portrait 6-button order',
         (tester) async {
+      tester.view.physicalSize = const Size(844, 390);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
       final sink = _RecordingSink();
       var kbCount = 0;
       var actionCount = 0;
+      var monitorCount = 0;
+      var fileCount = 0;
       var rotateCount = 0;
 
       await tester.pumpWidget(
@@ -1172,6 +1195,8 @@ void main() {
                   sink: sink,
                   onToggleKeyboard: () => kbCount++,
                   onOpenActions: () => actionCount++,
+                  onOpenMonitors: () => monitorCount++,
+                  onOpenFileTransfer: () => fileCount++,
                   onToggleRotation: () => rotateCount++,
                 ),
               ],
@@ -1180,30 +1205,70 @@ void main() {
         ),
       );
 
-      // Tap edge handle to open quick rail.
-      await tester.tap(find.byIcon(Icons.chevron_left));
-      await tester.pump();
+      // Expanded persistently by default as a slim 52pt vertical side dock.
+      final railFinder = find.byKey(const ValueKey('landscape-edge-quick-rail'));
+      expect(railFinder, findsOneWidget);
+      final railRect = tester.getRect(railFinder);
+      expect(railRect.width, closeTo(52.0, 0.5));
+      expect(railRect.height, greaterThan(railRect.width));
+      expect(find.byKey(const ValueKey('landscape-edge-dismiss-scrim')),
+          findsNothing);
+
+      // Top-to-bottom order matches portrait bottom dock 1:1.
       expect(find.text('键盘'), findsOneWidget);
       expect(find.text('操作'), findsOneWidget);
+      expect(find.text('显示器'), findsOneWidget);
+      expect(find.text('传文件'), findsOneWidget);
       expect(find.text('旋转'), findsOneWidget);
+      expect(find.text('所有窗口'), findsOneWidget);
+      expect(tester.getCenter(find.text('键盘')).dy,
+          lessThan(tester.getCenter(find.text('操作')).dy));
+      expect(tester.getCenter(find.text('操作')).dy,
+          lessThan(tester.getCenter(find.text('显示器')).dy));
+      expect(tester.getCenter(find.text('显示器')).dy,
+          lessThan(tester.getCenter(find.text('传文件')).dy));
+      expect(tester.getCenter(find.text('传文件')).dy,
+          lessThan(tester.getCenter(find.text('旋转')).dy));
+      expect(tester.getCenter(find.text('旋转')).dy,
+          lessThan(tester.getCenter(find.text('所有窗口')).dy));
 
+      // Tapping buttons triggers actions and keeps the persistent side dock open.
       await tester.tap(find.text('旋转'));
       await tester.pump();
       expect(rotateCount, 1);
+      expect(railFinder, findsOneWidget);
 
-      // Re-open rail and trigger keyboard.
-      await tester.tap(find.byIcon(Icons.chevron_left));
-      await tester.pump();
       await tester.tap(find.text('键盘'));
       await tester.pump();
       expect(kbCount, 1);
+      expect(railFinder, findsOneWidget);
 
-      // Re-open rail and trigger actions.
-      await tester.tap(find.byIcon(Icons.chevron_left));
-      await tester.pump();
       await tester.tap(find.text('操作'));
       await tester.pump();
       expect(actionCount, 1);
+      expect(railFinder, findsOneWidget);
+
+      await tester.tap(find.text('显示器'));
+      await tester.pump();
+      expect(monitorCount, 1);
+
+      await tester.tap(find.text('传文件'));
+      await tester.pump();
+      expect(fileCount, 1);
+
+      // Tapping top handle collapses to slim 26x62 edge pill; tapping again re-expands.
+      final handleFinder =
+          find.byKey(const ValueKey('landscape-edge-handle-pill'));
+      await tester.tap(handleFinder);
+      await tester.pump();
+      expect(railFinder, findsNothing);
+      final pillRect = tester.getRect(handleFinder);
+      expect(pillRect.width, closeTo(26.0, 0.5));
+      expect(pillRect.height, closeTo(62.0, 0.5));
+
+      await tester.tap(handleFinder);
+      await tester.pump();
+      expect(railFinder, findsOneWidget);
 
       // Advance past 3s idle dim timer cleanly before teardown.
       await tester.pump(const Duration(seconds: 4));
@@ -1645,6 +1710,22 @@ void main() {
       );
       await tester.pump(Duration.zero);
       expect(fallbackCanvas.y, closeTo(-200.0, 0.5));
+
+      // Bottom-most row cursor (y=388 on 390pt display) lifts 28pt clear above
+      // the 160pt floating keyboard instead of clamping flush at 0px (-160).
+      final bottomRowSession = _CanvasSession(390);
+      final bottomRowCanvas = bottomRowSession.canvasModel;
+      bottomRowCanvas.updateMobileViewportSize(const Size(844, 390));
+      bottomRowSession.cursorModel.moveLocal(200, 388);
+      bottomRowCanvas.mobileFocusCanvasCursor(
+        extraBottomInset: 160,
+        overlayBottomHeight: 160,
+        ignoreSystemBottomInset: true,
+        delay: Duration.zero,
+      );
+      await tester.pump(Duration.zero);
+      // visibleHeight=230, lowerBound=230-390-28=-188 -> bottom edge at y=202 (28pt above keyboard top 230).
+      expect(bottomRowCanvas.y, closeTo(-188.0, 0.5));
     });
 
     testWidgets('cursor focus repairs the left edge and clears the legacy toolbar',
@@ -1857,7 +1938,7 @@ void main() {
           isLandscape: true,
           landscapeOverlayHeight: 160.0,
         ),
-        160.0,
+        160.0 + kMobileLandscapeKeyboardBottomClearance,
       );
       expect(
         mobileKeyboardBottomOverscroll(
@@ -2922,8 +3003,7 @@ void main() {
         ),
       );
 
-      await tester.tap(find.byIcon(Icons.chevron_left));
-      await tester.pump();
+      // Persistent side dock immediately exposes 显示器 without needing an expand tap.
       expect(find.text('显示器'), findsOneWidget);
       expect(find.byType(MultiDisplayIcon), findsOneWidget);
       expect(find.text('窗口'), findsNothing);
@@ -3513,9 +3593,7 @@ void main() {
         ),
       ));
 
-      // Expand landscape quick rail: exposes 所有窗口 (Mission Control) and does NOT expose 退出远控
-      await tester.tap(find.byIcon(Icons.chevron_left));
-      await tester.pumpAndSettle();
+      // Persistent landscape side dock immediately exposes 所有窗口 (Mission Control) and does NOT expose 退出远控
       expect(find.byKey(const ValueKey('landscape-edge-disconnect-btn')),
           findsNothing);
       expect(find.text('退出远控'), findsNothing);
@@ -3526,9 +3604,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(sink.combos.last, 'Ctrl+VK_UP');
 
-      // Re-expand rail -> open landscape side drawer
-      await tester.tap(find.byIcon(Icons.chevron_left));
-      await tester.pumpAndSettle();
+      // Persistent dock stays open -> tap 操作 directly to open landscape side drawer
       await tester.tap(find.text('操作'));
       await tester.pumpAndSettle();
 
@@ -3751,6 +3827,7 @@ void main() {
       final sink = _RecordingSink();
       var canvasSideTaps = 0;
       var activeTab = MacKeyboardTab.pcKeyboard;
+      var floatingAtTop = false;
       await tester.pumpWidget(MaterialApp(
         home: Scaffold(
           resizeToAvoidBottomInset: false,
@@ -3766,10 +3843,14 @@ void main() {
                 Positioned(
                   left: 0,
                   right: 0,
-                  bottom: 0,
+                  top: floatingAtTop ? 0 : null,
+                  bottom: floatingAtTop ? null : 0,
                   child: MacKeyboardPanel(
                     activeTab: activeTab,
                     showImeShortcutBar: true,
+                    landscapeFloatingAtTop: floatingAtTop,
+                    onToggleLandscapeFloatingPosition: () =>
+                        setState(() => floatingAtTop = !floatingAtTop),
                     sink: sink,
                     onSelectTab: (t) => setState(() => activeTab = t),
                     onClose: () {},
@@ -3793,6 +3874,17 @@ void main() {
       await tester.tapAt(Offset(20, cardRect.center.dy));
       await tester.pump();
       expect(canvasSideTaps, 1);
+
+      // Toggle bottom -> top dock so remote desktop bottom-most row is 100% uncovered.
+      await tester.tap(find.byKey(const ValueKey('mac-kb-position-toggle')));
+      await tester.pumpAndSettle();
+      final topCardRect = tester.getRect(cardFinder);
+      expect(topCardRect.top, lessThan(12.0));
+      expect(topCardRect.bottom, lessThan(200.0));
+      // Toggle back to bottom dock.
+      await tester.tap(find.byKey(const ValueKey('mac-kb-position-toggle')));
+      await tester.pumpAndSettle();
+      expect(tester.getRect(cardFinder).bottom, greaterThan(350.0));
 
       // Toggle translucent -> solid -> translucent.
       await tester.tap(find.byKey(const ValueKey('mac-kb-opacity-toggle')));
@@ -3915,6 +4007,129 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('mac-ime-shortcut-bar')), findsOneWidget);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'Portrait PC keyboard exposes 功能键/主键盘 toggle button and narrow 320x568/568x320 docks render with zero overflow',
+        (tester) async {
+      final sink = _RecordingSink();
+      final ctrl = MacVirtualKeyboardController();
+
+      // Narrow 320x568 portrait: 6-button MacPortraitBottomDock + portrait PC keyboard page toggle.
+      tester.view.physicalSize = const Size(320, 568);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.bottomCenter,
+              child: MacKeyboardPanel(
+                activeTab: MacKeyboardTab.pcKeyboard,
+                controller: ctrl,
+                sink: sink,
+                onSelectTab: (_) {},
+                onClose: () {},
+              ),
+            ),
+            bottomNavigationBar: MacPortraitBottomDock(
+              sink: sink,
+              isKeyboardOpen: true,
+              onToggleKeyboard: () {},
+              onOpenActions: () {},
+              onOpenMonitors: () {},
+              onOpenFileTransfer: () {},
+              onToggleRotation: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('portrait-dock-monitors-btn')),
+          findsOneWidget);
+      expect(find.byKey(const ValueKey('portrait-dock-file-btn')),
+          findsOneWidget);
+      expect(find.byKey(const ValueKey('mac-kb-page-toggle')), findsOneWidget);
+      expect(find.text('功能键'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('mac-kb-page-toggle')));
+      await tester.pumpAndSettle();
+      expect(find.text('主键盘'), findsOneWidget);
+      expect(find.text('F1'), findsOneWidget);
+
+      // Compact 568x320 landscape with SafeArea bottom=21: persistent 6-button
+      // MacLandscapeEdgeHandle + MacPerfCapsule + long-press '单手触控板' badge
+      // must all render cleanly with zero RenderFlex overflow.
+      tester.view.physicalSize = const Size(568, 320);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(568, 320),
+              padding: EdgeInsets.fromLTRB(44, 0, 44, 21),
+            ),
+            child: Scaffold(
+              body: Stack(
+                fit: StackFit.expand,
+                children: [
+                  SafeArea(
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        MacLandscapeEdgeHandle(
+                          sink: sink,
+                          dockOnLeft: false,
+                          verticalRatio: 0.5,
+                          onToggleKeyboard: () {},
+                          onOpenActions: () {},
+                          onOpenMonitors: () {},
+                          onOpenFileTransfer: () {},
+                          onToggleRotation: () {},
+                        ),
+                      ],
+                    ),
+                  ),
+                  SafeArea(
+                    bottom: false,
+                    child: MacPerfCapsule(
+                      metrics: const MacPerfCapsuleMetrics(
+                        rttMs: 14,
+                        fpsText: '60',
+                        targetFps: 60,
+                      ),
+                      onSelectFps: (_) {},
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final capsuleRect =
+          tester.getRect(find.byKey(const ValueKey('mac-perf-capsule-pill')));
+      final railRect = tester
+          .getRect(find.byKey(const ValueKey('landscape-edge-quick-rail')));
+      expect(railRect.top, greaterThanOrEqualTo(capsuleRect.bottom));
+      expect(railRect.bottom, lessThanOrEqualTo(320.0 - 21.0));
+      expect(find.text('所有窗口'), findsOneWidget);
+
+      // Long-press the top handle for 350ms to mount '单手触控板' badge -> zero overflow.
+      final handleCenter = tester
+          .getCenter(find.byKey(const ValueKey('landscape-edge-handle-pill')));
+      final lp = await tester.startGesture(handleCenter);
+      await tester.pump(const Duration(milliseconds: 360));
+      expect(find.text('单手触控板'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await lp.up();
+      await tester.pump(const Duration(seconds: 4));
     });
 
     testWidgets('onSingleTap notifies in both direct-touch and trackpad presets',
