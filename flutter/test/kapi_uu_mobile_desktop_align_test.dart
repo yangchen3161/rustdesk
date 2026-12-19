@@ -637,10 +637,9 @@ void main() {
 
   group('Mobile 5-button dock, draggable edge handle, and upgraded drawer', () {
     testWidgets(
-        'MacPortraitBottomDock exposes 6 unified actions including 显示器, 所有窗口 and 传文件 without 退出远控 (Windows dispatches Win+Tab)',
+        'MacPortraitBottomDock exposes unified 4 actions 所有窗口·显示器·键盘·操作 without 退出远控 (Windows dispatches Win+Tab)',
         (tester) async {
       final sink = _TestSink();
-      var fileTaps = 0;
       var monitorTaps = 0;
       await tester.pumpWidget(
         MaterialApp(
@@ -650,8 +649,6 @@ void main() {
               peerPlatform: kPeerPlatformWindows,
               isKeyboardOpen: false,
               onOpenMonitors: () => monitorTaps++,
-              onOpenFileTransfer: () => fileTaps++,
-              onToggleRotation: () {},
               onToggleKeyboard: () {},
               onOpenActions: () {},
             ),
@@ -659,9 +656,12 @@ void main() {
         ),
       );
       expect(find.text('退出远控'), findsNothing);
-      expect(find.text('显示器'), findsOneWidget);
+      expect(find.text('传文件'), findsNothing);
+      expect(find.text('旋转'), findsNothing);
       expect(find.text('所有窗口'), findsOneWidget);
-      expect(find.text('传文件'), findsOneWidget);
+      expect(find.text('显示器'), findsOneWidget);
+      expect(find.text('键盘'), findsOneWidget);
+      expect(find.text('操作'), findsOneWidget);
       await tester.tap(find.text('显示器'));
       await tester.pump();
       expect(monitorTaps, 1);
@@ -669,9 +669,6 @@ void main() {
       await tester.pump();
       expect(sink.combos.last.vk, 'VK_TAB');
       expect(sink.combos.last.command, isTrue);
-      await tester.tap(find.text('传文件'));
-      await tester.pump();
-      expect(fileTaps, 1);
     });
 
     testWidgets(
@@ -687,7 +684,7 @@ void main() {
       final sink = _TestSink();
       double? savedRatio;
       bool? savedLeft;
-      var fileTaps = 0;
+      var monitorTaps = 0;
 
       await tester.pumpWidget(
         MaterialApp(
@@ -701,10 +698,9 @@ void main() {
                   verticalRatio: 0.5,
                   onVerticalRatioChanged: (r) => savedRatio = r,
                   onDockSideChanged: (l) => savedLeft = l,
-                  onOpenFileTransfer: () => fileTaps++,
+                  onOpenMonitors: () => monitorTaps++,
                   onToggleKeyboard: () {},
                   onOpenActions: () {},
-                  onToggleRotation: () {},
                 ),
               ],
             ),
@@ -712,14 +708,14 @@ void main() {
         ),
       );
 
-      // Persistent by default: 传文件 is immediately visible with no blocking dismiss scrim.
+      // Persistent by default: 4 unified actions immediately visible with no blocking dismiss scrim.
       expect(find.byKey(const ValueKey('landscape-edge-dismiss-scrim')),
           findsNothing);
-      expect(find.byKey(const ValueKey('landscape-edge-file-btn')),
+      expect(find.byKey(const ValueKey('landscape-edge-monitors-btn')),
           findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('landscape-edge-file-btn')));
+      await tester.tap(find.byKey(const ValueKey('landscape-edge-monitors-btn')));
       await tester.pump();
-      expect(fileTaps, 1);
+      expect(monitorTaps, 1);
       // Tapping action keeps side dock persistently expanded.
       expect(find.byKey(const ValueKey('landscape-edge-quick-rail')),
           findsOneWidget);
@@ -795,6 +791,8 @@ void main() {
       MobileKeepaliveMode? keepaliveSet;
       bool? blockInputSet;
       var guideOpens = 0;
+      var fileTransferOpens = 0;
+      var rotateTaps = 0;
 
       try {
         await tester.pumpWidget(
@@ -813,6 +811,8 @@ void main() {
                     ),
                     onToggleMute: () {},
                     onToggleLandscapeHandleSide: () {},
+                    onOpenFileTransfer: () => fileTransferOpens++,
+                    onToggleRotation: () => rotateTaps++,
                     onSetCustomFps: (f) => fpsSet = f,
                     onSetViewStyle: (s) => styleSet = s,
                     onSetOrientationPolicy: (p) => policySet = p,
@@ -826,6 +826,28 @@ void main() {
             ),
           ),
         );
+
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+
+        // Root top instant row exposes 传文件, 旋转, 声音, 显示桌面 and removes useless 锁画布/复位视野.
+        expect(find.byKey(const ValueKey('drawer-quick-file')), findsOneWidget);
+        expect(
+            find.byKey(const ValueKey('drawer-quick-rotate')), findsOneWidget);
+        expect(find.byKey(const ValueKey('drawer-quick-show-desktop')),
+            findsOneWidget);
+        expect(find.text('锁画布'), findsNothing);
+        expect(find.text('复位视野'), findsNothing);
+
+        await tester.tap(find.byKey(const ValueKey('drawer-quick-file')));
+        await tester.pumpAndSettle();
+        expect(fileTransferOpens, 1);
+
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('drawer-quick-rotate')));
+        await tester.pumpAndSettle();
+        expect(rotateTaps, 1);
 
         await tester.tap(find.text('open'));
         await tester.pumpAndSettle();
@@ -1243,7 +1265,7 @@ void main() {
       leakedDowns = 0;
       await tester.tapAt(Offset(railRect.left + 1.5, railRect.bottom - 2.0));
       await tester.pump();
-      await tester.tap(find.byKey(const ValueKey('landscape-edge-rotate-btn')));
+      await tester.tap(find.byKey(const ValueKey('landscape-edge-keyboard-btn')));
       await tester.pump();
       expect(leakedDowns, 0);
 

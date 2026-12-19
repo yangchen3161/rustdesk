@@ -49,8 +49,9 @@ Future<void> applyMacOrientationLock(MacOrientationLock lock) {
 bool shouldUsePortraitDock(Orientation orientation) =>
     orientation == Orientation.portrait;
 
-/// Minimal dark bottom dock for portrait mode (aligned with UU Remote and
-/// sharing the exact same 6-button order/labels as [MacLandscapeEdgeHandle]).
+/// Minimal dark 4-button bottom dock for portrait mode (aligned 1:1 with
+/// [MacLandscapeEdgeHandle]'s persistent 4-button order: `所有窗口 · 显示器 ·
+/// 键盘 · 操作`).
 ///
 /// Sits naturally inside the portrait bottom letterbox area with zero occlusion
 /// of the desktop, while integrating single-thumb swipe gestures on the top
@@ -61,15 +62,18 @@ class MacPortraitBottomDock extends StatefulWidget {
   final MacGestureConfigStore? configStore;
   final String peerPlatform;
   final bool isKeyboardOpen;
-  /// Deprecated compatibility hook; exit remote control now lives inside the
-  /// action drawer (`showMacActionDrawer`), while the dock exposes `所有窗口`
-  /// (`Mission Control` / `Win+Tab`).
+  /// Deprecated compatibility hook; exit remote control lives inside the
+  /// action drawer (`showMacActionDrawer`).
   final VoidCallback? onDisconnect;
   final VoidCallback? onShowAllWindows;
-  final VoidCallback onToggleRotation;
+  /// Deprecated compatibility hook; screen rotation now lives in the action
+  /// drawer (`showMacActionDrawer`).
+  final VoidCallback? onToggleRotation;
   final VoidCallback onToggleKeyboard;
   final VoidCallback onOpenActions;
   final VoidCallback? onOpenMonitors;
+  /// Deprecated compatibility hook; file transfer now lives in the action
+  /// drawer (`showMacActionDrawer`).
   final VoidCallback? onOpenFileTransfer;
 
   const MacPortraitBottomDock({
@@ -80,7 +84,7 @@ class MacPortraitBottomDock extends StatefulWidget {
     required this.isKeyboardOpen,
     this.onDisconnect,
     this.onShowAllWindows,
-    required this.onToggleRotation,
+    this.onToggleRotation,
     required this.onToggleKeyboard,
     required this.onOpenActions,
     this.onOpenMonitors,
@@ -319,6 +323,24 @@ class _MacPortraitBottomDockState extends State<MacPortraitBottomDock> {
             child: Row(
               children: [
                 _dockButton(
+                  key: const ValueKey('portrait-dock-all-windows-btn'),
+                  icon: Icons.grid_view_rounded,
+                  label: '所有窗口',
+                  onTap: widget.onShowAllWindows ??
+                      () {
+                        unawaited(_shortcuts.missionControl());
+                      },
+                ),
+                _dockButton(
+                  key: const ValueKey('portrait-dock-monitors-btn'),
+                  iconWidget: MultiDisplayIcon(
+                    size: 20,
+                    color: Colors.white.withOpacity(0.88),
+                  ),
+                  label: '显示器',
+                  onTap: widget.onOpenMonitors ?? widget.onOpenActions,
+                ),
+                _dockButton(
                   key: const ValueKey('portrait-dock-keyboard-btn'),
                   icon: Icons.keyboard_outlined,
                   label: '键盘',
@@ -330,37 +352,6 @@ class _MacPortraitBottomDockState extends State<MacPortraitBottomDock> {
                   icon: Icons.tune_rounded,
                   label: '操作',
                   onTap: widget.onOpenActions,
-                ),
-                _dockButton(
-                  key: const ValueKey('portrait-dock-monitors-btn'),
-                  iconWidget: MultiDisplayIcon(
-                    size: 20,
-                    color: Colors.white.withOpacity(0.88),
-                  ),
-                  label: '显示器',
-                  onTap: widget.onOpenMonitors ?? widget.onOpenActions,
-                ),
-                if (widget.onOpenFileTransfer != null)
-                  _dockButton(
-                    key: const ValueKey('portrait-dock-file-btn'),
-                    icon: Icons.folder_open_rounded,
-                    label: '传文件',
-                    onTap: widget.onOpenFileTransfer!,
-                  ),
-                _dockButton(
-                  key: const ValueKey('portrait-dock-rotate-btn'),
-                  icon: Icons.screen_rotation_rounded,
-                  label: '旋转',
-                  onTap: widget.onToggleRotation,
-                ),
-                _dockButton(
-                  key: const ValueKey('portrait-dock-all-windows-btn'),
-                  icon: Icons.grid_view_rounded,
-                  label: '所有窗口',
-                  onTap: widget.onShowAllWindows ??
-                      () {
-                        unawaited(_shortcuts.missionControl());
-                      },
                 ),
               ],
             ),
@@ -435,8 +426,12 @@ class MacLandscapeEdgeHandle extends StatefulWidget {
   final VoidCallback onToggleKeyboard;
   final VoidCallback onOpenActions;
   final VoidCallback? onOpenMonitors;
+  /// Deprecated compatibility hook; file transfer now lives inside the action
+  /// drawer (`showMacActionDrawer`).
   final VoidCallback? onOpenFileTransfer;
-  final VoidCallback onToggleRotation;
+  /// Deprecated compatibility hook; screen rotation now lives inside the
+  /// action drawer (`showMacActionDrawer`).
+  final VoidCallback? onToggleRotation;
   /// Optional override for the quick-rail "所有窗口" (Mission Control / Task View)
   /// action; defaults to dispatching `MacShortcutDispatcher.missionControl()`.
   final VoidCallback? onShowAllWindows;
@@ -457,7 +452,7 @@ class MacLandscapeEdgeHandle extends StatefulWidget {
     required this.onOpenActions,
     this.onOpenMonitors,
     this.onOpenFileTransfer,
-    required this.onToggleRotation,
+    this.onToggleRotation,
     this.onShowAllWindows,
     this.onDisconnect,
   });
@@ -819,11 +814,11 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
   }
 
   /// Persistent slim 52pt vertical side dock for landscape mode, aligned 1:1
-  /// with [MacPortraitBottomDock]'s 6-button order (`键盘 · 操作 · 显示器 ·
-  /// 传文件 · 旋转 · 所有窗口`). Sits inside the side pillarbox of 16:9 / 16:10
-  /// remote screens with zero blocking scrim so the desktop stays directly
-  /// interactive; tapping the top handle still collapses to a slim pill and
-  /// dragging switches left/right edge.
+  /// with [MacPortraitBottomDock]'s 4-button order (`所有窗口 · 显示器 · 键盘 ·
+  /// 操作`). Sits inside the side pillarbox of 16:9 / 16:10 remote screens
+  /// with zero blocking scrim so the desktop stays directly interactive;
+  /// tapping the top handle collapses to a slim pill and dragging switches
+  /// left/right edge or vertical placement.
   Widget _buildPersistentSideDock({required bool onLeft}) {
     final activeDragOrTrackpad = _trackpadMode || _repositioning;
 
@@ -897,6 +892,31 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
                     children: [
                       const SizedBox(height: 2),
                       _railAction(
+                        key: const ValueKey('landscape-edge-all-windows-btn'),
+                        icon: Icons.grid_view_rounded,
+                        label: '所有窗口',
+                        onTap: () {
+                          _wakeUp();
+                          _scheduleIdleDim();
+                          if (widget.onShowAllWindows != null) {
+                            widget.onShowAllWindows!();
+                          } else {
+                            unawaited(_shortcuts.missionControl());
+                          }
+                        },
+                      ),
+                      _railAction(
+                        key: const ValueKey('landscape-edge-monitors-btn'),
+                        iconWidget: const MultiDisplayIcon(
+                            size: 18, color: Colors.white),
+                        label: '显示器',
+                        onTap: () {
+                          _wakeUp();
+                          _scheduleIdleDim();
+                          (widget.onOpenMonitors ?? widget.onOpenActions)();
+                        },
+                      ),
+                      _railAction(
                         key: const ValueKey('landscape-edge-keyboard-btn'),
                         icon: Icons.keyboard_outlined,
                         label: '键盘',
@@ -914,52 +934,6 @@ class _MacLandscapeEdgeHandleState extends State<MacLandscapeEdgeHandle> {
                           _wakeUp();
                           _scheduleIdleDim();
                           widget.onOpenActions();
-                        },
-                      ),
-                      _railAction(
-                        key: const ValueKey('landscape-edge-monitors-btn'),
-                        iconWidget: const MultiDisplayIcon(
-                            size: 18, color: Colors.white),
-                        label: '显示器',
-                        onTap: () {
-                          _wakeUp();
-                          _scheduleIdleDim();
-                          (widget.onOpenMonitors ?? widget.onOpenActions)();
-                        },
-                      ),
-                      if (widget.onOpenFileTransfer != null)
-                        _railAction(
-                          key: const ValueKey('landscape-edge-file-btn'),
-                          icon: Icons.folder_open_rounded,
-                          label: '传文件',
-                          onTap: () {
-                            _wakeUp();
-                            _scheduleIdleDim();
-                            widget.onOpenFileTransfer!();
-                          },
-                        ),
-                      _railAction(
-                        key: const ValueKey('landscape-edge-rotate-btn'),
-                        icon: Icons.screen_rotation_rounded,
-                        label: '旋转',
-                        onTap: () {
-                          _wakeUp();
-                          _scheduleIdleDim();
-                          widget.onToggleRotation();
-                        },
-                      ),
-                      _railAction(
-                        key: const ValueKey('landscape-edge-all-windows-btn'),
-                        icon: Icons.grid_view_rounded,
-                        label: '所有窗口',
-                        onTap: () {
-                          _wakeUp();
-                          _scheduleIdleDim();
-                          if (widget.onShowAllWindows != null) {
-                            widget.onShowAllWindows!();
-                          } else {
-                            unawaited(_shortcuts.missionControl());
-                          }
                         },
                       ),
                       const SizedBox(height: 2),
@@ -1191,6 +1165,7 @@ Future<void> showMacActionDrawer({
   ValueChanged<bool>? onToggleVirtualDisplay,
   VoidCallback? onSelectAllDisplays,
   VoidCallback? onOpenFileTransfer,
+  VoidCallback? onToggleRotation,
   VoidCallback? onTakeScreenshot,
   VoidCallback? onOpenGestureGuide,
   ValueChanged<MacOrientationPolicy>? onSetOrientationPolicy,
@@ -1286,7 +1261,6 @@ Future<void> showMacActionDrawer({
       builder: (ctx, setSheetState) {
         final cfg = store.config;
         final isDirect = cfg.preset == MacGesturePreset.directTouchScroll;
-        final isLocked = sink.isCanvasLocked;
         final mediaSize = MediaQuery.sizeOf(ctx);
         final maxHeight = mediaSize.height * 0.50;
 
@@ -1313,9 +1287,6 @@ Future<void> showMacActionDrawer({
                           localCurrentDisplay < monitorSnap.displays.length
                       ? localCurrentDisplay
                       : 0);
-          final monitorCardLabel = hasMultiDisplays
-              ? '显示器 ${activeDispIdx + 1}/${monitorSnap.displays.length}'
-              : '显示器分辨率';
 
           return Column(
             key: const ValueKey('drawer-page-root'),
@@ -1380,10 +1351,35 @@ Future<void> showMacActionDrawer({
                 ),
                 const SizedBox(height: 8),
               ],
-              // Tier 1: 5 compact instant action cards + compact control mode toggle.
+              // Tier 1: compact instant action cards (传文件 · 旋转 · 声音 · 显示桌面).
               Row(
                 children: [
+                  if (onOpenFileTransfer != null) ...[
+                    _compactActionCard(
+                      key: const ValueKey('drawer-quick-file'),
+                      icon: Icons.folder_open_rounded,
+                      label: '传文件',
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        onOpenFileTransfer();
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  if (onToggleRotation != null) ...[
+                    _compactActionCard(
+                      key: const ValueKey('drawer-quick-rotate'),
+                      icon: Icons.screen_rotation_rounded,
+                      label: '旋转',
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        onToggleRotation();
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                  ],
                   _compactActionCard(
+                    key: const ValueKey('drawer-quick-mute'),
                     icon: localMuted
                         ? Icons.volume_off_rounded
                         : Icons.volume_up_rounded,
@@ -1396,39 +1392,7 @@ Future<void> showMacActionDrawer({
                   ),
                   const SizedBox(width: 6),
                   _compactActionCard(
-                    icon: isLocked
-                        ? Icons.lock_rounded
-                        : Icons.lock_open_rounded,
-                    label: isLocked ? '已锁画布' : '锁画布',
-                    active: isLocked,
-                    onTap: () {
-                      sink.setCanvasLocked(!isLocked);
-                      setSheetState(() {});
-                    },
-                  ),
-                  const SizedBox(width: 6),
-                  _compactActionCard(
-                    icon: Icons.center_focus_strong_rounded,
-                    label: '复位视野',
-                    onTap: () {
-                      sink.resetCanvas();
-                      Navigator.of(sheetCtx).pop();
-                    },
-                  ),
-                  const SizedBox(width: 6),
-                  _compactActionCard(
-                    key: const ValueKey('drawer-quick-monitors'),
-                    iconWidget: const MultiDisplayIcon(
-                      size: 19,
-                      color: Colors.white,
-                    ),
-                    label: monitorCardLabel,
-                    active: hasMultiDisplays,
-                    onTap: () => setSheetState(
-                        () => activePage = MacActionDrawerPage.monitors),
-                  ),
-                  const SizedBox(width: 6),
-                  _compactActionCard(
+                    key: const ValueKey('drawer-quick-show-desktop'),
                     icon: Icons.desktop_mac_outlined,
                     label: '显示桌面',
                     onTap: () {

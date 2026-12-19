@@ -1,26 +1,65 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/mobile/pages/file_manager_page.dart';
+import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   Widget buildSubject({
-    VoidCallback? onCanceled,
-    List<IconButton>? actions,
+    VoidCallback? onClearSelection,
+    VoidCallback? onDownloadSelected,
   }) {
+    final entry = Entry()
+      ..entryType = 4
+      ..name = 'report.pdf'
+      ..path = '/Users/yomi/Desktop/report.pdf'
+      ..size = 4096;
+
     return MaterialApp(
-      home: Scaffold(
-        bottomSheet: BottomSheetBody(
-          leading: const Icon(Icons.check),
-          title: 'Wybrano',
-          text: '1 elementów [Lokalny]',
-          onCanceled: onCanceled,
-          actions: actions,
-        ),
+      home: MobileFileTransferView(
+        peerName: "Yomi's Mac",
+        isConnected: true,
+        isRemoteWindows: false,
+        isIOSPlatform: false,
+        activeTab: MobileFileTransferTab.downloadFromComputer,
+        remoteHomePath: '/Users/yomi',
+        remoteCurrentPath: '/Users/yomi/Desktop',
+        remoteEntries: [entry],
+        remoteShowHidden: false,
+        remoteSortBy: SortBy.name,
+        remoteCanGoBack: false,
+        remoteNavBusy: false,
+        selectedRemotePaths: {entry.path},
+        jobs: const [],
+        receivedFiles: const [],
+        onClose: () {},
+        onSelectTab: (_) {},
+        onSendPhotosAndVideos: () {},
+        onSendFiles: () {},
+        onOpenQuickDir: (_) {},
+        onOpenRemoteDir: (_) {},
+        onRemoteGoBack: () {},
+        onRemoteGoParent: () {},
+        onRemoteRefresh: () {},
+        onRemoteToggleHidden: () {},
+        onRemoteChangeSort: (_) {},
+        onRemoteCreateFolder: () {},
+        onToggleSelectRemote: (_) {},
+        onClearRemoteSelection: onClearSelection ?? () {},
+        onDownloadRemoteSingle: (_) {},
+        onDownloadRemoteSelected: onDownloadSelected ?? () {},
+        onRenameRemoteEntry: (_) {},
+        onDeleteRemoteEntry: (_) {},
+        onDeleteRemoteSelected: () {},
+        onCancelJob: (_) {},
+        onClearFinishedJobs: () {},
+        onRefreshReceived: () {},
+        onShareReceivedFile: (_) {},
+        onDeleteReceivedFile: (_) {},
       ),
     );
   }
 
-  testWidgets('keeps action buttons above bottom system navigation bar',
+  testWidgets('keeps download action bar above bottom system navigation bar',
       (tester) async {
     tester.view.physicalSize = const Size(360, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -28,34 +67,29 @@ void main() {
     tester.view.viewPadding = const FakeViewPadding(bottom: 48);
     addTearDown(tester.view.reset);
 
-    var canceled = false;
-    await tester.pumpWidget(buildSubject(
-      onCanceled: () => canceled = true,
-      actions: [
-        IconButton(icon: const Icon(Icons.save_alt), onPressed: () {}),
-        IconButton(icon: const Icon(Icons.compare_arrows), onPressed: () {}),
-        IconButton(icon: const Icon(Icons.delete_forever), onPressed: () {}),
-      ],
-    ));
+    var cleared = false;
+    await tester.pumpWidget(buildSubject(onClearSelection: () => cleared = true));
 
     expect(tester.takeException(), isNull);
-    expect(tester.getSize(find.byType(BottomSheetBody)).height, 113.0);
-    for (final icon in const [
-      Icons.save_alt,
-      Icons.compare_arrows,
-      Icons.delete_forever,
-      Icons.cancel_outlined,
+    final barRect = tester
+        .getRect(find.byKey(const ValueKey('ft-download-action-bar')));
+    expect(barRect.bottom, lessThanOrEqualTo(752.0));
+
+    for (final key in const [
+      ValueKey('ft-download-cancel-btn'),
+      ValueKey('ft-download-delete-btn'),
+      ValueKey('ft-download-selected-btn'),
     ]) {
-      expect(tester.getBottomRight(find.byIcon(icon)).dy,
+      expect(tester.getBottomRight(find.byKey(key)).dy,
           lessThanOrEqualTo(752.0));
     }
 
-    await tester.tap(find.byIcon(Icons.cancel_outlined));
+    await tester.tap(find.byKey(const ValueKey('ft-download-cancel-btn')));
     await tester.pump();
-    expect(canceled, isTrue);
+    expect(cleared, isTrue);
   });
 
-  testWidgets('preserves default height when bottom inset is zero',
+  testWidgets('renders download action bar cleanly when bottom inset is zero',
       (tester) async {
     tester.view.physicalSize = const Size(360, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -64,6 +98,8 @@ void main() {
     await tester.pumpWidget(buildSubject());
 
     expect(tester.takeException(), isNull);
-    expect(tester.getSize(find.byType(BottomSheetBody)).height, 65.0);
+    final barRect = tester
+        .getRect(find.byKey(const ValueKey('ft-download-action-bar')));
+    expect(barRect.bottom, closeTo(800.0, 0.5));
   });
 }

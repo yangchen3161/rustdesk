@@ -1,36 +1,49 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_breadcrumb/flutter_breadcrumb.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:get/get.dart';
-import 'package:toggle_switch/toggle_switch.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 import '../../common.dart';
 import '../../common/widgets/dialog.dart';
 import '../../consts.dart';
-import '../../utils/android_documents.dart';
+import '../../models/platform_model.dart';
+import 'mobile_file_transfer_utils.dart';
+
+enum MobileFileTransferTab {
+  sendToComputer,
+  downloadFromComputer,
+  receivedAndJobs,
+}
 
 class FileManagerPage extends StatefulWidget {
-  FileManagerPage(
-      {Key? key,
-      required this.id,
-      this.loginMethod = '',
-      this.password,
-      this.isSharedPassword,
-      this.connToken,
-      this.forceRelay,
-      this.isolatedSession = false})
-      : super(key: key);
+  FileManagerPage({
+    Key? key,
+    required this.id,
+    this.peerName,
+    this.loginMethod = '',
+    this.password,
+    this.isSharedPassword,
+    this.connToken,
+    this.forceRelay,
+    this.isolatedSession = false,
+  }) : super(key: key);
+
   final String id;
+  final String? peerName;
   final String loginMethod;
   final String? password;
   final bool? isSharedPassword;
   final String? connToken;
   final bool? forceRelay;
+
   /// When true (opened in-session from an active [RemotePage]), binds its own
   /// [FFI] session instead of clobbering the global [gFFI] remote desktop link.
   final bool isolatedSession;
@@ -39,280 +52,807 @@ class FileManagerPage extends StatefulWidget {
   State<StatefulWidget> createState() => _FileManagerPageState();
 }
 
-enum SelectMode { local, remote, none }
-
-extension SelectModeEq on SelectMode {
-  bool eq(bool? currentIsLocal) {
-    if (currentIsLocal == null) {
-      return false;
-    }
-    if (currentIsLocal) {
-      return this == SelectMode.local;
-    } else {
-      return this == SelectMode.remote;
-    }
-  }
-}
-
-extension SelectModeExt on Rx<SelectMode> {
-  void toggle(bool currentIsLocal) {
-    switch (value) {
-      case SelectMode.local:
-        value = SelectMode.none;
-        break;
-      case SelectMode.remote:
-        value = SelectMode.none;
-        break;
-      case SelectMode.none:
-        if (currentIsLocal) {
-          value = SelectMode.local;
-        } else {
-          value = SelectMode.remote;
-        }
-        break;
-    }
-  }
-}
-
 class _FileManagerPageState extends State<FileManagerPage> {
   late final FFI _ffi =
       widget.isolatedSession ? FFI(const Uuid().v4obj()) : gFFI;
   late final FileModel model = _ffi.fileModel;
-  final selectMode = SelectMode.none.obs;
-
-  var showLocal = true;
-
-  FileController get currentFileController =>
-      showLocal ? model.localController : model.remoteController;
-  FileDirectory get currentDir => currentFileController.directory.value;
-  DirectoryOptions get currentOptions => currentFileController.options.value;
   late final int? _attemptToken;
   final _uniqueKey = UniqueKey();
 
-  Future<T> _runAndroidDocumentPicker<T>(Future<T> Function() action) async {
+  MobileFileTransferTab _activeTab = MobileFileTransferTab.sendToComputer;
+  final Set<String> _selectedRemotePaths = <String>{};
+  List<LocalReceivedFile> _receivedFiles = const [];
+  Directory? _receivedRootDir;
+  String? _receivedSubdirPath;
+  Directory? _uploadStagingDir;
+
+  bool _didAutoProbeDesktop = false;
+  bool _userNavigatedRemote = false;
+  bool _pickerInFlight = false;
+  bool _shareInFlight = false;
+  bool _remoteNavBusy = false;
+  bool _isolatedClosed = false;
+  final Set<int> _notifiedDoneDownloadIds = <int>{};
+
+  Worker? _remoteDirWorker;
+  Worker? _jobTableWorker;
+
+  FileController get _remote => model.remoteController;
+
+  bool get _isRemoteWindows => inferRemoteIsWindows(
+        reportedIsWindows: _remote.options.value.isWindows ||
+            _ffi.ffiModel.pi.platform == kPeerPlatformWindows,
+        pathHint: _remote.directory.value.path.isNotEmpty
+            ? _remote.directory.value.path
+            : _remote.options.value.home,
+      );
+
+  bool get _isConnected =>
+      !_ffi.closed && _remote.directory.value.path.isNotEmpty;
+
+  String get _displayPeerName {
+    final liveHost = _ffi.ffiModel.pi.hostname.trim();
+    if (liveHost.isNotEmpty) return liveHost;
+    final passed = (widget.peerName ?? '').trim();
+    if (passed.isNotEmpty) return passed;
+    return widget.id;
+  }
+
+  int get _activeJobCount => model.jobController.jobTable
+      .where((j) =>
+          j.type == JobType.transfer &&
+          (j.state == JobState.inProgress || j.state == JobState.none))
+      .length;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.isolatedSession) {
+      _ffi.dialogManager.onCloseSession = _closeThisPage;
+    }
+    _ffi.ffiModel.addListener(_onFfiModelChanged);
+    _ffi.start(
+      widget.id,
+      isFileTransfer: true,
+      loginMethod: widget.loginMethod,
+      password: widget.password,
+      isSharedPassword: widget.isSharedPassword,
+      connToken: widget.connToken,
+      forceRelay: widget.forceRelay,
+    );
+    _attemptToken = _ffi.warmupAttemptToken;
+    if (!widget.isolatedSession) {
+      _ffi.ffiModel.updateEventListener(_ffi.sessionId, widget.id);
+    }
+    WakelockManager.enable(_uniqueKey);
+
+    _remoteDirWorker = ever<FileDirectory>(_remote.directory, _onRemoteDirUpdate);
+    _jobTableWorker =
+        ever<List<JobProgress>>(model.jobController.jobTable, _onJobTableUpdate);
+
+    unawaited(_initReceivedFiles());
+  }
+
+  @override
+  void dispose() {
+    _ffi.ffiModel.removeListener(_onFfiModelChanged);
+    _remoteDirWorker?.dispose();
+    _jobTableWorker?.dispose();
+    if (widget.isolatedSession) {
+      _ffi.dialogManager.onCloseSession = null;
+    }
+    final stagingDir = _uploadStagingDir;
+    model.close().whenComplete(() async {
+      try {
+        await _ffi.closeAttempt(attemptToken: _attemptToken);
+      } catch (_) {}
+      _ffi.dialogManager.dismissAll();
+      WakelockManager.disable(_uniqueKey);
+      if (stagingDir != null) {
+        try {
+          if (await stagingDir.exists()) {
+            await stagingDir.delete(recursive: true);
+          }
+        } catch (_) {}
+      }
+    });
+    model.jobController.clear();
+    super.dispose();
+  }
+
+  void _onFfiModelChanged() {
+    if (!mounted) return;
+    if (_isRemoteWindows && !_remote.options.value.isWindows) {
+      _remote.options.value.isWindows = true;
+      _remote.options.refresh();
+    }
+    setState(() {});
+  }
+
+  Future<void> _initReceivedFiles() async {
+    try {
+      final dir = await ensureMobileReceivedDirectory();
+      final files = await listReceivedLocalFiles(dir);
+      if (!mounted) return;
+      setState(() {
+        _receivedRootDir = dir;
+        _receivedSubdirPath = null;
+        _receivedFiles = files;
+      });
+    } catch (e) {
+      debugPrint('Failed to init mobile received dir: $e');
+    }
+  }
+
+  Future<void> _refreshReceivedFiles() async {
+    try {
+      final root = _receivedRootDir ?? await ensureMobileReceivedDirectory();
+      _receivedRootDir = root;
+      Directory target = root;
+      if (_receivedSubdirPath != null) {
+        final sub = Directory(_receivedSubdirPath!);
+        if (await sub.exists() && p.isWithin(root.path, sub.path)) {
+          target = sub;
+        } else {
+          _receivedSubdirPath = null;
+        }
+      }
+      final files = await listReceivedLocalFiles(target);
+      if (!mounted) return;
+      setState(() {
+        _receivedFiles = files;
+      });
+    } catch (e) {
+      debugPrint('Failed to refresh received files: $e');
+    }
+  }
+
+  String? get _receivedSubdirLabel {
+    final root = _receivedRootDir;
+    final sub = _receivedSubdirPath;
+    if (root == null || sub == null) return null;
+    if (!p.isWithin(root.path, sub)) return null;
+    return p.relative(sub, from: root.path);
+  }
+
+  Future<void> _openReceivedFolder(LocalReceivedFile folder) async {
+    if (!folder.isDirectory) return;
+    final root = _receivedRootDir ?? await ensureMobileReceivedDirectory();
+    if (!p.isWithin(root.path, folder.path)) return;
+    _receivedSubdirPath = folder.path;
+    await _refreshReceivedFiles();
+  }
+
+  Future<void> _goUpReceivedFolder() async {
+    final root = _receivedRootDir;
+    final sub = _receivedSubdirPath;
+    if (root == null || sub == null) return;
+    final parent = p.dirname(sub);
+    if (parent == root.path || !p.isWithin(root.path, parent)) {
+      _receivedSubdirPath = null;
+    } else {
+      _receivedSubdirPath = parent;
+    }
+    await _refreshReceivedFiles();
+  }
+
+  void _onRemoteDirUpdate(FileDirectory dir) {
+    if (!mounted) return;
+    final isWin = _isRemoteWindows;
+    if (isWin && !_remote.options.value.isWindows) {
+      _remote.options.value.isWindows = true;
+    }
+    if (_selectedRemotePaths.isNotEmpty) {
+      final validPaths = dir.entries.map((e) => e.path).toSet();
+      _selectedRemotePaths.removeWhere((path) => !validPaths.contains(path));
+    }
+    if (!_didAutoProbeDesktop && !_userNavigatedRemote && dir.path.isNotEmpty) {
+      final home = _remote.options.value.home.trim();
+      if (home.isNotEmpty) {
+        _didAutoProbeDesktop = true;
+        if (normalizeRemotePathForCompare(dir.path, isWindows: isWin) ==
+            normalizeRemotePathForCompare(home, isWindows: isWin)) {
+          unawaited(_probeDesktopOrSavedDir(home, isWindows: isWin));
+        }
+      }
+    }
+    setState(() {});
+  }
+
+  Future<void> _probeDesktopOrSavedDir(
+    String home, {
+    required bool isWindows,
+  }) async {
+    try {
+      // Respect a previously saved custom remote folder before defaulting to Desktop.
+      final savedDir = (await bind.sessionGetPeerOption(
+        sessionId: _ffi.sessionId,
+        name: 'remote_dir',
+      ))
+          .trim();
+      if (!mounted || _ffi.closed || _userNavigatedRemote) return;
+
+      final normHome =
+          normalizeRemotePathForCompare(home, isWindows: isWindows);
+      if (savedDir.isNotEmpty &&
+          normalizeRemotePathForCompare(savedDir, isWindows: isWindows) !=
+              normHome) {
+        final okSaved = await _remote.openDirectory(savedDir, isBack: true);
+        if (okSaved &&
+            mounted &&
+            !_userNavigatedRemote &&
+            normalizeRemotePathForCompare(
+                  _remote.directory.value.path,
+                  isWindows: isWindows,
+                ) ==
+                normalizeRemotePathForCompare(savedDir, isWindows: isWindows)) {
+          _remote.history.clear();
+          setState(() {});
+          return;
+        }
+      }
+
+      if (!mounted || _ffi.closed || _userNavigatedRemote) return;
+      final desktopPath = joinRemotePath(home, 'Desktop', isWindows: isWindows);
+      final okDesktop = await _remote.openDirectory(desktopPath, isBack: true);
+      if (okDesktop &&
+          mounted &&
+          !_userNavigatedRemote &&
+          normalizeRemotePathForCompare(
+                _remote.directory.value.path,
+                isWindows: isWindows,
+              ) ==
+              normalizeRemotePathForCompare(desktopPath, isWindows: isWindows)) {
+        _remote.history.clear();
+        setState(() {});
+      }
+    } catch (_) {
+      // Headless Linux / non-standard Desktop: stay on home silently.
+    }
+  }
+
+  void _onJobTableUpdate(List<JobProgress> jobs) {
+    if (!mounted) return;
+    var shouldRefreshReceived = false;
+    String? latestDownloadedName;
+    for (final job in jobs) {
+      if (job.type == JobType.transfer &&
+          job.isRemoteToLocal &&
+          job.state == JobState.done &&
+          job.err != 'cancel' &&
+          job.err != 'skipped' &&
+          _notifiedDoneDownloadIds.add(job.id)) {
+        shouldRefreshReceived = true;
+        final leaf = displayTransferFileName(
+          job.fileName.isNotEmpty ? job.fileName : job.jobName,
+        );
+        if (leaf.isNotEmpty) latestDownloadedName = leaf;
+      }
+    }
+    if (shouldRefreshReceived) {
+      unawaited(_refreshReceivedFiles());
+      if (latestDownloadedName != null) {
+        showToast('已下载「$latestDownloadedName」，可在「已接收」中查看或保存');
+      }
+    }
+  }
+
+  /// Protects both the file-transfer FFI and (when in-session) the parent
+  /// remote-desktop [gFFI] against Android's background-disconnect guard while
+  /// native photo/document pickers or export sheets are open.
+  Future<T> _runSystemPicker<T>(Future<T> Function() action) async {
     _ffi.ffiModel.beginAndroidDocumentPicker();
+    if (widget.isolatedSession && !identical(_ffi, gFFI)) {
+      gFFI.ffiModel.beginAndroidDocumentPicker();
+    }
     try {
       return await action();
     } finally {
       _ffi.ffiModel.endAndroidDocumentPicker();
+      if (widget.isolatedSession && !identical(_ffi, gFFI)) {
+        gFFI.ffiModel.endAndroidDocumentPicker();
+      }
     }
   }
 
-  bool _isDocumentPickerSessionActive(int generation) {
-    return mounted &&
-        !_ffi.closed &&
-        _ffi.ffiModel.isMobileCloseSessionLive(generation);
+  bool _ensureUploadReady() {
+    if (_ffi.closed) {
+      showToast('文件传输连接已断开，请返回重试');
+      return false;
+    }
+    if (!_isConnected) {
+      showToast('正在连接电脑，请稍候再试');
+      return false;
+    }
+    if (_isRemoteWindows && _remote.directory.value.path.trim() == '/') {
+      showToast('请先选择一个电脑目录（如「桌面」或「下载」）');
+      return false;
+    }
+    return true;
   }
 
-  Future<void> _importFiles() async {
-    var imported = 0;
-    var failed = false;
-    final importController = currentFileController;
-    final importDirectory = currentDir.path;
-    final importIsWindows = currentOptions.isWindows;
-    final sessionGeneration = _ffi.ffiModel.currentMobileCloseGeneration;
+  Future<void> _pickAndSendMedia() async {
+    if (_pickerInFlight || !_ensureUploadReady()) return;
+    _pickerInFlight = true;
     try {
-      final selectedFiles = await _runAndroidDocumentPicker(() =>
-          gFFI.invokeMethodWithResult<List<dynamic>>(
-              AndroidChannel.kPickImportFiles));
-      if (!_isDocumentPickerSessionActive(sessionGeneration) ||
-          selectedFiles == null ||
-          selectedFiles.isEmpty) return;
+      final picker = ImagePicker();
+      final picked = await _runSystemPicker(() => picker.pickMultipleMedia());
+      if (!mounted || _ffi.closed || picked.isEmpty) return;
 
-      for (final selected in selectedFiles) {
-        if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
-        final uri = (selected as Map<dynamic, dynamic>)['uri'] as String?;
-        final selectedName = selected['name'] as String?;
-        final name = selectedName?.replaceAll('\\', '/').split('/').last;
-        if (uri == null ||
-            name == null ||
-            !PathUtil.validName(name, importIsWindows)) {
-          failed = true;
-          continue;
-        }
-        final destination =
-          PathUtil.join(importDirectory, name, importIsWindows);
-        var overwrite = false;
-        if (await File(destination).exists()) {
-          if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
-          final overwriteResult = await model.showFileConfirmDialog(
-              translate('Overwrite'), destination, false, false);
-          if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
-          if (overwriteResult == false) break;
-          if (overwriteResult != true) continue;
-          overwrite = true;
-        }
-        try {
-          if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
-          final success = await gFFI.invokeMethod(
-              AndroidChannel.kImportFile,
-              {'uri': uri, 'path': destination, 'overwrite': overwrite});
-          if (success == true) {
-            imported++;
-          } else {
-            failed = true;
-          }
-        } catch (e) {
-          failed = true;
-          debugPrint('Failed to import $name: $e');
-        }
+      final candidates = <(String path, String rawName, int size)>[];
+      for (final xfile in picked) {
+        final filePath = xfile.path;
+        if (filePath.isEmpty) continue;
+        final f = File(filePath);
+        if (!await f.exists()) continue;
+        final stat = await f.stat();
+        final rawName =
+            xfile.name.isNotEmpty ? xfile.name : p.basename(filePath);
+        candidates.add((filePath, rawName, stat.size));
       }
+      await _enqueueLocalUploads(candidates, label: '照片/视频');
     } catch (e) {
-      failed = true;
-      debugPrint('Failed to select files for import: $e');
-    }
-    if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
-    await importController.refresh();
-    if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
-    if (failed) {
-      showToast(translate('Failed'));
-    } else if (imported > 0) {
-      showToast(translate('Successful'));
+      debugPrint('Failed to pick media for upload: $e');
+      if (mounted) {
+        showToast('无法打开相册，请检查相册权限');
+      }
+    } finally {
+      _pickerInFlight = false;
     }
   }
 
-  Future<void> _changeLocalStorage({required bool workspace}) async {
+  Future<void> _pickAndSendFiles() async {
+    if (_pickerInFlight || !_ensureUploadReady()) return;
+    _pickerInFlight = true;
     try {
-      final path = workspace
-          ? await AndroidDocuments.workspace()
-          : (await AndroidDocuments.selectFolder())?['path'] as String?;
-      if (path == null || !mounted) return;
-      final previousHome = model.localController.homePath;
-      model.localController.homePath = path;
-      try {
-        if (await model.localController.openDirectory(path, isBack: true)) {
-          model.localController.history.clear();
-        } else {
-          model.localController.homePath = previousHome;
-        }
-      } catch (_) {
-        model.localController.homePath = previousHome;
-        rethrow;
-      }
-    } catch (error) {
-      showToast(error.toString());
-    }
-  }
-
-  Future<void> _exportFile(Entry entry) async {
-    try {
-      final exported = await _runAndroidDocumentPicker(() => gFFI
-          .invokeMethod(AndroidChannel.kExportFile, {'path': entry.path}));
-      if (exported == true) {
-        showToast(translate('Successful'));
-      }
-    } catch (e) {
-      debugPrint('Failed to export ${entry.name}: $e');
-      showToast(translate('Failed'));
-    }
-  }
-
-  Future<void> _importFolder() async {
-    final importController = currentFileController;
-    final importDirectory = currentDir.path;
-    final importIsWindows = currentOptions.isWindows;
-    final sessionGeneration = _ffi.ffiModel.currentMobileCloseGeneration;
-    try {
-      final picked = await _runAndroidDocumentPicker(() =>
-          gFFI.invokeMethodWithResult<Map<dynamic, dynamic>>(
-              AndroidChannel.kPickImportDirectory));
-      if (!_isDocumentPickerSessionActive(sessionGeneration) ||
-          picked == null ||
-          picked.isEmpty) return;
-      final uri = picked['uri'] as String?;
-      final name =
-          (picked['name'] as String?)?.replaceAll('\\', '/').split('/').last;
-      if (uri == null ||
-          name == null ||
-          name == '.' ||
-          name == '..' ||
-          !PathUtil.validName(name, importIsWindows)) {
-        showToast(translate('Failed'));
-        return;
-      }
-      final destination = PathUtil.join(importDirectory, name, importIsWindows);
-      final destinationType = await FileSystemEntity.type(destination);
-      if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
-      var overwrite = false;
-      if (destinationType == FileSystemEntityType.directory) {
-        if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
-        final overwriteResult = await model.showFileConfirmDialog(
-            translate('Overwrite'), destination, false, false);
-        if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
-        if (overwriteResult != true) return;
-        overwrite = true;
-      } else if (destinationType != FileSystemEntityType.notFound) {
-        showToast(translate('Failed'));
-        return;
-      }
-      if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
-      final success = await gFFI.invokeMethod(AndroidChannel.kImportDirectory,
-          {'uri': uri, 'path': destination, 'overwrite': overwrite});
-      if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
-      if (success == true) {
-        showToast(translate('Successful'));
+      if (Platform.isAndroid) {
+        await _pickAndSendFilesAndroidSaf();
       } else {
-        showToast(translate('Failed'));
+        await _pickAndSendFilesStandard();
       }
     } catch (e) {
-      debugPrint('Failed to import folder: $e');
-      if (_isDocumentPickerSessionActive(sessionGeneration)) {
-        showToast(translate('Failed'));
+      debugPrint('Failed to pick files for upload: $e');
+      if (mounted) {
+        showToast('无法打开文件选择器，请重试');
+      }
+    } finally {
+      _pickerInFlight = false;
+    }
+  }
+
+  /// Uses Android's zero-permission SAF (`ACTION_OPEN_DOCUMENT`) channel so
+  /// multi-file upload works on Android 5.1–16 (SDK 22–36) even though
+  /// `READ_EXTERNAL_STORAGE` is intentionally stripped from AndroidManifest.
+  Future<void> _pickAndSendFilesAndroidSaf() async {
+    final selected = await _runSystemPicker(
+      () => gFFI.invokeMethodWithResult<List<dynamic>>(
+        AndroidChannel.kPickImportFiles,
+      ),
+    );
+    if (!mounted || _ffi.closed || selected == null || selected.isEmpty) return;
+
+    final staging = await _ensureUploadStagingDir();
+    final candidates = <(String path, String rawName, int size)>[];
+    var importFailed = 0;
+
+    for (final item in selected) {
+      if (!mounted || _ffi.closed) return;
+      final map = item as Map<dynamic, dynamic>;
+      final uri = map['uri'] as String?;
+      final rawName = (map['name'] as String?)?.trim() ?? '';
+      if (uri == null || uri.isEmpty) {
+        importFailed++;
+        continue;
+      }
+      final safeLocalName = sanitizeTransferFileName(
+        rawName.isNotEmpty ? rawName : 'file',
+        isRemoteWindows: false,
+        fallbackPrefix: 'upload',
+      );
+      final slotDir = Directory(p.join(staging.path, const Uuid().v4()));
+      await slotDir.create(recursive: true);
+      final stagedPath = p.join(slotDir.path, safeLocalName);
+      try {
+        final ok = await gFFI.invokeMethod(AndroidChannel.kImportFile, {
+          'uri': uri,
+          'path': stagedPath,
+          'overwrite': true,
+        });
+        if (ok == true) {
+          final f = File(stagedPath);
+          if (await f.exists()) {
+            final stat = await f.stat();
+            candidates.add((
+              stagedPath,
+              rawName.isNotEmpty ? rawName : safeLocalName,
+              stat.size,
+            ));
+          } else {
+            importFailed++;
+          }
+        } else {
+          importFailed++;
+        }
+      } catch (e) {
+        importFailed++;
+        debugPrint('Android SAF import failed for $rawName: $e');
       }
     }
-    if (!_isDocumentPickerSessionActive(sessionGeneration)) return;
-    await importController.refresh();
+
+    if (candidates.isNotEmpty) {
+      await _enqueueLocalUploads(candidates, label: '文件');
+    }
+    if (importFailed > 0 && mounted) {
+      showToast(
+        candidates.isEmpty
+            ? '读取所选文件失败，请重试'
+            : '有 $importFailed 个文件读取失败，其余已开始发送',
+      );
+    }
   }
 
-  Future<void> _exportItems(SelectedItems items) async {
-    await _exportPaths(items.items.map((e) => e.path));
-  }
-
-  Future<void> _exportLogs() async {
-    final String home;
-    try {
-      home = await AndroidDocuments.workspace();
-    } catch (error) {
-      showToast(error.toString());
+  Future<void> _pickAndSendFilesStandard() async {
+    final result = await _runSystemPicker(
+      () => FilePicker.platform.pickFiles(allowMultiple: true),
+    );
+    if (!mounted || _ffi.closed || result == null || result.files.isEmpty) {
       return;
     }
-    final appDir = PathUtil.join(home, appName, false);
-    final paths = [
-      PathUtil.join(appDir, 'Logs', false),
-      PathUtil.join(appDir, 'ScreenRecord', false),
-    ].where((p) => File(p).existsSync() || Directory(p).existsSync()).toList();
-    await _exportPaths(paths, includeDocumentLogs: true);
+
+    final candidates = <(String path, String rawName, int size)>[];
+    for (final pf in result.files) {
+      String? filePath = pf.path;
+      int size = pf.size;
+      if ((filePath == null || filePath.isEmpty) && pf.bytes != null) {
+        final staging = await _ensureUploadStagingDir();
+        final safeName = sanitizeTransferFileName(
+          pf.name,
+          isRemoteWindows: false,
+          fallbackPrefix: 'upload',
+        );
+        final slotDir = Directory(p.join(staging.path, const Uuid().v4()));
+        await slotDir.create(recursive: true);
+        final staged = File(p.join(slotDir.path, safeName));
+        await staged.writeAsBytes(pf.bytes!, flush: true);
+        filePath = staged.path;
+        size = pf.bytes!.length;
+      }
+      if (filePath == null || filePath.isEmpty) continue;
+      final f = File(filePath);
+      if (!await f.exists()) continue;
+      if (size <= 0) {
+        size = (await f.stat()).size;
+      }
+      final rawName = pf.name.isNotEmpty ? pf.name : p.basename(filePath);
+      candidates.add((filePath, rawName, size));
+    }
+    await _enqueueLocalUploads(candidates, label: '文件');
   }
 
-  Future<void> _exportPaths(Iterable<String> paths,
-      {bool includeDocumentLogs = false}) async {
+  /// Creates staging directory inside app-scoped storage so Android's
+  /// `MainActivity.canonicalAppScopedFile` accepts `IMPORT_FILE` writes.
+  Future<Directory> _ensureUploadStagingDir() async {
+    final existing = _uploadStagingDir;
+    if (existing != null && await existing.exists()) return existing;
+    final root = await ensureMobileAppScopedStorageRoot();
+    final dir = Directory(
+      p.join(root.path, kMobileUploadStagingDirName, const Uuid().v4()),
+    );
+    await dir.create(recursive: true);
+    _uploadStagingDir = dir;
+    return dir;
+  }
+
+  Future<void> _enqueueLocalUploads(
+    List<(String path, String rawName, int size)> candidates, {
+    required String label,
+  }) async {
+    if (candidates.isEmpty || !mounted || !_ensureUploadReady()) return;
+    final isWin = _isRemoteWindows;
+    final sanitized = candidates
+        .map((c) => sanitizeTransferFileName(c.$2, isRemoteWindows: isWin))
+        .toList(growable: false);
+    final uniqueNames = deduplicateBatchFileNames(
+      sanitized,
+      caseInsensitive: isWin,
+    );
+
+    final selected = SelectedItems(isLocal: true);
+    for (var i = 0; i < candidates.length; i++) {
+      final (localPath, _, size) = candidates[i];
+      final entry = Entry()
+        ..entryType = 4 // File
+        ..name = uniqueNames[i]
+        ..path = localPath
+        ..size = size;
+      selected.add(entry);
+    }
+
+    final remoteData = DirectoryData(
+      _remote.directory.value,
+      DirectoryOptions(
+        home: _remote.options.value.home,
+        showHidden: _remote.options.value.showHidden,
+        isWindows: isWin,
+      ),
+    );
+    await model.localController.sendFiles(selected, remoteData);
+
+    final targetLabel = formatRemoteDirShortLabel(
+      currentPath: _remote.directory.value.path,
+      homePath: _remote.options.value.home,
+      isWindows: isWin,
+    );
+    showToast('已开始发送 ${candidates.length} 个$label到「$targetLabel」');
+  }
+
+  Future<void> _openRemoteDirectory(String targetPath) async {
+    if (_remoteNavBusy || !_isConnected) return;
+    _userNavigatedRemote = true;
+    setState(() => _remoteNavBusy = true);
     try {
-      final result = await _runAndroidDocumentPicker(() => gFFI
-              .invokeMethodWithResult<Map<dynamic, dynamic>>(
-                  AndroidChannel.kExportFiles, {
-            'paths': paths.toList(),
-            if (includeDocumentLogs) 'documentLogs': true,
-          }));
-      if (result == null) return;
-      final exported = result['exported'] as int? ?? 0;
-      final failed = result['failed'] as int? ?? 0;
-      if (includeDocumentLogs && exported > 0 && failed > 0) {
-        showToast('${translate('Successful')}: $exported, '
-            '${translate('Failed')}: $failed');
-      } else if (failed > 0 || (includeDocumentLogs && exported == 0)) {
-        showToast(translate('Failed'));
-      } else if (exported > 0) {
-        showToast(translate('Successful'));
+      final ok = await _remote.openDirectory(targetPath);
+      if (!ok && mounted) {
+        showToast('无法打开该目录');
       }
-    } catch (e) {
-      debugPrint('Failed to export paths: $e');
-      showToast(translate('Failed'));
+    } catch (_) {
+      if (mounted) showToast('目录访问失败');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _remoteNavBusy = false;
+          _selectedRemotePaths.clear();
+        });
+      }
     }
   }
 
-  bool _isolatedClosed = false;
+  Future<void> _downloadRemoteEntries(List<Entry> entries) async {
+    if (entries.isEmpty || !_isConnected) return;
+    try {
+      final receiveDir =
+          _receivedRootDir ?? await ensureMobileReceivedDirectory();
+      _receivedRootDir = receiveDir;
+      final selected = SelectedItems(isLocal: false);
+      for (final e in entries) {
+        if (!e.isDrive) selected.add(e);
+      }
+      if (selected.items.isEmpty) return;
 
-  void _closeThisPage() {
+      final localTarget = DirectoryData(
+        FileDirectory()..path = receiveDir.path,
+        DirectoryOptions(
+          home: receiveDir.path,
+          showHidden: false,
+          isWindows: false,
+        ),
+      );
+      await _remote.sendFiles(selected, localTarget);
+      if (!mounted) return;
+      setState(() => _selectedRemotePaths.clear());
+      showToast('已开始下载 ${selected.items.length} 项到手机');
+    } catch (e) {
+      debugPrint('Failed to start download: $e');
+      if (mounted) showToast('启动下载失败，请重试');
+    }
+  }
+
+  Future<void> _deleteSelectedRemoteEntries() async {
+    final entries = _remote.directory.value.entries
+        .where((e) => _selectedRemotePaths.contains(e.path))
+        .toList(growable: false);
+    if (entries.isEmpty) return;
+    final selected = SelectedItems(isLocal: false);
+    for (final e in entries) {
+      selected.add(e);
+    }
+    await _remote.removeAction(selected);
+    if (mounted) {
+      setState(() => _selectedRemotePaths.clear());
+    }
+  }
+
+  Future<void> _shareOrExportReceivedFile(LocalReceivedFile item) async {
+    if (_shareInFlight) return;
+    if (item.isDirectory) {
+      if (!await Directory(item.path).exists()) {
+        showToast('文件夹已不存在');
+        await _refreshReceivedFiles();
+        return;
+      }
+      if (Platform.isAndroid) {
+        _shareInFlight = true;
+        try {
+          final result = await _runSystemPicker(
+            () => gFFI.invokeMethodWithResult<Map<dynamic, dynamic>>(
+              AndroidChannel.kExportFiles,
+              {'paths': [item.path]},
+            ),
+          );
+          final exported = result?['exported'] as int? ?? 0;
+          final failed = result?['failed'] as int? ?? 0;
+          if (mounted) {
+            if (exported > 0 && failed > 0) {
+              showToast('已导出 $exported 个文件，$failed 个失败');
+            } else if (exported > 0) {
+              showToast('已导出文件夹到手机');
+            } else if (result != null && failed > 0) {
+              showToast('导出失败，请重试');
+            }
+          }
+        } catch (e) {
+          debugPrint('Android export folder failed: $e');
+          if (mounted) showToast('导出失败，请重试');
+        } finally {
+          _shareInFlight = false;
+        }
+      } else {
+        await _openReceivedFolder(item);
+      }
+      return;
+    }
+
+    if (!await File(item.path).exists()) {
+      showToast('文件已不存在');
+      await _refreshReceivedFiles();
+      return;
+    }
+    _shareInFlight = true;
+    try {
+      if (Platform.isIOS) {
+        final ok = await MobileFileShareBridge.shareFileIOS(item.path);
+        if (!ok && mounted) {
+          showToast('文件已保存在「文件」App → 我的 iPhone → KapiDesk');
+        }
+        return;
+      }
+      if (Platform.isAndroid) {
+        final exported = await _runSystemPicker(
+          () => gFFI.invokeMethod(
+            AndroidChannel.kExportFile,
+            {'path': item.path},
+          ),
+        );
+        if (exported == true && mounted) {
+          showToast('已保存到手机');
+        }
+      }
+    } catch (e) {
+      debugPrint('Share/export received file failed: $e');
+      if (mounted) showToast('保存失败，请重试');
+    } finally {
+      _shareInFlight = false;
+    }
+  }
+
+  Future<void> _deleteReceivedFile(LocalReceivedFile item) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1A1E2A),
+        title: Text(
+          item.isDirectory ? '删除本地文件夹' : '删除本地文件',
+          style: const TextStyle(color: Colors.white),
+        ),
+        content: Text(
+          item.isDirectory
+              ? '确认删除手机上的文件夹「${item.name}」及其全部内容？（不影响远程电脑原文件）'
+              : '确认删除手机上的「${item.name}」？（不影响远程电脑原文件）',
+          style:
+              TextStyle(color: Colors.white.withOpacity(0.78), fontSize: 13.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('删除', style: TextStyle(color: Color(0xFFFF6B7A))),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      if (item.isDirectory) {
+        final d = Directory(item.path);
+        if (await d.exists()) {
+          await d.delete(recursive: true);
+        }
+      } else {
+        final f = File(item.path);
+        if (await f.exists()) {
+          await f.delete();
+        }
+      }
+      await _refreshReceivedFiles();
+      if (mounted) showToast('已删除');
+    } catch (e) {
+      debugPrint('Delete received item failed: $e');
+      if (mounted) showToast('删除失败');
+    }
+  }
+
+  Future<void> _showCreateRemoteFolderDialog() async {
+    if (!_isConnected ||
+        (_isRemoteWindows && _remote.directory.value.path.trim() == '/')) {
+      showToast('请先进入一个具体目录');
+      return;
+    }
+    final isWin = _isRemoteWindows;
+    final parentPath = _remote.directory.value.path;
+    final existingNames = _remote.directory.value.entries
+        .map((e) => isWin ? e.name.toLowerCase() : e.name)
+        .toSet();
+    final folderName = await showDialog<String>(
+      context: context,
+      builder: (_) => CreateRemoteFolderDialog(
+        isRemoteWindows: isWin,
+        existingNames: existingNames,
+      ),
+    );
+    if (folderName == null ||
+        folderName.isEmpty ||
+        !mounted ||
+        !_isConnected) {
+      return;
+    }
+    final currentPath = _remote.directory.value.path;
+    if (currentPath != parentPath) return;
+    final target = joinRemotePath(
+      currentPath,
+      folderName,
+      isWindows: _isRemoteWindows,
+    );
+    _remote.createDir(target);
+  }
+
+  Future<bool> _confirmLeaveIfBusy() async {
+    final active = _activeJobCount;
+    if (active <= 0) return true;
+    final leave = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1A1E2A),
+        title: const Text('文件仍在传输中', style: TextStyle(color: Colors.white)),
+        content: Text(
+          '当前还有 $active 个传输任务未完成，离开将中断传输。确定要离开吗？',
+          style:
+              TextStyle(color: Colors.white.withOpacity(0.78), fontSize: 13.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('继续传输'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('中断并离开',
+                style: TextStyle(color: Color(0xFFFF6B7A))),
+          ),
+        ],
+      ),
+    );
+    return leave == true;
+  }
+
+  Future<void> _handleBackPressed() async {
+    if (_selectedRemotePaths.isNotEmpty) {
+      setState(() => _selectedRemotePaths.clear());
+      return;
+    }
+    if (_activeTab == MobileFileTransferTab.receivedAndJobs &&
+        _receivedSubdirPath != null) {
+      await _goUpReceivedFolder();
+      return;
+    }
+    final hadActive = _activeJobCount > 0;
+    if (!await _confirmLeaveIfBusy()) return;
+    _closeThisPage(skipCloseConfirm: hadActive);
+  }
+
+  void _closeThisPage({bool skipCloseConfirm = false}) {
     if (widget.isolatedSession) {
       if (_isolatedClosed) return;
       _isolatedClosed = true;
@@ -322,844 +862,1818 @@ class _FileManagerPageState extends State<FileManagerPage> {
       }
       return;
     }
+    if (skipCloseConfirm) {
+      closeConnection();
+      return;
+    }
     clientClose(_ffi.sessionId, _ffi);
   }
 
   @override
-  void initState() {
-    super.initState();
-    if (widget.isolatedSession) {
-      _ffi.dialogManager.onCloseSession = _closeThisPage;
-    }
-    _ffi.start(widget.id,
-        isFileTransfer: true,
-        loginMethod: widget.loginMethod,
-        password: widget.password,
-        isSharedPassword: widget.isSharedPassword,
-        connToken: widget.connToken,
-        forceRelay: widget.forceRelay);
-    _attemptToken = _ffi.warmupAttemptToken;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _ffi.dialogManager.showLoading(
-        translate('Connecting...'),
-        onCancel: widget.isolatedSession ? _closeThisPage : closeConnection,
-      );
-    });
-    if (!widget.isolatedSession) {
-      _ffi.ffiModel.updateEventListener(_ffi.sessionId, widget.id);
-    }
-    WakelockManager.enable(_uniqueKey);
-  }
-
-  @override
-  void dispose() {
-    if (widget.isolatedSession) {
-      _ffi.dialogManager.onCloseSession = null;
-    }
-    model.close().whenComplete(() {
-      _ffi.closeAttempt(attemptToken: _attemptToken);
-      _ffi.dialogManager.dismissAll();
-      WakelockManager.disable(_uniqueKey);
-    });
-    model.jobController.clear();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => WillPopScope(
+  Widget build(BuildContext context) {
+    return WillPopScope(
       onWillPop: () async {
-        if (selectMode.value != SelectMode.none) {
-          selectMode.value = SelectMode.none;
-          setState(() {});
-        } else if (widget.isolatedSession &&
-            currentFileController.history.isEmpty) {
-          return true;
-        } else {
-          currentFileController.goBack();
+        if (_selectedRemotePaths.isNotEmpty) {
+          setState(() => _selectedRemotePaths.clear());
+          return false;
         }
+        if (_activeTab == MobileFileTransferTab.receivedAndJobs &&
+            _receivedSubdirPath != null) {
+          await _goUpReceivedFolder();
+          return false;
+        }
+        if (_activeTab == MobileFileTransferTab.downloadFromComputer &&
+            _isConnected &&
+            _remote.history.isNotEmpty) {
+          _userNavigatedRemote = true;
+          _remote.goBack();
+          return false;
+        }
+        final hadActive = _activeJobCount > 0;
+        if (!await _confirmLeaveIfBusy()) {
+          return false;
+        }
+        if (widget.isolatedSession) {
+          return true;
+        }
+        _closeThisPage(skipCloseConfirm: hadActive);
         return false;
       },
-      child: Scaffold(
-        // backgroundColor: MyTheme.grayBg,
-        appBar: AppBar(
-          leading: Row(children: [
-            IconButton(
-                icon: Icon(
-                  widget.isolatedSession ? Icons.arrow_back : Icons.close,
-                ),
-                onPressed: _closeThisPage),
-          ]),
-          centerTitle: true,
-          title: ToggleSwitch(
-            initialLabelIndex: showLocal ? 0 : 1,
-            activeBgColor: [MyTheme.idColor],
-            inactiveBgColor: Theme.of(context).brightness == Brightness.light
-                ? MyTheme.grayBg
-                : null,
-            inactiveFgColor: Theme.of(context).brightness == Brightness.light
-                ? Colors.black54
-                : null,
-            totalSwitches: 2,
-            minWidth: 100,
-            fontSize: 15,
-            iconSize: 18,
-            labels: [translate("Local"), translate("Remote")],
-            icons: [Icons.phone_android_sharp, Icons.screen_share],
-            onToggle: (index) {
-              final current = showLocal ? 0 : 1;
-              if (index != current) {
-                setState(() => showLocal = !showLocal);
+      child: Obx(() {
+        // Subscribe to peer_info readiness reactive flag so hostname/platform
+        // updates trigger rebuilds alongside ChangeNotifier listener.
+        _ffi.ffiModel.pi.isSet.value;
+        final remoteDir = _remote.directory.value;
+        final remoteOpts = _remote.options.value;
+        final isWin = _isRemoteWindows;
+        final jobs = model.jobController.jobTable
+            .where((j) => j.type == JobType.transfer)
+            .toList(growable: false);
+
+        return MobileFileTransferView(
+          peerName: _displayPeerName,
+          isConnected: _isConnected,
+          isDisconnected: _ffi.closed,
+          isRemoteWindows: isWin,
+          isIOSPlatform: Platform.isIOS,
+          activeTab: _activeTab,
+          remoteHomePath: remoteOpts.home,
+          remoteCurrentPath: remoteDir.path,
+          remoteEntries: remoteDir.entries,
+          remoteShowHidden: remoteOpts.showHidden,
+          remoteSortBy: _remote.sortBy.value,
+          remoteCanGoBack: _remote.history.isNotEmpty,
+          remoteNavBusy: _remoteNavBusy,
+          selectedRemotePaths: _selectedRemotePaths,
+          jobs: jobs,
+          receivedFiles: _receivedFiles,
+          receivedSubdirLabel: _receivedSubdirLabel,
+          onClose: () => unawaited(_handleBackPressed()),
+          onSelectTab: (tab) {
+            setState(() => _activeTab = tab);
+            if (tab == MobileFileTransferTab.receivedAndJobs) {
+              unawaited(_refreshReceivedFiles());
+            }
+          },
+          onSendPhotosAndVideos: _pickAndSendMedia,
+          onSendFiles: _pickAndSendFiles,
+          onOpenQuickDir: (quick) => _openRemoteDirectory(quick.path),
+          onOpenRemoteDir: _openRemoteDirectory,
+          onRemoteGoBack: () {
+            _userNavigatedRemote = true;
+            _remote.goBack();
+          },
+          onRemoteGoParent: () {
+            _userNavigatedRemote = true;
+            _remote.goToParentDirectory();
+          },
+          onRemoteRefresh: () {
+            _userNavigatedRemote = true;
+            unawaited(_remote.refresh());
+          },
+          onRemoteToggleHidden: () => _remote.toggleShowHidden(),
+          onRemoteChangeSort: (sortBy) {
+            final nextAsc =
+                _remote.sortBy.value == sortBy ? !_remote.sortAscending : true;
+            _remote.changeSortStyle(sortBy, ascending: nextAsc);
+          },
+          onRemoteCreateFolder: () =>
+              unawaited(_showCreateRemoteFolderDialog()),
+          onToggleSelectRemote: (entry) {
+            if (entry.isDrive) return;
+            setState(() {
+              if (!_selectedRemotePaths.add(entry.path)) {
+                _selectedRemotePaths.remove(entry.path);
               }
-            },
-          ),
-          actions: [
-            PopupMenuButton<String>(
-                tooltip: "",
-                icon: Icon(Icons.more_vert),
-                itemBuilder: (context) {
-                  return [
-                    if (isAndroid && showLocal) ...[
-                      PopupMenuItem(
-                        value: 'workspace',
-                        child: Row(
-                          children: [
-                            Icon(Icons.storage_outlined,
-                                color: Theme.of(context).iconTheme.color),
-                            SizedBox(width: 5),
-                            Text(translate('RustDesk storage')),
-                          ],
-                        ),
-                      ),
-                      PopupMenuItem(
-                        value: 'choose_folder',
-                        child: Row(
-                          children: [
-                            Icon(Icons.folder_open_outlined,
-                                color: Theme.of(context).iconTheme.color),
-                            SizedBox(width: 5),
-                            Text('${translate('Other folders')}…'),
-                          ],
-                        ),
-                      ),
-                      const PopupMenuDivider(),
-                    ],
-                    PopupMenuItem(
-                      child: Row(
-                        children: [
-                          Icon(Icons.refresh,
-                              color: Theme.of(context).iconTheme.color),
-                          SizedBox(width: 5),
-                          Text(translate("Refresh File"))
-                        ],
-                      ),
-                      value: "refresh",
-                    ),
-                    if (isAndroid && !AndroidDocuments.isPath(currentDir.path))
-                      PopupMenuItem(
-                        enabled: showLocal && currentDir.path.isNotEmpty,
-                        value: "import",
-                        child: Row(
-                          children: [
-                            Icon(Icons.add_to_drive,
-                                color: Theme.of(context).iconTheme.color),
-                            SizedBox(width: 5),
-                            Text(translate("Add"))
-                          ],
-                        ),
-                      ),
-                    if (isAndroid && !AndroidDocuments.isPath(currentDir.path))
-                      PopupMenuItem(
-                        enabled: showLocal && currentDir.path.isNotEmpty,
-                        value: "import_folder",
-                        child: Row(
-                          children: [
-                            Icon(Icons.create_new_folder_outlined,
-                                color: Theme.of(context).iconTheme.color),
-                            SizedBox(width: 5),
-                            Text(translate("Import Folder"))
-                          ],
-                        ),
-                      ),
-                    if (isAndroid)
-                      PopupMenuItem(
-                        enabled: showLocal && currentDir.path.isNotEmpty,
-                        value: "export_logs",
-                        child: Row(
-                          children: [
-                            Icon(Icons.article_outlined,
-                                color: Theme.of(context).iconTheme.color),
-                            SizedBox(width: 5),
-                            Text(translate("Export Logs"))
-                          ],
-                        ),
-                      ),
-                    PopupMenuItem(
-                      enabled: currentDir.path != "/",
-                      child: Row(
-                        children: [
-                          Icon(Icons.check,
-                              color: Theme.of(context).iconTheme.color),
-                          SizedBox(width: 5),
-                          Text(translate("Multi Select"))
-                        ],
-                      ),
-                      value: "select",
-                    ),
-                    PopupMenuItem(
-                      enabled: currentDir.path != "/",
-                      child: Row(
-                        children: [
-                          Icon(Icons.folder_outlined,
-                              color: Theme.of(context).iconTheme.color),
-                          SizedBox(width: 5),
-                          Text(translate("Create Folder"))
-                        ],
-                      ),
-                      value: "folder",
-                    ),
-                    PopupMenuItem(
-                      enabled: currentDir.path != "/",
-                      child: Row(
-                        children: [
-                          Icon(
-                              currentOptions.showHidden
-                                  ? Icons.check_box_outlined
-                                  : Icons.check_box_outline_blank,
-                              color: Theme.of(context).iconTheme.color),
-                          SizedBox(width: 5),
-                          Text(translate("Show Hidden Files"))
-                        ],
-                      ),
-                      value: "hidden",
-                    )
-                  ];
-                },
-                onSelected: (v) {
-                  if (v == 'workspace' || v == 'choose_folder') {
-                    _changeLocalStorage(workspace: v == 'workspace');
-                  } else if (v == "refresh") {
-                    currentFileController.refresh();
-                  } else if (v == "import") {
-                    _importFiles();
-                  } else if (v == "import_folder") {
-                    _importFolder();
-                  } else if (v == "export_logs") {
-                    _exportLogs();
-                  } else if (v == "select") {
-                    model.localController.selectedItems.clear();
-                    model.remoteController.selectedItems.clear();
-                    selectMode.toggle(showLocal);
-                    setState(() {});
-                  } else if (v == "folder") {
-                    final name = TextEditingController();
-                    String? errorText;
-                    _ffi.dialogManager.show((setState, close, context) {
-                      name.addListener(() {
-                        if (errorText != null) {
-                          setState(() {
-                            errorText = null;
-                          });
-                        }
-                      });
-                      return CustomAlertDialog(
-                          title: Text(translate("Create Folder")),
-                          content: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              TextFormField(
-                                decoration: InputDecoration(
-                                  labelText:
-                                      translate("Please enter the folder name"),
-                                  errorText: errorText,
-                                ),
-                                controller: name,
-                              ).workaroundFreezeLinuxMint(),
-                            ],
-                          ),
-                          actions: [
-                            dialogButton("Cancel",
-                                onPressed: () => close(false), isOutline: true),
-                            dialogButton("OK", onPressed: () {
-                              if (name.value.text.isNotEmpty) {
-                                if (!PathUtil.validName(
-                                    name.value.text,
-                                    currentFileController
-                                        .options.value.isWindows)) {
-                                  setState(() {
-                                    errorText =
-                                        translate("Invalid folder name");
-                                  });
-                                  return;
-                                }
-                                currentFileController.createDir(PathUtil.join(
-                                    currentDir.path,
-                                    name.value.text,
-                                    currentOptions.isWindows));
-                                close();
-                              }
-                            })
-                          ]);
-                    });
-                  } else if (v == "hidden") {
-                    currentFileController.toggleShowHidden();
-                  }
-                }),
-          ],
-        ),
-        body: showLocal
-            ? FileManagerView(
-                controller: model.localController,
-                selectMode: selectMode,
-                peerVersion: _ffi.ffiModel.pi.version,
-              )
-            : FileManagerView(
-                controller: model.remoteController,
-                selectMode: selectMode,
-                peerVersion: _ffi.ffiModel.pi.version,
-              ),
-        bottomSheet: bottomSheet(),
-      ));
-
-  Widget? bottomSheet() {
-    return Obx(() {
-      final selectedItems = getActiveSelectedItems();
-      final jobTable = model.jobController.jobTable;
-
-      final localLabel = selectedItems?.isLocal == null
-          ? ""
-          : " [${selectedItems!.isLocal ? translate("Local") : translate("Remote")}]";
-      if (!(selectMode.value == SelectMode.none)) {
-        final selectedItemsLen =
-            "${selectedItems?.items.length ?? 0} ${translate("items")}";
-        if (selectedItems == null ||
-            selectedItems.items.isEmpty ||
-            selectMode.value.eq(showLocal)) {
-          return BottomSheetBody(
-              leading: Icon(Icons.check),
-              title: translate("Selected"),
-              text: selectedItemsLen + localLabel,
-              onCanceled: () {
-                selectedItems?.items.clear();
-                selectMode.value = SelectMode.none;
-                setState(() {});
-              },
-              actions: [
-                if (isAndroid &&
-                    !AndroidDocuments.isPath(currentDir.path) &&
-                    selectedItems?.isLocal == true &&
-                    selectedItems?.items.isNotEmpty == true) ...[
-                  if (selectedItems!.items.length == 1 &&
-                      selectedItems!.items.single.isFile)
-                    IconButton(
-                      tooltip: translate("Save as"),
-                      icon: Icon(Icons.save_alt),
-                      onPressed: () =>
-                          _exportFile(selectedItems!.items.single),
-                    )
-                  else
-                    IconButton(
-                      tooltip: translate("Export"),
-                      icon: Icon(Icons.drive_folder_upload),
-                      onPressed: () => _exportItems(selectedItems!),
-                    ),
-                ],
-                IconButton(
-                  icon: Icon(Icons.compare_arrows),
-                  onPressed: () => setState(() => showLocal = !showLocal),
-                ),
-                IconButton(
-                  icon: Icon(Icons.delete_forever),
-                  onPressed: selectedItems != null
-                      ? () async {
-                          if (selectedItems.items.isNotEmpty) {
-                            await currentFileController
-                                .removeAction(selectedItems);
-                            selectedItems.items.clear();
-                            selectMode.value = SelectMode.none;
-                          }
-                        }
-                      : null,
-                )
-              ]);
-        } else {
-          return BottomSheetBody(
-              leading: Icon(Icons.input),
-              title: translate("Paste here?"),
-              text: selectedItemsLen + localLabel,
-              onCanceled: () {
-                selectedItems.items.clear();
-                selectMode.value = SelectMode.none;
-                setState(() {});
-              },
-              actions: [
-                IconButton(
-                  icon: Icon(Icons.compare_arrows),
-                  onPressed: () => setState(() => showLocal = !showLocal),
-                ),
-                IconButton(
-                  icon: Icon(Icons.paste),
-                  onPressed: () {
-                    selectMode.value = SelectMode.none;
-                    final otherSide = showLocal
-                        ? model.remoteController
-                        : model.localController;
-                    final thisSideData =
-                        DirectoryData(currentDir, currentOptions);
-                    otherSide.sendFiles(selectedItems, thisSideData);
-                    selectedItems.items.clear();
-                    selectMode.value = SelectMode.none;
-                  },
-                )
-              ]);
-        }
-      }
-
-      if (jobTable.isEmpty) {
-        return Offstage();
-      }
-
-      // Find the first job that is in progress (the one actually transferring data)
-      // Rust backend processes jobs sequentially, so the first inProgress job is the active one
-      final activeJob = jobTable
-              .firstWhereOrNull((job) => job.state == JobState.inProgress) ??
-          jobTable.last;
-
-      switch (activeJob.state) {
-        case JobState.inProgress:
-          return BottomSheetBody(
-            leading: CircularProgressIndicator(),
-            title: translate("Waiting"),
-            text: "${readableFileSize(activeJob.speed)}/s",
-            onCanceled: () {
-              model.jobController.cancelJob(activeJob.id);
-              jobTable.clear();
-            },
-          );
-        case JobState.done:
-          return BottomSheetBody(
-            leading: Icon(Icons.check),
-            title: "${translate("Successful")}!",
-            text: activeJob.display(),
-            onCanceled: () => jobTable.clear(),
-          );
-        case JobState.error:
-          return BottomSheetBody(
-            leading: Icon(Icons.error),
-            title: "${translate("Error")}!",
-            text: "",
-            onCanceled: () => jobTable.clear(),
-          );
-        case JobState.none:
-          break;
-        case JobState.paused:
-          // TODO: Handle this case.
-          break;
-      }
-      return Offstage();
-    });
-  }
-
-  SelectedItems? getActiveSelectedItems() {
-    final localSelectedItems = model.localController.selectedItems;
-    final remoteSelectedItems = model.remoteController.selectedItems;
-
-    if (localSelectedItems.items.isNotEmpty &&
-        remoteSelectedItems.items.isNotEmpty) {
-      // assert unreachable
-      debugPrint("Wrong SelectedItems state, reset");
-      localSelectedItems.clear();
-      remoteSelectedItems.clear();
-    }
-
-    if (localSelectedItems.items.isEmpty && remoteSelectedItems.items.isEmpty) {
-      return null;
-    }
-
-    if (localSelectedItems.items.length > remoteSelectedItems.items.length) {
-      return localSelectedItems;
-    } else {
-      return remoteSelectedItems;
-    }
+            });
+          },
+          onClearRemoteSelection: () =>
+              setState(() => _selectedRemotePaths.clear()),
+          onDownloadRemoteSingle: (entry) => _downloadRemoteEntries([entry]),
+          onDownloadRemoteSelected: () {
+            final chosen = remoteDir.entries
+                .where((e) => _selectedRemotePaths.contains(e.path))
+                .toList(growable: false);
+            unawaited(_downloadRemoteEntries(chosen));
+          },
+          onRenameRemoteEntry: (entry) => _remote.renameAction(entry, false),
+          onDeleteRemoteEntry: (entry) {
+            final items = SelectedItems(isLocal: false)..add(entry);
+            unawaited(_remote.removeAction(items));
+          },
+          onDeleteRemoteSelected: _deleteSelectedRemoteEntries,
+          onCancelJob: (jobId) {
+            unawaited(model.jobController.cancelJob(jobId));
+          },
+          onClearFinishedJobs: () {
+            model.jobController.jobTable.removeWhere(
+              (j) =>
+                  j.type == JobType.transfer &&
+                  (j.state == JobState.done || j.state == JobState.error),
+            );
+          },
+          onRefreshReceived: () => unawaited(_refreshReceivedFiles()),
+          onOpenReceivedFolder: (folder) =>
+              unawaited(_openReceivedFolder(folder)),
+          onGoUpReceivedFolder: () => unawaited(_goUpReceivedFolder()),
+          onShareReceivedFile: (file) =>
+              unawaited(_shareOrExportReceivedFile(file)),
+          onDeleteReceivedFile: (file) => unawaited(_deleteReceivedFile(file)),
+        );
+      }),
+    );
   }
 }
 
-class FileManagerView extends StatefulWidget {
-  final FileController controller;
-  final Rx<SelectMode> selectMode;
-  final String? peerVersion;
+/// Pure presentation widget for UU-aligned mobile file transfer.
+///
+/// Split from [FileManagerPage] so all 3 tabs (发给电脑 / 从电脑下载 / 已接收),
+/// quick directory chips, progress cards, received folder navigation, and
+/// compact portrait/landscape viewports can be verified in headless tests.
+class MobileFileTransferView extends StatelessWidget {
+  final String peerName;
+  final bool isConnected;
+  final bool isDisconnected;
+  final bool isRemoteWindows;
+  final bool isIOSPlatform;
+  final MobileFileTransferTab activeTab;
+  final String remoteHomePath;
+  final String remoteCurrentPath;
+  final List<Entry> remoteEntries;
+  final bool remoteShowHidden;
+  final SortBy remoteSortBy;
+  final bool remoteCanGoBack;
+  final bool remoteNavBusy;
+  final Set<String> selectedRemotePaths;
+  final List<JobProgress> jobs;
+  final List<LocalReceivedFile> receivedFiles;
+  final String? receivedSubdirLabel;
 
-  FileManagerView({
-    required this.controller,
-    required this.selectMode,
-    this.peerVersion,
+  final VoidCallback onClose;
+  final ValueChanged<MobileFileTransferTab> onSelectTab;
+  final VoidCallback onSendPhotosAndVideos;
+  final VoidCallback onSendFiles;
+  final ValueChanged<RemoteQuickDir> onOpenQuickDir;
+  final ValueChanged<String> onOpenRemoteDir;
+  final VoidCallback onRemoteGoBack;
+  final VoidCallback onRemoteGoParent;
+  final VoidCallback onRemoteRefresh;
+  final VoidCallback onRemoteToggleHidden;
+  final ValueChanged<SortBy> onRemoteChangeSort;
+  final VoidCallback onRemoteCreateFolder;
+  final ValueChanged<Entry> onToggleSelectRemote;
+  final VoidCallback onClearRemoteSelection;
+  final ValueChanged<Entry> onDownloadRemoteSingle;
+  final VoidCallback onDownloadRemoteSelected;
+  final ValueChanged<Entry> onRenameRemoteEntry;
+  final ValueChanged<Entry> onDeleteRemoteEntry;
+  final VoidCallback onDeleteRemoteSelected;
+  final ValueChanged<int> onCancelJob;
+  final VoidCallback onClearFinishedJobs;
+  final VoidCallback onRefreshReceived;
+  final ValueChanged<LocalReceivedFile>? onOpenReceivedFolder;
+  final VoidCallback? onGoUpReceivedFolder;
+  final ValueChanged<LocalReceivedFile> onShareReceivedFile;
+  final ValueChanged<LocalReceivedFile> onDeleteReceivedFile;
+
+  const MobileFileTransferView({
+    super.key,
+    required this.peerName,
+    required this.isConnected,
+    this.isDisconnected = false,
+    required this.isRemoteWindows,
+    required this.isIOSPlatform,
+    required this.activeTab,
+    required this.remoteHomePath,
+    required this.remoteCurrentPath,
+    required this.remoteEntries,
+    required this.remoteShowHidden,
+    required this.remoteSortBy,
+    required this.remoteCanGoBack,
+    required this.remoteNavBusy,
+    required this.selectedRemotePaths,
+    required this.jobs,
+    required this.receivedFiles,
+    this.receivedSubdirLabel,
+    required this.onClose,
+    required this.onSelectTab,
+    required this.onSendPhotosAndVideos,
+    required this.onSendFiles,
+    required this.onOpenQuickDir,
+    required this.onOpenRemoteDir,
+    required this.onRemoteGoBack,
+    required this.onRemoteGoParent,
+    required this.onRemoteRefresh,
+    required this.onRemoteToggleHidden,
+    required this.onRemoteChangeSort,
+    required this.onRemoteCreateFolder,
+    required this.onToggleSelectRemote,
+    required this.onClearRemoteSelection,
+    required this.onDownloadRemoteSingle,
+    required this.onDownloadRemoteSelected,
+    required this.onRenameRemoteEntry,
+    required this.onDeleteRemoteEntry,
+    required this.onDeleteRemoteSelected,
+    required this.onCancelJob,
+    required this.onClearFinishedJobs,
+    required this.onRefreshReceived,
+    this.onOpenReceivedFolder,
+    this.onGoUpReceivedFolder,
+    required this.onShareReceivedFile,
+    required this.onDeleteReceivedFile,
+  });
+
+  static const _bg = Color(0xFF0E1017);
+  static const _surface = Color(0xFF171B26);
+  static const _surfaceAlt = Color(0xFF1E2433);
+  static const _accent = Color(0xFF3B82F6);
+  static const _green = Color(0xFF22C55E);
+  static const _amber = Color(0xFFF59E0B);
+  static const _danger = Color(0xFFFF6B7A);
+
+  int get _activeTransferCount => jobs
+      .where((j) => j.state == JobState.inProgress || j.state == JobState.none)
+      .length;
+
+  @override
+  Widget build(BuildContext context) {
+    final quickDirs = resolveRemoteQuickDirs(
+      homePath: remoteHomePath,
+      isWindows: isRemoteWindows,
+    );
+    final shortTarget = formatRemoteDirShortLabel(
+      currentPath: remoteCurrentPath,
+      homePath: remoteHomePath,
+      isWindows: isRemoteWindows,
+    );
+
+    return Scaffold(
+      backgroundColor: _bg,
+      body: SafeArea(
+        child: Column(
+          children: [
+            _buildHeader(),
+            _buildTabBar(),
+            Expanded(
+              child: IndexedStack(
+                index: activeTab.index,
+                children: [
+                  _buildSendTab(quickDirs, shortTarget),
+                  _buildDownloadTab(quickDirs),
+                  _buildReceivedTab(),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeader() {
+    final Color statusDotColor;
+    final String statusText;
+    if (isDisconnected) {
+      statusDotColor = _danger;
+      statusText = '文件通道已断开';
+    } else if (isConnected) {
+      statusDotColor = _green;
+      statusText = '文件通道已连接';
+    } else {
+      statusDotColor = _amber;
+      statusText = '正在连接电脑…';
+    }
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(6, 6, 12, 6),
+      decoration: BoxDecoration(
+        color: _bg,
+        border: Border(
+          bottom: BorderSide(color: Colors.white.withOpacity(0.07), width: 0.7),
+        ),
+      ),
+      child: Row(
+        children: [
+          IconButton(
+            key: const ValueKey('ft-back-btn'),
+            icon: const Icon(Icons.arrow_back_ios_new_rounded,
+                color: Colors.white, size: 19),
+            onPressed: onClose,
+            tooltip: '返回',
+          ),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  peerName.isNotEmpty ? peerName : '文件传输',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Row(
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: statusDotColor,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        statusText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: isDisconnected
+                              ? const Color(0xFFFF9AA4)
+                              : Colors.white.withOpacity(0.62),
+                          fontSize: 11.5,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          if (_activeTransferCount > 0) ...[
+            const SizedBox(width: 6),
+            InkWell(
+              onTap: () => onSelectTab(MobileFileTransferTab.receivedAndJobs),
+              borderRadius: BorderRadius.circular(999),
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  color: _accent.withOpacity(0.18),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: _accent.withOpacity(0.45)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const SizedBox(
+                      width: 11,
+                      height: 11,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.8,
+                        color: Color(0xFF93C5FD),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '传输中 $_activeTransferCount',
+                      style: const TextStyle(
+                        color: Color(0xFF93C5FD),
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTabBar() {
+    Widget tabItem({
+      required Key key,
+      required MobileFileTransferTab tab,
+      required IconData icon,
+      required String label,
+      int badge = 0,
+    }) {
+      final selected = activeTab == tab;
+      return Expanded(
+        child: InkWell(
+          key: key,
+          onTap: () => onSelectTab(tab),
+          borderRadius: BorderRadius.circular(10),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
+            decoration: BoxDecoration(
+              color: selected ? _accent : Colors.transparent,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(
+                  icon,
+                  size: 15,
+                  color:
+                      selected ? Colors.white : Colors.white.withOpacity(0.68),
+                ),
+                const SizedBox(width: 4),
+                Flexible(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      badge > 0 ? '$label ($badge)' : label,
+                      maxLines: 1,
+                      style: TextStyle(
+                        color: selected
+                            ? Colors.white
+                            : Colors.white.withOpacity(0.75),
+                        fontSize: 12.5,
+                        fontWeight:
+                            selected ? FontWeight.w600 : FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+      child: Container(
+        padding: const EdgeInsets.all(3),
+        decoration: BoxDecoration(
+          color: _surface,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.white.withOpacity(0.08), width: 0.7),
+        ),
+        child: Row(
+          children: [
+            tabItem(
+              key: const ValueKey('ft-tab-send'),
+              tab: MobileFileTransferTab.sendToComputer,
+              icon: Icons.upload_rounded,
+              label: '发给电脑',
+            ),
+            tabItem(
+              key: const ValueKey('ft-tab-download'),
+              tab: MobileFileTransferTab.downloadFromComputer,
+              icon: Icons.download_rounded,
+              label: '从电脑下载',
+            ),
+            tabItem(
+              key: const ValueKey('ft-tab-received'),
+              tab: MobileFileTransferTab.receivedAndJobs,
+              icon: Icons.folder_special_rounded,
+              label: '已接收',
+              badge: _activeTransferCount > 0
+                  ? _activeTransferCount
+                  : receivedFiles.length,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSendTab(List<RemoteQuickDir> quickDirs, String shortTarget) {
+    final uploadJobs = jobs.reversed.take(6).toList(growable: false);
+    final canUpload = isConnected &&
+        !isDisconnected &&
+        !(isRemoteWindows && remoteCurrentPath.trim() == '/');
+
+    return ListView(
+      key: const ValueKey('ft-page-send'),
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 20),
+      children: [
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: _surface,
+            borderRadius: BorderRadius.circular(14),
+            border:
+                Border.all(color: Colors.white.withOpacity(0.08), width: 0.8),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.computer_rounded,
+                      size: 15, color: Colors.white.withOpacity(0.7)),
+                  const SizedBox(width: 6),
+                  Text(
+                    '电脑接收位置',
+                    style: TextStyle(
+                      color: Colors.white.withOpacity(0.68),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  const Spacer(),
+                  InkWell(
+                    key: const ValueKey('ft-change-target-dir-btn'),
+                    onTap: () =>
+                        onSelectTab(MobileFileTransferTab.downloadFromComputer),
+                    borderRadius: BorderRadius.circular(6),
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '浏览目录',
+                            style: TextStyle(
+                              color: Color(0xFF60A5FA),
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          Icon(Icons.chevron_right_rounded,
+                              size: 16, color: Color(0xFF60A5FA)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                isDisconnected
+                    ? '连接已断开，请返回重新进入'
+                    : (isConnected
+                        ? '$shortTarget · $remoteCurrentPath'
+                        : '等待电脑返回默认目录…'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (quickDirs.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    for (final q in quickDirs)
+                      _buildQuickDirChip(q, keyPrefix: 'ft-quick-dir-send'),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: _buildPrimarySendCard(
+                key: const ValueKey('ft-send-media-btn'),
+                icon: Icons.photo_library_rounded,
+                gradient: const [Color(0xFF3B82F6), Color(0xFF2563EB)],
+                title: '发送照片 & 视频',
+                subtitle: '从手机相册批量多选',
+                enabled: canUpload,
+                onTap: onSendPhotosAndVideos,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _buildPrimarySendCard(
+                key: const ValueKey('ft-send-files-btn'),
+                icon: Icons.description_rounded,
+                gradient: const [Color(0xFF0EA5E9), Color(0xFF0284C7)],
+                title: '发送文件',
+                subtitle: isIOSPlatform ? '从「文件」App 选取' : '从手机存储选取任意文件',
+                enabled: canUpload,
+                onTap: onSendFiles,
+              ),
+            ),
+          ],
+        ),
+        if (isDisconnected) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: _danger.withOpacity(0.12),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: _danger.withOpacity(0.35)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.link_off_rounded, size: 16, color: _danger),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '文件传输连接已断开，请返回后重新打开「传文件」',
+                    style: TextStyle(
+                      color: Colors.white.withOpacity(0.86),
+                      fontSize: 12.5,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ] else if (!isConnected) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: _amber.withOpacity(0.12),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: _amber.withOpacity(0.32)),
+            ),
+            child: Row(
+              children: [
+                const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: _amber,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    '正在建立文件传输通道，连接完成后即可立即发送…',
+                    style: TextStyle(
+                      color: Colors.white.withOpacity(0.86),
+                      fontSize: 12.5,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        if (uploadJobs.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              Text(
+                '最近传输',
+                style: TextStyle(
+                  color: Colors.white.withOpacity(0.75),
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const Spacer(),
+              InkWell(
+                onTap: () => onSelectTab(MobileFileTransferTab.receivedAndJobs),
+                child: const Text(
+                  '查看全部',
+                  style: TextStyle(color: Color(0xFF60A5FA), fontSize: 12),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          for (final job in uploadJobs) ...[
+            _buildJobCard(job, keyPrefix: 'ft-send-job'),
+            const SizedBox(height: 8),
+          ],
+        ],
+      ],
+    );
+  }
+
+  Widget _buildPrimarySendCard({
+    required Key key,
+    required IconData icon,
+    required List<Color> gradient,
+    required String title,
+    required String subtitle,
+    required bool enabled,
+    required VoidCallback onTap,
+  }) {
+    return Opacity(
+      opacity: enabled ? 1.0 : 0.48,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          key: key,
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(16),
+          child: Ink(
+            padding: const EdgeInsets.fromLTRB(12, 16, 12, 15),
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  gradient[0].withOpacity(0.24),
+                  _surface,
+                ],
+              ),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: gradient[0].withOpacity(0.45),
+                width: 1.0,
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(colors: gradient),
+                    borderRadius: BorderRadius.circular(11),
+                  ),
+                  child: Icon(icon, color: Colors.white, size: 22),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: Colors.white.withOpacity(0.60),
+                    fontSize: 11.5,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildQuickDirChip(
+    RemoteQuickDir quick, {
+    required String keyPrefix,
+  }) {
+    final active = normalizeRemotePathForCompare(
+          remoteCurrentPath,
+          isWindows: isRemoteWindows,
+        ) ==
+        normalizeRemotePathForCompare(
+          quick.path,
+          isWindows: isRemoteWindows,
+        );
+    final IconData icon;
+    switch (quick.id) {
+      case 'desktop':
+        icon = Icons.desktop_mac_outlined;
+        break;
+      case 'downloads':
+        icon = Icons.download_for_offline_outlined;
+        break;
+      case 'drives':
+        icon = Icons.storage_rounded;
+        break;
+      default:
+        icon = Icons.home_outlined;
+    }
+
+    return InkWell(
+      key: ValueKey('$keyPrefix-${quick.id}'),
+      onTap: isConnected && !isDisconnected ? () => onOpenQuickDir(quick) : null,
+      borderRadius: BorderRadius.circular(999),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: active ? _accent.withOpacity(0.22) : _surfaceAlt,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: active
+                ? _accent.withOpacity(0.75)
+                : Colors.white.withOpacity(0.1),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 14,
+              color: active
+                  ? const Color(0xFF93C5FD)
+                  : Colors.white.withOpacity(0.75),
+            ),
+            const SizedBox(width: 5),
+            Text(
+              quick.label,
+              style: TextStyle(
+                color: active
+                    ? const Color(0xFFDBEAFE)
+                    : Colors.white.withOpacity(0.86),
+                fontSize: 12,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDownloadTab(List<RemoteQuickDir> quickDirs) {
+    final selectedCount = selectedRemotePaths.length;
+    final canNavigate = isConnected && !isDisconnected;
+    final canGoBack = remoteCanGoBack && canNavigate;
+    return Column(
+      key: const ValueKey('ft-page-download'),
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (quickDirs.isNotEmpty)
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (var i = 0; i < quickDirs.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 8),
+                        _buildQuickDirChip(
+                          quickDirs[i],
+                          keyPrefix: 'ft-quick-dir-dl',
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              const SizedBox(height: 8),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: _surface,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: Colors.white.withOpacity(0.08),
+                    width: 0.7,
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    IconButton(
+                      key: const ValueKey('ft-remote-back-btn'),
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints:
+                          const BoxConstraints(minWidth: 32, minHeight: 32),
+                      icon: Icon(
+                        Icons.arrow_back_rounded,
+                        size: 18,
+                        color: canGoBack
+                            ? Colors.white
+                            : Colors.white.withOpacity(0.28),
+                      ),
+                      onPressed: canGoBack ? onRemoteGoBack : null,
+                      tooltip: '返回上级历史',
+                    ),
+                    IconButton(
+                      key: const ValueKey('ft-remote-parent-btn'),
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints:
+                          const BoxConstraints(minWidth: 32, minHeight: 32),
+                      icon: Icon(
+                        Icons.arrow_upward_rounded,
+                        size: 18,
+                        color: canNavigate
+                            ? Colors.white70
+                            : Colors.white.withOpacity(0.28),
+                      ),
+                      onPressed: canNavigate ? onRemoteGoParent : null,
+                      tooltip: '上一级目录',
+                    ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: Text(
+                        isDisconnected
+                            ? '文件通道已断开'
+                            : (remoteCurrentPath.isNotEmpty
+                                ? remoteCurrentPath
+                                : '正在读取电脑目录…'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Colors.white.withOpacity(0.86),
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+                    PopupMenuButton<String>(
+                      enabled: canNavigate,
+                      icon: Icon(
+                        Icons.more_horiz_rounded,
+                        color: canNavigate
+                            ? Colors.white70
+                            : Colors.white.withOpacity(0.28),
+                        size: 19,
+                      ),
+                      color: const Color(0xFF1F2433),
+                      onSelected: (v) {
+                        if (v == 'refresh') {
+                          onRemoteRefresh();
+                        } else if (v == 'new_folder') {
+                          onRemoteCreateFolder();
+                        } else if (v == 'hidden') {
+                          onRemoteToggleHidden();
+                        } else if (v == 'use_for_upload') {
+                          onSelectTab(MobileFileTransferTab.sendToComputer);
+                        } else if (v.startsWith('sort_')) {
+                          final name = v.substring(5);
+                          final s = SortBy.values.firstWhere(
+                            (e) => e.name == name,
+                            orElse: () => SortBy.name,
+                          );
+                          onRemoteChangeSort(s);
+                        }
+                      },
+                      itemBuilder: (_) => [
+                        const PopupMenuItem(
+                          value: 'use_for_upload',
+                          child: Text('设为手机上传目标目录',
+                              style: TextStyle(color: Color(0xFF93C5FD))),
+                        ),
+                        const PopupMenuItem(
+                          value: 'refresh',
+                          child: Text('刷新目录',
+                              style: TextStyle(color: Colors.white)),
+                        ),
+                        const PopupMenuItem(
+                          value: 'new_folder',
+                          child: Text('新建文件夹',
+                              style: TextStyle(color: Colors.white)),
+                        ),
+                        PopupMenuItem(
+                          value: 'hidden',
+                          child: Text(
+                            remoteShowHidden ? '隐藏系统隐藏文件' : '显示隐藏文件',
+                            style: const TextStyle(color: Colors.white),
+                          ),
+                        ),
+                        const PopupMenuDivider(),
+                        PopupMenuItem(
+                          value: 'sort_name',
+                          child: Text(
+                            '按名称排序${remoteSortBy == SortBy.name ? " ✓" : ""}',
+                            style: const TextStyle(color: Colors.white),
+                          ),
+                        ),
+                        PopupMenuItem(
+                          value: 'sort_modified',
+                          child: Text(
+                            '按修改时间排序${remoteSortBy == SortBy.modified ? " ✓" : ""}',
+                            style: const TextStyle(color: Colors.white),
+                          ),
+                        ),
+                        PopupMenuItem(
+                          value: 'sort_size',
+                          child: Text(
+                            '按大小排序${remoteSortBy == SortBy.size ? " ✓" : ""}',
+                            style: const TextStyle(color: Colors.white),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (remoteNavBusy)
+          const LinearProgressIndicator(
+            minHeight: 2,
+            color: _accent,
+            backgroundColor: Colors.transparent,
+          ),
+        Expanded(
+          child: isDisconnected
+              ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.link_off_rounded,
+                          size: 38, color: _danger),
+                      const SizedBox(height: 10),
+                      Text(
+                        '文件传输连接已断开，请返回重试',
+                        style: TextStyle(
+                          color: Colors.white.withOpacity(0.72),
+                          fontSize: 13,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : !isConnected
+                  ? Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const CircularProgressIndicator(color: _accent),
+                          const SizedBox(height: 12),
+                          Text(
+                            '正在连接远程电脑文件系统…',
+                            style: TextStyle(
+                              color: Colors.white.withOpacity(0.68),
+                              fontSize: 13,
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  : remoteEntries.isEmpty
+                      ? Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.folder_open_rounded,
+                                  size: 40,
+                                  color: Colors.white.withOpacity(0.28)),
+                              const SizedBox(height: 8),
+                              Text(
+                                '当前目录为空',
+                                style: TextStyle(
+                                  color: Colors.white.withOpacity(0.58),
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      : ListView.separated(
+                          padding: EdgeInsets.fromLTRB(
+                              12, 2, 12, selectedCount > 0 ? 16 : 18),
+                          itemCount: remoteEntries.length,
+                          separatorBuilder: (_, __) =>
+                              const SizedBox(height: 6),
+                          itemBuilder: (ctx, idx) =>
+                              _buildRemoteEntryTile(remoteEntries[idx]),
+                        ),
+        ),
+        if (selectedCount > 0 && !isDisconnected)
+          _buildDownloadSelectionBar(selectedCount),
+      ],
+    );
+  }
+
+  Widget _buildRemoteEntryTile(Entry entry) {
+    final selected = selectedRemotePaths.contains(entry.path);
+    final category = entry.isFile
+        ? classifyFileCategory(entry.name)
+        : MobileFileCategory.other;
+
+    return Material(
+      color: selected ? _accent.withOpacity(0.16) : _surface,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () {
+          if (entry.isDirectory || entry.isDrive) {
+            onOpenRemoteDir(entry.path);
+          } else {
+            onToggleSelectRemote(entry);
+          }
+        },
+        onLongPress:
+            entry.isDrive ? null : () => onToggleSelectRemote(entry),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: selected
+                  ? _accent.withOpacity(0.70)
+                  : Colors.white.withOpacity(0.06),
+              width: 0.8,
+            ),
+          ),
+          child: Row(
+            children: [
+              if (!entry.isDrive && (entry.isFile || selected))
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: Icon(
+                    selected
+                        ? Icons.check_circle_rounded
+                        : Icons.radio_button_unchecked_rounded,
+                    size: 20,
+                    color: selected
+                        ? _accent
+                        : Colors.white.withOpacity(0.32),
+                  ),
+                ),
+              _buildEntryLeadingIcon(
+                isDrive: entry.isDrive,
+                isDir: entry.isDirectory,
+                category: category,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      entry.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    if (!entry.isDrive) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        entry.isFile
+                            ? '${formatTransferBytes(entry.size)} · ${_formatTimestamp(entry.lastModified())}'
+                            : '文件夹 · 长按可多选下载',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Colors.white.withOpacity(0.50),
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (entry.isFile)
+                IconButton(
+                  key: ValueKey('ft-dl-single-${entry.name}'),
+                  visualDensity: VisualDensity.compact,
+                  tooltip: '下载到手机',
+                  icon: const Icon(Icons.download_rounded,
+                      color: Color(0xFF60A5FA), size: 20),
+                  onPressed: () => onDownloadRemoteSingle(entry),
+                )
+              else if (entry.isDirectory || entry.isDrive)
+                Icon(Icons.chevron_right_rounded,
+                    color: Colors.white.withOpacity(0.38), size: 20),
+              if (!entry.isDrive)
+                PopupMenuButton<String>(
+                  padding: EdgeInsets.zero,
+                  icon: Icon(Icons.more_vert_rounded,
+                      color: Colors.white.withOpacity(0.48), size: 18),
+                  color: const Color(0xFF1F2433),
+                  onSelected: (action) {
+                    if (action == 'download') {
+                      onDownloadRemoteSingle(entry);
+                    } else if (action == 'rename') {
+                      onRenameRemoteEntry(entry);
+                    } else if (action == 'delete') {
+                      onDeleteRemoteEntry(entry);
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    const PopupMenuItem(
+                      value: 'download',
+                      child: Text('下载到手机',
+                          style: TextStyle(color: Color(0xFF93C5FD))),
+                    ),
+                    const PopupMenuItem(
+                      value: 'rename',
+                      child:
+                          Text('重命名', style: TextStyle(color: Colors.white)),
+                    ),
+                    const PopupMenuItem(
+                      value: 'delete',
+                      child: Text('删除', style: TextStyle(color: _danger)),
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDownloadSelectionBar(int count) {
+    return Container(
+      key: const ValueKey('ft-download-action-bar'),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      decoration: BoxDecoration(
+        color: const Color(0xFF141824),
+        border: Border(
+          top: BorderSide(color: Colors.white.withOpacity(0.10), width: 0.8),
+        ),
+      ),
+      child: Row(
+        children: [
+          IconButton(
+            key: const ValueKey('ft-download-cancel-btn'),
+            tooltip: '取消选择',
+            icon: const Icon(Icons.close_rounded, color: Colors.white70),
+            onPressed: onClearRemoteSelection,
+          ),
+          IconButton(
+            key: const ValueKey('ft-download-delete-btn'),
+            tooltip: '删除选中',
+            icon: const Icon(Icons.delete_outline_rounded, color: _danger),
+            onPressed: onDeleteRemoteSelected,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: ElevatedButton.icon(
+              key: const ValueKey('ft-download-selected-btn'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _accent,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 11),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(11),
+                ),
+              ),
+              onPressed: onDownloadRemoteSelected,
+              icon: const Icon(Icons.download_rounded, size: 18),
+              label: Text(
+                '下载到手机 ($count)',
+                style: const TextStyle(
+                    fontSize: 13.5, fontWeight: FontWeight.w600),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildReceivedTab() {
+    final reversedJobs = jobs.reversed.toList(growable: false);
+    final hasFinishedJobs = reversedJobs
+        .any((j) => j.state == JobState.done || j.state == JobState.error);
+
+    return ListView(
+      key: const ValueKey('ft-page-received'),
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+      children: [
+        if (reversedJobs.isNotEmpty) ...[
+          Row(
+            children: [
+              Text(
+                '传输队列 (${reversedJobs.length})',
+                style: TextStyle(
+                  color: Colors.white.withOpacity(0.78),
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const Spacer(),
+              if (hasFinishedJobs)
+                InkWell(
+                  key: const ValueKey('ft-clear-finished-btn'),
+                  onTap: onClearFinishedJobs,
+                  child: Text(
+                    '清空已完成',
+                    style: TextStyle(
+                      color: Colors.white.withOpacity(0.55),
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          for (final job in reversedJobs) ...[
+            _buildJobCard(job, keyPrefix: 'ft-job'),
+            const SizedBox(height: 8),
+          ],
+          const SizedBox(height: 10),
+        ],
+        Row(
+          children: [
+            Text(
+              '手机已接收 (${receivedFiles.length})',
+              style: TextStyle(
+                color: Colors.white.withOpacity(0.78),
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const Spacer(),
+            InkWell(
+              onTap: onRefreshReceived,
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.refresh_rounded,
+                      size: 14, color: Color(0xFF60A5FA)),
+                  SizedBox(width: 3),
+                  Text('刷新',
+                      style:
+                          TextStyle(color: Color(0xFF60A5FA), fontSize: 12)),
+                ],
+              ),
+            ),
+          ],
+        ),
+        if (receivedSubdirLabel != null) ...[
+          const SizedBox(height: 8),
+          InkWell(
+            key: const ValueKey('ft-received-go-up-btn'),
+            onTap: onGoUpReceivedFolder,
+            borderRadius: BorderRadius.circular(10),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: _surfaceAlt,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: Colors.white.withOpacity(0.08),
+                  width: 0.7,
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.arrow_back_rounded,
+                      size: 15, color: Color(0xFF93C5FD)),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '返回上一级 · $receivedSubdirLabel',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Color(0xFFDBEAFE),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ] else if (isIOSPlatform) ...[
+          const SizedBox(height: 4),
+          Text(
+            '可在下方一键存入相册/转发，也可在系统「文件」App → 我的 iPhone → KapiDesk 查看',
+            style: TextStyle(
+              color: Colors.white.withOpacity(0.48),
+              fontSize: 11,
+            ),
+          ),
+        ],
+        const SizedBox(height: 8),
+        if (receivedFiles.isEmpty)
+          Container(
+            padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 16),
+            decoration: BoxDecoration(
+              color: _surface,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                  color: Colors.white.withOpacity(0.06), width: 0.8),
+            ),
+            child: Column(
+              children: [
+                Icon(Icons.inbox_rounded,
+                    size: 36, color: Colors.white.withOpacity(0.28)),
+                const SizedBox(height: 8),
+                Text(
+                  receivedSubdirLabel != null
+                      ? '该文件夹内没有文件'
+                      : '还没有从电脑下载的文件',
+                  style: TextStyle(
+                    color: Colors.white.withOpacity(0.68),
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                if (receivedSubdirLabel == null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    '切换到「从电脑下载」勾选文件后即可高速传到手机',
+                    style: TextStyle(
+                      color: Colors.white.withOpacity(0.44),
+                      fontSize: 11.5,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          )
+        else
+          for (final file in receivedFiles) ...[
+            _buildReceivedFileCard(file),
+            const SizedBox(height: 8),
+          ],
+      ],
+    );
+  }
+
+  Widget _buildJobCard(JobProgress job, {required String keyPrefix}) {
+    final isUpload = !job.isRemoteToLocal;
+    final inProgress =
+        job.state == JobState.inProgress || job.state == JobState.none;
+    final isError = job.state == JobState.error;
+    final isCanceled = job.state == JobState.done && job.err == 'cancel';
+    final statusColor = isError
+        ? _danger
+        : (inProgress
+            ? const Color(0xFF60A5FA)
+            : (isCanceled ? Colors.white54 : _green));
+    final progressVal = job.totalSize > 0
+        ? job.percent.clamp(0.0, 1.0)
+        : (inProgress ? null : 1.0);
+    final labelName = displayTransferFileName(
+      job.fileName.isNotEmpty ? job.fileName : job.jobName,
+    );
+
+    return Container(
+      key: ValueKey('$keyPrefix-${job.id}'),
+      padding: const EdgeInsets.all(11),
+      decoration: BoxDecoration(
+        color: _surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: isError
+              ? _danger.withOpacity(0.35)
+              : Colors.white.withOpacity(0.07),
+          width: 0.8,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: (isUpload ? _accent : const Color(0xFF10B981))
+                      .withOpacity(0.18),
+                  borderRadius: BorderRadius.circular(5),
+                ),
+                child: Text(
+                  isUpload ? '发给电脑' : '下载到手机',
+                  style: TextStyle(
+                    color: isUpload
+                        ? const Color(0xFF93C5FD)
+                        : const Color(0xFF6EE7B7),
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  labelName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+              if (inProgress)
+                InkWell(
+                  key: ValueKey('$keyPrefix-cancel-${job.id}'),
+                  onTap: () => onCancelJob(job.id),
+                  borderRadius: BorderRadius.circular(6),
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    child: Text(
+                      '取消',
+                      style: TextStyle(color: _danger, fontSize: 12),
+                    ),
+                  ),
+                )
+              else
+                Icon(
+                  isError
+                      ? Icons.error_outline_rounded
+                      : (isCanceled
+                          ? Icons.cancel_outlined
+                          : Icons.check_circle_rounded),
+                  size: 17,
+                  color: statusColor,
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          if (inProgress) ...[
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: progressVal,
+                minHeight: 4,
+                backgroundColor: Colors.white.withOpacity(0.08),
+                color: _accent,
+              ),
+            ),
+            const SizedBox(height: 5),
+          ],
+          Text(
+            formatJobStatusLine(job),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: isError
+                  ? const Color(0xFFFF9AA4)
+                  : Colors.white.withOpacity(0.62),
+              fontSize: 11.5,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildReceivedFileCard(LocalReceivedFile file) {
+    final actionLabel = file.isDirectory
+        ? (isIOSPlatform ? '打开' : '导出')
+        : (isIOSPlatform ? '保存/分享' : '保存');
+
+    return Material(
+      color: _surface,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: file.isDirectory
+            ? () => onOpenReceivedFolder?.call(file)
+            : null,
+        child: Container(
+          key: ValueKey('ft-received-${file.name}'),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            border:
+                Border.all(color: Colors.white.withOpacity(0.07), width: 0.8),
+          ),
+          child: Row(
+            children: [
+              _buildEntryLeadingIcon(
+                isDrive: false,
+                isDir: file.isDirectory,
+                category: file.category,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      file.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      file.isDirectory
+                          ? '文件夹 · ${_formatTimestamp(file.modified)}'
+                          : '${formatTransferBytes(file.size)} · ${_formatTimestamp(file.modified)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: Colors.white.withOpacity(0.50),
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              InkWell(
+                key: ValueKey('ft-share-${file.name}'),
+                onTap: () => onShareReceivedFile(file),
+                borderRadius: BorderRadius.circular(8),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: _accent.withOpacity(0.18),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: _accent.withOpacity(0.45)),
+                  ),
+                  child: Text(
+                    actionLabel,
+                    style: const TextStyle(
+                      color: Color(0xFF93C5FD),
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+              IconButton(
+                key: ValueKey('ft-delete-received-${file.name}'),
+                visualDensity: VisualDensity.compact,
+                icon: Icon(Icons.delete_outline_rounded,
+                    size: 18, color: Colors.white.withOpacity(0.50)),
+                onPressed: () => onDeleteReceivedFile(file),
+                tooltip: '删除',
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEntryLeadingIcon({
+    required bool isDrive,
+    required bool isDir,
+    required MobileFileCategory category,
+  }) {
+    final IconData icon;
+    final Color color;
+    if (isDrive) {
+      icon = Icons.storage_rounded;
+      color = const Color(0xFF94A3B8);
+    } else if (isDir) {
+      icon = Icons.folder_rounded;
+      color = const Color(0xFFF59E0B);
+    } else {
+      switch (category) {
+        case MobileFileCategory.image:
+          icon = Icons.image_rounded;
+          color = const Color(0xFF38BDF8);
+          break;
+        case MobileFileCategory.video:
+          icon = Icons.videocam_rounded;
+          color = const Color(0xFFA78BFA);
+          break;
+        case MobileFileCategory.audio:
+          icon = Icons.audiotrack_rounded;
+          color = const Color(0xFFFB7185);
+          break;
+        case MobileFileCategory.archive:
+          icon = Icons.folder_zip_rounded;
+          color = const Color(0xFFFBBF24);
+          break;
+        case MobileFileCategory.document:
+          icon = Icons.description_rounded;
+          color = const Color(0xFF60A5FA);
+          break;
+        case MobileFileCategory.other:
+          icon = Icons.insert_drive_file_rounded;
+          color = const Color(0xFF94A3B8);
+          break;
+      }
+    }
+    return Container(
+      width: 36,
+      height: 36,
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.15),
+        borderRadius: BorderRadius.circular(9),
+      ),
+      child: Icon(icon, color: color, size: 20),
+    );
+  }
+
+  String _formatTimestamp(DateTime dt) {
+    String two(int n) => n < 10 ? '0$n' : '$n';
+    return '${two(dt.month)}-${two(dt.day)} ${two(dt.hour)}:${two(dt.minute)}';
+  }
+}
+
+/// Stateful dialog that owns its [TextEditingController] lifecycle so the
+/// controller is disposed in [State.dispose] only after the dialog route's
+/// exit transition finishes unmounting the [TextField].
+@visibleForTesting
+class CreateRemoteFolderDialog extends StatefulWidget {
+  final bool isRemoteWindows;
+  final Set<String> existingNames;
+
+  const CreateRemoteFolderDialog({
+    super.key,
+    required this.isRemoteWindows,
+    required this.existingNames,
   });
 
   @override
-  State<StatefulWidget> createState() => _FileManagerViewState();
+  State<CreateRemoteFolderDialog> createState() =>
+      _CreateRemoteFolderDialogState();
 }
 
-class _FileManagerViewState extends State<FileManagerView> {
-  final _listScrollController = ScrollController();
-  final _breadCrumbScroller = ScrollController();
-  late final ascending = Rx<bool>(controller.sortAscending);
-
-  bool get isLocal => widget.controller.isLocal;
-  FileController get controller => widget.controller;
-  SelectedItems get _selectedItems => widget.controller.selectedItems;
+class _CreateRemoteFolderDialogState extends State<CreateRemoteFolderDialog> {
+  final TextEditingController _nameCtrl = TextEditingController();
+  String? _errorText;
 
   @override
-  void initState() {
-    super.initState();
-    controller.directory.listen((e) => breadCrumbScrollToEnd());
+  void dispose() {
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final raw = _nameCtrl.text.trim();
+    if (raw.isEmpty ||
+        raw == '.' ||
+        raw == '..' ||
+        !PathUtil.validName(raw, widget.isRemoteWindows)) {
+      setState(() => _errorText = '文件夹名称不合法');
+      return;
+    }
+    final compareKey = widget.isRemoteWindows ? raw.toLowerCase() : raw;
+    if (widget.existingNames.contains(compareKey)) {
+      setState(() => _errorText = '当前目录已存在同名项');
+      return;
+    }
+    Navigator.of(context).pop(raw);
   }
 
   @override
   Widget build(BuildContext context) {
-    return Column(children: [
-      headTools(),
-      Expanded(child: Obx(() {
-        final entries = controller.directory.value.entries;
-        return ListView.builder(
-          controller: _listScrollController,
-          itemCount: entries.length + 1,
-          itemBuilder: (context, index) {
-            if (index >= entries.length) {
-              return listTail();
-            }
-            var selected = false;
-            if (widget.selectMode.value != SelectMode.none) {
-              selected = _selectedItems.items.contains(entries[index]);
-            }
-
-            final sizeStr = entries[index].isFile
-                ? readableFileSize(entries[index].size.toDouble())
-                : "";
-
-            final showCheckBox = () {
-              return widget.selectMode.value != SelectMode.none &&
-                  widget.selectMode.value.eq(controller.selectedItems.isLocal);
-            }();
-            return Card(
-              child: ListTile(
-                leading: entries[index].isDrive
-                    ? Padding(
-                        padding: EdgeInsets.symmetric(vertical: 8),
-                        child: Image(
-                            image: iconHardDrive,
-                            fit: BoxFit.scaleDown,
-                            color: Theme.of(context)
-                                .iconTheme
-                                .color
-                                ?.withOpacity(0.7)))
-                    : Icon(
-                        entries[index].isFile
-                            ? Icons.feed_outlined
-                            : Icons.folder,
-                        size: 40),
-                title: Text(entries[index].name),
-                selected: selected,
-                subtitle: entries[index].isDrive
-                    ? null
-                    : Text(
-                        "${entries[index].lastModified().toString().replaceAll(".000", "")}   $sizeStr",
-                        style: TextStyle(fontSize: 12, color: MyTheme.darkGray),
-                      ),
-                trailing: entries[index].isDrive
-                    ? null
-                    : showCheckBox
-                        ? Checkbox(
-                            value: selected,
-                            onChanged: (v) {
-                              if (v == null) return;
-                              if (v && !selected) {
-                                _selectedItems.add(entries[index]);
-                              } else if (!v && selected) {
-                                _selectedItems.remove(entries[index]);
-                              }
-                              setState(() {});
-                            })
-                        : PopupMenuButton<String>(
-                            tooltip: "",
-                            icon: Icon(Icons.more_vert),
-                            itemBuilder: (context) {
-                              return [
-                                PopupMenuItem(
-                                  child: Text(translate("Delete")),
-                                  value: "delete",
-                                ),
-                                PopupMenuItem(
-                                  child: Text(translate("Multi Select")),
-                                  value: "multi_select",
-                                ),
-                                PopupMenuItem(
-                                  child: Text(translate("Properties")),
-                                  value: "properties",
-                                  enabled: false,
-                                ),
-                                if (!entries[index].isDrive &&
-                                    versionCmp(
-                                            (widget.peerVersion?.isNotEmpty ==
-                                                    true)
-                                                ? widget.peerVersion!
-                                                : gFFI.ffiModel.pi.version,
-                                            "1.3.0") >=
-                                        0)
-                                  PopupMenuItem(
-                                    child: Text(translate("Rename")),
-                                    value: "rename",
-                                  )
-                              ];
-                            },
-                            onSelected: (v) {
-                              if (v == "delete") {
-                                final items = SelectedItems(isLocal: isLocal);
-                                items.add(entries[index]);
-                                controller.removeAction(items);
-                              } else if (v == "multi_select") {
-                                _selectedItems.clear();
-                                widget.selectMode.toggle(isLocal);
-                                setState(() {});
-                              } else if (v == "rename") {
-                                controller.renameAction(
-                                    entries[index], isLocal);
-                              }
-                            }),
-                onTap: () {
-                  if (showCheckBox) {
-                    if (selected) {
-                      _selectedItems.remove(entries[index]);
-                    } else {
-                      _selectedItems.add(entries[index]);
-                    }
-                    setState(() {});
-                    return;
-                  }
-                  if (entries[index].isDirectory || entries[index].isDrive) {
-                    controller.openDirectory(entries[index].path);
-                  } else {
-                    // Perform file-related tasks.
-                  }
-                },
-                onLongPress: entries[index].isDrive
-                    ? null
-                    : () {
-                        _selectedItems.clear();
-                        widget.selectMode.toggle(isLocal);
-                        if (widget.selectMode.value != SelectMode.none) {
-                          _selectedItems.add(entries[index]);
-                        }
-                        setState(() {});
-                      },
-              ),
-            );
-          },
-        );
-      }))
-    ]);
-  }
-
-  void breadCrumbScrollToEnd() {
-    Future.delayed(Duration(milliseconds: 200), () {
-      if (_breadCrumbScroller.hasClients) {
-        _breadCrumbScroller.animateTo(
-            _breadCrumbScroller.position.maxScrollExtent,
-            duration: Duration(milliseconds: 200),
-            curve: Curves.fastLinearToSlowEaseIn);
-      }
-    });
-  }
-
-  Widget headTools() => Container(
-          child: Row(
-        children: [
-          Expanded(child: Obx(() {
-            final home = controller.options.value.home;
-            final isWindows = controller.options.value.isWindows;
-            return BreadCrumb(
-              items: getPathBreadCrumbItems(controller.shortPath, isWindows,
-                  () => controller.goToHomeDirectory(), (list) {
-                var path = "";
-                if (home.startsWith(list[0])) {
-                  // absolute path
-                  for (var item in list) {
-                    path = PathUtil.join(path, item, isWindows);
-                  }
-                } else {
-                  path += home;
-                  for (var item in list) {
-                    path = PathUtil.join(path, item, isWindows);
-                  }
-                }
-                controller.openDirectory(path);
-              }),
-              divider: Icon(Icons.chevron_right),
-              overflow: ScrollableOverflow(controller: _breadCrumbScroller),
-            );
-          })),
-          Row(
-            children: [
-              IconButton(
-                icon: Icon(Icons.arrow_back),
-                onPressed: controller.goBack,
-              ),
-              IconButton(
-                icon: Icon(Icons.arrow_upward),
-                onPressed: controller.goToParentDirectory,
-              ),
-              PopupMenuButton<SortBy>(
-                  tooltip: "",
-                  icon: Icon(Icons.sort),
-                  itemBuilder: (context) {
-                    return SortBy.values
-                        .map((e) => PopupMenuItem(
-                              child: Text(translate(e.toString())),
-                              value: e,
-                            ))
-                        .toList();
-                  },
-                  onSelected: (sortBy) {
-                    // If selecting the same sort option, flip the order
-                    // If selecting a different sort option, use ascending order
-                    if (controller.sortBy.value == sortBy) {
-                      ascending.value = !controller.sortAscending;
-                    } else {
-                      ascending.value = true;
-                    }
-                    controller.changeSortStyle(sortBy,
-                        ascending: ascending.value);
-                  }),
-            ],
-          )
-        ],
-      ));
-
-  Widget listTail() => Obx(() => Container(
-        height: 100,
-        child: Column(
-          children: [
-            Padding(
-              padding: EdgeInsets.fromLTRB(30, 5, 30, 0),
-              child: Text(
-                AndroidDocuments.displayPath(controller.directory.value.path),
-                style: TextStyle(color: MyTheme.darkGray),
-              ),
-            ),
-            Padding(
-              padding: EdgeInsets.all(2),
-              child: Text(
-                "${translate("Total")}: ${controller.directory.value.entries.length} ${translate("items")}",
-                style: TextStyle(color: MyTheme.darkGray),
-              ),
-            )
-          ],
+    return AlertDialog(
+      backgroundColor: const Color(0xFF1A1E2A),
+      title: const Text('新建文件夹', style: TextStyle(color: Colors.white)),
+      content: TextField(
+        key: const ValueKey('ft-create-folder-input'),
+        controller: _nameCtrl,
+        autofocus: true,
+        style: const TextStyle(color: Colors.white),
+        textInputAction: TextInputAction.done,
+        onSubmitted: (_) => _submit(),
+        decoration: InputDecoration(
+          hintText: '输入文件夹名称',
+          hintStyle: TextStyle(color: Colors.white.withOpacity(0.4)),
+          errorText: _errorText,
+          enabledBorder: OutlineInputBorder(
+            borderSide: BorderSide(color: Colors.white.withOpacity(0.2)),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderSide: const BorderSide(color: Color(0xFF4C8DFF)),
+            borderRadius: BorderRadius.circular(10),
+          ),
         ),
-      ));
-
-  List<BreadCrumbItem> getPathBreadCrumbItems(String shortPath, bool isWindows,
-      void Function() onHome, void Function(List<String>) onPressed) {
-    final list = PathUtil.split(shortPath, isWindows);
-    final breadCrumbList = [
-      BreadCrumbItem(
-          content: IconButton(
-        icon: Icon(Icons.home_filled),
-        onPressed: onHome,
-      ))
-    ];
-    breadCrumbList.addAll(list.asMap().entries.map((e) => BreadCrumbItem(
-        content: TextButton(
-            child: Text(e.value),
-            style:
-                ButtonStyle(minimumSize: MaterialStateProperty.all(Size(0, 0))),
-            onPressed: () => onPressed(list.sublist(0, e.key + 1))))));
-    return breadCrumbList;
-  }
-}
-
-class BottomSheetBody extends StatelessWidget {
-  BottomSheetBody(
-      {required this.leading,
-      required this.title,
-      required this.text,
-      this.onCanceled,
-      this.actions});
-
-  final Widget leading;
-  final String title;
-  final String text;
-  final VoidCallback? onCanceled;
-  final List<IconButton>? actions;
-
-  @override
-  BottomSheet build(BuildContext context) {
-    // ignore: no_leading_underscores_for_local_identifiers
-    final _actions = actions ?? [];
-    return BottomSheet(
-      builder: (BuildContext context) {
-        final mediaQuery = MediaQuery.of(context);
-        final view = View.maybeOf(context);
-        final viewBottomPadding = view != null && view.devicePixelRatio > 0
-            ? view.padding.bottom / view.devicePixelRatio
-            : 0.0;
-        final bottomInset = mediaQuery.padding.bottom > viewBottomPadding
-            ? mediaQuery.padding.bottom
-            : viewBottomPadding;
-        return Container(
-            decoration: BoxDecoration(
-                color: MyTheme.accent50,
-                borderRadius: BorderRadius.vertical(top: Radius.circular(10))),
-            child: SafeArea(
-              top: false,
-              minimum: EdgeInsets.only(bottom: bottomInset),
-              child: Container(
-                height: 65,
-                alignment: Alignment.centerLeft,
-                padding: EdgeInsets.symmetric(horizontal: 15),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Expanded(
-                      child: Row(
-                        children: [
-                          leading,
-                          SizedBox(width: 16),
-                          Expanded(
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(fontSize: 18)),
-                                Text(text,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(fontSize: 14)) // TODO color
-                              ],
-                            ),
-                          )
-                        ],
-                      ),
-                    ),
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        ..._actions,
-                        IconButton(
-                          icon: Icon(Icons.cancel_outlined),
-                          onPressed: onCanceled,
-                        ),
-                      ],
-                    )
-                  ],
-                ),
-              ),
-            ));
-      },
-      onClosing: () {},
-      // backgroundColor: MyTheme.grayBg,
-      enableDrag: false,
+        onChanged: (_) {
+          if (_errorText != null) setState(() => _errorText = null);
+        },
+      ),
+      actions: [
+        TextButton(
+          key: const ValueKey('ft-create-folder-cancel'),
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        TextButton(
+          key: const ValueKey('ft-create-folder-confirm'),
+          onPressed: _submit,
+          child: const Text('创建'),
+        ),
+      ],
     );
   }
 }

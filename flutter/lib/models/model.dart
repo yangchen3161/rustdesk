@@ -1501,6 +1501,10 @@ class FfiModel with ChangeNotifier {
     _androidDocumentPickerInterruptedConnection = false;
   }
 
+  void notifySessionClosed() {
+    notifyListeners();
+  }
+
   void endAndroidDocumentPicker() {
     if (!isAndroid) return;
     _androidDocumentPickerActive = false;
@@ -6037,6 +6041,7 @@ class FFI {
           }
           closed = true;
           ffiModel.clearSilentResumeReconnect(leavingSession: true);
+          ffiModel.notifySessionClosed();
           debugPrint('Exit session event loop');
           return;
         }

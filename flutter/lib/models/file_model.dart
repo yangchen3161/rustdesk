@@ -489,6 +489,7 @@ class FileController {
 
   void toggleShowHidden({bool? showHidden}) {
     options.value.showHidden = showHidden ?? !options.value.showHidden;
+    options.refresh();
     refresh();
   }
 
@@ -607,6 +608,13 @@ class FileController {
     try {
       final fd = FileDirectory.fromJson(jsonDecode(evt['value']));
       final isHomeResponse = fileFetcher.isLikelyRemoteHomeResponse(fd.path);
+      if (!isLocal &&
+          !options.value.isWindows &&
+          (rootState.target?.ffiModel.pi.platform == kPeerPlatformWindows ||
+              fd.path.contains('\\') ||
+              RegExp(r'^[A-Za-z]:').hasMatch(fd.path))) {
+        options.value.isWindows = true;
+      }
       fd.format(options.value.isWindows, sort: sortBy.value);
       if (fd.id > 0) {
         final jobIndex = jobController.getJob(fd.id);

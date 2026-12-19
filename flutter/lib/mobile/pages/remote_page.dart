@@ -1594,9 +1594,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _closeMacKeyboardPanel();
     }
     final connToken = bind.sessionGetConnToken(sessionId: sessionId);
+    final peerDisplayName = gFFI.ffiModel.pi.hostname.trim();
     final route = MaterialPageRoute<void>(
       builder: (_) => FileManagerPage(
         id: widget.id,
+        peerName: peerDisplayName.isNotEmpty ? peerDisplayName : null,
         loginMethod: widget.loginMethod,
         password: widget.password,
         isSharedPassword: widget.isSharedPassword,
@@ -2874,6 +2876,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       },
       onSelectAllDisplays: null,
       onOpenFileTransfer: canOpenFileTransfer ? _openInSessionFileTransfer : null,
+      onToggleRotation: _toggleForcedRotation,
       onTakeScreenshot: null,
       onOpenGestureGuide: () {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -3035,10 +3038,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           onOpenMonitors: () => _openMacActionDrawer(
             initialPage: MacActionDrawerPage.monitors,
           ),
-          onOpenFileTransfer: gFFI.ffiModel.permissions['file'] != false
-              ? _openInSessionFileTransfer
-              : null,
-          onToggleRotation: _toggleForcedRotation,
           onToggleKeyboard: _toggleMacKeyboardPanel,
           onOpenActions: _openMacActionDrawer,
         );
@@ -3316,11 +3315,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                   onOpenMonitors: () => _openMacActionDrawer(
                                     initialPage: MacActionDrawerPage.monitors,
                                   ),
-                                  onOpenFileTransfer:
-                                      gFFI.ffiModel.permissions['file'] != false
-                                          ? _openInSessionFileTransfer
-                                          : null,
-                                  onToggleRotation: _toggleForcedRotation,
                                 ),
                               ],
                             ),

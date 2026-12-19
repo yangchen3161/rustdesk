@@ -51,7 +51,9 @@
 	<key>NSCameraUsageDescription</key>
 	<string>This app needs camera access to scan QR codes</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>This app needs photo library access to get QR codes from image</string>
+	<string>用于从相册选择照片和视频发送到远程电脑或识别二维码</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>用于将从远程电脑下载的图片和视频保存到系统相册</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

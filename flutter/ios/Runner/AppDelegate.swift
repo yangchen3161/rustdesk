@@ -24,6 +24,7 @@ import Network
       LumeClipboardBridge.shared.attach(messenger: controller.binaryMessenger)
       LumeDeviceOrientationMonitor.shared.attach(messenger: controller.binaryMessenger)
       LumeAudioSessionManager.shared.attach(messenger: controller.binaryMessenger)
+      LumeFileShareBridge.shared.attach(messenger: controller.binaryMessenger)
       if let registry = controller.engine?.textureRegistry {
         LumeVideoTextureManager.shared.attach(
           messenger: controller.binaryMessenger,
@@ -46,6 +47,7 @@ import Network
       LumeClipboardBridge.shared.attach(messenger: registrar.messenger())
       LumeDeviceOrientationMonitor.shared.attach(messenger: registrar.messenger())
       LumeAudioSessionManager.shared.attach(messenger: registrar.messenger())
+      LumeFileShareBridge.shared.attach(messenger: registrar.messenger())
       LumeVideoTextureManager.shared.attach(to: registrar)
     } else if let controller = window?.rootViewController as? FlutterViewController {
       LumeBackgroundKeepaliveManager.shared.attach(messenger: controller.binaryMessenger)
@@ -53,6 +55,7 @@ import Network
       LumeClipboardBridge.shared.attach(messenger: controller.binaryMessenger)
       LumeDeviceOrientationMonitor.shared.attach(messenger: controller.binaryMessenger)
       LumeAudioSessionManager.shared.attach(messenger: controller.binaryMessenger)
+      LumeFileShareBridge.shared.attach(messenger: controller.binaryMessenger)
       if let registry = controller.engine?.textureRegistry {
         LumeVideoTextureManager.shared.attach(
           messenger: controller.binaryMessenger,
@@ -650,5 +653,85 @@ final class LumeAudioSessionManager {
       }
     }
     channel = methodChannel
+  }
+}
+
+/// Presents native iOS UIActivityViewController for downloaded files so users
+/// can save photos/videos to Photos, export to Files, AirDrop, or forward to
+/// Feishu/WeChat in one tap.
+@MainActor
+final class LumeFileShareBridge {
+  static let shared = LumeFileShareBridge()
+  private var channel: FlutterMethodChannel?
+
+  func attach(messenger: FlutterBinaryMessenger) {
+    channel?.setMethodCallHandler(nil)
+    let methodChannel = FlutterMethodChannel(
+      name: "com.orbilume.lumedesk/file_share",
+      binaryMessenger: messenger
+    )
+    methodChannel.setMethodCallHandler { call, result in
+      MainActor.assumeIsolated {
+        guard call.method == "shareFile" else {
+          result(FlutterMethodNotImplemented)
+          return
+        }
+        var isDir: ObjCBool = false
+        guard let args = call.arguments as? [String: Any],
+              let path = args["path"] as? String,
+              !path.isEmpty,
+              FileManager.default.fileExists(atPath: path, isDirectory: &isDir),
+              !isDir.boolValue else {
+          result(false)
+          return
+        }
+        guard let presenter = Self.topViewController(),
+              !(presenter is UIActivityViewController),
+              !presenter.isBeingPresented,
+              !presenter.isBeingDismissed,
+              presenter.presentedViewController == nil,
+              presenter.view.window != nil else {
+          result(false)
+          return
+        }
+        let fileURL = URL(fileURLWithPath: path)
+        let activityVC = UIActivityViewController(
+          activityItems: [fileURL],
+          applicationActivities: nil
+        )
+        if let popover = activityVC.popoverPresentationController {
+          popover.sourceView = presenter.view
+          popover.sourceRect = CGRect(
+            x: presenter.view.bounds.midX,
+            y: presenter.view.bounds.midY,
+            width: 1,
+            height: 1
+          )
+          popover.permittedArrowDirections = []
+        }
+        presenter.present(activityVC, animated: true) {
+          result(true)
+        }
+      }
+    }
+    channel = methodChannel
+  }
+
+  private static func topViewController() -> UIViewController? {
+    let windowScenes = UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+    let activeWindows = windowScenes
+      .filter { $0.activationState == .foregroundActive }
+      .flatMap { $0.windows }
+    let fallbackWindows = windowScenes.flatMap { $0.windows }
+    let keyWindow = activeWindows.first(where: { $0.isKeyWindow })
+      ?? fallbackWindows.first(where: { $0.isKeyWindow })
+      ?? activeWindows.first
+      ?? fallbackWindows.first
+    var top = keyWindow?.rootViewController
+    while let presented = top?.presentedViewController {
+      top = presented
+    }
+    return top
   }
 }

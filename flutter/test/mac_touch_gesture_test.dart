@@ -1101,10 +1101,10 @@ void main() {
     });
 
     testWidgets(
-        'MacPortraitBottomDock triggers Disconnect, Rotate, Keyboard, Actions, and swipe Space switch',
+        'MacPortraitBottomDock exposes unified 4-button order 所有窗口·显示器·键盘·操作 and swipe Space switch',
         (tester) async {
       final sink = _RecordingSink();
-      var rotateTapped = 0;
+      var monitorsTapped = 0;
       var keyboardTapped = 0;
       var actionsTapped = 0;
 
@@ -1114,7 +1114,7 @@ void main() {
             bottomNavigationBar: MacPortraitBottomDock(
               sink: sink,
               isKeyboardOpen: false,
-              onToggleRotation: () => rotateTapped++,
+              onOpenMonitors: () => monitorsTapped++,
               onToggleKeyboard: () => keyboardTapped++,
               onOpenActions: () => actionsTapped++,
             ),
@@ -1122,21 +1122,26 @@ void main() {
         ),
       );
 
-      // Exit remote control lives in the action drawer; dock exposes the exact
-      // same 6-button order as landscape: 键盘 · 操作 · 显示器 · (传文件) · 旋转 · 所有窗口.
+      // Exit remote control, file transfer, and rotation live inside the action drawer;
+      // main dock exposes the exact 4-button order: 所有窗口 · 显示器 · 键盘 · 操作.
       expect(find.text('退出远控'), findsNothing);
+      expect(find.text('传文件'), findsNothing);
+      expect(find.text('旋转'), findsNothing);
       final allWindowsBtn =
           find.byKey(const ValueKey('portrait-dock-all-windows-btn'));
       expect(allWindowsBtn, findsOneWidget);
       expect(find.text('所有窗口'), findsOneWidget);
       expect(find.text('显示器'), findsOneWidget);
+      expect(find.text('键盘'), findsOneWidget);
+      expect(find.text('操作'), findsOneWidget);
+
       await tester.tap(allWindowsBtn);
       await tester.pump();
       expect(sink.combos.last, 'Ctrl+VK_UP');
 
-      await tester.tap(find.text('旋转'));
+      await tester.tap(find.text('显示器'));
       await tester.pump();
-      expect(rotateTapped, 1);
+      expect(monitorsTapped, 1);
 
       await tester.tap(find.text('键盘'));
       await tester.pump();
@@ -1146,16 +1151,14 @@ void main() {
       await tester.pump();
       expect(actionsTapped, 1);
 
-      // Verify exact left-to-right button order matches landscape quick rail.
+      // Verify exact left-to-right button order: 所有窗口 · 显示器 · 键盘 · 操作.
+      final winX = tester.getCenter(find.text('所有窗口')).dx;
+      final monX = tester.getCenter(find.text('显示器')).dx;
       final kbX = tester.getCenter(find.text('键盘')).dx;
       final actX = tester.getCenter(find.text('操作')).dx;
-      final monX = tester.getCenter(find.text('显示器')).dx;
-      final rotX = tester.getCenter(find.text('旋转')).dx;
-      final winX = tester.getCenter(find.text('所有窗口')).dx;
+      expect(winX, lessThan(monX));
+      expect(monX, lessThan(kbX));
       expect(kbX, lessThan(actX));
-      expect(actX, lessThan(monX));
-      expect(monX, lessThan(rotX));
-      expect(rotX, lessThan(winX));
 
       // Swipe right on the top gesture strip switches to the previous Space.
       final dockRect = tester.getRect(find.byType(MacPortraitBottomDock));
@@ -1169,7 +1172,7 @@ void main() {
     });
 
     testWidgets(
-        'MacLandscapeEdgeHandle stays persistently expanded as slim vertical side dock matching portrait 6-button order',
+        'MacLandscapeEdgeHandle stays persistently expanded as slim vertical side dock matching portrait 4-button order',
         (tester) async {
       tester.view.physicalSize = const Size(844, 390);
       tester.view.devicePixelRatio = 1.0;
@@ -1182,8 +1185,6 @@ void main() {
       var kbCount = 0;
       var actionCount = 0;
       var monitorCount = 0;
-      var fileCount = 0;
-      var rotateCount = 0;
 
       await tester.pumpWidget(
         MaterialApp(
@@ -1196,8 +1197,6 @@ void main() {
                   onToggleKeyboard: () => kbCount++,
                   onOpenActions: () => actionCount++,
                   onOpenMonitors: () => monitorCount++,
-                  onOpenFileTransfer: () => fileCount++,
-                  onToggleRotation: () => rotateCount++,
                 ),
               ],
             ),
@@ -1214,28 +1213,29 @@ void main() {
       expect(find.byKey(const ValueKey('landscape-edge-dismiss-scrim')),
           findsNothing);
 
-      // Top-to-bottom order matches portrait bottom dock 1:1.
+      // Top-to-bottom order matches portrait bottom dock 1:1: 所有窗口 · 显示器 · 键盘 · 操作.
+      expect(find.text('所有窗口'), findsOneWidget);
+      expect(find.text('显示器'), findsOneWidget);
       expect(find.text('键盘'), findsOneWidget);
       expect(find.text('操作'), findsOneWidget);
-      expect(find.text('显示器'), findsOneWidget);
-      expect(find.text('传文件'), findsOneWidget);
-      expect(find.text('旋转'), findsOneWidget);
-      expect(find.text('所有窗口'), findsOneWidget);
-      expect(tester.getCenter(find.text('键盘')).dy,
-          lessThan(tester.getCenter(find.text('操作')).dy));
-      expect(tester.getCenter(find.text('操作')).dy,
+      expect(find.text('传文件'), findsNothing);
+      expect(find.text('旋转'), findsNothing);
+      expect(tester.getCenter(find.text('所有窗口')).dy,
           lessThan(tester.getCenter(find.text('显示器')).dy));
       expect(tester.getCenter(find.text('显示器')).dy,
-          lessThan(tester.getCenter(find.text('传文件')).dy));
-      expect(tester.getCenter(find.text('传文件')).dy,
-          lessThan(tester.getCenter(find.text('旋转')).dy));
-      expect(tester.getCenter(find.text('旋转')).dy,
-          lessThan(tester.getCenter(find.text('所有窗口')).dy));
+          lessThan(tester.getCenter(find.text('键盘')).dy));
+      expect(tester.getCenter(find.text('键盘')).dy,
+          lessThan(tester.getCenter(find.text('操作')).dy));
 
       // Tapping buttons triggers actions and keeps the persistent side dock open.
-      await tester.tap(find.text('旋转'));
+      await tester.tap(find.text('所有窗口'));
       await tester.pump();
-      expect(rotateCount, 1);
+      expect(sink.combos.last, 'Ctrl+VK_UP');
+      expect(railFinder, findsOneWidget);
+
+      await tester.tap(find.text('显示器'));
+      await tester.pump();
+      expect(monitorCount, 1);
       expect(railFinder, findsOneWidget);
 
       await tester.tap(find.text('键盘'));
@@ -1247,14 +1247,6 @@ void main() {
       await tester.pump();
       expect(actionCount, 1);
       expect(railFinder, findsOneWidget);
-
-      await tester.tap(find.text('显示器'));
-      await tester.pump();
-      expect(monitorCount, 1);
-
-      await tester.tap(find.text('传文件'));
-      await tester.pump();
-      expect(fileCount, 1);
 
       // Tapping top handle collapses to slim 26x62 edge pill; tapping again re-expands.
       final handleFinder =
@@ -2687,16 +2679,11 @@ void main() {
         expect(tester.takeException(), isNull, reason: 'root');
         for (final page in [
           'security',
-          'monitors',
           'display',
           'shortcuts',
           'more'
         ]) {
-          await tapDrawerControl(
-              tester,
-              page == 'monitors'
-                  ? 'drawer-quick-monitors'
-                  : 'drawer-entry-$page');
+          await tapDrawerControl(tester, 'drawer-entry-$page');
           expect(find.byKey(ValueKey('drawer-page-$page')), findsOneWidget);
           if (page == 'security') {
             expect(find.byKey(const ValueKey('btn-lock-now')), findsOneWidget);
@@ -3077,11 +3064,10 @@ void main() {
       await tester.tap(find.text('Open'));
       await tester.pumpAndSettle();
 
-      // Top row replaces 所有窗口 with quick monitor card and exposes Level-1 switcher.
-      expect(find.text('所有窗口'), findsNothing);
-      expect(find.byKey(const ValueKey('drawer-quick-monitors')), findsOneWidget);
-      expect(find.byType(MultiDisplayIcon), findsOneWidget);
-      expect(find.text('显示器 1/2'), findsOneWidget);
+      // Root top row removes useless 锁画布/复位视野, keeps 显示桌面, and keeps Level-1 multi-display switcher.
+      expect(find.text('锁画布'), findsNothing);
+      expect(find.text('复位视野'), findsNothing);
+      expect(find.text('显示桌面'), findsOneWidget);
       expect(find.byKey(const ValueKey('drawer-root-monitor-switcher')),
           findsOneWidget);
 
@@ -3090,8 +3076,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(switchedTo, 1);
 
-      // Open monitors & resolution subpage.
-      await tester.tap(find.byKey(const ValueKey('drawer-quick-monitors')));
+      // Open monitors & resolution subpage via 显示 -> 显示器分辨率.
+      await tester.tap(find.byKey(const ValueKey('drawer-entry-display')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('显示器分辨率'));
+      await tester.tap(find.text('显示器分辨率'));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('drawer-page-monitors')), findsOneWidget);
       expect(find.text('Retina HiDPI'), findsOneWidget);
@@ -4015,7 +4004,7 @@ void main() {
       final sink = _RecordingSink();
       final ctrl = MacVirtualKeyboardController();
 
-      // Narrow 320x568 portrait: 6-button MacPortraitBottomDock + portrait PC keyboard page toggle.
+      // Narrow 320x568 portrait: 4-button MacPortraitBottomDock + portrait PC keyboard page toggle.
       tester.view.physicalSize = const Size(320, 568);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(() {
@@ -4050,9 +4039,13 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('portrait-dock-all-windows-btn')),
+          findsOneWidget);
       expect(find.byKey(const ValueKey('portrait-dock-monitors-btn')),
           findsOneWidget);
-      expect(find.byKey(const ValueKey('portrait-dock-file-btn')),
+      expect(find.byKey(const ValueKey('portrait-dock-keyboard-btn')),
+          findsOneWidget);
+      expect(find.byKey(const ValueKey('portrait-dock-actions-btn')),
           findsOneWidget);
       expect(find.byKey(const ValueKey('mac-kb-page-toggle')), findsOneWidget);
       expect(find.text('功能键'), findsOneWidget);
