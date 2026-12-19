@@ -128,9 +128,8 @@ impl Enigo {
         self.flags = CGEventFlags::CGEventFlagNull;
     }
 
-    ///
-    pub fn add_flag(&mut self, key: &Key) {
-        let flag = match key {
+    fn modifier_flag_for_key(key: &Key) -> CGEventFlags {
+        match key {
             &Key::CapsLock => CGEventFlags::CGEventFlagAlphaShift,
             &Key::Shift | &Key::RightShift => CGEventFlags::CGEventFlagShift,
             &Key::Control | &Key::RightControl => CGEventFlags::CGEventFlagControl,
@@ -140,8 +139,20 @@ impl Enigo {
             }
             &Key::NumLock => CGEventFlags::CGEventFlagNumericPad,
             _ => CGEventFlags::CGEventFlagNull,
-        };
-        self.flags |= flag;
+        }
+    }
+
+    ///
+    pub fn add_flag(&mut self, key: &Key) {
+        self.flags |= Self::modifier_flag_for_key(key);
+    }
+
+    /// Remove the modifier flag corresponding to `key` if present.
+    pub fn remove_flag(&mut self, key: &Key) {
+        let flag = Self::modifier_flag_for_key(key);
+        if flag != CGEventFlags::CGEventFlagNull {
+            self.flags.remove(flag);
+        }
     }
 
     // Just check F11 for minimal changes.
@@ -502,6 +513,9 @@ impl KeyboardControllable for Enigo {
     }
 
     fn key_up(&mut self, key: Key) {
+        // Clear the modifier flag before posting key-up so WindowServer never
+        // receives a modifier release event still stamped with that modifier.
+        self.remove_flag(&key);
         let code = self.key_to_keycode(key);
         if code == u16::MAX {
             hbb_common::throttled_log!(
@@ -919,3 +933,27 @@ fn get_map(name: &str, layout: *const u8) -> Map<char, CGKeyCode> {
     map
 }
 unsafe impl Send for Enigo {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_flag_clears_only_target_modifier() {
+        let mut flags = CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagShift;
+        let ctrl_flag = Enigo::modifier_flag_for_key(&Key::Control);
+        assert_eq!(ctrl_flag, CGEventFlags::CGEventFlagControl);
+        flags.remove(ctrl_flag);
+        assert_eq!(flags, CGEventFlags::CGEventFlagShift);
+
+        let rshift_flag = Enigo::modifier_flag_for_key(&Key::RightShift);
+        assert_eq!(rshift_flag, CGEventFlags::CGEventFlagShift);
+        flags.remove(rshift_flag);
+        assert_eq!(flags, CGEventFlags::CGEventFlagNull);
+
+        assert_eq!(
+            Enigo::modifier_flag_for_key(&Key::Layout('c')),
+            CGEventFlags::CGEventFlagNull
+        );
+    }
+}

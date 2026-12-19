@@ -848,6 +848,22 @@ class _VirtualJoystickState extends State<VirtualJoystick> {
           //    If it was a drag, this stops the continuous movement.
           _stopSendEventTimer();
         },
+        onPanCancel: () {
+          // Ensure a canceled joystick pan (e.g. system gesture or multi-touch
+          // interruption) never leaves cursorModel.blockEvents stuck true and
+          // freezes all touch/trackpad mouse input.
+          if (mounted) {
+            setState(() {
+              _offset = Offset.zero;
+              _isPressed = false;
+            });
+          } else {
+            _offset = Offset.zero;
+            _isPressed = false;
+          }
+          widget.cursorModel.blockEvents = false;
+          _stopSendEventTimer();
+        },
         child: CustomPaint(
           size: Size(_joystickRadius * 2, _joystickRadius * 2),
           painter: _JoystickPainter(

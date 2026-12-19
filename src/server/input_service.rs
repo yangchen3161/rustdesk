@@ -1057,6 +1057,8 @@ fn record_key_to_key(record_key: u64) -> Option<Key> {
 
 pub fn release_device_modifiers() {
     let mut en = ENIGO.lock().unwrap();
+    #[cfg(target_os = "macos")]
+    en.reset_flag();
     for modifier in [
         Key::Shift,
         Key::Control,
@@ -1067,7 +1069,11 @@ pub fn release_device_modifiers() {
         Key::RightAlt,
         Key::RWin,
     ] {
-        if get_modifier_state(modifier, &mut en) {
+        #[cfg(target_os = "macos")]
+        let is_down = en.get_key_state(modifier);
+        #[cfg(not(target_os = "macos"))]
+        let is_down = get_modifier_state(modifier, &mut en);
+        if is_down {
             en.key_up(modifier);
         }
     }
@@ -1147,6 +1153,22 @@ fn fix_key_down_timeout(force: bool) {
     }
 }
 
+#[inline]
+fn modifier_group_contains(modifiers: &[EnumOrUnknown<ControlKey>], key0: ControlKey) -> bool {
+    let has = |ck: ControlKey| modifiers.contains(&EnumOrUnknown::new(ck));
+    match key0 {
+        ControlKey::Shift | ControlKey::RShift => {
+            has(ControlKey::Shift) || has(ControlKey::RShift)
+        }
+        ControlKey::Alt | ControlKey::RAlt => has(ControlKey::Alt) || has(ControlKey::RAlt),
+        ControlKey::Control | ControlKey::RControl => {
+            has(ControlKey::Control) || has(ControlKey::RControl)
+        }
+        ControlKey::Meta | ControlKey::RWin => has(ControlKey::Meta) || has(ControlKey::RWin),
+        other => has(other),
+    }
+}
+
 // e.g. current state of ctrl is down, but ctrl not in modifier, we should change ctrl to up, to make modifier state sync between remote and local
 #[inline]
 fn fix_modifier(
@@ -1155,7 +1177,14 @@ fn fix_modifier(
     key1: Key,
     en: &mut Enigo,
 ) {
-    if get_modifier_state(key1, en) && !modifiers.contains(&EnumOrUnknown::new(key0)) {
+    // On macOS CGEventSourceKeyState reports per-keycode state (e.g. kVK_Control
+    // vs kVK_RightControl), so avoid OR-ing left/right together and spuriously
+    // emitting/logging key-up for the unpressed side.
+    #[cfg(target_os = "macos")]
+    let is_down = en.get_key_state(key1);
+    #[cfg(not(target_os = "macos"))]
+    let is_down = get_modifier_state(key1, en);
+    if is_down && !modifier_group_contains(modifiers, key0) {
         #[cfg(windows)]
         if should_skip_windows_altgr_control_release(
             key0,
@@ -1413,9 +1442,11 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
     #[cfg(not(target_os = "macos"))]
     let mut to_release = Vec::new();
     if evt_type == MOUSE_TYPE_DOWN {
-        fix_modifiers(&evt.modifiers[..], &mut en, 0);
+        // Reset residual flags BEFORE fix_modifiers so any key-up emitted to
+        // clear stuck modifiers never carries stale modifier flags on macOS.
         #[cfg(target_os = "macos")]
         en.reset_flag();
+        fix_modifiers(&evt.modifiers[..], &mut en, 0);
         for ref ck in evt.modifiers.iter() {
             if let Some(key) = KEY_MAP.get(&ck.value()) {
                 #[cfg(target_os = "macos")]
@@ -1434,6 +1465,10 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
     }
     match evt_type {
         MOUSE_TYPE_MOVE => {
+            #[cfg(target_os = "macos")]
+            if MOUSE_BUTTONS_DOWN.load(Ordering::Relaxed) == 0 && evt.modifiers.is_empty() {
+                en.reset_flag();
+            }
             // Switching back to absolute movement implicitly disables relative mouse mode.
             set_relative_mouse_active(conn, false);
             // On Wayland with uinput, the client sends coordinates in the layout it was
@@ -3109,6 +3144,20 @@ mod hotkey_modifier_tests {
     fn windows_scale_ctrl_timeout_boundary() {
         assert!(!is_scale_ctrl_timed_out(SCALE_CTRL_TIMEOUT_MS - 1));
         assert!(is_scale_ctrl_timed_out(SCALE_CTRL_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn modifier_group_contains_matches_left_and_right_variants() {
+        let rctrl = vec![ControlKey::RControl.into()];
+        let rshift = vec![ControlKey::RShift.into()];
+        let ralt = vec![ControlKey::RAlt.into()];
+        let rwin = vec![ControlKey::RWin.into()];
+        assert!(modifier_group_contains(&rctrl, ControlKey::Control));
+        assert!(modifier_group_contains(&rctrl, ControlKey::RControl));
+        assert!(!modifier_group_contains(&rctrl, ControlKey::Meta));
+        assert!(modifier_group_contains(&rshift, ControlKey::Shift));
+        assert!(modifier_group_contains(&ralt, ControlKey::Alt));
+        assert!(modifier_group_contains(&rwin, ControlKey::Meta));
     }
 }
 

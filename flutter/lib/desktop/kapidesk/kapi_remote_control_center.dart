@@ -1802,7 +1802,26 @@ class _KapiControlCenterOverlayState extends State<_KapiControlCenterOverlay> {
           items.add(const KapiMenuActionItem.divider());
           final relLabel = translate('Relative mouse mode');
           for (final t in _snapshot.keyboardToggles) {
-            final label = _extractLabel(t.child);
+            var label = _extractLabel(t.child);
+            if (t.actionId == kShortcutActionToggleSwapCtrlCmd) {
+              if (isWindows && pi.platform == kPeerPlatformMacOS) {
+                label = isZh
+                    ? (t.value
+                        ? '交换 Control / Command（当前 Ctrl+C/V 复制粘贴）'
+                        : '交换 Control / Command（当前 Win+C/V 复制粘贴）')
+                    : (t.value
+                        ? '$label (Ctrl+C/V copies)'
+                        : '$label (Win+C/V copies)');
+              } else if (isMacOS && pi.platform != kPeerPlatformMacOS) {
+                label = isZh
+                    ? (t.value
+                        ? '交换 Control / Command（当前 Cmd+C/V 复制粘贴）'
+                        : '交换 Control / Command（当前 Ctrl+C/V 复制粘贴）')
+                    : (t.value
+                        ? '$label (Cmd+C/V copies)'
+                        : '$label (Ctrl+C/V copies)');
+              }
+            }
             final isRelativeMouse =
                 label == relLabel || label == kapiTranslate('Relative mouse mode');
             items.add(KapiMenuActionItem(

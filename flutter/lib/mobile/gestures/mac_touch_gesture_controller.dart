@@ -387,12 +387,13 @@ class MacTouchGestureController {
       _resetGestureCycle();
     } else {
       // Any canceled pointer in an active multi-touch cycle must prevent
-      // remaining fingers from synthesizing a right-click on lift.
+      // remaining fingers from synthesizing a right-click on lift and clear
+      // any dangling auxiliary selection pointer state.
       _suppressTwoFingerTap = true;
       _phase = MacGesturePhase.settled;
+      _auxSelectPointerId = null;
       if (event.pointer == _primaryMagnifierPointerId) {
         _primaryMagnifierPointerId = null;
-        _auxSelectPointerId = null;
       }
     }
   }
