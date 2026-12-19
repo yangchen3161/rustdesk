@@ -21,17 +21,16 @@ const KCP_CLOSE_REASON_FLUSH_DELAY: Duration = Duration::from_millis(30);
 // Deadline for the parting close-reason send once the peer is presumed gone; KCP waits for send
 // capacity with no deadline of its own.
 const KCP_CLOSE_REASON_GONE_DEADLINE: Duration = Duration::from_millis(500);
-// Grace after ICE reports Disconnected, which it does ~5s after it stops hearing from the peer,
-// for ~8s in total. Disconnected is transient by design, so this waits out a Wi-Fi roam or a
-// sleep/wake rather than acting on the first hint.
-const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(3);
+// Grace after ICE reports Disconnected, which it does ~5s after it stops hearing from the peer.
+const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(2);
 // KCP gets no such hint, only how long since a packet arrived; its endpoint pings an idle peer
-// about every 2s, so this is several missed pings, and matches the 8s WebRTC arrives at.
-const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
-// On mobile desktop sessions, the server sends TestDelay every 1s; detecting 8s of silence on
-// TCP/Relay/WS cuts Wi-Fi <-> 5G handover stalls from 30-60s down to ~8s.
+// about every 2s, so 6s is ~3 missed pings before triggering fast reconnect.
+const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(6);
+// On mobile TCP/Relay/WS connections, the host sends TestDelay every 1s on default sessions.
+// Detecting 6s of total silence (only on non-WebRTC, non-KCP streams) cuts Wi-Fi <-> 5G and
+// blackhole stalls without tripping on brief cellular jitter or large desktop clipboard uploads.
 #[cfg(any(target_os = "android", target_os = "ios"))]
-const MOBILE_TCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
+const MOBILE_TCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(6);
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -83,7 +82,7 @@ mod mobile_resume_watchdog {
     use super::{Duration, Instant};
 
     const MOBILE_SUSPEND_JUMP_THRESHOLD: Duration = Duration::from_secs(3);
-    const MOBILE_RESUME_WATCHDOG_GRACE: Duration = Duration::from_secs(4);
+    const MOBILE_RESUME_WATCHDOG_GRACE: Duration = Duration::from_millis(2_500);
     const MOBILE_REFRESH_GRACE_MIN_SILENCE: Duration = Duration::from_secs(2);
 
     pub(super) struct MobileResumeWatchdog {
@@ -202,7 +201,7 @@ mod mobile_resume_watchdog {
                 assert!(watchdog.timeout_retry_at(now, rx).is_none());
             }
             let wake = rx + Duration::from_secs(33);
-            let deadline = wake + Duration::from_secs(4);
+            let deadline = wake + MOBILE_RESUME_WATCHDOG_GRACE;
             assert_eq!(watchdog.timeout_retry_at(wake, rx), Some(deadline));
             assert!(watchdog.on_status_tick(wake, rx, false, None));
             let just_before = deadline - Duration::from_millis(1);
@@ -219,7 +218,7 @@ mod mobile_resume_watchdog {
             let mut watchdog = MobileResumeWatchdog::new(start);
             let wake = start + Duration::from_secs(3);
             assert!(watchdog.on_status_tick(wake, start, false, None));
-            let rx = wake + Duration::from_secs(1);
+            let rx = wake + Duration::from_millis(500);
             watchdog.on_peer_rx(false);
             assert!(!watchdog.in_grace(rx));
             assert!(watchdog.on_status_tick(rx + Duration::from_secs(3), rx, false, None));
@@ -236,7 +235,7 @@ mod mobile_resume_watchdog {
                 assert!(!watchdog.on_resume_refresh(rx + Duration::from_secs(second), rx));
             }
             let wake = rx + Duration::from_secs(9);
-            let deadline = wake + Duration::from_secs(4);
+            let deadline = wake + MOBILE_RESUME_WATCHDOG_GRACE;
             assert!(!watchdog.in_grace(wake));
             assert_eq!(watchdog.timeout_retry_at(wake, rx), Some(deadline));
             assert!(watchdog.on_status_tick(wake, rx, false, None));
@@ -268,10 +267,11 @@ mod mobile_resume_watchdog {
             let wake = start + secs(9);
             watchdog.on_peer_rx(true);
             assert!(watchdog.on_status_tick(wake, wake, true, Some(secs(9))));
-            for second in 1..=4 {
-                let now = wake + secs(second);
-                assert!(!watchdog.on_status_tick(now, wake, true, Some(secs(9 + second))));
-                assert_eq!(watchdog.in_grace(now), second < 4);
+            for step_ms in [500u64, 1_000, 1_500, 2_000] {
+                let offset = Duration::from_millis(step_ms);
+                let now = wake + offset;
+                assert!(!watchdog.on_status_tick(now, wake, true, Some(secs(9) + offset)));
+                assert_eq!(watchdog.in_grace(now), offset < MOBILE_RESUME_WATCHDOG_GRACE);
             }
             assert!(!watchdog.on_status_tick(wake + secs(9), wake, true, Some(secs(18))));
         }
@@ -288,7 +288,10 @@ mod mobile_resume_watchdog {
             let next_tick = wake + secs(1);
             assert!(!watchdog.on_status_tick(next_tick, wake, true, Some(secs(8))));
             assert!(watchdog.in_grace(next_tick));
-            assert_eq!(watchdog.timeout_retry_at(next_tick, wake), Some(wake + secs(4)));
+            assert_eq!(
+                watchdog.timeout_retry_at(next_tick, wake),
+                Some(wake + MOBILE_RESUME_WATCHDOG_GRACE)
+            );
         }
 
         #[test]
@@ -298,7 +301,7 @@ mod mobile_resume_watchdog {
             let secs = Duration::from_secs;
             watchdog.on_status_tick(rx + secs(1), rx, false, Some(secs(1)));
             let wake = rx + secs(30);
-            let deadline = Some(wake + secs(4));
+            let deadline = Some(wake + MOBILE_RESUME_WATCHDOG_GRACE);
             // Either timer may run first when the application resumes.
             assert_eq!(watchdog.timeout_retry_at(wake, rx), deadline);
             assert!(watchdog.on_status_tick(wake, rx, false, Some(Duration::from_millis(500))));
@@ -318,23 +321,33 @@ mod mobile_resume_watchdog {
             assert!(watchdog.on_status_tick(wake, rx, true, Some(secs(9))));
             let ack = wake + secs(1);
             assert!(!watchdog.on_status_tick(ack, rx, false, Some(Duration::ZERO)));
-            assert_eq!(watchdog.timeout_retry_at(ack, rx), Some(wake + secs(4)));
+            assert_eq!(
+                watchdog.timeout_retry_at(ack, rx),
+                Some(wake + MOBILE_RESUME_WATCHDOG_GRACE)
+            );
             let next_wake = ack + secs(9);
             assert!(watchdog.on_status_tick(next_wake, rx, true, Some(secs(9))));
-            assert_eq!(watchdog.timeout_retry_at(next_wake, rx), Some(next_wake + secs(4)));
+            assert_eq!(
+                watchdog.timeout_retry_at(next_wake, rx),
+                Some(next_wake + MOBILE_RESUME_WATCHDOG_GRACE)
+            );
             assert!(watchdog.on_resume_refresh(next_wake, rx));
         }
 
         #[test]
-        fn dead_kcp_peer_with_increasing_silence_expires_after_four_seconds() {
+        fn dead_kcp_peer_with_increasing_silence_expires_after_grace_window() {
             let rx = Instant::now();
             let mut watchdog = MobileResumeWatchdog::new(rx);
             let secs = Duration::from_secs;
-            for second in 8..=12 {
-                let now = rx + secs(second);
-                assert_eq!(watchdog.on_status_tick(now, rx, true, Some(secs(second))), second == 8);
-                assert_eq!(watchdog.in_grace(now), second < 12);
-            }
+            let wake = rx + secs(8);
+            assert!(watchdog.on_status_tick(wake, rx, true, Some(secs(8))));
+            assert!(watchdog.in_grace(wake));
+            let before_end = wake + MOBILE_RESUME_WATCHDOG_GRACE - Duration::from_millis(1);
+            assert!(!watchdog.on_status_tick(before_end, rx, true, Some(secs(9))));
+            assert!(watchdog.in_grace(before_end));
+            let at_end = wake + MOBILE_RESUME_WATCHDOG_GRACE;
+            assert!(!watchdog.on_status_tick(at_end, rx, true, Some(secs(10))));
+            assert!(!watchdog.in_grace(at_end));
             let later = rx + secs(16);
             assert!(!watchdog.on_status_tick(later, rx, true, Some(secs(16))));
             assert_eq!(watchdog.timeout_retry_at(later, rx), None);
@@ -470,6 +483,15 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    #[inline]
+    fn is_superseded_round(&self) -> bool {
+        self.handler
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .is_round_gt(self.current_round)
+    }
+
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
         self.current_round = round;
         #[cfg(target_os = "windows")]
@@ -515,6 +537,10 @@ impl<T: InvokeUiSession> Remote<T> {
         .await
         {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+                if self.is_superseded_round() {
+                    self.handle_disconnected(round);
+                    return;
+                }
                 self.handler
                     .connection_round_state
                     .lock()
@@ -651,6 +677,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     tokio::select! {
                         res = peer.next() => {
+                            if self.is_superseded_round() {
+                                break;
+                            }
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
@@ -666,7 +695,9 @@ impl<T: InvokeUiSession> Remote<T> {
                                         ) {
                                             break;
                                         }
-                                        self.handler.on_establish_connection_error(err.to_string());
+                                        if !self.is_superseded_round() {
+                                            self.handler.on_establish_connection_error(err.to_string());
+                                        }
                                         break;
                                     }
                                     Ok(ref bytes) => {
@@ -687,6 +718,9 @@ impl<T: InvokeUiSession> Remote<T> {
                                     }
                                 }
                             } else {
+                                if self.is_superseded_round() {
+                                    break;
+                                }
                                 if self.handler.is_restarting_remote_device() {
                                     log::info!("Restart remote device");
                                     self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
@@ -724,6 +758,9 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handle_local_clipboard_msg(&mut peer, _msg).await;
                         }
                         _ = self.timer.tick() => {
+                            if self.is_superseded_round() {
+                                break;
+                            }
                             let timed_out = self.last_recv_time.elapsed() >= SEC30;
                             #[cfg(any(target_os = "android", target_os = "ios"))]
                             let retry_at = if timed_out {
@@ -749,6 +786,9 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         _ = status_timer.tick() => {
+                            if self.is_superseded_round() {
+                                break;
+                            }
                             if self.handler.is_restarting_remote_device()
                                 && self.last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
                             {
@@ -769,10 +809,15 @@ impl<T: InvokeUiSession> Remote<T> {
                             // this loop, so one in progress delays this tick - bounded on WebRTC
                             // by the timeout the stream was built with, not bounded at all on
                             // KCP. The 30s watchdog above shares the loop and the same delay.
+                            // Exclude WebRTC explicitly (`!peer.is_webrtc()`): WebRTC has
+                            // `kcp.is_none()` and its own `webrtc_disconnected()` + `rx_progress()`
+                            // detector above; applying a raw `last_recv_time` limit to WebRTC would
+                            // kill healthy streams mid-fragment during large frames/transfers.
                             #[cfg(any(target_os = "android", target_os = "ios"))]
                             let mobile_tcp_silent = conn_type == ConnType::DEFAULT_CONN
                                 && self.is_connected
                                 && kcp.is_none()
+                                && !peer.is_webrtc()
                                 && self.last_recv_time.elapsed() >= MOBILE_TCP_PEER_SILENCE_LIMIT;
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
                             let mobile_tcp_silent = false;
@@ -793,7 +838,6 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                             if peer_gone {
                                 log::info!("Peer stopped answering, reconnecting");
-                                #[cfg(any(target_os = "android", target_os = "ios"))]
                                 crate::common::reset_network_caches_and_retest();
                                 #[cfg(feature = "flutter")]
                                 self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
@@ -904,7 +948,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.drain_kapi_enroll_secret_on_disconnect(d);
                 }
                 #[cfg(any(target_os = "android", target_os = "ios"))]
-                if peer_gone && !direct {
+                if peer_gone && !direct && !self.is_superseded_round() {
                     self.mark_mobile_relay_stall_for_turn();
                 }
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
@@ -926,7 +970,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Err(err) => {
-                self.handler.on_establish_connection_error(err.to_string());
+                if !self.is_superseded_round() {
+                    self.handler.on_establish_connection_error(err.to_string());
+                }
                 while let Ok(d) = self.receiver.try_recv() {
                     self.drain_kapi_enroll_secret_on_disconnect(d);
                 }
@@ -2801,6 +2847,18 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                             self.emit_connect_timing_stages();
                         }
+                        let silent_handover_ok = self
+                            .handler
+                            .lc
+                            .read()
+                            .unwrap()
+                            .has_non_interactive_reconnect_credentials()
+                            && self.adaptive_session.auth_proof.is_silent_upgrade_eligible();
+                        self.handler
+                            .connection_round_state
+                            .lock()
+                            .unwrap()
+                            .set_silent_handover_eligible(self.current_round, silent_handover_ok);
                     }
                     _ => {}
                 },
@@ -3346,6 +3404,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(misc::Union::CloseReason(c)) => {
+                        if self.is_superseded_round() {
+                            self.sent_close_reason = true;
+                            return false;
+                        }
                         log::info!("Received CloseReason from the controlled side: {c:?}");
                         self.sent_close_reason = true; // The controlled end will close, no need to send close reason
                         if let Some(payload) =

@@ -433,15 +433,11 @@ pub async fn create_relay_connection(
     }
 }
 
-async fn create_relay_connection_(
-    server: ServerPtr,
+pub(crate) async fn connect_relay_stream(
     relay_server: String,
     uuid: String,
-    peer_addr: SocketAddr,
-    secure: bool,
     ipv4: bool,
-    meta: ConnectionMeta,
-) -> ResultType<()> {
+) -> ResultType<Stream> {
     // The proxy's address family does not constrain the relay target.
     let relay_server = crate::check_port(relay_server, RELAY_PORT);
     let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
@@ -458,6 +454,19 @@ async fn create_relay_connection_(
         ..Default::default()
     });
     stream.send(&msg_out).await?;
+    Ok(stream)
+}
+
+async fn create_relay_connection_(
+    server: ServerPtr,
+    relay_server: String,
+    uuid: String,
+    peer_addr: SocketAddr,
+    secure: bool,
+    ipv4: bool,
+    meta: ConnectionMeta,
+) -> ResultType<()> {
+    let stream = connect_relay_stream(relay_server, uuid, ipv4).await?;
     create_tcp_connection(server, stream, peer_addr, secure, meta).await?;
     Ok(())
 }

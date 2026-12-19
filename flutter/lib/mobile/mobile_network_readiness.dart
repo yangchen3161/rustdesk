@@ -68,6 +68,40 @@ class NetworkPathSnapshot {
       'NetworkPathSnapshot(satisfied: $satisfied, interfaceType: $interfaceType, epoch: $epoch)';
 }
 
+/// `session_get_common` key queried before proactive mobile network handover
+/// to guarantee non-auto-login (click-to-accept / 2FA) sessions fail closed.
+const String kSessionCommonKeyCanSilentHandoverReconnect =
+    'can_silent_handover_reconnect';
+
+/// Returns true when an OS network path transition indicates that existing
+/// TCP/Relay/KCP sockets were severed and an active mobile remote session
+/// should trigger a silent reconnect immediately instead of waiting for silence
+/// detection (e.g. Wi-Fi <-> 5G interface switch or offline -> online recovery).
+///
+/// Same-interface `satisfied: false -> true` bounces while [previous.localReachable]
+/// remained true (e.g. Android `NET_CAPABILITY_VALIDATED` captive-portal flapping
+/// on Chinese/corporate Wi-Fi, or isolated LAN Wi-Fi) intentionally return false
+/// so live sockets are never torn down unnecessarily.
+bool shouldTriggerImmediateNetworkHandover({
+  required NetworkPathSnapshot previous,
+  required NetworkPathSnapshot current,
+}) {
+  if (!current.satisfied) return false;
+  if (!previous.satisfied) {
+    if (previous.localReachable &&
+        previous.interfaceType != 'unknown' &&
+        previous.interfaceType == current.interfaceType) {
+      return false;
+    }
+    return true;
+  }
+  if (previous.interfaceType == 'unknown' ||
+      current.interfaceType == 'unknown') {
+    return false;
+  }
+  return previous.interfaceType != current.interfaceType;
+}
+
 /// Bridges native iOS/Android network path readiness to Dart.
 class MobileNetworkReadiness {
   MobileNetworkReadiness._({MethodChannel? channel})

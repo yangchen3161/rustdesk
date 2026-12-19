@@ -4,6 +4,14 @@ use arboard::{ClipboardData, ClipboardFormat};
 use arboard::{LinuxClipboardKind, SetExtLinux};
 use hbb_common::{bail, log, ResultType};
 use base::message_proto::*;
+#[cfg(not(target_os = "android"))]
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Condvar, OnceLock,
+    },
+    time::Instant,
+};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -377,10 +385,86 @@ pub fn set_text_clipboard_with_owner_sync(text: &str, side: ClipboardSide) -> Re
 }
 
 #[cfg(not(target_os = "android"))]
+static PENDING_HOST_CLIPBOARD_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(not(target_os = "android"))]
+static CLIPBOARD_FLUSH_NOTIFY: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
+
+#[cfg(not(target_os = "android"))]
+static CLIPBOARD_WRITER_TX: OnceLock<mpsc::Sender<(Vec<Clipboard>, ClipboardSide)>> =
+    OnceLock::new();
+
+#[cfg(not(target_os = "android"))]
+fn clipboard_flush_notify() -> &'static (Mutex<()>, Condvar) {
+    CLIPBOARD_FLUSH_NOTIFY.get_or_init(|| (Mutex::new(()), Condvar::new()))
+}
+
+#[cfg(not(target_os = "android"))]
+fn finish_host_clipboard_write() {
+    if PENDING_HOST_CLIPBOARD_WRITES.fetch_sub(1, Ordering::SeqCst) == 1 {
+        let (mtx, cvar) = clipboard_flush_notify();
+        if let Ok(_guard) = mtx.lock() {
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Serializes clipboard writes on a single FIFO worker thread so rapid updates
+/// never reorder on `ARBOARD_MTX` and host key injection can flush pending
+/// host `NSPasteboard` updates before dispatching `Cmd+V`.
+#[cfg(not(target_os = "android"))]
 pub fn update_clipboard(multi_clipboards: Vec<Clipboard>, side: ClipboardSide) {
-    std::thread::spawn(move || {
-        update_clipboard_(multi_clipboards, side);
+    let tx = CLIPBOARD_WRITER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(Vec<Clipboard>, ClipboardSide)>();
+        let _ = std::thread::Builder::new()
+            .name("clipboard-writer".to_owned())
+            .spawn(move || {
+                while let Ok((items, item_side)) = rx.recv() {
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        update_clipboard_(items, item_side);
+                    }));
+                    if res.is_err() {
+                        log::error!("clipboard-writer panicked while updating clipboard");
+                    }
+                    if item_side == ClipboardSide::Host {
+                        finish_host_clipboard_write();
+                    }
+                }
+            });
+        tx
     });
+    let is_host = side == ClipboardSide::Host;
+    if is_host {
+        PENDING_HOST_CLIPBOARD_WRITES.fetch_add(1, Ordering::SeqCst);
+    }
+    if tx.send((multi_clipboards, side)).is_err() && is_host {
+        finish_host_clipboard_write();
+    }
+}
+
+/// Waits up to [timeout] for any queued host-side [update_clipboard] writes to
+/// complete. Fast-paths with a single atomic load when no host write is in flight.
+#[cfg(not(target_os = "android"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn wait_for_pending_host_clipboard_writes(timeout: Duration) {
+    if PENDING_HOST_CLIPBOARD_WRITES.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let (mtx, cvar) = clipboard_flush_notify();
+    let deadline = Instant::now() + timeout;
+    let Ok(mut guard) = mtx.lock() else {
+        return;
+    };
+    while PENDING_HOST_CLIPBOARD_WRITES.load(Ordering::Acquire) > 0 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match cvar.wait_timeout(guard, remaining) {
+            Ok((next_guard, _)) => guard = next_guard,
+            Err(poisoned) => guard = poisoned.into_inner().0,
+        }
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1224,6 +1308,13 @@ pub mod clipboard_listener {
     }
 
     impl ClipboardHandler for Handler {
+        #[cfg(target_os = "macos")]
+        fn sleep_interval(&self) -> core::time::Duration {
+            // Default clipboard-master polling on macOS is 500ms, causing stale pastes
+            // when quickly copying on macOS and switching back to Windows.
+            core::time::Duration::from_millis(80)
+        }
+
         #[cfg(target_os = "linux")]
         fn on_clipboard_ready(&mut self) {
             // A restart must invalidate older snapshots, including on X11 or an empty selection.
@@ -1393,5 +1484,32 @@ pub mod clipboard_listener {
             }
         });
         h
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod clipboard_flush_tests {
+    use super::*;
+
+    #[test]
+    fn wait_for_pending_host_clipboard_writes_fast_paths_and_wakes_on_completion() {
+        let idle_start = Instant::now();
+        wait_for_pending_host_clipboard_writes(Duration::from_millis(150));
+        assert!(idle_start.elapsed() < Duration::from_millis(20));
+
+        PENDING_HOST_CLIPBOARD_WRITES.fetch_add(1, Ordering::SeqCst);
+        let finisher = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            finish_host_clipboard_write();
+        });
+        let wait_start = Instant::now();
+        wait_for_pending_host_clipboard_writes(Duration::from_millis(500));
+        let elapsed = wait_start.elapsed();
+        finisher.join().unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(15) && elapsed < Duration::from_millis(250),
+            "expected wake right after finish_host_clipboard_write, took {:?}",
+            elapsed
+        );
     }
 }

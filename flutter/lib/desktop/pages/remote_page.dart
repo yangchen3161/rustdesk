@@ -42,6 +42,33 @@ final SimpleWrapper<bool> _firstEnterImage = SimpleWrapper(false);
 // Used to skip session close if "move to new window" is clicked.
 final Map<String, bool> closeSessionOnDispose = {};
 
+/// Returns true when local desktop UI (Control Center overlay scope, menus,
+/// dialogs, text fields, buttons) currently owns focus so Windows focus-return
+/// recovery must not steal it back to the remote canvas.
+///
+/// Passive scopes — the root scope, the page's route scope, and any
+/// [RawKeyFocusScope] internal child scope (either this tab's or another tab's
+/// after `_rawKeyFocusNode.unfocus()`) — return false.
+@visibleForTesting
+bool isLocalInteractiveFocusNode({
+  required BuildContext context,
+  required FocusNode remoteKeyFocusNode,
+  FocusNode? primaryFocus,
+}) {
+  final primary = primaryFocus ?? FocusManager.instance.primaryFocus;
+  if (primary == null || primary == remoteKeyFocusNode) return false;
+  if (primary is FocusScopeNode) {
+    final routeScope = FocusScope.of(context);
+    final isRawKeyScope = primary == remoteKeyFocusNode.enclosingScope ||
+        primary.context?.findAncestorWidgetOfExactType<RawKeyFocusScope>() !=
+            null;
+    return primary != FocusManager.instance.rootScope &&
+        primary != routeScope &&
+        !isRawKeyScope;
+  }
+  return true;
+}
+
 class RemotePage extends StatefulWidget {
   RemotePage({
     Key? key,
@@ -338,10 +365,20 @@ class _RemotePageState extends State<RemotePage>
         tabState.tabs[selected].key == widget.id;
   }
 
+  bool _windowsHadRemoteFocusBeforeBlur = false;
+
   // Every Windows requestFocus() must pass this, or a blocking dialog or an
   // inactive tab could hand remote input to this page.
   bool get _windowsCanFocusRemoteInput =>
       _isSelectedTab && _blockableOverlayState.middleBlocked.isFalse;
+
+  bool _hasLocalInteractiveFocus() {
+    if (!mounted) return false;
+    return isLocalInteractiveFocusNode(
+      context: context,
+      remoteKeyFocusNode: _rawKeyFocusNode,
+    );
+  }
 
   bool get _isMacOSKeyboardContextActive {
     return stateGlobal.isFocused.value && !_isWindowBlur && _isSelectedTab;
@@ -364,6 +401,7 @@ class _RemotePageState extends State<RemotePage>
 
   void _onWindowsTabStateChanged(DesktopTabState _) {
     if (!_isSelectedTab) {
+      _windowsHadRemoteFocusBeforeBlur = false;
       _rawKeyFocusNode.unfocus();
       _ffi.inputModel.enterOrLeave(false);
       return;
@@ -373,7 +411,9 @@ class _RemotePageState extends State<RemotePage>
           !_isWindowBlur &&
           _cursorOverImage.value &&
           _windowsCanFocusRemoteInput &&
-          !_rawKeyFocusNode.hasFocus) {
+          (ModalRoute.of(context)?.isCurrent ?? true) &&
+          !_rawKeyFocusNode.hasFocus &&
+          !_hasLocalInteractiveFocus()) {
         _rawKeyFocusNode.requestFocus();
       }
     });
@@ -562,6 +602,7 @@ class _RemotePageState extends State<RemotePage>
       _macOSLocalFocusLost = true;
     }
     if (isWindows) {
+      _windowsHadRemoteFocusBeforeBlur = _rawKeyFocusNode.hasFocus;
       // unfocus the primary-focus when the whole window is lost focus,
       // and let OS to handle events instead.
       _rawKeyFocusNode.unfocus();
@@ -601,12 +642,21 @@ class _RemotePageState extends State<RemotePage>
       _queueMacOSKeyboardAfterFullScreen(allowHiddenLifecycle: true);
     }
 
-    // Refocus without PointerEnter: the cursor already hovers the image when
-    // focus returns (Alt+Tab, taskbar), so enterView() never fires again.
+    // Refocus immediately when the Windows remote window regains focus (e.g.
+    // Alt+Tab after copying text in a local app) if the remote canvas previously
+    // owned focus or the cursor is over the canvas, so WH_KEYBOARD_LL re-arms
+    // before the user presses Ctrl+V / Win+V instead of dropping input. Control
+    // Center, menus, modal dialogs, and local text fields retain focus safely.
+    final shouldRestoreWindowsFocus = _windowsHadRemoteFocusBeforeBlur;
+    _windowsHadRemoteFocusBeforeBlur = false;
     if (isWindows &&
-        _cursorOverImage.value &&
+        mounted &&
+        !_isWindowBlur &&
         _windowsCanFocusRemoteInput &&
-        !_rawKeyFocusNode.hasFocus) {
+        (ModalRoute.of(context)?.isCurrent ?? true) &&
+        !_rawKeyFocusNode.hasFocus &&
+        !_hasLocalInteractiveFocus() &&
+        (_cursorOverImage.value || shouldRestoreWindowsFocus)) {
       _rawKeyFocusNode.requestFocus();
     }
 
