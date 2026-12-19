@@ -150,6 +150,11 @@ class MacKeyboardPanel extends StatefulWidget {
   final String peerPlatform;
   final double? bottomSafeInset;
   final bool showImeShortcutBar;
+  /// When true in landscape PC keyboard mode, the floating panel is docked at
+  /// the top of the screen so the remote desktop's bottom-most row stays 100%
+  /// unobstructed.
+  final bool landscapeFloatingAtTop;
+  final VoidCallback? onToggleLandscapeFloatingPosition;
 
   const MacKeyboardPanel({
     super.key,
@@ -161,6 +166,8 @@ class MacKeyboardPanel extends StatefulWidget {
     this.peerPlatform = kPeerPlatformMacOS,
     this.bottomSafeInset,
     this.showImeShortcutBar = false,
+    this.landscapeFloatingAtTop = false,
+    this.onToggleLandscapeFloatingPosition,
   });
 
   /// Header strip height adapted per orientation (36pt portrait, 32pt landscape).
@@ -168,29 +175,62 @@ class MacKeyboardPanel extends StatefulWidget {
     return orientation == Orientation.landscape ? 32.0 : kHeaderHeight;
   }
 
-  /// Height of the scrollable shortcut accessory bar shown above the system IME.
+  /// Height of the scrollable shortcut accessory bar shown above the system IME
+  /// in portrait mode (landscape merges tabs + shortcuts into a single 32pt bar).
   static const double kImeShortcutBarHeight = 36.0;
 
+  /// Unified compact top bar height for the floating landscape PC keyboard.
+  static const double kLandscapePcHeaderHeight = 28.0;
+
+  /// Maximum logical width of the centered floating landscape PC keyboard card.
+  static const double kLandscapePcMaxWidth = 580.0;
+
+  /// Compact bottom clearance under the floating landscape PC keyboard so the
+  /// bottom row (`Space`/`Enter`) clears the iOS landscape Home Indicator.
+  static double landscapeBottomPaddingFor(double bottomSafeInset) {
+    return bottomSafeInset > 0 ? math.min(bottomSafeInset, 16.0) : 4.0;
+  }
+
   /// Total height of the IME-mode accessory header (plus optional shortcut bar).
+  ///
+  /// In landscape mode the tab switcher, scrollable shortcut chips, and close
+  /// button merge into a single 32pt bar so the system keyboard does not lose
+  /// another 36pt of viewport height.
   static double imePanelHeightFor(
     Orientation orientation, {
     bool showShortcutBar = false,
   }) {
+    if (orientation == Orientation.landscape) {
+      return headerHeightFor(orientation);
+    }
     return headerHeightFor(orientation) +
         (showShortcutBar ? kImeShortcutBarHeight : 0.0);
   }
 
   /// Estimated total height occupied by the panel when in [MacKeyboardTab.pcKeyboard]
   /// mode, used to compute vertical cursor avoidance above the keyboard.
-  static double estimatedPcKeyboardHeight(Orientation orientation,
-      {double bottomSafeInset = 0}) {
+  ///
+  /// In landscape mode the keyboard renders as a compact floating translucent
+  /// overlay sized proportionally (~41% of screen height, clamped to 148-178pt)
+  /// instead of a 239pt opaque block.
+  static double estimatedPcKeyboardHeight(
+    Orientation orientation, {
+    double bottomSafeInset = 0,
+    double? viewportHeight,
+  }) {
+    if (orientation == Orientation.landscape) {
+      final bottomPad = landscapeBottomPaddingFor(bottomSafeInset);
+      if (viewportHeight != null && viewportHeight > 0) {
+        return (viewportHeight * 0.41).clamp(150.0, 180.0);
+      }
+      return 154.0 + bottomPad;
+    }
     return headerHeightFor(orientation) +
-        _pcBodyHeight(orientation, bottomSafeInset);
+        _portraitPcBodyHeight(bottomSafeInset);
   }
 
-  static double _pcBodyHeight(Orientation orientation, double bottomSafeInset) {
-    return (orientation == Orientation.landscape ? 186.0 : 278.0) +
-        (bottomSafeInset > 0 ? bottomSafeInset : 6.0);
+  static double _portraitPcBodyHeight(double bottomSafeInset) {
+    return 278.0 + (bottomSafeInset > 0 ? bottomSafeInset : 6.0);
   }
 
   static double bottomSafeInsetOf(BuildContext context) {
@@ -208,9 +248,19 @@ class MacKeyboardPanel extends StatefulWidget {
 class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
   late MacVirtualKeyboardController _ctrl;
   late bool _ownsController;
-  late final PageController _pageController;
+  late PageController _pageController;
   int _currentPage = 0;
   int _inFlightDispatches = 0;
+  bool _landscapeTranslucent = true;
+  bool? _lastPcLayoutWasLandscape;
+
+  void _replacePageController(int initialPage) {
+    final old = _pageController;
+    _pageController = PageController(initialPage: initialPage);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      old.dispose();
+    });
+  }
 
   static const List<_KeySpec> _symbolRow = [
     _KeySpec('-', 'VK_MINUS', shiftedLabel: '_'),
@@ -305,9 +355,13 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
       _ctrl.addListener(_onControllerChanged);
     }
     if (widget.activeTab == MacKeyboardTab.ime &&
-        oldWidget.activeTab != MacKeyboardTab.ime &&
-        _ctrl.comboMode) {
-      _ctrl.comboMode = false;
+        oldWidget.activeTab != MacKeyboardTab.ime) {
+      if (_ctrl.comboMode) {
+        _ctrl.comboMode = false;
+      }
+      _currentPage = 0;
+      _lastPcLayoutWasLandscape = null;
+      _replacePageController(0);
     }
   }
 
@@ -331,6 +385,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
   Widget build(BuildContext context) {
     final orientation = MediaQuery.orientationOf(context);
     final isLandscape = orientation == Orientation.landscape;
+    final screenSize = MediaQuery.sizeOf(context);
     final mediaPadding = MediaQuery.paddingOf(context);
     final viewPadding = MediaQuery.viewPaddingOf(context);
     final leftSafe = math.max(mediaPadding.left, viewPadding.left);
@@ -338,6 +393,35 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
     final bottomInset = widget.activeTab == MacKeyboardTab.pcKeyboard
         ? widget.bottomSafeInset ?? MacKeyboardPanel.bottomSafeInsetOf(context)
         : 0.0;
+
+    if (widget.activeTab == MacKeyboardTab.pcKeyboard) {
+      if (_lastPcLayoutWasLandscape != null &&
+          _lastPcLayoutWasLandscape != isLandscape) {
+        // Switching between floating landscape and docked portrait mounts a new
+        // PageView; allocate a fresh controller anchored at [_currentPage] so
+        // Page 2 does not desync with the top-bar toggle or page dots.
+        _replacePageController(_currentPage);
+      }
+      _lastPcLayoutWasLandscape = isLandscape;
+    }
+
+    if (isLandscape && widget.activeTab == MacKeyboardTab.pcKeyboard) {
+      return _buildLandscapeFloatingPcKeyboard(
+        leftSafe: leftSafe,
+        rightSafe: rightSafe,
+        bottomInset: bottomInset,
+        viewportHeight: screenSize.height,
+      );
+    }
+
+    if (isLandscape &&
+        widget.activeTab == MacKeyboardTab.ime &&
+        widget.showImeShortcutBar) {
+      return _buildLandscapeUnifiedImeBar(
+        leftSafe: leftSafe,
+        rightSafe: rightSafe,
+      );
+    }
 
     return Material(
       color: const Color(0xFF16181F),
@@ -365,7 +449,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
                 rightSafe,
                 bottomInset > 0 ? bottomInset : 6,
               ),
-              height: MacKeyboardPanel._pcBodyHeight(orientation, bottomInset),
+              height: MacKeyboardPanel._portraitPcBodyHeight(bottomInset),
               child: Column(
                 children: [
                   _buildModifierRow(compact: isLandscape),
@@ -385,6 +469,450 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
               ),
             ),
         ],
+      ),
+    );
+  }
+
+  /// Landscape single-row IME bar merging compact tab switcher, scrollable
+  /// shortcut chips, and close button into one 32pt strip above the OS keyboard.
+  Widget _buildLandscapeUnifiedImeBar({
+    required double leftSafe,
+    required double rightSafe,
+  }) {
+    final headerHeight = MacKeyboardPanel.headerHeightFor(Orientation.landscape);
+    return Material(
+      color: const Color(0xE81B1E27),
+      child: Container(
+        width: double.infinity,
+        height: headerHeight,
+        foregroundDecoration: BoxDecoration(
+          border: Border(
+            top: BorderSide(color: Colors.white.withOpacity(0.12), width: 0.6),
+          ),
+        ),
+        padding: EdgeInsets.only(left: leftSafe + 6.0, right: rightSafe + 4.0),
+        child: Row(
+          children: [
+            _buildCompactTabPill(
+              label: '输入法',
+              selected: true,
+              onTap: () => widget.onSelectTab(MacKeyboardTab.ime),
+            ),
+            const SizedBox(width: 4),
+            _buildCompactTabPill(
+              label: '电脑键盘',
+              selected: false,
+              onTap: () => widget.onSelectTab(MacKeyboardTab.pcKeyboard),
+            ),
+            Container(
+              width: 1,
+              height: 16,
+              margin: const EdgeInsets.symmetric(horizontal: 6),
+              color: Colors.white.withOpacity(0.14),
+            ),
+            Expanded(
+              child: SizedBox(
+                height: headerHeight,
+                child: ListView(
+                  key: const ValueKey('mac-ime-shortcut-bar'),
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(vertical: 3),
+                  children: _buildImeShortcutChips(compact: true),
+                ),
+              ),
+            ),
+            const SizedBox(width: 2),
+            InkWell(
+              key: const ValueKey('mac-keyboard-close-btn'),
+              onTap: () {
+                widget.sink.triggerHaptic(MacHapticType.selection);
+                widget.onClose();
+              },
+              borderRadius: BorderRadius.circular(6),
+              child: SizedBox(
+                width: 34.0,
+                height: headerHeight,
+                child: Center(
+                  child: Icon(
+                    Icons.keyboard_hide_rounded,
+                    color: Colors.white.withOpacity(0.86),
+                    size: 19.0,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Centered, compact, translucent floating PC keyboard for landscape mode.
+  ///
+  /// Uses [Align] with `heightFactor: 1.0` so exposed left/right canvas margins
+  /// stay visible and pass touches directly through to the remote desktop.
+  Widget _buildLandscapeFloatingPcKeyboard({
+    required double leftSafe,
+    required double rightSafe,
+    required double bottomInset,
+    required double viewportHeight,
+  }) {
+    final totalHeight = MacKeyboardPanel.estimatedPcKeyboardHeight(
+      Orientation.landscape,
+      bottomSafeInset: bottomInset,
+      viewportHeight: viewportHeight,
+    );
+    final edgePad = widget.landscapeFloatingAtTop
+        ? 4.0
+        : MacKeyboardPanel.landscapeBottomPaddingFor(bottomInset);
+    final cardHeight = math.max(120.0, totalHeight - edgePad);
+    final shellColor =
+        _landscapeTranslucent ? const Color(0xB8101218) : const Color(0xF5101218);
+    final headerColor =
+        _landscapeTranslucent ? const Color(0xCC1B1E27) : const Color(0xFA1F222B);
+
+    return Align(
+      alignment: widget.landscapeFloatingAtTop
+          ? Alignment.topCenter
+          : Alignment.bottomCenter,
+      heightFactor: 1.0,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          leftSafe + 8.0,
+          widget.landscapeFloatingAtTop ? edgePad : 0,
+          rightSafe + 8.0,
+          widget.landscapeFloatingAtTop ? 0 : edgePad,
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(
+            maxWidth: MacKeyboardPanel.kLandscapePcMaxWidth,
+          ),
+          child: SizedBox(
+            height: cardHeight,
+            child: Material(
+              key: const ValueKey('mac-kb-landscape-floating-card'),
+              color: shellColor,
+              elevation: 8,
+              shadowColor: Colors.black.withOpacity(0.45),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+                side: BorderSide(
+                  color: Colors.white.withOpacity(
+                    _landscapeTranslucent ? 0.16 : 0.12,
+                  ),
+                  width: 0.7,
+                ),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Column(
+                children: [
+                  _buildLandscapePcTopBar(backgroundColor: headerColor),
+                  Expanded(
+                    child: PageView(
+                      controller: _pageController,
+                      onPageChanged: (idx) =>
+                          setState(() => _currentPage = idx),
+                      children: [
+                        _buildMainTypingPage(
+                          compactLandscape: true,
+                          translucent: _landscapeTranslucent,
+                        ),
+                        _buildFunctionAndNavPage(
+                          compactLandscape: true,
+                          translucent: _landscapeTranslucent,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLandscapePcTopBar({required Color backgroundColor}) {
+    final platform = resolveDesktopPlatform(widget.peerPlatform);
+    final ctrlLabel =
+        platform == RemoteDesktopPlatform.macos ? 'Control' : 'Ctrl';
+    final altLabel = platform == RemoteDesktopPlatform.macos ? 'Option' : 'Alt';
+    final metaLabel = platform == RemoteDesktopPlatform.macos
+        ? '⌘'
+        : (platform == RemoteDesktopPlatform.windows ? 'Win' : 'Super');
+
+    Widget compactModChip({
+      required String label,
+      required bool active,
+      required VoidCallback onTap,
+    }) {
+      return Padding(
+        padding: const EdgeInsets.only(right: 4),
+        child: Material(
+          color: active
+              ? const Color(0xFF3378FF)
+              : (_landscapeTranslucent
+                  ? const Color(0xC02B2E38)
+                  : const Color(0xFF2B2E38)),
+          borderRadius: BorderRadius.circular(5),
+          child: InkWell(
+            onTap: () {
+              widget.sink.triggerHaptic(MacHapticType.selection);
+              onTap();
+            },
+            borderRadius: BorderRadius.circular(5),
+            child: Container(
+              height: 22,
+              padding: const EdgeInsets.symmetric(horizontal: 7),
+              alignment: Alignment.center,
+              child: Text(
+                label,
+                maxLines: 1,
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: label == '⌘' ? 13 : 11,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      key: const ValueKey('mac-kb-landscape-top-bar'),
+      height: MacKeyboardPanel.kLandscapePcHeaderHeight,
+      color: backgroundColor,
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      child: Row(
+        children: [
+          _buildCompactTabPill(
+            label: '输入法',
+            selected: false,
+            onTap: () => widget.onSelectTab(MacKeyboardTab.ime),
+          ),
+          const SizedBox(width: 4),
+          _buildCompactTabPill(
+            label: '电脑键盘',
+            selected: true,
+            onTap: () => widget.onSelectTab(MacKeyboardTab.pcKeyboard),
+          ),
+          Container(
+            width: 1,
+            height: 14,
+            margin: const EdgeInsets.symmetric(horizontal: 5),
+            color: Colors.white.withOpacity(0.14),
+          ),
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  InkWell(
+                    key: const ValueKey('mac-kb-combo-toggle'),
+                    onTap: () {
+                      widget.sink.triggerHaptic(MacHapticType.selection);
+                      setState(_ctrl.toggleComboMode);
+                    },
+                    borderRadius: BorderRadius.circular(5),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 2,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _ctrl.comboMode
+                                ? Icons.check_box_rounded
+                                : Icons.check_box_outline_blank_rounded,
+                            color: _ctrl.comboMode
+                                ? const Color(0xFF4C8DFF)
+                                : Colors.white.withOpacity(0.75),
+                            size: 15,
+                          ),
+                          const SizedBox(width: 2),
+                          Text(
+                            '组合',
+                            style: TextStyle(
+                              color: Colors.white.withOpacity(0.88),
+                              fontSize: 11,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  compactModChip(
+                    label: ctrlLabel,
+                    active: _ctrl.ctrl,
+                    onTap: () => setState(_ctrl.toggleCtrl),
+                  ),
+                  compactModChip(
+                    label: 'Shift',
+                    active: _ctrl.shift,
+                    onTap: () => setState(_ctrl.toggleShift),
+                  ),
+                  compactModChip(
+                    label: altLabel,
+                    active: _ctrl.option,
+                    onTap: () => setState(_ctrl.toggleOption),
+                  ),
+                  compactModChip(
+                    label: metaLabel,
+                    active: _ctrl.command,
+                    onTap: () => setState(_ctrl.toggleCommand),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          Material(
+            color: const Color(0xFF282D3A),
+            borderRadius: BorderRadius.circular(5),
+            child: InkWell(
+              key: const ValueKey('mac-kb-page-toggle'),
+              onTap: () {
+                widget.sink.triggerHaptic(MacHapticType.selection);
+                final activePage = (_pageController.hasClients &&
+                        _pageController.page != null)
+                    ? _pageController.page!.round()
+                    : _currentPage;
+                final nextPage = activePage == 0 ? 1 : 0;
+                if (_pageController.hasClients) {
+                  _pageController.animateToPage(
+                    nextPage,
+                    duration: const Duration(milliseconds: 160),
+                    curve: Curves.easeOut,
+                  );
+                } else {
+                  setState(() => _currentPage = nextPage);
+                }
+              },
+              borderRadius: BorderRadius.circular(5),
+              child: Container(
+                height: 22,
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                alignment: Alignment.center,
+                child: Text(
+                  _currentPage == 0 ? '功能键' : '主键盘',
+                  style: TextStyle(
+                    color: Colors.white.withOpacity(0.9),
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 2),
+          if (widget.onToggleLandscapeFloatingPosition != null)
+            InkWell(
+              key: const ValueKey('mac-kb-position-toggle'),
+              onTap: () {
+                widget.sink.triggerHaptic(MacHapticType.selection);
+                widget.onToggleLandscapeFloatingPosition!();
+              },
+              borderRadius: BorderRadius.circular(5),
+              child: SizedBox(
+                width: 26,
+                height: MacKeyboardPanel.kLandscapePcHeaderHeight,
+                child: Center(
+                  child: Icon(
+                    widget.landscapeFloatingAtTop
+                        ? Icons.vertical_align_bottom_rounded
+                        : Icons.vertical_align_top_rounded,
+                    color: widget.landscapeFloatingAtTop
+                        ? const Color(0xFF4C8DFF)
+                        : Colors.white.withOpacity(0.76),
+                    size: 16.0,
+                  ),
+                ),
+              ),
+            ),
+          InkWell(
+            key: const ValueKey('mac-kb-opacity-toggle'),
+            onTap: () {
+              widget.sink.triggerHaptic(MacHapticType.selection);
+              setState(() => _landscapeTranslucent = !_landscapeTranslucent);
+            },
+            borderRadius: BorderRadius.circular(5),
+            child: SizedBox(
+              width: 26,
+              height: MacKeyboardPanel.kLandscapePcHeaderHeight,
+              child: Center(
+                child: Icon(
+                  Icons.opacity_rounded,
+                  color: _landscapeTranslucent
+                      ? const Color(0xFF4C8DFF)
+                      : Colors.white.withOpacity(0.76),
+                  size: 15.5,
+                ),
+              ),
+            ),
+          ),
+          InkWell(
+            key: const ValueKey('mac-keyboard-close-btn'),
+            onTap: () {
+              widget.sink.triggerHaptic(MacHapticType.selection);
+              widget.onClose();
+            },
+            borderRadius: BorderRadius.circular(5),
+            child: SizedBox(
+              width: 28,
+              height: MacKeyboardPanel.kLandscapePcHeaderHeight,
+              child: Center(
+                child: Icon(
+                  Icons.keyboard_hide_rounded,
+                  color: Colors.white.withOpacity(0.86),
+                  size: 17.5,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCompactTabPill({
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: selected
+          ? const Color(0xFF3370FF).withOpacity(0.24)
+          : Colors.transparent,
+      borderRadius: BorderRadius.circular(5),
+      child: InkWell(
+        onTap: () {
+          widget.sink.triggerHaptic(MacHapticType.selection);
+          onTap();
+        },
+        borderRadius: BorderRadius.circular(5),
+        child: Container(
+          height: 22,
+          padding: const EdgeInsets.symmetric(horizontal: 6),
+          alignment: Alignment.center,
+          child: Text(
+            label,
+            maxLines: 1,
+            style: TextStyle(
+              color: selected
+                  ? const Color(0xFF60A5FA)
+                  : Colors.white.withOpacity(0.8),
+              fontSize: 11.5,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -412,7 +940,55 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
         ),
         child: Row(
           children: [
-            const SizedBox(width: 40.0),
+            SizedBox(
+              width: widget.activeTab == MacKeyboardTab.pcKeyboard ? 56.0 : 40.0,
+              child: widget.activeTab == MacKeyboardTab.pcKeyboard
+                  ? Center(
+                      child: Material(
+                        color: const Color(0xFF282D3A),
+                        borderRadius: BorderRadius.circular(6),
+                        child: InkWell(
+                          key: const ValueKey('mac-kb-page-toggle'),
+                          onTap: () {
+                            widget.sink.triggerHaptic(MacHapticType.selection);
+                            final activePage = (_pageController.hasClients &&
+                                    _pageController.page != null)
+                                ? _pageController.page!.round()
+                                : _currentPage;
+                            final nextPage = activePage == 0 ? 1 : 0;
+                            if (_pageController.hasClients) {
+                              _pageController.animateToPage(
+                                nextPage,
+                                duration: const Duration(milliseconds: 160),
+                                curve: Curves.easeOut,
+                              );
+                            } else {
+                              setState(() => _currentPage = nextPage);
+                            }
+                          },
+                          borderRadius: BorderRadius.circular(6),
+                          child: Container(
+                            height: 24,
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            alignment: Alignment.center,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                _currentPage == 0 ? '功能键' : '主键盘',
+                                maxLines: 1,
+                                style: TextStyle(
+                                  color: Colors.white.withOpacity(0.9),
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            ),
             Expanded(
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.center,
@@ -458,10 +1034,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
     );
   }
 
-  Widget _buildImeShortcutBar({
-    required double leftSafe,
-    required double rightSafe,
-  }) {
+  List<Widget> _buildImeShortcutChips({bool compact = false}) {
     final platform = resolveDesktopPlatform(widget.peerPlatform);
     final isMac = platform == RemoteDesktopPlatform.macos;
     final primaryMod = isMac ? '⌘' : 'Ctrl';
@@ -495,24 +1068,24 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
       Key? key,
     }) {
       return Padding(
-        padding: const EdgeInsets.only(right: 6),
+        padding: EdgeInsets.only(right: compact ? 5 : 6),
         child: Material(
           color: active ? const Color(0xFF3370FF) : const Color(0xFF282D3A),
-          borderRadius: BorderRadius.circular(7),
+          borderRadius: BorderRadius.circular(compact ? 6 : 7),
           child: InkWell(
             key: key,
             onTap: onTap,
-            borderRadius: BorderRadius.circular(7),
+            borderRadius: BorderRadius.circular(compact ? 6 : 7),
             child: Container(
-              height: 26,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
+              height: compact ? 24 : 26,
+              padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 10),
               alignment: Alignment.center,
               child: Text(
                 label,
                 maxLines: 1,
                 style: TextStyle(
                   color: active ? Colors.white : Colors.white.withOpacity(0.9),
-                  fontSize: 12,
+                  fontSize: compact ? 11.5 : 12,
                   fontWeight: active ? FontWeight.w600 : FontWeight.w500,
                 ),
               ),
@@ -522,6 +1095,114 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
       );
     }
 
+    return [
+      chip(
+        'Esc',
+        key: const ValueKey('ime-shortcut-esc'),
+        onTap: () => unawaited(sendDirectKey('VK_ESCAPE')),
+      ),
+      chip(
+        'Tab',
+        key: const ValueKey('ime-shortcut-tab'),
+        onTap: () => unawaited(sendDirectKey('VK_TAB')),
+      ),
+      chip(
+        '$primaryMod+C',
+        key: const ValueKey('ime-shortcut-copy'),
+        onTap: () => unawaited(sendPrimaryCombo('VK_C')),
+      ),
+      chip(
+        '$primaryMod+V',
+        key: const ValueKey('ime-shortcut-paste'),
+        onTap: () => unawaited(sendPrimaryCombo('VK_V')),
+      ),
+      chip(
+        '$primaryMod+Z',
+        key: const ValueKey('ime-shortcut-undo'),
+        onTap: () => unawaited(sendPrimaryCombo('VK_Z')),
+      ),
+      chip(
+        '$primaryMod+A',
+        key: const ValueKey('ime-shortcut-select-all'),
+        onTap: () => unawaited(sendPrimaryCombo('VK_A')),
+      ),
+      chip(
+        switchAppLabel,
+        key: const ValueKey('ime-shortcut-switch-app'),
+        onTap: () => unawaited(sendDirectKey(
+          'VK_TAB',
+          command: isMac,
+          alt: !isMac,
+        )),
+      ),
+      chip(
+        '←',
+        key: const ValueKey('ime-shortcut-left'),
+        onTap: () => unawaited(sendDirectKey('VK_LEFT')),
+      ),
+      chip(
+        '↑',
+        key: const ValueKey('ime-shortcut-up'),
+        onTap: () => unawaited(sendDirectKey('VK_UP')),
+      ),
+      chip(
+        '↓',
+        key: const ValueKey('ime-shortcut-down'),
+        onTap: () => unawaited(sendDirectKey('VK_DOWN')),
+      ),
+      chip(
+        '→',
+        key: const ValueKey('ime-shortcut-right'),
+        onTap: () => unawaited(sendDirectKey('VK_RIGHT')),
+      ),
+      chip(
+        'Del',
+        key: const ValueKey('ime-shortcut-del'),
+        onTap: () => unawaited(sendDirectKey('VK_DELETE')),
+      ),
+      chip(
+        metaLabel,
+        key: const ValueKey('ime-shortcut-mod-meta'),
+        active: _ctrl.command,
+        onTap: () {
+          widget.sink.triggerHaptic(MacHapticType.selection);
+          setState(_ctrl.toggleCommand);
+        },
+      ),
+      chip(
+        'Ctrl',
+        key: const ValueKey('ime-shortcut-mod-ctrl'),
+        active: _ctrl.ctrl,
+        onTap: () {
+          widget.sink.triggerHaptic(MacHapticType.selection);
+          setState(_ctrl.toggleCtrl);
+        },
+      ),
+      chip(
+        altLabel,
+        key: const ValueKey('ime-shortcut-mod-alt'),
+        active: _ctrl.option,
+        onTap: () {
+          widget.sink.triggerHaptic(MacHapticType.selection);
+          setState(_ctrl.toggleOption);
+        },
+      ),
+      chip(
+        'Shift',
+        key: const ValueKey('ime-shortcut-mod-shift'),
+        active: _ctrl.shift,
+        onTap: () {
+          widget.sink.triggerHaptic(MacHapticType.selection);
+          setState(_ctrl.toggleShift);
+        },
+      ),
+    ];
+  }
+
+  Widget _buildImeShortcutBar({
+    required double leftSafe,
+    required double rightSafe,
+  }) {
     return Container(
       key: const ValueKey('mac-ime-shortcut-bar'),
       width: double.infinity,
@@ -535,108 +1216,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
       child: ListView(
         scrollDirection: Axis.horizontal,
         padding: EdgeInsets.fromLTRB(leftSafe + 8, 5, rightSafe + 8, 5),
-        children: [
-          chip(
-            'Esc',
-            key: const ValueKey('ime-shortcut-esc'),
-            onTap: () => unawaited(sendDirectKey('VK_ESCAPE')),
-          ),
-          chip(
-            'Tab',
-            key: const ValueKey('ime-shortcut-tab'),
-            onTap: () => unawaited(sendDirectKey('VK_TAB')),
-          ),
-          chip(
-            '$primaryMod+C',
-            key: const ValueKey('ime-shortcut-copy'),
-            onTap: () => unawaited(sendPrimaryCombo('VK_C')),
-          ),
-          chip(
-            '$primaryMod+V',
-            key: const ValueKey('ime-shortcut-paste'),
-            onTap: () => unawaited(sendPrimaryCombo('VK_V')),
-          ),
-          chip(
-            '$primaryMod+Z',
-            key: const ValueKey('ime-shortcut-undo'),
-            onTap: () => unawaited(sendPrimaryCombo('VK_Z')),
-          ),
-          chip(
-            '$primaryMod+A',
-            key: const ValueKey('ime-shortcut-select-all'),
-            onTap: () => unawaited(sendPrimaryCombo('VK_A')),
-          ),
-          chip(
-            switchAppLabel,
-            key: const ValueKey('ime-shortcut-switch-app'),
-            onTap: () => unawaited(sendDirectKey(
-              'VK_TAB',
-              command: isMac,
-              alt: !isMac,
-            )),
-          ),
-          chip(
-            '←',
-            key: const ValueKey('ime-shortcut-left'),
-            onTap: () => unawaited(sendDirectKey('VK_LEFT')),
-          ),
-          chip(
-            '↑',
-            key: const ValueKey('ime-shortcut-up'),
-            onTap: () => unawaited(sendDirectKey('VK_UP')),
-          ),
-          chip(
-            '↓',
-            key: const ValueKey('ime-shortcut-down'),
-            onTap: () => unawaited(sendDirectKey('VK_DOWN')),
-          ),
-          chip(
-            '→',
-            key: const ValueKey('ime-shortcut-right'),
-            onTap: () => unawaited(sendDirectKey('VK_RIGHT')),
-          ),
-          chip(
-            'Del',
-            key: const ValueKey('ime-shortcut-del'),
-            onTap: () => unawaited(sendDirectKey('VK_DELETE')),
-          ),
-          chip(
-            metaLabel,
-            key: const ValueKey('ime-shortcut-mod-meta'),
-            active: _ctrl.command,
-            onTap: () {
-              widget.sink.triggerHaptic(MacHapticType.selection);
-              setState(_ctrl.toggleCommand);
-            },
-          ),
-          chip(
-            isMac ? 'Ctrl' : 'Ctrl',
-            key: const ValueKey('ime-shortcut-mod-ctrl'),
-            active: _ctrl.ctrl,
-            onTap: () {
-              widget.sink.triggerHaptic(MacHapticType.selection);
-              setState(_ctrl.toggleCtrl);
-            },
-          ),
-          chip(
-            altLabel,
-            key: const ValueKey('ime-shortcut-mod-alt'),
-            active: _ctrl.option,
-            onTap: () {
-              widget.sink.triggerHaptic(MacHapticType.selection);
-              setState(_ctrl.toggleOption);
-            },
-          ),
-          chip(
-            'Shift',
-            key: const ValueKey('ime-shortcut-mod-shift'),
-            active: _ctrl.shift,
-            onTap: () {
-              widget.sink.triggerHaptic(MacHapticType.selection);
-              setState(_ctrl.toggleShift);
-            },
-          ),
-        ],
+        children: _buildImeShortcutChips(),
       ),
     );
   }
@@ -804,22 +1384,36 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
     );
   }
 
-  Widget _buildMainTypingPage() {
+  Widget _buildMainTypingPage({
+    bool compactLandscape = false,
+    bool translucent = false,
+  }) {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+      padding: EdgeInsets.symmetric(
+        horizontal: compactLandscape ? 3 : 4,
+        vertical: compactLandscape ? 1.5 : 2,
+      ),
       child: Column(
         children: [
-          _buildKeyRow(_symbolRow),
-          _buildKeyRow(_numberRow),
-          _buildKeyRow(_qwertyRow1),
-          _buildKeyRow(_qwertyRow2),
-          _buildKeyRow(_qwertyRow3),
+          _buildKeyRow(_symbolRow,
+              compactLandscape: compactLandscape, translucent: translucent),
+          _buildKeyRow(_numberRow,
+              compactLandscape: compactLandscape, translucent: translucent),
+          _buildKeyRow(_qwertyRow1,
+              compactLandscape: compactLandscape, translucent: translucent),
+          _buildKeyRow(_qwertyRow2,
+              compactLandscape: compactLandscape, translucent: translucent),
+          _buildKeyRow(_qwertyRow3,
+              compactLandscape: compactLandscape, translucent: translucent),
         ],
       ),
     );
   }
 
-  Widget _buildFunctionAndNavPage() {
+  Widget _buildFunctionAndNavPage({
+    bool compactLandscape = false,
+    bool translucent = false,
+  }) {
     const row1 = [
       _KeySpec('Esc', 'VK_ESCAPE', accent: true),
       _KeySpec('Tab', 'VK_TAB', accent: true),
@@ -862,14 +1456,22 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
     ];
 
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+      padding: EdgeInsets.symmetric(
+        horizontal: compactLandscape ? 3 : 4,
+        vertical: compactLandscape ? 1.5 : 2,
+      ),
       child: Column(
         children: [
-          _buildKeyRow(row1),
-          _buildKeyRow(row2),
-          _buildKeyRow(row3),
-          _buildKeyRow(row4),
-          _buildKeyRow(row5),
+          _buildKeyRow(row1,
+              compactLandscape: compactLandscape, translucent: translucent),
+          _buildKeyRow(row2,
+              compactLandscape: compactLandscape, translucent: translucent),
+          _buildKeyRow(row3,
+              compactLandscape: compactLandscape, translucent: translucent),
+          _buildKeyRow(row4,
+              compactLandscape: compactLandscape, translucent: translucent),
+          _buildKeyRow(row5,
+              compactLandscape: compactLandscape, translucent: translucent),
         ],
       ),
     );
@@ -894,7 +1496,11 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
     await dispatch;
   }
 
-  Widget _buildKeyRow(List<_KeySpec> keys) {
+  Widget _buildKeyRow(
+    List<_KeySpec> keys, {
+    bool compactLandscape = false,
+    bool translucent = false,
+  }) {
     return Expanded(
       child: Row(
         children: keys.map((k) {
@@ -904,9 +1510,9 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
           final displayLabel =
               (_ctrl.shift && k.shiftedLabel != null) ? k.shiftedLabel! : k.label;
           final showDualSymbol = k.shiftedLabel != null && !_ctrl.shift;
-          final keyColor = k.accent
-              ? const Color(0xFF2D313C)
-              : const Color(0xFF22252E);
+          final keyColor = translucent
+              ? (k.accent ? const Color(0xCC2D313C) : const Color(0xBF22252E))
+              : (k.accent ? const Color(0xFF2D313C) : const Color(0xFF22252E));
           final keyContent = Center(
             child: FittedBox(
               fit: BoxFit.scaleDown,
@@ -918,16 +1524,16 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
                         Text(
                           k.shiftedLabel!,
                           style: TextStyle(
-                            color: Colors.white.withOpacity(0.5),
-                            fontSize: 9,
+                            color: Colors.white.withOpacity(0.55),
+                            fontSize: compactLandscape ? 8.5 : 9,
                             height: 1.0,
                           ),
                         ),
                         Text(
                           k.label,
-                          style: const TextStyle(
+                          style: TextStyle(
                             color: Colors.white,
-                            fontSize: 12.5,
+                            fontSize: compactLandscape ? 11.5 : 12.5,
                             height: 1.05,
                           ),
                         ),
@@ -940,7 +1546,9 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
                         maxLines: 1,
                         style: TextStyle(
                           color: Colors.white,
-                          fontSize: displayLabel.length > 3 ? 11 : 13.5,
+                          fontSize: displayLabel.length > 3
+                              ? (compactLandscape ? 10 : 11)
+                              : (compactLandscape ? 12 : 13.5),
                           fontWeight: FontWeight.w400,
                         ),
                       ),
@@ -951,7 +1559,7 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
           return Expanded(
             flex: k.flex,
             child: Padding(
-              padding: const EdgeInsets.all(2),
+              padding: EdgeInsets.all(compactLandscape ? 1.4 : 2.0),
               child: repeatProfile != null
                   ? MacRepeatableKeyButton(
                       key: ValueKey('mac-kb-repeat-${k.vkName}'),

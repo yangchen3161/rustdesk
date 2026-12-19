@@ -172,9 +172,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   final MacBackNavigationGuard _macBackGuard = MacBackNavigationGuard();
   final MacVirtualKeyboardController _macKeyboardController =
       MacVirtualKeyboardController();
+  final GlobalKey _macKeyboardPanelKey = GlobalKey();
   late final FfiMacGestureActionSink _macDockSink;
   bool _macKeyboardPanelOpen = false;
   MacKeyboardTab _macKeyboardTab = MacKeyboardTab.ime;
+  bool _landscapePcKeyboardAtTop = false;
   late final MacOrientationController _orientationController;
   int _currentCustomFps = kDefaultFps.toInt();
   String _currentViewStyle = kRemoteViewStyleAdaptive;
@@ -1135,12 +1137,38 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         canvas.clampMobileOffsetToViewport();
       }
     });
-    if (_macKeyboardTab != MacKeyboardTab.ime) return;
     final view = View.maybeOf(context);
     if (view == null) return;
     final mediaData = MediaQueryData.fromView(view);
     final orientation = mediaData.orientation;
-    _syncMobileKeyboardOverscroll(orientation: orientation);
+    final bottomSafe =
+        math.max(mediaData.padding.bottom, mediaData.viewPadding.bottom);
+    _syncMobileKeyboardOverscroll(
+      orientation: orientation,
+      viewInsetBottom: mediaData.viewInsets.bottom,
+      viewportHeight: mediaData.size.height,
+      bottomSafeInset: bottomSafe,
+    );
+    if (_macKeyboardTab == MacKeyboardTab.pcKeyboard) {
+      if (orientation == Orientation.landscape &&
+          !_landscapePcKeyboardAtTop &&
+          !canvas.isMobileCanvasChanged) {
+        final overlayHeight = _landscapeKeyboardOverlayHeight(
+          orientation,
+          viewInsetBottom: mediaData.viewInsets.bottom,
+          viewportHeight: mediaData.size.height,
+          bottomSafeInset: bottomSafe,
+        );
+        gFFI.canvasModel.mobileFocusCanvasCursor(
+          extraBottomInset: overlayHeight,
+          overlayBottomHeight: overlayHeight,
+          ignoreSystemBottomInset: true,
+          skipIfUserChanged: true,
+          delay: const Duration(milliseconds: 35),
+        );
+      }
+      return;
+    }
     if (!canvas.isMobileCanvasChanged && mediaData.viewInsets.bottom > 0) {
       // Re-run vertical avoidance once Android's IME animation expands
       // viewInsets.bottom to its final height.
@@ -1149,6 +1177,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           orientation,
           showShortcutBar: true,
         ),
+        overlayBottomHeight: _landscapeKeyboardOverlayHeight(
+          orientation,
+          viewInsetBottom: mediaData.viewInsets.bottom,
+          viewportHeight: mediaData.size.height,
+          bottomSafeInset: bottomSafe,
+        ),
+        ignoreSystemBottomInset: orientation == Orientation.landscape,
         skipIfUserChanged: true,
         delay: const Duration(milliseconds: 35),
       );
@@ -1256,6 +1291,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           _macKeyboardTab == MacKeyboardTab.ime &&
           _showEdit) {
         _macKeyboardPanelOpen = false;
+        _landscapePcKeyboardAtTop = false;
         _showEdit = false;
         _macKeyboardController.clearModifiers(notify: false);
         gFFI.canvasModel.setMobileBottomOverscroll(0.0, clampNow: true);
@@ -1303,13 +1339,30 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (useUnified &&
           _macKeyboardPanelOpen &&
           _macKeyboardTab == MacKeyboardTab.ime) {
-        final orientation = MediaQuery.orientationOf(context);
-        _syncMobileKeyboardOverscroll(orientation: orientation);
+        final view = View.maybeOf(context);
+        final mediaData =
+            view != null ? MediaQueryData.fromView(view) : MediaQuery.of(context);
+        final orientation = mediaData.orientation;
+        final bottomSafe =
+            math.max(mediaData.padding.bottom, mediaData.viewPadding.bottom);
+        _syncMobileKeyboardOverscroll(
+          orientation: orientation,
+          viewInsetBottom: mediaData.viewInsets.bottom,
+          viewportHeight: mediaData.size.height,
+          bottomSafeInset: bottomSafe,
+        );
         gFFI.canvasModel.mobileFocusCanvasCursor(
           extraBottomInset: MacKeyboardPanel.imePanelHeightFor(
             orientation,
             showShortcutBar: true,
           ),
+          overlayBottomHeight: _landscapeKeyboardOverlayHeight(
+            orientation,
+            viewInsetBottom: mediaData.viewInsets.bottom,
+            viewportHeight: mediaData.size.height,
+            bottomSafeInset: bottomSafe,
+          ),
+          ignoreSystemBottomInset: orientation == Orientation.landscape,
           skipIfUserChanged: true,
         );
       }
@@ -1638,15 +1691,62 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
   }
 
+  MediaQueryData _liveKeyboardMediaData() {
+    final view = View.maybeOf(context);
+    return view != null ? MediaQueryData.fromView(view) : MediaQuery.of(context);
+  }
+
+  double _landscapeKeyboardOverlayHeight(
+    Orientation orientation, {
+    double? viewInsetBottom,
+    double? viewportHeight,
+    double? bottomSafeInset,
+  }) {
+    if (!_macKeyboardPanelOpen || orientation != Orientation.landscape) {
+      return 0.0;
+    }
+    MediaQueryData? liveMedia;
+    MediaQueryData readLive() => liveMedia ??= _liveKeyboardMediaData();
+    if (_macKeyboardTab == MacKeyboardTab.ime) {
+      final imeInset = viewInsetBottom ?? readLive().viewInsets.bottom;
+      return imeInset +
+          MacKeyboardPanel.imePanelHeightFor(
+            orientation,
+            showShortcutBar: true,
+          );
+    }
+    if (_landscapePcKeyboardAtTop) {
+      return 0.0;
+    }
+    final screenH = viewportHeight ?? readLive().size.height;
+    final bottomSafe = bottomSafeInset ??
+        math.max(readLive().padding.bottom, readLive().viewPadding.bottom);
+    return MacKeyboardPanel.estimatedPcKeyboardHeight(
+      orientation,
+      bottomSafeInset: bottomSafe,
+      viewportHeight: screenH,
+    );
+  }
+
   void _syncMobileKeyboardOverscroll({
     Orientation? orientation,
+    double? viewInsetBottom,
+    double? viewportHeight,
+    double? bottomSafeInset,
     bool clampNow = true,
   }) {
     final resolvedOrientation = orientation ?? MediaQuery.orientationOf(context);
+    final overlayHeight = _landscapeKeyboardOverlayHeight(
+      resolvedOrientation,
+      viewInsetBottom: viewInsetBottom,
+      viewportHeight: viewportHeight,
+      bottomSafeInset: bottomSafeInset,
+    );
     final overscroll = mobileKeyboardBottomOverscroll(
       isKeyboardPanelOpen: _macKeyboardPanelOpen,
       isImeTab: _macKeyboardTab == MacKeyboardTab.ime,
       isLandscape: resolvedOrientation == Orientation.landscape,
+      landscapeOverlayHeight: overlayHeight,
     );
     gFFI.canvasModel.setMobileBottomOverscroll(overscroll, clampNow: clampNow);
   }
@@ -1654,7 +1754,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void _openMacKeyboardPanel({MacKeyboardTab? tab}) {
     final targetTab = tab ?? _macKeyboardTab;
     final wasOpen = _macKeyboardPanelOpen;
-    final orientation = MediaQuery.orientationOf(context);
+    final liveMedia = _liveKeyboardMediaData();
+    final orientation = liveMedia.orientation;
+    final viewportHeight = liveMedia.size.height;
+    final bottomSafe =
+        math.max(liveMedia.padding.bottom, liveMedia.viewPadding.bottom);
     if (!wasOpen) {
       gFFI.canvasModel.saveMobileOffsetBeforeSoftKeyboard();
       gFFI.canvasModel.isMobileCanvasChanged = false;
@@ -1671,6 +1775,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
     _syncMobileKeyboardOverscroll(
       orientation: orientation,
+      viewInsetBottom: liveMedia.viewInsets.bottom,
+      viewportHeight: viewportHeight,
+      bottomSafeInset: bottomSafe,
       clampNow: targetTab != MacKeyboardTab.pcKeyboard,
     );
     if (targetTab == MacKeyboardTab.ime) {
@@ -1680,17 +1787,73 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           orientation,
           showShortcutBar: true,
         ),
+        overlayBottomHeight: _landscapeKeyboardOverlayHeight(
+          orientation,
+          viewInsetBottom: liveMedia.viewInsets.bottom,
+          viewportHeight: viewportHeight,
+          bottomSafeInset: bottomSafe,
+        ),
+        ignoreSystemBottomInset: orientation == Orientation.landscape,
         skipIfUserChanged: true,
       );
+    } else if (orientation == Orientation.landscape &&
+        _landscapePcKeyboardAtTop) {
+      gFFI.canvasModel.cancelPendingMobileCursorFocus();
+      gFFI.canvasModel.clampMobileOffsetToViewport();
     } else {
+      final estimatedHeight = MacKeyboardPanel.estimatedPcKeyboardHeight(
+        orientation,
+        bottomSafeInset: bottomSafe,
+        viewportHeight: viewportHeight,
+      );
       gFFI.canvasModel.focusAfterPcKeyboardLayout(
         isPcKeyboardOpen: () =>
-            mounted && _macKeyboardPanelOpen &&
-            _macKeyboardTab == MacKeyboardTab.pcKeyboard,
-        estimatedPanelHeight: MacKeyboardPanel.estimatedPcKeyboardHeight(
-          orientation,
-          bottomSafeInset: MacKeyboardPanel.bottomSafeInsetOf(context),
-        ),
+            mounted &&
+            _macKeyboardPanelOpen &&
+            _macKeyboardTab == MacKeyboardTab.pcKeyboard &&
+            !(orientation == Orientation.landscape &&
+                _landscapePcKeyboardAtTop),
+        estimatedPanelHeight: estimatedHeight,
+        overlayBottomHeight: (orientation == Orientation.landscape &&
+                !_landscapePcKeyboardAtTop)
+            ? estimatedHeight
+            : 0.0,
+      );
+    }
+  }
+
+  void _toggleLandscapePcKeyboardPosition() {
+    if (!_macKeyboardPanelOpen ||
+        _macKeyboardTab != MacKeyboardTab.pcKeyboard) {
+      return;
+    }
+    final liveMedia = _liveKeyboardMediaData();
+    final orientation = liveMedia.orientation;
+    final bottomSafe =
+        math.max(liveMedia.padding.bottom, liveMedia.viewPadding.bottom);
+    setState(() => _landscapePcKeyboardAtTop = !_landscapePcKeyboardAtTop);
+    if (_landscapePcKeyboardAtTop) {
+      gFFI.canvasModel.cancelPendingMobileCursorFocus();
+    }
+    _syncMobileKeyboardOverscroll(
+      orientation: orientation,
+      viewInsetBottom: liveMedia.viewInsets.bottom,
+      viewportHeight: liveMedia.size.height,
+      bottomSafeInset: bottomSafe,
+      clampNow: true,
+    );
+    if (orientation == Orientation.landscape && !_landscapePcKeyboardAtTop) {
+      final estimatedHeight = MacKeyboardPanel.estimatedPcKeyboardHeight(
+        orientation,
+        bottomSafeInset: bottomSafe,
+        viewportHeight: liveMedia.size.height,
+      );
+      gFFI.canvasModel.mobileFocusCanvasCursor(
+        extraBottomInset: estimatedHeight,
+        overlayBottomHeight: estimatedHeight,
+        ignoreSystemBottomInset: true,
+        skipIfUserChanged: true,
+        delay: const Duration(milliseconds: 35),
       );
     }
   }
@@ -1699,7 +1862,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (!_macKeyboardPanelOpen) return;
     _macKeyboardController.clearModifiers();
     _hideSystemImeOnly();
-    setState(() => _macKeyboardPanelOpen = false);
+    setState(() {
+      _macKeyboardPanelOpen = false;
+      _landscapePcKeyboardAtTop = false;
+    });
     gFFI.canvasModel.setMobileBottomOverscroll(0.0, clampNow: true);
     gFFI.canvasModel.restoreMobileOffsetAfterSoftKeyboard();
     if (_remoteHostLockedForThumbnail) {
@@ -2866,6 +3032,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           sink: _macDockSink,
           peerPlatform: gFFI.ffiModel.pi.platform,
           isKeyboardOpen: _macKeyboardPanelOpen,
+          onOpenMonitors: () => _openMacActionDrawer(
+            initialPage: MacActionDrawerPage.monitors,
+          ),
           onOpenFileTransfer: gFFI.ffiModel.permissions['file'] != false
               ? _openInSessionFileTransfer
               : null,
@@ -2890,6 +3059,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
     final outerBottomSafeInset = MacKeyboardPanel.bottomSafeInsetOf(context);
+    final outerTopSafeInset = math.max(
+      MediaQuery.paddingOf(context).top,
+      MediaQuery.viewPaddingOf(context).top,
+    );
+    final outerBottomViewInset = MediaQuery.viewInsetsOf(context).bottom;
 
     return WillPopScope(
       onWillPop: () async {
@@ -2915,12 +3089,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         return false;
       },
       child: Scaffold(
-          // In virtual PC keyboard mode the panel occupies the lower screen
-          // directly; disabling inset resizing avoids stacking the panel on top
-          // of the dismissing Android IME during tab transitions.
+          // In landscape keyboard mode (both IME and PC keyboard) or portrait PC
+          // keyboard mode, keep the remote canvas at full un-squished size and
+          // position the keyboard overlay on top of the Stack instead of resizing
+          // the Scaffold body.
           resizeToAvoidBottomInset: !(useMacUnified &&
               _macKeyboardPanelOpen &&
-              _macKeyboardTab == MacKeyboardTab.pcKeyboard),
+              (_macKeyboardTab == MacKeyboardTab.pcKeyboard ||
+                  orientation == Orientation.landscape)),
           // workaround for https://github.com/rustdesk/rustdesk/issues/3131
           floatingActionButtonLocation: keyboardIsVisible
               ? FABLocation(FloatingActionButtonLocation.endFloat, 0, -35)
@@ -3085,51 +3261,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                             ),
                           ),
                         if (unifiedNow &&
-                            gFFI.ffiModel.pi.isSet.isTrue &&
-                            gFFI.ffiModel.waitForFirstImage.isFalse &&
-                            MacGestureConfigStore.instance.config.showPerfCapsule)
-                          SafeArea(
-                            bottom: false,
-                            child: ListenableBuilder(
-                              listenable: Listenable.merge([
-                                gFFI.qualityMonitorModel,
-                                _orientationController,
-                              ]),
-                              builder: (_, __) {
-                                if (gFFI.qualityMonitorModel.show) {
-                                  return const SizedBox.shrink();
-                                }
-                                return MacPerfCapsule(
-                                  metrics: MacPerfCapsuleMetrics
-                                      .fromQualityMonitor(
-                                    gFFI.qualityMonitorModel,
-                                    targetFps: _currentCustomFps,
-                                    viewStyle: _currentViewStyle,
-                                  ),
-                                  orientationController: _orientationController,
-                                  sink: _macDockSink,
-                                  topOffset: _shouldShowMobileLockScreenBanner
-                                      ? 58.0
-                                      : 8.0,
-                                  onSelectFps: _applyCustomFps,
-                                  onSelectViewStyle: _applyViewStyle,
-                                  detailedMonitorVisible:
-                                      gFFI.qualityMonitorModel.show,
-                                  onToggleDetailedMonitor: () {
-                                    unawaited(() async {
-                                      await bind.sessionToggleOption(
-                                        sessionId: sessionId,
-                                        value: 'show-quality-monitor',
-                                      );
-                                      gFFI.qualityMonitorModel
-                                          .checkShowQualityMonitor(sessionId);
-                                    }());
-                                  },
-                                );
-                              },
-                            ),
-                          ),
-                        if (unifiedNow &&
                             MacGestureConfigStore
                                 .instance.config.showFloatingMacros &&
                             !_macKeyboardPanelOpen &&
@@ -3194,6 +3325,51 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               ],
                             ),
                           ),
+                        if (unifiedNow &&
+                            gFFI.ffiModel.pi.isSet.isTrue &&
+                            gFFI.ffiModel.waitForFirstImage.isFalse &&
+                            MacGestureConfigStore.instance.config.showPerfCapsule)
+                          SafeArea(
+                            bottom: false,
+                            child: ListenableBuilder(
+                              listenable: Listenable.merge([
+                                gFFI.qualityMonitorModel,
+                                _orientationController,
+                              ]),
+                              builder: (_, __) {
+                                if (gFFI.qualityMonitorModel.show) {
+                                  return const SizedBox.shrink();
+                                }
+                                return MacPerfCapsule(
+                                  metrics: MacPerfCapsuleMetrics
+                                      .fromQualityMonitor(
+                                    gFFI.qualityMonitorModel,
+                                    targetFps: _currentCustomFps,
+                                    viewStyle: _currentViewStyle,
+                                  ),
+                                  orientationController: _orientationController,
+                                  sink: _macDockSink,
+                                  topOffset: _shouldShowMobileLockScreenBanner
+                                      ? 58.0
+                                      : 8.0,
+                                  onSelectFps: _applyCustomFps,
+                                  onSelectViewStyle: _applyViewStyle,
+                                  detailedMonitorVisible:
+                                      gFFI.qualityMonitorModel.show,
+                                  onToggleDetailedMonitor: () {
+                                    unawaited(() async {
+                                      await bind.sessionToggleOption(
+                                        sessionId: sessionId,
+                                        value: 'show-quality-monitor',
+                                      );
+                                      gFFI.qualityMonitorModel
+                                          .checkShowQualityMonitor(sessionId);
+                                    }());
+                                  },
+                                );
+                              },
+                            ),
+                          ),
                         if (_shouldShowMobileLockScreenBanner)
                           KapiMobileLockScreenBanner(
                             state: _remoteAutoUnlockState!,
@@ -3213,6 +3389,40 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               }
                             },
                           ),
+                        if (unifiedNow &&
+                            _macKeyboardPanelOpen &&
+                            orientation == Orientation.landscape)
+                          Positioned(
+                            left: 0,
+                            right: 0,
+                            top: (_macKeyboardTab ==
+                                        MacKeyboardTab.pcKeyboard &&
+                                    _landscapePcKeyboardAtTop)
+                                ? outerTopSafeInset
+                                : null,
+                            bottom: (_macKeyboardTab ==
+                                        MacKeyboardTab.pcKeyboard &&
+                                    _landscapePcKeyboardAtTop)
+                                ? null
+                                : (_macKeyboardTab == MacKeyboardTab.ime
+                                    ? outerBottomViewInset
+                                    : 0.0),
+                            child: MacKeyboardPanel(
+                              key: _macKeyboardPanelKey,
+                              activeTab: _macKeyboardTab,
+                              controller: _macKeyboardController,
+                              bottomSafeInset: outerBottomSafeInset,
+                              sink: _macDockSink,
+                              peerPlatform: gFFI.ffiModel.pi.platform,
+                              showImeShortcutBar: true,
+                              landscapeFloatingAtTop: _landscapePcKeyboardAtTop,
+                              onToggleLandscapeFloatingPosition:
+                                  _toggleLandscapePcKeyboardPosition,
+                              onSelectTab: (tab) =>
+                                  _openMacKeyboardPanel(tab: tab),
+                              onClose: _closeMacKeyboardPanel,
+                            ),
+                          ),
                         if (gFFI.ffiModel.silentResumeReconnecting.value)
                           const SilentResumeTouchBarrier(),
                         if (gFFI.ffiModel.silentResumeReconnecting.value)
@@ -3221,8 +3431,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
-                if (unifiedNow && _macKeyboardPanelOpen)
+                if (unifiedNow &&
+                    _macKeyboardPanelOpen &&
+                    orientation != Orientation.landscape)
                   MacKeyboardPanel(
+                    key: _macKeyboardPanelKey,
                     activeTab: _macKeyboardTab,
                     controller: _macKeyboardController,
                     bottomSafeInset: outerBottomSafeInset,
@@ -3441,11 +3654,22 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               (keyboardVisibilityController.isVisible ||
                   MediaQuery.viewInsetsOf(context).bottom > 0 ||
                   _macKeyboardPanelOpen)) {
+            final previewOrientation = MediaQuery.orientationOf(context);
+            final previewBottomOffset = (_useMacUnifiedChrome() &&
+                    _macKeyboardPanelOpen &&
+                    previewOrientation == Orientation.landscape)
+                ? _landscapeKeyboardOverlayHeight(
+                    previewOrientation,
+                    viewInsetBottom: MediaQuery.viewInsetsOf(context).bottom,
+                    viewportHeight: MediaQuery.sizeOf(context).height,
+                    bottomSafeInset: MacKeyboardPanel.bottomSafeInsetOf(context),
+                  )
+                : 0.0;
             paints.add(
               Positioned(
                 left: 8,
                 right: 8,
-                bottom: 6,
+                bottom: 6 + previewBottomOffset,
                 child: MacImePreviewPill(previewText: _imeBridge.previewText),
               ),
             );
