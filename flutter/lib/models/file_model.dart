@@ -68,6 +68,8 @@ class FileModel {
   late final GetDialogManager getDialogManager;
   SessionID get sessionId => getSessionID();
   late final FileDialogEventLoop evtLoop;
+  final RxBool remoteReady = false.obs;
+  int _onReadyGeneration = 0;
 
   FileModel(this.parent) {
     getSessionID = () => parent.target!.sessionId;
@@ -92,13 +94,33 @@ class FileModel {
   }
 
   Future<void> onReady() async {
+    final generation = ++_onReadyGeneration;
+    remoteReady.value = false;
     fileFetcher.beginRemoteSession();
     await evtLoop.onReady();
-    if (!isWeb) await localController.onReady();
-    await remoteController.onReady();
+    Future<void> readyRemote() async {
+      try {
+        await remoteController.onReady();
+      } finally {
+        if (generation == _onReadyGeneration) {
+          remoteReady.value = true;
+        }
+      }
+    }
+
+    if (!isWeb) {
+      await Future.wait([
+        localController.onReady(),
+        readyRemote(),
+      ]);
+    } else {
+      await readyRemote();
+    }
   }
 
   Future<void> close() async {
+    _onReadyGeneration++;
+    remoteReady.value = false;
     await evtLoop.close();
     parent.target?.dialogManager.dismissAll();
     await localController.close();
@@ -365,6 +387,7 @@ class FileController {
   var sortAscending = true;
   // Incremented for each navigation; only the latest generation applies results.
   int _directoryRequestGeneration = 0;
+  int _externalNavigationGeneration = 0;
   final JobController jobController;
   final WeakReference<FFI> rootState;
 
@@ -421,6 +444,7 @@ class FileController {
   }
 
   Future<void> onReady() async {
+    final startExternalGen = _externalNavigationGeneration;
     if (isLocal) {
       options.value.home = await bind.mainGetHomeDir();
     }
@@ -430,7 +454,9 @@ class FileController {
         .isNotEmpty;
     options.value.isWindows = isLocal
         ? isWindows
-        : rootState.target?.ffiModel.pi.platform == kPeerPlatformWindows;
+        : (options.value.isWindows ||
+            rootState.target?.ffiModel.pi.platform == kPeerPlatformWindows);
+    options.refresh();
 
     await Future.delayed(Duration(milliseconds: 100));
 
@@ -442,6 +468,31 @@ class FileController {
       await bind.sessionPeerOption(
         sessionId: sessionId, name: "local_dir", value: savedDir);
     }
+
+    bool sameReadyDir(String a, String b) {
+      if (a == b) return true;
+      if (options.value.isWindows) {
+        return a.replaceAll('/', '\\').toLowerCase() ==
+            b.replaceAll('/', '\\').toLowerCase();
+      }
+      return false;
+    }
+
+    if (!isLocal) {
+      if (_externalNavigationGeneration != startExternalGen ||
+          fileFetcher.hasAnyPendingRemoteRead) {
+        return;
+      }
+      final currentPath = directory.value.path;
+      if (startExternalGen == 0 &&
+          _directoryRequestGeneration == 0 &&
+          currentPath.isNotEmpty &&
+          !options.value.showHidden &&
+          (savedDir.isEmpty || sameReadyDir(currentPath, savedDir))) {
+        return;
+      }
+    }
+
     Future<bool> tryOpenReadyDirs() async {
       final dirs = <String>{
         if (directory.value.path.isNotEmpty) directory.value.path,
@@ -449,8 +500,11 @@ class FileController {
         options.value.home,
       };
       for (final dir in dirs) {
+        if (!isLocal && _externalNavigationGeneration != startExternalGen) {
+          return true;
+        }
         if (isAndroid && isLocal) await _restoreWorkspaceHome(dir);
-        if (await _openDirectoryPath(dir, isBack: true)) {
+        if (await _openDirectoryPath(dir, isBack: true, isExternal: false)) {
           final documentRoot = RegExp(r'^/@rustdesk/tree/[^/]+/[^/]+')
               .stringMatch(directory.value.path);
           if (isLocal && documentRoot != null) {
@@ -464,9 +518,13 @@ class FileController {
 
     var opened = await tryOpenReadyDirs();
 
-    await Future.delayed(Duration(seconds: 1));
-
     if (!opened) {
+      await Future.delayed(Duration(seconds: 1));
+      if (!isLocal &&
+          (_externalNavigationGeneration != startExternalGen ||
+              fileFetcher.hasAnyPendingRemoteRead)) {
+        return;
+      }
       // The peer may become ready during the reconnect delay, so retry the
       // same candidates instead of only retrying the default home directory.
       await tryOpenReadyDirs();
@@ -485,6 +543,9 @@ class FileController {
     }
     directory.value.clear();
     options.value.clear();
+    history.clear();
+    _directoryRequestGeneration = 0;
+    _externalNavigationGeneration = 0;
   }
 
   void toggleShowHidden({bool? showHidden}) {
@@ -517,9 +578,16 @@ class FileController {
     return await _openDirectoryPath(path, isBack: isBack);
   }
 
-  Future<bool> _openDirectoryPath(String path, {bool isBack = false}) async {
+  Future<bool> _openDirectoryPath(
+    String path, {
+    bool isBack = false,
+    bool isExternal = true,
+  }) async {
     if (!_isPathAllowed(path)) {
       return false;
+    }
+    if (isExternal) {
+      _externalNavigationGeneration++;
     }
     if (!isBack) {
       pushHistory();
@@ -608,11 +676,13 @@ class FileController {
     try {
       final fd = FileDirectory.fromJson(jsonDecode(evt['value']));
       final isHomeResponse = fileFetcher.isLikelyRemoteHomeResponse(fd.path);
+      final remotePlatform = rootState.target?.ffiModel.pi.platform ?? '';
       if (!isLocal &&
           !options.value.isWindows &&
-          (rootState.target?.ffiModel.pi.platform == kPeerPlatformWindows ||
-              fd.path.contains('\\') ||
-              RegExp(r'^[A-Za-z]:').hasMatch(fd.path))) {
+          (remotePlatform == kPeerPlatformWindows ||
+              (remotePlatform.isEmpty &&
+                  (fd.path.contains('\\') ||
+                      RegExp(r'^[A-Za-z]:').hasMatch(fd.path))))) {
         options.value.isWindows = true;
       }
       fd.format(options.value.isWindows, sort: sortBy.value);
@@ -1137,7 +1207,7 @@ class JobController {
     final jobID = JobController.jobID.next();
     jobTable.add(JobProgress()
       ..type = JobType.transfer
-      ..fileName = path.basename(from.path)
+      ..fileName = from.name.isNotEmpty ? from.name : path.basename(from.path)
       ..jobName = from.path
       ..totalSize = from.size
       ..state = JobState.inProgress
@@ -1528,6 +1598,8 @@ class FileFetcher {
                 includeHidden: includeHidden));
 
   bool hasPendingRemoteRead(String path) => _remoteReadTasks.containsKey(path);
+
+  bool get hasAnyPendingRemoteRead => _remoteReadTasks.isNotEmpty;
 
   bool isLikelyRemoteHomeResponse(String path) =>
       _remoteReadTasks.isEmpty ||
@@ -2130,7 +2202,9 @@ List<Entry> _sortList(List<Entry> list, SortBy sortType, bool ascending) {
     return ascending ? list : list.reversed.toList();
   } else if (sortType == SortBy.type) {
     // making list of only folders.
-    final dirs = list.where((element) => element.isDirectory).toList();
+    final dirs = list
+        .where((element) => element.isDirectory || element.isDrive)
+        .toList();
 
     // sorting folders by name.
     dirs.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
@@ -2155,7 +2229,9 @@ List<Entry> _sortList(List<Entry> list, SortBy sortType, bool ascending) {
     }
 
     // making list of only folders.
-    final dirs = list.where((element) => element.isDirectory).toList();
+    final dirs = list
+        .where((element) => element.isDirectory || element.isDrive)
+        .toList();
     // sorting folder list by name.
     dirs.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
 

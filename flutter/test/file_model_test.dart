@@ -53,6 +53,21 @@ class _SentRead {
 class _FileBinding extends Fake implements RustdeskImpl {
   int _jobId = 0;
   final emptyDirsDispatch = Completer<void>();
+  final Map<String, String> peerOptions = {};
+
+  @override
+  Future<String> sessionGetPeerOption(
+          {required UuidValue sessionId, required String name, dynamic hint}) async =>
+      peerOptions[name] ?? '';
+
+  @override
+  Future<void> sessionPeerOption(
+      {required UuidValue sessionId,
+      required String name,
+      required String value,
+      dynamic hint}) async {
+    peerOptions[name] = value;
+  }
 
   @override
   Future<void> sessionReadRemoteEmptyDirsRecursiveSync(
@@ -325,5 +340,210 @@ void main() {
     expect(await stale, isTrue);
 
     expect(controller.directory.value.path, '/latest');
+  });
+
+  test('remoteController.onReady skips duplicate ReadDir when already loaded or navigated',
+      () async {
+    final binding = _FileBinding()
+      ..peerOptions['remote_dir'] = '/Users/alice/Desktop';
+    platformFFI.setBindingForTesting(binding);
+    final sent = <_SentRead>[];
+    final fileFetcher = FileFetcher(
+      () => _sessionId,
+      readRemoteDirectory: (_, path, includeHidden) async {
+        sent.add(_SentRead(path, includeHidden));
+      },
+    );
+    final controller = _createController(fileFetcher);
+    controller.initDirAndHome({'value': _directoryJson('/Users/alice/Desktop')});
+
+    // Server already sent saved remote_dir with showHidden == false -> no duplicate ReadDir.
+    await controller.onReady();
+    expect(sent, isEmpty);
+
+    // Explicit navigation before onReady also prevents onReady from clobbering it.
+    final nav = controller.openDirectory('/Users/alice/Documents');
+    await Future<void>.delayed(Duration.zero);
+    binding.peerOptions['remote_show_hidden'] = 'Y';
+    await controller.onReady();
+    expect(sent.map((e) => e.path), ['/Users/alice/Documents']);
+    fileFetcher.tryCompleteTask(_directoryJson('/Users/alice/Documents'), 'false');
+    expect(await nav, isTrue);
+    expect(controller.directory.value.path, '/Users/alice/Documents');
+  });
+
+  test('initDirAndHome does not misclassify POSIX path with backslash when platform is Mac OS',
+      () {
+    final ffi = _FakeFFI();
+    ffi.ffiModel.pi.platform = 'Mac OS';
+    final controller = FileController(
+      isLocal: false,
+      getSessionID: () => _sessionId,
+      rootState: WeakReference(ffi),
+      jobController: JobController(() => _sessionId, () => null),
+      fileFetcher: FileFetcher(() => _sessionId),
+      getOtherSideDirectoryData: () =>
+          DirectoryData(FileDirectory(), DirectoryOptions()),
+    );
+    controller.initDirAndHome({'value': _directoryJson('/Users/alice/a\\b')});
+    expect(controller.options.value.isWindows, isFalse);
+  });
+
+  test('FileDirectory sort preserves Windows drives under SortBy.size and SortBy.type',
+      () {
+    final fd = FileDirectory()
+      ..path = '/'
+      ..entries = [
+        Entry()
+          ..entryType = 3 // DirDrive
+          ..name = 'C:\\'
+          ..path = 'C:\\',
+        Entry()
+          ..entryType = 3 // DirDrive
+          ..name = 'D:\\'
+          ..path = 'D:\\',
+      ];
+    fd.changeSortStyle(SortBy.size, ascending: true);
+    expect(fd.entries.map((e) => e.name), ['C:\\', 'D:\\']);
+    fd.changeSortStyle(SortBy.type, ascending: true);
+    expect(fd.entries.map((e) => e.name), ['C:\\', 'D:\\']);
+  });
+
+  test('JobController addTransferJob uses Entry.name and cancel update ignores late error',
+      () {
+    platformFFI.setBindingForTesting(_FileBinding());
+    final jc = JobController(() => _sessionId, () => null);
+    final entry = Entry()
+      ..entryType = 4
+      ..name = 'photo (1).jpg'
+      ..path = '/tmp/image_picker_9999.jpg'
+      ..size = 4096;
+    final id = jc.addTransferJob(entry, false);
+    expect(jc.jobTable.single.fileName, 'photo (1).jpg');
+
+    jc.updateJobStatus(id, error: 'cancel', state: JobState.done);
+    expect(jc.jobTable.single.state, JobState.done);
+    expect(jc.jobTable.single.err, 'cancel');
+
+    // Late error from Rust must not overwrite cancelled state.
+    jc.jobError({'id': '$id', 'file_num': '0', 'err': 'broken pipe'});
+    expect(jc.jobTable.single.state, JobState.done);
+    expect(jc.jobTable.single.err, 'cancel');
+  });
+
+  test('FileController.close resets generation and history so Session 2 initializes cleanly',
+      () async {
+    final binding = _FileBinding();
+    platformFFI.setBindingForTesting(binding);
+    final sent = <_SentRead>[];
+    final fileFetcher = FileFetcher(
+      () => _sessionId,
+      readRemoteDirectory: (_, path, includeHidden) async {
+        sent.add(_SentRead(path, includeHidden));
+      },
+    );
+    final controller = _createController(fileFetcher);
+
+    // Session 1: initial home -> user navigates to /Desktop -> closes page.
+    controller.initDirAndHome({'value': _directoryJson('/Users/alice')});
+    final nav = controller.openDirectory('/Users/alice/Desktop');
+    await Future<void>.delayed(Duration.zero);
+    fileFetcher.tryCompleteTask(_directoryJson('/Users/alice/Desktop'), 'false');
+    expect(await nav, isTrue);
+    expect(controller.history, isNotEmpty);
+
+    await controller.close();
+    expect(controller.history, isEmpty);
+    expect(controller.directory.value.path, isEmpty);
+
+    // Session 2 on the same controller (standalone gFFI reuse): server sends
+    // initial file_dir for saved remote_dir -> must populate directory & home.
+    sent.clear();
+    controller.initDirAndHome({'value': _directoryJson('/Users/alice/Desktop')});
+    expect(controller.directory.value.path, '/Users/alice/Desktop');
+    await controller.onReady();
+    expect(controller.directory.value.path, '/Users/alice/Desktop');
+    expect(sent, isEmpty);
+  });
+
+  test('remoteController.onReady falls back to home when savedDir fails',
+      () async {
+    final binding = _FileBinding()
+      ..peerOptions['remote_dir'] = '/Users/alice/Deleted';
+    platformFFI.setBindingForTesting(binding);
+    final sent = <String>[];
+    late final FileFetcher fileFetcher;
+    fileFetcher = FileFetcher(
+      () => _sessionId,
+      readRemoteDirectory: (_, path, __) async {
+        sent.add(path);
+        scheduleMicrotask(() {
+          if (path == '/Users/alice/Deleted') {
+            fileFetcher.tryCompleteRemoteTaskWithError('not found');
+          } else {
+            fileFetcher.tryCompleteTask(_directoryJson('/Users/alice'), 'false');
+          }
+        });
+      },
+    );
+    final controller = _createController(fileFetcher);
+    controller.options.value.home = '/Users/alice';
+
+    await controller.onReady();
+
+    expect(sent, ['/Users/alice/Deleted', '/Users/alice']);
+    expect(controller.directory.value.path, '/Users/alice');
+  });
+
+  test('remoteController.onReady executes 1s retry when first attempt fails, and aborts retry on external navigation',
+      () async {
+    final binding = _FileBinding();
+    platformFFI.setBindingForTesting(binding);
+    var attempts = 0;
+    late final FileFetcher fileFetcher;
+    fileFetcher = FileFetcher(
+      () => _sessionId,
+      readRemoteDirectory: (_, path, __) async {
+        attempts++;
+        scheduleMicrotask(() {
+          if (attempts == 1) {
+            fileFetcher.tryCompleteRemoteTaskWithError('peer not ready');
+          } else {
+            fileFetcher.tryCompleteTask(_directoryJson('/Users/alice'), 'false');
+          }
+        });
+      },
+    );
+    final controller = _createController(fileFetcher);
+    await controller.onReady();
+    expect(attempts, 2);
+    expect(controller.directory.value.path, '/Users/alice');
+
+    // Now verify an external navigation during the 1s retry delay aborts the retry.
+    await controller.close();
+    binding.peerOptions.clear();
+    final sent2 = <String>[];
+    late final FileFetcher fileFetcher2;
+    fileFetcher2 = FileFetcher(
+      () => _sessionId,
+      readRemoteDirectory: (_, path, __) async {
+        sent2.add(path);
+        scheduleMicrotask(() {
+          if (path.isEmpty) {
+            fileFetcher2.tryCompleteRemoteTaskWithError('peer not ready');
+          } else {
+            fileFetcher2.tryCompleteTask(_directoryJson(path), 'false');
+          }
+        });
+      },
+    );
+    final controller2 = _createController(fileFetcher2);
+    final readyFut = controller2.onReady();
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(sent2, ['']);
+    expect(await controller2.openDirectory('/Users/alice/Work'), isTrue);
+    await readyFut;
+    expect(sent2, ['', '/Users/alice/Work']);
+    expect(controller2.directory.value.path, '/Users/alice/Work');
   });
 }

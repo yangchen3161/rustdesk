@@ -505,5 +505,129 @@ void main() {
         expect(parentTapped, 0);
       },
     );
+
+    test('inferRemoteIsWindows respects known non-Windows platform and cleanupStaleMobileUploadStaging sweeps old dirs',
+        () async {
+      expect(
+        inferRemoteIsWindows(
+          reportedIsWindows: false,
+          remotePlatform: 'Mac OS',
+          pathHint: '/Users/alice/foo\\bar',
+        ),
+        isFalse,
+      );
+      expect(
+        inferRemoteIsWindows(
+          reportedIsWindows: false,
+          remotePlatform: 'Windows',
+          pathHint: '/weird',
+        ),
+        isTrue,
+      );
+      expect(
+        inferRemoteIsWindows(
+          reportedIsWindows: false,
+          remotePlatform: '',
+          pathHint: r'C:\Users\alice',
+        ),
+        isTrue,
+      );
+
+      final tmpRoot = await Directory.systemTemp.createTemp('kapidesk_stg_');
+      addTearDown(() => tmpRoot.delete(recursive: true));
+      final stagingRoot =
+          Directory('${tmpRoot.path}/$kMobileUploadStagingDirName');
+      final freshDir = Directory('${stagingRoot.path}/fresh')
+        ..createSync(recursive: true);
+      final staleDir = Directory('${stagingRoot.path}/stale')
+        ..createSync(recursive: true);
+      File('${freshDir.path}/a.bin').writeAsBytesSync([1]);
+      File('${staleDir.path}/b.bin').writeAsBytesSync([2]);
+
+      // Zero maxAge treats both as stale unless modified after cutoff; verify
+      // future cutoff removes existing dirs while long maxAge preserves them.
+      await cleanupStaleMobileUploadStaging(
+        storageRoot: tmpRoot,
+        maxAge: const Duration(hours: 6),
+      );
+      expect(freshDir.existsSync(), isTrue);
+      expect(staleDir.existsSync(), isTrue);
+
+      await cleanupStaleMobileUploadStaging(
+        storageRoot: tmpRoot,
+        maxAge: const Duration(seconds: -5),
+      );
+      expect(freshDir.existsSync(), isFalse);
+      expect(staleDir.existsSync(), isFalse);
+    });
+
+    testWidgets(
+      'Disconnected view suppresses 传输中 header pill even with stale inProgress job and renders staging banner',
+      (tester) async {
+        final staleJob = JobProgress()
+          ..id = 99
+          ..type = JobType.transfer
+          ..fileName = 'video.mp4'
+          ..isRemoteToLocal = false
+          ..state = JobState.inProgress
+          ..totalSize = 1000
+          ..finishedSize = 200;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: MobileFileTransferView(
+              peerName: "Yomi's Mac",
+              isConnected: false,
+              isDisconnected: true,
+              isRemoteWindows: false,
+              isIOSPlatform: false,
+              activeTab: MobileFileTransferTab.sendToComputer,
+              remoteHomePath: '/Users/yomi',
+              remoteCurrentPath: '/Users/yomi/Desktop',
+              remoteEntries: const [],
+              remoteShowHidden: false,
+              remoteSortBy: SortBy.name,
+              remoteCanGoBack: false,
+              remoteNavBusy: false,
+              stagingUploads: true,
+              selectedRemotePaths: const {},
+              jobs: [staleJob],
+              receivedFiles: const [],
+              onClose: () {},
+              onSelectTab: (_) {},
+              onSendPhotosAndVideos: () {},
+              onSendFiles: () {},
+              onOpenQuickDir: (_) {},
+              onOpenRemoteDir: (_) {},
+              onRemoteGoBack: () {},
+              onRemoteGoParent: () {},
+              onRemoteRefresh: () {},
+              onRemoteToggleHidden: () {},
+              onRemoteChangeSort: (_) {},
+              onRemoteCreateFolder: () {},
+              onToggleSelectRemote: (_) {},
+              onClearRemoteSelection: () {},
+              onDownloadRemoteSingle: (_) {},
+              onDownloadRemoteSelected: () {},
+              onRenameRemoteEntry: (_) {},
+              onDeleteRemoteEntry: (_) {},
+              onDeleteRemoteSelected: () {},
+              onCancelJob: (_) {},
+              onClearFinishedJobs: () {},
+              onRefreshReceived: () {},
+              onShareReceivedFile: (_) {},
+              onDeleteReceivedFile: (_) {},
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.text('传输中 1'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('ft-staging-uploads-banner')),
+          findsOneWidget,
+        );
+      },
+    );
   });
 }

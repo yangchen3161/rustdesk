@@ -72,11 +72,19 @@ final RegExp _kWindowsReservedNames = RegExp(
 
 /// Infers whether a remote path uses Windows path conventions even before
 /// `FileController.options.isWindows` finishes initializing.
+///
+/// When [remotePlatform] is known and non-Windows (e.g. `Mac OS`, `Linux`),
+/// backslashes inside a POSIX filename will NOT trigger a false positive.
 bool inferRemoteIsWindows({
   required bool reportedIsWindows,
   required String pathHint,
+  String remotePlatform = '',
 }) {
   if (reportedIsWindows) return true;
+  final platform = remotePlatform.trim();
+  if (platform.isNotEmpty) {
+    return platform.toLowerCase() == 'windows';
+  }
   final trimmed = pathHint.trim();
   if (trimmed.isEmpty) return false;
   return trimmed.contains('\\') || _kWindowsDrivePrefix.hasMatch(trimmed);
@@ -378,6 +386,29 @@ Future<Directory> ensureMobileAppScopedStorageRoot() async {
         await getApplicationSupportDirectory();
   }
   return await getApplicationDocumentsDirectory();
+}
+
+/// Best-effort sweep of orphaned `.kapidesk_upload_staging/<uuid>` directories
+/// left behind by a prior crash or LMK process kill, preserving any recent
+/// staging directories that may belong to an active upload session.
+Future<void> cleanupStaleMobileUploadStaging({
+  Directory? storageRoot,
+  Duration maxAge = const Duration(hours: 6),
+}) async {
+  try {
+    final root = storageRoot ?? await ensureMobileAppScopedStorageRoot();
+    final stagingRoot = Directory(p.join(root.path, kMobileUploadStagingDirName));
+    if (!await stagingRoot.exists()) return;
+    final cutoff = DateTime.now().subtract(maxAge);
+    await for (final entity in stagingRoot.list(followLinks: false)) {
+      try {
+        final stat = await entity.stat();
+        if (stat.modified.isBefore(cutoff)) {
+          await entity.delete(recursive: true);
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
 }
 
 /// Resolves (and creates) the dedicated local folder where downloaded files and

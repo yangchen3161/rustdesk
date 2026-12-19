@@ -59,6 +59,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
   late final int? _attemptToken;
   final _uniqueKey = UniqueKey();
 
+  static const String _kMobileRemoteHomeOption = 'mobile_remote_home';
+
   MobileFileTransferTab _activeTab = MobileFileTransferTab.sendToComputer;
   final Set<String> _selectedRemotePaths = <String>{};
   List<LocalReceivedFile> _receivedFiles = const [];
@@ -66,22 +68,25 @@ class _FileManagerPageState extends State<FileManagerPage> {
   String? _receivedSubdirPath;
   Directory? _uploadStagingDir;
 
-  bool _didAutoProbeDesktop = false;
+  String _resolvedRemoteHome = '';
+  bool _didInitRemoteHomeAndDir = false;
   bool _userNavigatedRemote = false;
   bool _pickerInFlight = false;
+  bool _stagingUploads = false;
   bool _shareInFlight = false;
   bool _remoteNavBusy = false;
   bool _isolatedClosed = false;
   final Set<int> _notifiedDoneDownloadIds = <int>{};
 
   Worker? _remoteDirWorker;
+  Worker? _remoteReadyWorker;
   Worker? _jobTableWorker;
 
   FileController get _remote => model.remoteController;
 
   bool get _isRemoteWindows => inferRemoteIsWindows(
-        reportedIsWindows: _remote.options.value.isWindows ||
-            _ffi.ffiModel.pi.platform == kPeerPlatformWindows,
+        reportedIsWindows: _remote.options.value.isWindows,
+        remotePlatform: _ffi.ffiModel.pi.platform,
         pathHint: _remote.directory.value.path.isNotEmpty
             ? _remote.directory.value.path
             : _remote.options.value.home,
@@ -98,11 +103,13 @@ class _FileManagerPageState extends State<FileManagerPage> {
     return widget.id;
   }
 
-  int get _activeJobCount => model.jobController.jobTable
-      .where((j) =>
-          j.type == JobType.transfer &&
-          (j.state == JobState.inProgress || j.state == JobState.none))
-      .length;
+  int get _activeJobCount => _ffi.closed
+      ? 0
+      : model.jobController.jobTable
+          .where((j) =>
+              j.type == JobType.transfer &&
+              (j.state == JobState.inProgress || j.state == JobState.none))
+          .length;
 
   @override
   void initState() {
@@ -127,16 +134,19 @@ class _FileManagerPageState extends State<FileManagerPage> {
     WakelockManager.enable(_uniqueKey);
 
     _remoteDirWorker = ever<FileDirectory>(_remote.directory, _onRemoteDirUpdate);
+    _remoteReadyWorker = ever<bool>(model.remoteReady, _onRemoteReadyChanged);
     _jobTableWorker =
         ever<List<JobProgress>>(model.jobController.jobTable, _onJobTableUpdate);
 
     unawaited(_initReceivedFiles());
+    unawaited(cleanupStaleMobileUploadStaging());
   }
 
   @override
   void dispose() {
     _ffi.ffiModel.removeListener(_onFfiModelChanged);
     _remoteDirWorker?.dispose();
+    _remoteReadyWorker?.dispose();
     _jobTableWorker?.dispose();
     if (widget.isolatedSession) {
       _ffi.dialogManager.onCloseSession = null;
@@ -146,7 +156,9 @@ class _FileManagerPageState extends State<FileManagerPage> {
       try {
         await _ffi.closeAttempt(attemptToken: _attemptToken);
       } catch (_) {}
-      _ffi.dialogManager.dismissAll();
+      if (widget.isolatedSession || _ffi.warmupAttemptToken == _attemptToken) {
+        _ffi.dialogManager.dismissAll();
+      }
       WakelockManager.disable(_uniqueKey);
       if (stagingDir != null) {
         try {
@@ -162,6 +174,22 @@ class _FileManagerPageState extends State<FileManagerPage> {
 
   void _onFfiModelChanged() {
     if (!mounted) return;
+    if (_ffi.closed) {
+      var changed = false;
+      for (final job in model.jobController.jobTable) {
+        if (job.type == JobType.transfer &&
+            (job.state == JobState.inProgress || job.state == JobState.none)) {
+          job.state = JobState.error;
+          job.err = '连接已断开';
+          job.recvJobRes = true;
+          changed = true;
+        }
+      }
+      if (changed) {
+        model.jobController.jobTable.refresh();
+      }
+      _selectedRemotePaths.clear();
+    }
     if (_isRemoteWindows && !_remote.options.value.isWindows) {
       _remote.options.value.isWindows = true;
       _remote.options.refresh();
@@ -236,6 +264,11 @@ class _FileManagerPageState extends State<FileManagerPage> {
     await _refreshReceivedFiles();
   }
 
+  void _onRemoteReadyChanged(bool ready) {
+    if (!mounted || !ready) return;
+    _maybeInitRemoteHomeAndDir();
+  }
+
   void _onRemoteDirUpdate(FileDirectory dir) {
     if (!mounted) return;
     final isWin = _isRemoteWindows;
@@ -246,68 +279,156 @@ class _FileManagerPageState extends State<FileManagerPage> {
       final validPaths = dir.entries.map((e) => e.path).toSet();
       _selectedRemotePaths.removeWhere((path) => !validPaths.contains(path));
     }
-    if (!_didAutoProbeDesktop && !_userNavigatedRemote && dir.path.isNotEmpty) {
-      final home = _remote.options.value.home.trim();
-      if (home.isNotEmpty) {
-        _didAutoProbeDesktop = true;
-        if (normalizeRemotePathForCompare(dir.path, isWindows: isWin) ==
-            normalizeRemotePathForCompare(home, isWindows: isWin)) {
-          unawaited(_probeDesktopOrSavedDir(home, isWindows: isWin));
-        }
-      }
-    }
+    _maybeInitRemoteHomeAndDir();
     setState(() {});
   }
 
-  Future<void> _probeDesktopOrSavedDir(
-    String home, {
+  void _maybeInitRemoteHomeAndDir() {
+    if (_didInitRemoteHomeAndDir || !mounted || _ffi.closed) return;
+    if (!model.remoteReady.value) return;
+    final currentPath = _remote.directory.value.path.trim();
+    if (currentPath.isEmpty) return;
+    _didInitRemoteHomeAndDir = true;
+    unawaited(
+      _initializeRemoteHomeAndDir(currentPath, isWindows: _isRemoteWindows),
+    );
+  }
+
+  String get _remoteHomeOptionKey {
+    final user = _ffi.ffiModel.pi.username.trim();
+    return user.isNotEmpty
+        ? '$_kMobileRemoteHomeOption:$user'
+        : _kMobileRemoteHomeOption;
+  }
+
+  void _applyVerifiedRemoteHome(String homePath, {bool persist = true}) {
+    final trimmed = homePath.trim();
+    if (trimmed.isEmpty) return;
+    _resolvedRemoteHome = trimmed;
+    _remote.options.value.home = trimmed;
+    _remote.options.refresh();
+    if (persist) {
+      unawaited(
+        bind.sessionPeerOption(
+          sessionId: _ffi.sessionId,
+          name: _remoteHomeOptionKey,
+          value: trimmed,
+        ),
+      );
+    }
+  }
+
+  /// Resolves the true remote home directory (preventing saved `remote_dir`
+  /// from corrupting `桌面` / `下载` / `主目录` quick-dir chips on Visit 2+)
+  /// and defaults first-time visits to the remote `Desktop`, serialized after
+  /// [FileModel.onReady] so no two remote `ReadDir` requests can race.
+  Future<void> _initializeRemoteHomeAndDir(
+    String initialPath, {
     required bool isWindows,
   }) async {
     try {
-      // Respect a previously saved custom remote folder before defaulting to Desktop.
       final savedDir = (await bind.sessionGetPeerOption(
         sessionId: _ffi.sessionId,
         name: 'remote_dir',
       ))
           .trim();
-      if (!mounted || _ffi.closed || _userNavigatedRemote) return;
+      final savedHome = (await bind.sessionGetPeerOption(
+        sessionId: _ffi.sessionId,
+        name: _remoteHomeOptionKey,
+      ))
+          .trim();
+      if (!mounted || _ffi.closed) return;
 
-      final normHome =
-          normalizeRemotePathForCompare(home, isWindows: isWindows);
-      if (savedDir.isNotEmpty &&
-          normalizeRemotePathForCompare(savedDir, isWindows: isWindows) !=
-              normHome) {
-        final okSaved = await _remote.openDirectory(savedDir, isBack: true);
-        if (okSaved &&
+      if (_userNavigatedRemote) {
+        if (savedHome.isNotEmpty) {
+          _applyVerifiedRemoteHome(savedHome, persist: false);
+          setState(() {});
+        } else if (!_remoteNavBusy && _isConnected) {
+          setState(() => _remoteNavBusy = true);
+          try {
+            final homeFd =
+                await model.fileFetcher.fetchDirectory('', false, false);
+            if (mounted && !_ffi.closed && homeFd.path.trim().isNotEmpty) {
+              _applyVerifiedRemoteHome(homeFd.path);
+            }
+          } catch (_) {
+          } finally {
+            if (mounted) {
+              setState(() => _remoteNavBusy = false);
+            }
+          }
+        }
+        return;
+      }
+
+      final normInitial =
+          normalizeRemotePathForCompare(initialPath, isWindows: isWindows);
+      final normSavedDir =
+          normalizeRemotePathForCompare(savedDir, isWindows: isWindows);
+      final serverReturnedSavedDir =
+          savedDir.isNotEmpty && normInitial == normSavedDir;
+
+      if (serverReturnedSavedDir) {
+        if (savedHome.isNotEmpty) {
+          _applyVerifiedRemoteHome(savedHome, persist: false);
+          setState(() {});
+          return;
+        }
+        // Visit 2+ after upgrade/Desktop where remote_dir is set but
+        // mobile_remote_home has not been recorded yet: query true home
+        // without changing the active directory.
+        if (_remoteNavBusy) return;
+        setState(() => _remoteNavBusy = true);
+        try {
+          final homeFd =
+              await model.fileFetcher.fetchDirectory('', false, false);
+          if (mounted && !_ffi.closed && homeFd.path.trim().isNotEmpty) {
+            _applyVerifiedRemoteHome(homeFd.path);
+          }
+        } catch (_) {
+          // Non-fatal: keep browsing current directory cleanly.
+        } finally {
+          if (mounted) {
+            setState(() => _remoteNavBusy = false);
+          }
+        }
+        return;
+      }
+
+      // Visit 1 (savedDir empty) or savedDir no longer existed on host:
+      // server returned the true remote home directory.
+      _applyVerifiedRemoteHome(initialPath);
+      setState(() {});
+
+      if (_userNavigatedRemote || _remoteNavBusy || !_isConnected) return;
+      final desktopPath =
+          joinRemotePath(initialPath, 'Desktop', isWindows: isWindows);
+      setState(() => _remoteNavBusy = true);
+      try {
+        final okDesktop =
+            await _remote.openDirectory(desktopPath, isBack: true);
+        if (okDesktop &&
             mounted &&
             !_userNavigatedRemote &&
             normalizeRemotePathForCompare(
                   _remote.directory.value.path,
                   isWindows: isWindows,
                 ) ==
-                normalizeRemotePathForCompare(savedDir, isWindows: isWindows)) {
+                normalizeRemotePathForCompare(
+                  desktopPath,
+                  isWindows: isWindows,
+                )) {
           _remote.history.clear();
-          setState(() {});
-          return;
+        }
+      } catch (_) {
+        // Headless Linux / non-standard Desktop: stay on home silently.
+      } finally {
+        if (mounted) {
+          setState(() => _remoteNavBusy = false);
         }
       }
-
-      if (!mounted || _ffi.closed || _userNavigatedRemote) return;
-      final desktopPath = joinRemotePath(home, 'Desktop', isWindows: isWindows);
-      final okDesktop = await _remote.openDirectory(desktopPath, isBack: true);
-      if (okDesktop &&
-          mounted &&
-          !_userNavigatedRemote &&
-          normalizeRemotePathForCompare(
-                _remote.directory.value.path,
-                isWindows: isWindows,
-              ) ==
-              normalizeRemotePathForCompare(desktopPath, isWindows: isWindows)) {
-        _remote.history.clear();
-        setState(() {});
-      }
     } catch (_) {
-      // Headless Linux / non-standard Desktop: stay on home silently.
+      // Non-fatal fallback.
     }
   }
 
@@ -372,7 +493,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
   }
 
   Future<void> _pickAndSendMedia() async {
-    if (_pickerInFlight || !_ensureUploadReady()) return;
+    if (_pickerInFlight || _stagingUploads || !_ensureUploadReady()) return;
     _pickerInFlight = true;
     try {
       final picker = ImagePicker();
@@ -402,7 +523,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
   }
 
   Future<void> _pickAndSendFiles() async {
-    if (_pickerInFlight || !_ensureUploadReady()) return;
+    if (_pickerInFlight || _stagingUploads || !_ensureUploadReady()) return;
     _pickerInFlight = true;
     try {
       if (Platform.isAndroid) {
@@ -431,51 +552,57 @@ class _FileManagerPageState extends State<FileManagerPage> {
     );
     if (!mounted || _ffi.closed || selected == null || selected.isEmpty) return;
 
-    final staging = await _ensureUploadStagingDir();
+    setState(() => _stagingUploads = true);
     final candidates = <(String path, String rawName, int size)>[];
     var importFailed = 0;
-
-    for (final item in selected) {
-      if (!mounted || _ffi.closed) return;
-      final map = item as Map<dynamic, dynamic>;
-      final uri = map['uri'] as String?;
-      final rawName = (map['name'] as String?)?.trim() ?? '';
-      if (uri == null || uri.isEmpty) {
-        importFailed++;
-        continue;
-      }
-      final safeLocalName = sanitizeTransferFileName(
-        rawName.isNotEmpty ? rawName : 'file',
-        isRemoteWindows: false,
-        fallbackPrefix: 'upload',
-      );
-      final slotDir = Directory(p.join(staging.path, const Uuid().v4()));
-      await slotDir.create(recursive: true);
-      final stagedPath = p.join(slotDir.path, safeLocalName);
-      try {
-        final ok = await gFFI.invokeMethod(AndroidChannel.kImportFile, {
-          'uri': uri,
-          'path': stagedPath,
-          'overwrite': true,
-        });
-        if (ok == true) {
-          final f = File(stagedPath);
-          if (await f.exists()) {
-            final stat = await f.stat();
-            candidates.add((
-              stagedPath,
-              rawName.isNotEmpty ? rawName : safeLocalName,
-              stat.size,
-            ));
+    try {
+      final staging = await _ensureUploadStagingDir();
+      for (final item in selected) {
+        if (!mounted || _ffi.closed) return;
+        final map = item as Map<dynamic, dynamic>;
+        final uri = map['uri'] as String?;
+        final rawName = (map['name'] as String?)?.trim() ?? '';
+        if (uri == null || uri.isEmpty) {
+          importFailed++;
+          continue;
+        }
+        final safeLocalName = sanitizeTransferFileName(
+          rawName.isNotEmpty ? rawName : 'file',
+          isRemoteWindows: false,
+          fallbackPrefix: 'upload',
+        );
+        final slotDir = Directory(p.join(staging.path, const Uuid().v4()));
+        await slotDir.create(recursive: true);
+        final stagedPath = p.join(slotDir.path, safeLocalName);
+        try {
+          final ok = await gFFI.invokeMethod(AndroidChannel.kImportFile, {
+            'uri': uri,
+            'path': stagedPath,
+            'overwrite': true,
+          });
+          if (ok == true) {
+            final f = File(stagedPath);
+            if (await f.exists()) {
+              final stat = await f.stat();
+              candidates.add((
+                stagedPath,
+                rawName.isNotEmpty ? rawName : safeLocalName,
+                stat.size,
+              ));
+            } else {
+              importFailed++;
+            }
           } else {
             importFailed++;
           }
-        } else {
+        } catch (e) {
           importFailed++;
+          debugPrint('Android SAF import failed for $rawName: $e');
         }
-      } catch (e) {
-        importFailed++;
-        debugPrint('Android SAF import failed for $rawName: $e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _stagingUploads = false);
       }
     }
 
@@ -568,10 +695,13 @@ class _FileManagerPageState extends State<FileManagerPage> {
       selected.add(entry);
     }
 
+    final effectiveHome = _resolvedRemoteHome.isNotEmpty
+        ? _resolvedRemoteHome
+        : _remote.options.value.home;
     final remoteData = DirectoryData(
       _remote.directory.value,
       DirectoryOptions(
-        home: _remote.options.value.home,
+        home: effectiveHome,
         showHidden: _remote.options.value.showHidden,
         isWindows: isWin,
       ),
@@ -580,23 +710,29 @@ class _FileManagerPageState extends State<FileManagerPage> {
 
     final targetLabel = formatRemoteDirShortLabel(
       currentPath: _remote.directory.value.path,
-      homePath: _remote.options.value.home,
+      homePath: effectiveHome,
       isWindows: isWin,
     );
     showToast('已开始发送 ${candidates.length} 个$label到「$targetLabel」');
   }
 
-  Future<void> _openRemoteDirectory(String targetPath) async {
-    if (_remoteNavBusy || !_isConnected) return;
+  Future<bool> _openRemoteDirectory(
+    String targetPath, {
+    bool isBack = false,
+    bool showErrorToast = true,
+  }) async {
+    if (_remoteNavBusy || !_isConnected) return false;
     _userNavigatedRemote = true;
     setState(() => _remoteNavBusy = true);
     try {
-      final ok = await _remote.openDirectory(targetPath);
-      if (!ok && mounted) {
+      final ok = await _remote.openDirectory(targetPath, isBack: isBack);
+      if (!ok && showErrorToast && mounted) {
         showToast('无法打开该目录');
       }
+      return ok;
     } catch (_) {
-      if (mounted) showToast('目录访问失败');
+      if (showErrorToast && mounted) showToast('目录访问失败');
+      return false;
     } finally {
       if (mounted) {
         setState(() {
@@ -605,6 +741,67 @@ class _FileManagerPageState extends State<FileManagerPage> {
         });
       }
     }
+  }
+
+  Future<void> _openQuickRemoteDir(RemoteQuickDir quick) async {
+    final ok = await _openRemoteDirectory(
+      quick.path,
+      showErrorToast: quick.id != 'home',
+    );
+    if (!ok && quick.id == 'home' && mounted && _isConnected) {
+      // Cached home became stale (e.g. host OS reinstalled): query live home.
+      final recovered = await _openRemoteDirectory('');
+      if (recovered && mounted) {
+        final liveHome = _remote.directory.value.path.trim();
+        if (liveHome.isNotEmpty) {
+          _applyVerifiedRemoteHome(liveHome);
+          setState(() {});
+        }
+      }
+    }
+  }
+
+  Future<void> _goBackRemoteDirectory() async {
+    if (_remoteNavBusy || !_isConnected || _remote.history.isEmpty) return;
+    String? target;
+    while (_remote.history.isNotEmpty) {
+      final candidate = _remote.history.removeLast();
+      if (candidate.isNotEmpty && candidate != _remote.directory.value.path) {
+        target = candidate;
+        break;
+      }
+    }
+    if (target == null) return;
+    await _openRemoteDirectory(target, isBack: true);
+  }
+
+  Future<void> _goParentRemoteDirectory() async {
+    await _openRemoteDirectory('..');
+  }
+
+  Future<void> _refreshRemoteDirectory() async {
+    if (_remoteNavBusy || !_isConnected) return;
+    _userNavigatedRemote = true;
+    setState(() => _remoteNavBusy = true);
+    try {
+      await _remote.refresh();
+    } catch (_) {
+      if (mounted) showToast('刷新目录失败');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _remoteNavBusy = false;
+          _selectedRemotePaths.clear();
+        });
+      }
+    }
+  }
+
+  Future<void> _toggleRemoteShowHidden() async {
+    if (_remoteNavBusy || !_isConnected) return;
+    _remote.options.value.showHidden = !_remote.options.value.showHidden;
+    _remote.options.refresh();
+    await _refreshRemoteDirectory();
   }
 
   Future<void> _downloadRemoteEntries(List<Entry> entries) async {
@@ -702,7 +899,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
       if (Platform.isIOS) {
         final ok = await MobileFileShareBridge.shareFileIOS(item.path);
         if (!ok && mounted) {
-          showToast('文件已保存在「文件」App → 我的 iPhone → KapiDesk');
+          showToast('文件已保存在「文件」App → 我的 iPhone → KapiDesk → KapiDeskReceived');
         }
         return;
       }
@@ -862,7 +1059,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
       }
       return;
     }
-    if (skipCloseConfirm) {
+    if (skipCloseConfirm || _ffi.closed) {
       closeConnection();
       return;
     }
@@ -884,9 +1081,9 @@ class _FileManagerPageState extends State<FileManagerPage> {
         }
         if (_activeTab == MobileFileTransferTab.downloadFromComputer &&
             _isConnected &&
+            !_remoteNavBusy &&
             _remote.history.isNotEmpty) {
-          _userNavigatedRemote = true;
-          _remote.goBack();
+          unawaited(_goBackRemoteDirectory());
           return false;
         }
         final hadActive = _activeJobCount > 0;
@@ -917,13 +1114,14 @@ class _FileManagerPageState extends State<FileManagerPage> {
           isRemoteWindows: isWin,
           isIOSPlatform: Platform.isIOS,
           activeTab: _activeTab,
-          remoteHomePath: remoteOpts.home,
+          remoteHomePath: _resolvedRemoteHome,
           remoteCurrentPath: remoteDir.path,
           remoteEntries: remoteDir.entries,
           remoteShowHidden: remoteOpts.showHidden,
           remoteSortBy: _remote.sortBy.value,
           remoteCanGoBack: _remote.history.isNotEmpty,
           remoteNavBusy: _remoteNavBusy,
+          stagingUploads: _stagingUploads,
           selectedRemotePaths: _selectedRemotePaths,
           jobs: jobs,
           receivedFiles: _receivedFiles,
@@ -937,21 +1135,12 @@ class _FileManagerPageState extends State<FileManagerPage> {
           },
           onSendPhotosAndVideos: _pickAndSendMedia,
           onSendFiles: _pickAndSendFiles,
-          onOpenQuickDir: (quick) => _openRemoteDirectory(quick.path),
-          onOpenRemoteDir: _openRemoteDirectory,
-          onRemoteGoBack: () {
-            _userNavigatedRemote = true;
-            _remote.goBack();
-          },
-          onRemoteGoParent: () {
-            _userNavigatedRemote = true;
-            _remote.goToParentDirectory();
-          },
-          onRemoteRefresh: () {
-            _userNavigatedRemote = true;
-            unawaited(_remote.refresh());
-          },
-          onRemoteToggleHidden: () => _remote.toggleShowHidden(),
+          onOpenQuickDir: (quick) => unawaited(_openQuickRemoteDir(quick)),
+          onOpenRemoteDir: (path) => unawaited(_openRemoteDirectory(path)),
+          onRemoteGoBack: () => unawaited(_goBackRemoteDirectory()),
+          onRemoteGoParent: () => unawaited(_goParentRemoteDirectory()),
+          onRemoteRefresh: () => unawaited(_refreshRemoteDirectory()),
+          onRemoteToggleHidden: () => unawaited(_toggleRemoteShowHidden()),
           onRemoteChangeSort: (sortBy) {
             final nextAsc =
                 _remote.sortBy.value == sortBy ? !_remote.sortAscending : true;
@@ -983,6 +1172,11 @@ class _FileManagerPageState extends State<FileManagerPage> {
           },
           onDeleteRemoteSelected: _deleteSelectedRemoteEntries,
           onCancelJob: (jobId) {
+            model.jobController.updateJobStatus(
+              jobId,
+              error: 'cancel',
+              state: JobState.done,
+            );
             unawaited(model.jobController.cancelJob(jobId));
           },
           onClearFinishedJobs: () {
@@ -1024,6 +1218,7 @@ class MobileFileTransferView extends StatelessWidget {
   final SortBy remoteSortBy;
   final bool remoteCanGoBack;
   final bool remoteNavBusy;
+  final bool stagingUploads;
   final Set<String> selectedRemotePaths;
   final List<JobProgress> jobs;
   final List<LocalReceivedFile> receivedFiles;
@@ -1071,6 +1266,7 @@ class MobileFileTransferView extends StatelessWidget {
     required this.remoteSortBy,
     required this.remoteCanGoBack,
     required this.remoteNavBusy,
+    this.stagingUploads = false,
     required this.selectedRemotePaths,
     required this.jobs,
     required this.receivedFiles,
@@ -1111,9 +1307,12 @@ class MobileFileTransferView extends StatelessWidget {
   static const _amber = Color(0xFFF59E0B);
   static const _danger = Color(0xFFFF6B7A);
 
-  int get _activeTransferCount => jobs
-      .where((j) => j.state == JobState.inProgress || j.state == JobState.none)
-      .length;
+  int get _activeTransferCount => isDisconnected
+      ? 0
+      : jobs
+          .where((j) =>
+              j.state == JobState.inProgress || j.state == JobState.none)
+          .length;
 
   @override
   Widget build(BuildContext context) {
@@ -1462,7 +1661,7 @@ class MobileFileTransferView extends StatelessWidget {
                 gradient: const [Color(0xFF3B82F6), Color(0xFF2563EB)],
                 title: '发送照片 & 视频',
                 subtitle: '从手机相册批量多选',
-                enabled: canUpload,
+                enabled: canUpload && !stagingUploads,
                 onTap: onSendPhotosAndVideos,
               ),
             ),
@@ -1474,12 +1673,46 @@ class MobileFileTransferView extends StatelessWidget {
                 gradient: const [Color(0xFF0EA5E9), Color(0xFF0284C7)],
                 title: '发送文件',
                 subtitle: isIOSPlatform ? '从「文件」App 选取' : '从手机存储选取任意文件',
-                enabled: canUpload,
+                enabled: canUpload && !stagingUploads,
                 onTap: onSendFiles,
               ),
             ),
           ],
         ),
+        if (stagingUploads) ...[
+          const SizedBox(height: 10),
+          Container(
+            key: const ValueKey('ft-staging-uploads-banner'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: _accent.withOpacity(0.14),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: _accent.withOpacity(0.36)),
+            ),
+            child: Row(
+              children: [
+                const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Color(0xFF93C5FD),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    '正在读取所选文件，准备发送…',
+                    style: TextStyle(
+                      color: Colors.white.withOpacity(0.88),
+                      fontSize: 12.5,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         if (isDisconnected) ...[
           const SizedBox(height: 10),
           Container(
@@ -2256,7 +2489,7 @@ class MobileFileTransferView extends StatelessWidget {
         ] else if (isIOSPlatform) ...[
           const SizedBox(height: 4),
           Text(
-            '可在下方一键存入相册/转发，也可在系统「文件」App → 我的 iPhone → KapiDesk 查看',
+            '可在下方一键存入相册/转发，也可在系统「文件」App → 我的 iPhone → KapiDesk → KapiDeskReceived 查看',
             style: TextStyle(
               color: Colors.white.withOpacity(0.48),
               fontSize: 11,
