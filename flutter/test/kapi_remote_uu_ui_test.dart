@@ -3,16 +3,67 @@ import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/widgets/remote_input.dart' show RawKeyFocusScope;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_connection_dialogs.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_remote_control_center.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_remote_pip.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_server_card.dart';
+import 'package:flutter_hbb/desktop/pages/remote_page.dart'
+    show isLocalInteractiveFocusNode;
+import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
+import 'package:flutter_hbb/models/input_model.dart' show InputModel;
 import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:uuid/uuid.dart';
 
-class _FakeFfi extends Fake implements FFI {}
+class _FakeInputModel extends Fake implements InputModel {}
+
+class _FakeFfi extends Fake implements FFI {
+  @override
+  bool closed = false;
+
+  @override
+  SessionID sessionId = const Uuid().v4obj();
+}
+
+class _CrossOsShortcutBinding extends Fake implements RustdeskImpl {
+  bool swapEnabled = false;
+  final List<({String name, bool alt, bool ctrl, bool shift, bool command})>
+      dispatched = [];
+
+  @override
+  bool sessionGetToggleOptionSync({
+    required UuidValue sessionId,
+    required String arg,
+    dynamic hint,
+  }) =>
+      arg == 'allow_swap_key' ? swapEnabled : false;
+
+  @override
+  Future<void> sessionInputKey({
+    required UuidValue sessionId,
+    required String name,
+    required bool down,
+    required bool press,
+    required bool alt,
+    required bool ctrl,
+    required bool shift,
+    required bool command,
+    dynamic hint,
+  }) async {
+    dispatched.add((
+      name: name,
+      alt: alt,
+      ctrl: ctrl,
+      shift: shift,
+      command: command,
+    ));
+  }
+}
 
 class _TestQualityMonitorModel extends QualityMonitorModel {
   _TestQualityMonitorModel() : super(WeakReference(_FakeFfi()));
@@ -767,6 +818,165 @@ void main() {
       );
       await tester.pump();
       expect(settingsClicks, 0);
+    });
+
+    test(
+        'dispatchKapiCrossOsShortcut pre-compensates ctrl/command when allow_swap_key is enabled',
+        () async {
+      RustdeskImpl? previousBinding;
+      try {
+        previousBinding = platformFFI.ffiBind;
+      } catch (_) {
+        previousBinding = null;
+      }
+      final binding = _CrossOsShortcutBinding();
+      platformFFI.setBindingForTesting(binding);
+      addTearDown(() {
+        if (previousBinding != null) {
+          platformFFI.setBindingForTesting(previousBinding);
+        }
+      });
+      final ffi = _FakeFfi();
+      final shortcuts = buildKapiCrossOsQuickShortcuts(
+        peerPlatform: kPeerPlatformMacOS,
+        isZh: true,
+      );
+      final spotlight = shortcuts.firstWhere((s) => s.id == 'mac_spotlight');
+      final missionControl =
+          shortcuts.firstWhere((s) => s.id == 'mac_mission_control');
+
+      // With swap OFF: Spotlight sends command=true, Mission Control sends ctrl=true.
+      binding.swapEnabled = false;
+      await dispatchKapiCrossOsShortcut(ffi, spotlight);
+      await dispatchKapiCrossOsShortcut(ffi, missionControl);
+      expect(binding.dispatched[0],
+          (name: 'VK_SPACE', alt: false, ctrl: false, shift: false, command: true));
+      expect(binding.dispatched[1],
+          (name: 'VK_UP', alt: false, ctrl: true, shift: false, command: false));
+
+      // With swap ON (default on Windows -> macOS): pre-compensated so Rust's
+      // swap_modifier_key restores exact ⌘+Space and ⌃+↑ on macOS.
+      binding.dispatched.clear();
+      binding.swapEnabled = true;
+      await dispatchKapiCrossOsShortcut(ffi, spotlight);
+      await dispatchKapiCrossOsShortcut(ffi, missionControl);
+      expect(binding.dispatched[0],
+          (name: 'VK_SPACE', alt: false, ctrl: true, shift: false, command: false));
+      expect(binding.dispatched[1],
+          (name: 'VK_UP', alt: false, ctrl: false, shift: false, command: true));
+    });
+
+    testWidgets(
+        'isLocalInteractiveFocusNode treats RawKeyFocusScope unfocus as passive while protecting Control Center, inputs, and buttons',
+        (tester) async {
+      final tabANode = FocusNode(debugLabel: 'tabA');
+      final tabBNode = FocusNode(debugLabel: 'tabB');
+      final controlCenterScope = FocusScopeNode(debugLabel: 'controlCenter');
+      final textNode = FocusNode(debugLabel: 'localText');
+      final buttonNode = FocusNode(debugLabel: 'localButton');
+      addTearDown(() {
+        tabANode.dispose();
+        tabBNode.dispose();
+        controlCenterScope.dispose();
+        textNode.dispose();
+        buttonNode.dispose();
+      });
+
+      late BuildContext pageContext;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) {
+                pageContext = ctx;
+                return Column(
+                  children: [
+                    RawKeyFocusScope(
+                      focusNode: tabANode,
+                      inputModel: _FakeInputModel(),
+                      child: const SizedBox(width: 20, height: 20),
+                    ),
+                    RawKeyFocusScope(
+                      focusNode: tabBNode,
+                      inputModel: _FakeInputModel(),
+                      child: const SizedBox(width: 20, height: 20),
+                    ),
+                    FocusScope(
+                      node: controlCenterScope,
+                      child: const SizedBox(width: 20, height: 20),
+                    ),
+                    TextField(focusNode: textNode),
+                    ElevatedButton(
+                      focusNode: buttonNode,
+                      onPressed: () {},
+                      child: const Text('Action'),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
+      // 1. Alt+Tab blur -> unfocus moves primaryFocus to Tab A's RawKeyFocusScope
+      // child FocusScopeNode. Must be treated as passive (false) so onWindowFocus
+      // restores remote focus immediately on Windows.
+      tabANode.requestFocus();
+      await tester.pump();
+      tabANode.unfocus();
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus, isA<FocusScopeNode>());
+      expect(
+        isLocalInteractiveFocusNode(
+          context: pageContext,
+          remoteKeyFocusNode: tabANode,
+        ),
+        isFalse,
+      );
+
+      // 2. Multi-tab switch (Tab A unfocused -> Tab B checks). Tab A's child
+      // RawKeyFocusScope must ALSO be treated as passive (false) for Tab B.
+      expect(
+        isLocalInteractiveFocusNode(
+          context: pageContext,
+          remoteKeyFocusNode: tabBNode,
+        ),
+        isFalse,
+      );
+
+      // 3. Control Center autofocused FocusScope must be protected (true).
+      controlCenterScope.requestFocus();
+      await tester.pump();
+      expect(
+        isLocalInteractiveFocusNode(
+          context: pageContext,
+          remoteKeyFocusNode: tabANode,
+        ),
+        isTrue,
+      );
+
+      // 4. Local TextField must be protected (true).
+      textNode.requestFocus();
+      await tester.pump();
+      expect(
+        isLocalInteractiveFocusNode(
+          context: pageContext,
+          remoteKeyFocusNode: tabANode,
+        ),
+        isTrue,
+      );
+
+      // 5. Local button / menu item must be protected (true).
+      buttonNode.requestFocus();
+      await tester.pump();
+      expect(
+        isLocalInteractiveFocusNode(
+          context: pageContext,
+          remoteKeyFocusNode: tabANode,
+        ),
+        isTrue,
+      );
     });
   });
 }

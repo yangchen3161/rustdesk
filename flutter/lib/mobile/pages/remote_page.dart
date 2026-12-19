@@ -152,6 +152,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _showBar = !isWebDesktop;
   bool _showGestureHelp = false;
   bool _wasBackgrounded = false;
+  NetworkPathSnapshot _lastNetworkPathSnapshot =
+      MobileNetworkReadiness.instance.snapshot.value;
+  bool _networkReadinessInitialized = false;
+  bool _pendingNetworkHandoverWhileBackgrounded = false;
   String _value = '';
   Orientation? _currentOrientation;
   final _uniqueKey = UniqueKey();
@@ -296,7 +300,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       kapiForceTakeover: widget.kapiForceTakeover,
     );
     unawaited(MobileBackgroundKeepalive.beginSession(sessionId.toString()));
-    unawaited(MobileNetworkReadiness.instance.ensureInitialized());
+    unawaited(MobileNetworkReadiness.instance.ensureInitialized().whenComplete(() {
+      if (!mounted) return;
+      _lastNetworkPathSnapshot = MobileNetworkReadiness.instance.snapshot.value;
+      _networkReadinessInitialized = true;
+    }));
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
@@ -895,6 +903,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _macDockSink = FfiMacGestureActionSink(gFFI);
     MacGestureConfigStore.instance.addListener(_onMacGestureConfigChanged);
+    MobileNetworkReadiness.instance.addListener(_onMobileNetworkPathChanged);
 
     inputModel.keyboardInputAllowed = true;
 
@@ -966,6 +975,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
     MacGestureConfigStore.instance.removeListener(_onMacGestureConfigChanged);
+    MobileNetworkReadiness.instance.removeListener(_onMobileNetworkPathChanged);
     _orientationSettleTimer?.cancel();
     _orientationSettleTimer = null;
     _orientationController.removeListener(_onOrientationStateChanged);
@@ -1079,6 +1089,71 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _completeKeepaliveHandoff(true);
   }
 
+  bool _hasActiveTransferOrVoiceForHandover() =>
+      gFFI.chatModel.voiceCallStatus.value != VoiceCallStatus.notStarted ||
+      gFFI.fileModel.jobController.jobTable.any((job) =>
+          job.state == JobState.inProgress || job.state == JobState.none);
+
+  bool _canSilentHandoverReconnect() =>
+      !_hasActiveTransferOrVoiceForHandover() &&
+      bind.sessionGetCommonSync(
+            sessionId: sessionId,
+            key: kSessionCommonKeyCanSilentHandoverReconnect,
+            param: '',
+          ) ==
+          'true';
+
+  bool _canTriggerNetworkHandoverNow() =>
+      mounted &&
+      _ownsStart &&
+      MobilePowerKeepalive.instance.isCurrentOwner(_keepaliveToken) &&
+      !gFFI.closed &&
+      !_macLocalDialogInputActive &&
+      !gFFI.dialogManager.hasOpenDialogs &&
+      _keepaliveResumeReconnect?.isSuspendedInBackground != true &&
+      _keepaliveResumeReconnect?.hasTriggeredReconnect != true &&
+      _adaptiveP2pUpgrade?.isUpgrading != true &&
+      gFFI.ffiModel.isMobileSessionLiveForHandover &&
+      _canSilentHandoverReconnect();
+
+  void _onMobileNetworkPathChanged() {
+    final previous = _lastNetworkPathSnapshot;
+    final current = MobileNetworkReadiness.instance.snapshot.value;
+    _lastNetworkPathSnapshot = current;
+    if (!_networkReadinessInitialized) {
+      return;
+    }
+    if (!current.satisfied || !mounted || !_ownsStart || gFFI.closed) {
+      _pendingNetworkHandoverWhileBackgrounded = false;
+      return;
+    }
+    if (!shouldTriggerImmediateNetworkHandover(
+      previous: previous,
+      current: current,
+    )) {
+      return;
+    }
+    if (_wasBackgrounded) {
+      if (_keepaliveResumeReconnect?.isSuspendedInBackground != true &&
+          _keepaliveResumeReconnect?.hasTriggeredReconnect != true &&
+          !_macLocalDialogInputActive &&
+          !gFFI.dialogManager.hasOpenDialogs &&
+          gFFI.ffiModel.isMobileSessionLiveForHandover &&
+          _canSilentHandoverReconnect()) {
+        _pendingNetworkHandoverWhileBackgrounded = true;
+      } else {
+        _pendingNetworkHandoverWhileBackgrounded = false;
+      }
+      return;
+    }
+    if (_canTriggerNetworkHandoverNow()) {
+      gFFI.ffiModel.triggerMobileNetworkHandoverReconnect(
+        sessionId,
+        widget.id,
+      );
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.inactive) {
@@ -1097,9 +1172,20 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       // Proactively request a fresh video frame on foreground resume: if the
       // transport survived background suspension we get an immediate keyframe,
       // and if the OS tore down the socket it accelerates failure detection.
+      final hadPendingHandover = _pendingNetworkHandoverWhileBackgrounded;
+      _pendingNetworkHandoverWhileBackgrounded = false;
       if (_wasBackgrounded) {
         _wasBackgrounded = false;
         gFFI.ffiModel.markMobileForegroundResumed();
+      }
+      if (hadPendingHandover &&
+          MobileNetworkReadiness.instance.isSatisfied &&
+          _canTriggerNetworkHandoverNow() &&
+          gFFI.ffiModel.triggerMobileNetworkHandoverReconnect(
+            sessionId,
+            widget.id,
+          )) {
+        return;
       }
       if (gFFI.ffiModel.pi.isSet.isTrue &&
           gFFI.ffiModel.waitForFirstImage.isFalse) {

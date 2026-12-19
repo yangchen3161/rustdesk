@@ -720,6 +720,7 @@ pub fn reset_network_caches_and_retest() {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn reset_network_caches() {
     clear_ipv6_probe_cache();
+    crate::client::reset_preferred_ip_family();
     if Config::get_socks().is_none() && !config::use_ws() {
         NAT_TEST.invalidate(|| Config::set_nat_type(0));
     }
@@ -730,6 +731,7 @@ fn reset_network_caches() {
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) fn clear_network_caches_for_connect(retest_nat: bool) {
     clear_ipv6_probe_cache();
+    crate::client::reset_preferred_ip_family();
     if retest_nat && Config::get_socks().is_none() && !config::use_ws() {
         NAT_TEST.invalidate(|| Config::set_nat_type(0));
         test_rendezvous_server();

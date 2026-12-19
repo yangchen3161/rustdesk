@@ -242,6 +242,9 @@ struct BranchTiming {
     transport_ms: u64,
     connect_relay_rtt_ms: Option<u32>,
     relay_server: Option<String>,
+    /// Elapsed inner `parallel_headstart_ms` already served when this branch
+    /// returned a relay after its parallel-relay timer fired (0 otherwise).
+    relay_headstart_served_ms: u64,
 }
 
 /// Race WebRTC against the other transports, preferring P2P: `select_ok` would always pick the
@@ -256,6 +259,35 @@ async fn race_transports_prefer_webrtc<'a, 'w, T: 'a>(
     #[cfg(any(target_os = "android", target_os = "ios"))] delay: impl Into<RaceDelay<'w>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))] window_ms: u64,
     is_p2p: impl Fn(&T) -> bool,
+) -> ResultType<T> {
+    race_transports_prefer_webrtc_with_preferred_relay_commit(
+        webrtc_fut,
+        others,
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        delay,
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        window_ms,
+        is_p2p,
+        |_| 0,
+    )
+    .await
+}
+
+/// Like [race_transports_prefer_webrtc], with `preferred_relay_headstart_served_ms`
+/// reporting how many milliseconds of inner `parallel_headstart_ms` a relayed
+/// result from `webrtc_fut` (the preferred punch branch) already served. When
+/// `served_ms >= window_ms`, the preferred relay commits without a second hold
+/// (or holds only for any upgraded delta on mobile). Relayed results from
+/// `others` (e.g. a fast TCP-RST -> Relay fallback leg) ALWAYS remain held for
+/// the full `window_ms` so they can never preempt an in-flight WebRTC/UDP/IPv6
+/// P2P punch.
+async fn race_transports_prefer_webrtc_with_preferred_relay_commit<'a, 'w, T: 'a>(
+    webrtc_fut: BoxFuture<'a, ResultType<T>>,
+    others: Vec<BoxFuture<'a, ResultType<T>>>,
+    #[cfg(any(target_os = "android", target_os = "ios"))] delay: impl Into<RaceDelay<'w>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))] window_ms: u64,
+    is_p2p: impl Fn(&T) -> bool,
+    preferred_relay_headstart_served_ms: impl Fn(&T) -> u64,
 ) -> ResultType<T> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let delay = delay.into();
@@ -283,15 +315,34 @@ async fn race_transports_prefer_webrtc<'a, 'w, T: 'a>(
                     // outright, and a held relay conn just drops.
                     Ok(conn) if is_p2p(&conn) || others_fut.is_none() => return Ok(conn),
                     // `webrtc_fut` is a whole punch attempt, not just the WebRTC connect, so it
-                    // can end in a relay of its own. Committing that immediately would preempt a
-                    // direct punch still in flight on the other branch — the exact inversion this
-                    // function exists to prevent — so hold it on the same terms as any relay.
+                    // can end in a relay of its own. If its inner `connect()` already waited out
+                    // the full `parallel_headstart_ms`, commit immediately (avoiding a double
+                    // hold) unless mobile upgraded `delay.base_ms` mid-flight.
                     Ok(conn) => {
+                        let served_ms = preferred_relay_headstart_served_ms(&conn);
+                        if served_ms > 0 {
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
+                            {
+                                if window_ms < delay.base_ms && delay.verified().await == delay.base_ms {
+                                    window_ms = delay.base_ms;
+                                }
+                            }
+                            if served_ms >= window_ms {
+                                return Ok(conn);
+                            }
+                            let remaining_ms = window_ms.saturating_sub(served_ms);
+                            if held.is_none() {
+                                held = Some(conn);
+                                window.as_mut().reset(
+                                    Instant::now() + Duration::from_millis(remaining_ms),
+                                );
+                                window_started = true;
+                            }
+                            continue;
+                        }
                         if held.is_none() {
                             held = Some(conn);
-                            window.as_mut().reset(
-                                Instant::now() + Duration::from_millis(window_ms),
-                            );
+                            window.as_mut().reset(Instant::now() + Duration::from_millis(window_ms));
                             window_started = true;
                         }
                     }
@@ -336,16 +387,14 @@ async fn race_transports_prefer_webrtc<'a, 'w, T: 'a>(
                             return Ok(conn);
                         }
                         // Relayed: commit now only if nothing direct can still arrive. If a
-                        // direct attempt is still in flight (here or in `unfinished`), hold it
-                        // and keep racing for the preference window instead of discarding them.
+                        // direct attempt is still in flight (here or in `unfinished`), ALWAYS hold
+                        // it for the preference window instead of preempting in-flight P2P.
                         if webrtc_fut.is_none() && unfinished.is_empty() {
                             return Ok(conn);
                         }
                         if held.is_none() {
                             held = Some(conn);
-                            window.as_mut().reset(
-                                Instant::now() + Duration::from_millis(window_ms),
-                            );
+                            window.as_mut().reset(Instant::now() + Duration::from_millis(window_ms));
                             window_started = true;
                         }
                         if !unfinished.is_empty() {
@@ -380,9 +429,9 @@ async fn race_transports_prefer_webrtc<'a, 'w, T: 'a>(
                 // arrive on a different route long after this race was entered.
                 #[cfg(any(target_os = "android", target_os = "ios"))]
                 if window_ms < delay.base_ms && delay.verified().await == delay.base_ms {
-                    let deadline = window.deadline()
-                        + Duration::from_millis(delay.base_ms - window_ms);
-                    window.as_mut().reset(deadline);
+                    window
+                        .as_mut()
+                        .reset(window.deadline() + Duration::from_millis(delay.base_ms - window_ms));
                     window_ms = delay.base_ms;
                     continue;
                 }
@@ -786,12 +835,16 @@ impl Client {
             )
             .boxed();
             // Always prefer a direct P2P win over a relay fallback (even when WebRTC is off),
-            // so an instant TCP RST -> Relay never cancels an in-flight UDP/IPv6 punch.
-            race_transports_prefer_webrtc(
+            // so an instant TCP RST -> Relay on `fallback_fut` never cancels an in-flight
+            // WebRTC/UDP/IPv6 punch. When `preferred_fut` returns a relay whose inner `connect()`
+            // already served the full `parallel_headstart_ms`, commit immediately to eliminate
+            // the redundant second `window_ms` hold.
+            race_transports_prefer_webrtc_with_preferred_relay_commit(
                 preferred_fut,
                 vec![fallback_fut],
                 relay_delay_ms,
                 |result| result.0 .1,
+                |result| result.3.relay_headstart_served_ms,
             )
             .await?
         };
@@ -1970,6 +2023,7 @@ impl Client {
                                 connect_relay_rtt_ms: (!direct).then_some(secure_rtt_ms),
                                 relay_server: (!direct && !relay_server_rr.trim().is_empty())
                                     .then_some(relay_server_rr),
+                                relay_headstart_served_ms: 0,
                             },
                         ));
                     }
@@ -2112,34 +2166,35 @@ impl Client {
             }
         );
         let transport_start = Instant::now();
-        let (conn, direct, pk, kcp, typ, connect_relay_rtt_ms) = Self::connect(
-            my_addr,
-            peer_addr,
-            &peer,
-            signed_id_pk,
-            &relay_server,
-            &rendezvous_server,
-            time_used,
-            peer_nat_type,
-            my_nat_type,
-            is_local,
-            &key,
-            &token,
-            conn_type,
-            interface,
-            udp.0,
-            ipv6.0,
-            webrtc_for_connect,
-            webrtc_bridge_stop,
-            allow_tcp_punch,
-            &punch_type,
-            relay_delay_ms,
-            punch_force_relay,
-            rendezvous_used_wss,
-            prefer_wss_relay,
-            allow_parallel_relay,
-        )
-        .await?;
+        let (conn, direct, pk, kcp, typ, connect_relay_rtt_ms, relay_headstart_served_ms) =
+            Self::connect(
+                my_addr,
+                peer_addr,
+                &peer,
+                signed_id_pk,
+                &relay_server,
+                &rendezvous_server,
+                time_used,
+                peer_nat_type,
+                my_nat_type,
+                is_local,
+                &key,
+                &token,
+                conn_type,
+                interface,
+                udp.0,
+                ipv6.0,
+                webrtc_for_connect,
+                webrtc_bridge_stop,
+                allow_tcp_punch,
+                &punch_type,
+                relay_delay_ms,
+                punch_force_relay,
+                rendezvous_used_wss,
+                prefer_wss_relay,
+                allow_parallel_relay,
+            )
+            .await?;
         let transport_ms = transport_start.elapsed().as_millis() as u64;
         Ok((
             (conn, direct, pk, kcp, typ),
@@ -2150,6 +2205,7 @@ impl Client {
                 transport_ms,
                 connect_relay_rtt_ms,
                 relay_server: (!direct && !relay_server.trim().is_empty()).then_some(relay_server),
+                relay_headstart_served_ms,
             },
         ))
     }
@@ -2188,6 +2244,7 @@ impl Client {
         Option<KcpStream>,
         &'static str,
         Option<u32>,
+        u64,
     )> {
         // Guard the offerer for the whole of connect(): any early return — cancellation during the
         // awaits below, the relay override, or a secure_connection failure — closes its pc via the
@@ -2335,6 +2392,7 @@ impl Client {
         let parallel_headstart_ms = adaptive_direct_window_ms.unwrap_or(0);
         let has_any_direct = webrtc_fut.is_some() || !direct_futures.is_empty();
         let mut relay_attempted_in_race = false;
+        let mut relay_headstart_served_ms: u64 = 0;
         let mut parallel_relay_err: Option<hbb_common::anyhow::Error> = None;
 
         let (mut conn, kcp, mut typ, mut direct) = if allow_parallel_relay
@@ -2345,6 +2403,9 @@ impl Client {
         {
             let (direct_failed_tx, direct_failed_rx) = oneshot::channel::<()>();
             let mut direct_failed_tx = Some(direct_failed_tx);
+            let headstart_elapsed_flag =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let headstart_elapsed_writer = headstart_elapsed_flag.clone();
             let mut direct_fut = Some(
                 async move {
                     match (webrtc_fut, direct_futures.is_empty()) {
@@ -2370,7 +2431,9 @@ impl Client {
             let mut relay_fut = Some(
                 async move {
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(parallel_headstart_ms)) => {}
+                        _ = tokio::time::sleep(Duration::from_millis(parallel_headstart_ms)) => {
+                            headstart_elapsed_writer.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         _ = direct_failed_rx => {}
                     }
                     Self::request_relay(
@@ -2390,7 +2453,7 @@ impl Client {
                 .boxed(),
             );
             let mut direct_err: Option<hbb_common::anyhow::Error> = None;
-            loop {
+            let race_res = loop {
                 tokio::select! {
                     res = async {
                         match direct_fut.as_mut() {
@@ -2450,7 +2513,11 @@ impl Client {
                         }
                     }
                 }
+            };
+            if headstart_elapsed_flag.load(std::sync::atomic::Ordering::Acquire) {
+                relay_headstart_served_ms = parallel_headstart_ms;
             }
+            race_res
         } else {
             let direct_result = match (webrtc_fut, direct_futures.is_empty()) {
                 (Some(webrtc_fut), false) => {
@@ -2826,7 +2893,15 @@ impl Client {
             }
         }
         log::debug!("{} punch secure_connection ok", punch_type);
-        Ok((conn, direct, pk, kcp, typ, (!direct).then_some(secure_rtt_ms)))
+        Ok((
+            conn,
+            direct,
+            pk,
+            kcp,
+            typ,
+            (!direct).then_some(secure_rtt_ms),
+            if !direct { relay_headstart_served_ms } else { 0 },
+        ))
     }
 
     /// Establish secure connection with the server.
@@ -4795,6 +4870,22 @@ mod keepalive_marker_tests {
     }
 }
 
+#[inline]
+pub(crate) fn effective_allow_swap_key_for(
+    config_value: bool,
+    explicit_opt: &str,
+    local_is_windows: bool,
+    peer_platform: &str,
+) -> bool {
+    if config_value {
+        return true;
+    }
+    if local_is_windows && peer_platform == crate::PLATFORM_MACOS && explicit_opt.is_empty() {
+        return true;
+    }
+    false
+}
+
 impl LoginConfigHandler {
     pub(crate) fn set_hash(&mut self, hash: Hash) {
         self.hash = hash;
@@ -4975,6 +5066,17 @@ impl LoginConfigHandler {
             self.policy_relay = self.peer_relay || Config::is_proxy();
             self.force_relay = self.policy_relay || use_ws();
         }
+    }
+
+    /// Whether this session's local credentials permit non-interactive silent
+    /// re-authentication on reconnect (including force-relay sessions during
+    /// mobile network handover). Combined with `RoundAuthProof::is_silent_upgrade_eligible()`
+    /// so click-to-accept and 2FA sessions fail closed.
+    pub(crate) fn has_non_interactive_reconnect_credentials(&self) -> bool {
+        self.conn_type == ConnType::DEFAULT_CONN
+            && !self.is_terminal_admin
+            && (!self.password.is_empty() || self.used_account_ticket)
+            && !self.skips_saved_password()
     }
 
     /// Whether this session's local configuration permits a silent reconnect for a mobile
@@ -5239,7 +5341,11 @@ impl LoginConfigHandler {
         } else if name == "show-quality-monitor" {
             config.show_quality_monitor.v = !config.show_quality_monitor.v;
         } else if name == "allow_swap_key" {
-            config.allow_swap_key.v = !config.allow_swap_key.v;
+            let next = !self.effective_allow_swap_key();
+            config.allow_swap_key.v = next;
+            config
+                .options
+                .insert("allow_swap_key_explicit".to_owned(), "Y".to_owned());
         } else if name == "view-only" {
             // When joined via KapiJoinMode::ViewOnly, view-only is enforced for this session
             // by the host server: never invert or persist `config.view_only.v` to disk.
@@ -5455,7 +5561,7 @@ impl LoginConfigHandler {
         } else if name == "show-quality-monitor" {
             self.config.show_quality_monitor.v
         } else if name == "allow_swap_key" {
-            self.config.allow_swap_key.v
+            self.effective_allow_swap_key()
         } else if name == "view-only" {
             self.config.view_only.v
                 || crate::kapi_takeover::JoinMode::parse(&self.kapi_join_mode).is_view_only()
@@ -5468,6 +5574,15 @@ impl LoginConfigHandler {
         } else {
             !self.get_option(name).is_empty()
         }
+    }
+
+    pub(crate) fn effective_allow_swap_key(&self) -> bool {
+        effective_allow_swap_key_for(
+            self.config.allow_swap_key.v,
+            &self.get_option("allow_swap_key_explicit"),
+            cfg!(target_os = "windows"),
+            &self.info.platform,
+        )
     }
 
     #[cfg(test)]
@@ -7939,15 +8054,34 @@ async fn udp_nat_connect(
     Ok((res.1, Some(res.0), typ))
 }
 
-const HAPPY_EYEBALLS_STAGGER_MS: u64 = 250;
+const HAPPY_EYEBALLS_STAGGER_MS: u64 = 120;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MOBILE_TCP_BEFORE_WSS_STAGGER_MS: u64 = 1_200;
 
-/// RFC 8305 address interleaving: preserves the first family returned by DNS
-/// and alternates IPv6 / IPv4 so an unreachable family never stalls connect.
-fn interleave_happy_eyeballs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+/// Cached winning IP family (`0` = unknown, `4` = IPv4, `6` = IPv6) so a
+/// blackholed family only pays Happy Eyeballs stagger once per network epoch.
+static PREFERRED_IP_FAMILY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+pub(crate) fn reset_preferred_ip_family() {
+    PREFERRED_IP_FAMILY.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// RFC 8305 address interleaving: puts any cached winning family first (or
+/// preserves the first family returned by DNS) and alternates IPv6 / IPv4 so
+/// an unreachable family never stalls connect.
+fn interleave_happy_eyeballs_with_pref(
+    addrs: Vec<SocketAddr>,
+    preferred_family: u8,
+) -> Vec<SocketAddr> {
     if addrs.len() <= 1 {
         return addrs;
     }
-    let first_is_v6 = addrs[0].is_ipv6();
+    let first_is_v6 = match preferred_family {
+        4 => false,
+        6 => true,
+        _ => addrs[0].is_ipv6(),
+    };
     let mut primary = Vec::new();
     let mut secondary = Vec::new();
     for addr in addrs {
@@ -7977,6 +8111,11 @@ fn interleave_happy_eyeballs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     out
 }
 
+#[cfg(test)]
+fn interleave_happy_eyeballs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    interleave_happy_eyeballs_with_pref(addrs, 0)
+}
+
 async fn connect_tcp_happy_eyeballs_addrs(
     addrs: Vec<SocketAddr>,
     ms_timeout: u64,
@@ -7987,17 +8126,19 @@ async fn connect_tcp_happy_eyeballs_addrs(
     }
     let deadline = Instant::now() + Duration::from_millis(ms_timeout);
     let mut iter = addrs.into_iter();
-    let mut inflight: FuturesUnordered<BoxFuture<'static, ResultType<Stream>>> =
+    let mut inflight: FuturesUnordered<BoxFuture<'static, (SocketAddr, ResultType<Stream>)>> =
         FuturesUnordered::new();
 
     let spawn_one = |addr: SocketAddr,
                      deadline: Instant,
-                     inflight: &mut FuturesUnordered<BoxFuture<'static, ResultType<Stream>>>| {
+                     inflight: &mut FuturesUnordered<
+        BoxFuture<'static, (SocketAddr, ResultType<Stream>)>,
+    >| {
         let remaining_ms = deadline
             .saturating_duration_since(Instant::now())
             .as_millis()
             .max(1) as u64;
-        inflight.push(async move { connect_tcp(addr, remaining_ms).await }.boxed());
+        inflight.push(async move { (addr, connect_tcp(addr, remaining_ms).await) }.boxed());
     };
 
     if let Some(first) = iter.next() {
@@ -8036,8 +8177,14 @@ async fn connect_tcp_happy_eyeballs_addrs(
             }
             res = inflight.next(), if !inflight.is_empty() => {
                 match res {
-                    Some(Ok(stream)) => return Ok(stream),
-                    Some(Err(err)) => {
+                    Some((addr, Ok(stream))) => {
+                        PREFERRED_IP_FAMILY.store(
+                            if addr.is_ipv6() { 6 } else { 4 },
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        return Ok(stream);
+                    }
+                    Some((_, Err(err))) => {
                         last_err = Some(err);
                         // Fast-advance to the next candidate on immediate failure (e.g. ECONNREFUSED / ENETUNREACH).
                         if more {
@@ -8069,7 +8216,10 @@ async fn connect_tcp_happy_eyeballs(target: &str, ms_timeout: u64) -> ResultType
     if resolved.len() <= 1 {
         return connect_tcp(target, ms_timeout).await;
     }
-    let ordered = interleave_happy_eyeballs(resolved);
+    let ordered = interleave_happy_eyeballs_with_pref(
+        resolved,
+        PREFERRED_IP_FAMILY.load(std::sync::atomic::Ordering::Relaxed),
+    );
     connect_tcp_happy_eyeballs_addrs(
         ordered,
         ms_timeout,
@@ -8101,32 +8251,80 @@ async fn connect_tcp_with_mobile_wss_fallback(
                 }
             }
         }
+        return connect_tcp_happy_eyeballs(target, ms_timeout)
+            .await
+            .map(|stream| (stream, false));
     }
-    let tcp_timeout = if wss_url.is_some() && !prefer_wss {
-        ms_timeout.min(adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS)
-    } else {
-        ms_timeout
+    let Some(wss) = wss_url else {
+        return connect_tcp_happy_eyeballs(target, ms_timeout)
+            .await
+            .map(|stream| (stream, false));
     };
-    match connect_tcp_happy_eyeballs(target, tcp_timeout).await {
-        Ok(stream) => Ok((stream, false)),
-        Err(tcp_err) => {
-            if !prefer_wss {
-                if let Some(wss) = wss_url {
-                    log::info!(
-                        "Native TCP connect to {} failed ({}); trying WSS-443 fallback {}",
-                        target,
-                        tcp_err,
-                        wss
-                    );
-                    match connect_tcp(wss.as_str(), ms_timeout).await {
-                        Ok(ws_stream) => return Ok((ws_stream, true)),
-                        Err(ws_err) => {
-                            log::warn!("WSS-443 fallback {} also failed: {}", wss, ws_err);
+    // Happy-Eyeballs race: try native TCP first; if it fails fast or is still
+    // pending after MOBILE_TCP_BEFORE_WSS_STAGGER_MS (1.2s), start WSS-443 in
+    // parallel instead of waiting 3.5s sequentially on blackholed firewalls.
+    let tcp_timeout = ms_timeout.min(adaptive_connect::MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS);
+    let stagger_ms = MOBILE_TCP_BEFORE_WSS_STAGGER_MS.min(tcp_timeout);
+    let (tcp_failed_tx, tcp_failed_rx) = oneshot::channel::<()>();
+    let mut tcp_failed_tx = Some(tcp_failed_tx);
+    let mut tcp_fut = Some(connect_tcp_happy_eyeballs(target, tcp_timeout).boxed());
+    let wss_target = wss.clone();
+    let mut wss_fut = Some(
+        async move {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(stagger_ms)) => {}
+                _ = tcp_failed_rx => {}
+            }
+            connect_tcp(wss_target.as_str(), ms_timeout).await
+        }
+        .boxed(),
+    );
+    let mut tcp_err: Option<hbb_common::anyhow::Error> = None;
+    loop {
+        tokio::select! {
+            res = async {
+                match tcp_fut.as_mut() {
+                    Some(f) => f.await,
+                    None => std::future::pending().await,
+                }
+            }, if tcp_fut.is_some() => {
+                tcp_fut = None;
+                match res {
+                    Ok(stream) => return Ok((stream, false)),
+                    Err(err) => {
+                        log::info!(
+                            "Native TCP connect to {} failed ({}); racing WSS-443 fallback {}",
+                            target,
+                            err,
+                            wss
+                        );
+                        tcp_err = Some(err);
+                        if let Some(tx) = tcp_failed_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if wss_fut.is_none() {
+                            return Err(tcp_err.take().unwrap());
                         }
                     }
                 }
             }
-            Err(tcp_err)
+            res = async {
+                match wss_fut.as_mut() {
+                    Some(f) => f.await,
+                    None => std::future::pending().await,
+                }
+            }, if wss_fut.is_some() => {
+                wss_fut = None;
+                match res {
+                    Ok(ws_stream) => return Ok((ws_stream, true)),
+                    Err(ws_err) => {
+                        log::warn!("WSS-443 fallback {} failed: {}", wss, ws_err);
+                        if tcp_fut.is_none() {
+                            return Err(tcp_err.take().unwrap_or(ws_err));
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -9170,5 +9368,176 @@ mod personal_ab_password_authority_tests {
             !lc.config.custom_resolutions.contains_key("0"),
             "legacy in-memory custom_resolutions entry must be cleared"
         );
+    }
+
+    #[test]
+    fn effective_allow_swap_key_defaults_true_for_windows_to_macos_unless_explicitly_disabled() {
+        // Untouched Windows -> macOS defaults ON for seamless Ctrl+C/V -> Cmd+C/V.
+        assert!(super::effective_allow_swap_key_for(
+            false,
+            "",
+            true,
+            crate::PLATFORM_MACOS
+        ));
+        // Explicit user disable stays OFF.
+        assert!(!super::effective_allow_swap_key_for(
+            false,
+            "Y",
+            true,
+            crate::PLATFORM_MACOS
+        ));
+        // Explicit enable stays ON on any platform pair.
+        assert!(super::effective_allow_swap_key_for(
+            true,
+            "Y",
+            false,
+            crate::PLATFORM_WINDOWS
+        ));
+        // Windows -> Windows and macOS -> Windows remain OFF by default.
+        assert!(!super::effective_allow_swap_key_for(
+            false,
+            "",
+            true,
+            crate::PLATFORM_WINDOWS
+        ));
+        assert!(!super::effective_allow_swap_key_for(
+            false,
+            "",
+            false,
+            crate::PLATFORM_MACOS
+        ));
+    }
+
+    #[test]
+    fn happy_eyeballs_prefers_cached_ip_family() {
+        let v6: std::net::SocketAddr = "[2001:db8::1]:21116".parse().unwrap();
+        let v4: std::net::SocketAddr = "203.0.113.1:21116".parse().unwrap();
+        assert_eq!(
+            super::interleave_happy_eyeballs_with_pref(vec![v6, v4], 0),
+            vec![v6, v4]
+        );
+        assert_eq!(
+            super::interleave_happy_eyeballs_with_pref(vec![v6, v4], 4),
+            vec![v4, v6]
+        );
+        assert_eq!(
+            super::interleave_happy_eyeballs_with_pref(vec![v4, v6], 6),
+            vec![v6, v4]
+        );
+    }
+
+    #[tokio::test]
+    async fn outer_race_does_not_double_hold_preferred_relay_after_headstart() {
+        use hbb_common::futures::future::FutureExt;
+        use hbb_common::tokio::time::{sleep, Duration, Instant};
+
+        // Preferred leg returns a relay whose inner connect() already served
+        // `parallel_headstart_ms` (`served_ms >= window_ms`): commit immediately
+        // instead of holding for a second full window.
+        let start = Instant::now();
+        let got = super::race_transports_prefer_webrtc_with_preferred_relay_commit(
+            async {
+                sleep(Duration::from_millis(5)).await;
+                Ok::<(&'static str, bool, u64), hbb_common::anyhow::Error>((
+                    "preferred-relay",
+                    false,
+                    250,
+                ))
+            }
+            .boxed(),
+            vec![async {
+                sleep(Duration::from_secs(60)).await;
+                Ok::<(&'static str, bool, u64), hbb_common::anyhow::Error>((
+                    "slow-tcp-punch",
+                    true,
+                    0,
+                ))
+            }
+            .boxed()],
+            250,
+            |r| r.1,
+            |r| r.2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.0, "preferred-relay");
+        assert!(
+            start.elapsed() < Duration::from_millis(80),
+            "preferred relay after served headstart must commit immediately, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn outer_race_holds_preferred_relay_when_headstart_not_served() {
+        use hbb_common::futures::future::FutureExt;
+        use hbb_common::tokio::time::{sleep, Duration};
+
+        // When preferred leg failed direct early (before headstart elapsed),
+        // `served_ms == 0`, so the outer race still gives fallback_fut
+        // the preference window to complete a direct TCP punch.
+        let got = super::race_transports_prefer_webrtc_with_preferred_relay_commit(
+            async {
+                sleep(Duration::from_millis(15)).await;
+                Ok::<(&'static str, bool, u64), hbb_common::anyhow::Error>((
+                    "early-preferred-relay",
+                    false,
+                    0,
+                ))
+            }
+            .boxed(),
+            vec![async {
+                sleep(Duration::from_millis(70)).await;
+                Ok::<(&'static str, bool, u64), hbb_common::anyhow::Error>((
+                    "direct-tcp",
+                    true,
+                    0,
+                ))
+            }
+            .boxed()],
+            300,
+            |r| r.1,
+            |r| r.2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.0, "direct-tcp");
+    }
+
+    #[tokio::test]
+    async fn outer_race_fallback_relay_never_preempts_inflight_preferred_p2p() {
+        use hbb_common::futures::future::FutureExt;
+        use hbb_common::tokio::time::{sleep, Duration};
+
+        // Regression test for R1-B8: a fast TCP-RST -> Relay on `fallback_fut`
+        // must ALWAYS be held for `window_ms` while `preferred_fut`'s
+        // WebRTC/UDP/IPv6 direct punch is still in flight (even if signaling took
+        // longer than `window_ms` or `fallback_fut` carries any served_ms value).
+        let got = super::race_transports_prefer_webrtc_with_preferred_relay_commit(
+            async {
+                sleep(Duration::from_millis(90)).await;
+                Ok::<(&'static str, bool, u64), hbb_common::anyhow::Error>((
+                    "preferred-p2p",
+                    true,
+                    0,
+                ))
+            }
+            .boxed(),
+            vec![async {
+                sleep(Duration::from_millis(10)).await;
+                Ok::<(&'static str, bool, u64), hbb_common::anyhow::Error>((
+                    "fast-fallback-relay",
+                    false,
+                    500,
+                ))
+            }
+            .boxed()],
+            250,
+            |r| r.1,
+            |r| r.2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.0, "preferred-p2p");
     }
 }

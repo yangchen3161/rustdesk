@@ -1073,8 +1073,10 @@ class InputModel {
     if (isWeb && _tryDispatchFlutterShortcut(e)) {
       return KeyEventResult.handled;
     }
-    if (isWindows || isLinux) {
-      // Ignore meta keys. Because flutter window will loose focus if meta key is pressed.
+    if ((isWindows || isLinux) && peerPlatform != kPeerPlatformMacOS) {
+      // Ignore meta keys for non-macOS peers in Flutter input mode because the
+      // local OS can steal focus on Win press; keep Meta enabled for macOS
+      // peers so Cmd shortcuts work when Input source 2 is selected.
       if (e.physicalKey == PhysicalKeyboardKey.metaLeft ||
           e.physicalKey == PhysicalKeyboardKey.metaRight) {
         return KeyEventResult.handled;

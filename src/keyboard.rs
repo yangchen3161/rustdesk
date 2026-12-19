@@ -2045,8 +2045,22 @@ pub fn translate_keyboard_mode(peer: &str, event: &Event, key_event: KeyEvent) -
     #[cfg(target_os = "windows")]
     try_fill_win2win_hotkey(peer, event, &key_event, &mut events);
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(target_os = "linux")]
     if events.is_empty() && is_press(event) {
+        try_fill_unicode(peer, event, &key_event, &mut events);
+    }
+
+    // On Windows -> macOS (and non-Linux peers), never convert shortcut chords
+    // (e.g. Win+C/V/A/X/Z) into KeyEvent::Seq via ToUnicodeEx; macOS injects
+    // Seq via keycode 0 (kVK_ANSI_A) with Command flags, turning Win+V into Cmd+A.
+    // AltGr (IS_0X021D_DOWN) still flows through try_fill_unicode for symbols.
+    #[cfg(target_os = "windows")]
+    if events.is_empty()
+        && is_press(event)
+        && (peer == OS_LOWER_LINUX
+            || !is_hot_key_modifiers_down()
+            || unsafe { IS_0X021D_DOWN })
+    {
         try_fill_unicode(peer, event, &key_event, &mut events);
     }
 

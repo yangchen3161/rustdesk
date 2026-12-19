@@ -568,14 +568,26 @@ Future<void> dispatchKapiCrossOsShortcut(
   }
   final vk = spec.vkName;
   if (vk == null || vk.isEmpty) return;
+  // Control Center quick shortcuts already encode target-OS modifiers (e.g.
+  // ⌘+Space / ⌃+↑ for macOS). Pre-compensate when Ctrl<->Cmd swapping is
+  // enabled so Rust's `swap_modifier_key` restores the exact intended shortcut.
+  var swapCtrlCmd = false;
+  try {
+    swapCtrlCmd = bind.sessionGetToggleOptionSync(
+      sessionId: ffi.sessionId,
+      arg: 'allow_swap_key',
+    );
+  } catch (_) {}
+  final effectiveCtrl = swapCtrlCmd ? spec.command : spec.ctrl;
+  final effectiveCommand = swapCtrlCmd ? spec.ctrl : spec.command;
   await bind.sessionInputKey(
     sessionId: ffi.sessionId,
     name: vk,
     down: false,
     press: true,
     alt: spec.alt,
-    ctrl: spec.ctrl,
+    ctrl: effectiveCtrl,
     shift: spec.shift,
-    command: spec.command,
+    command: effectiveCommand,
   );
 }

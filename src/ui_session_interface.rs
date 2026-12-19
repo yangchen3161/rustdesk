@@ -64,6 +64,8 @@ pub const SESSION_COMMON_KEY_SYNC_CLIPBOARD_TEXT: &str = "sync-clipboard-text";
 pub const SESSION_COMMON_KEY_IS_TEXT_CLIPBOARD_READY: &str = "is_text_clipboard_ready";
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 pub const SESSION_COMMON_KEY_TEXT_CLIPBOARD_SENT_SEQ: &str = "text_clipboard_sent_seq";
+pub const SESSION_COMMON_KEY_CAN_SILENT_HANDOVER_RECONNECT: &str =
+    "can_silent_handover_reconnect";
 pub const MAX_MOBILE_TEXT_CLIPBOARD_BYTES: usize = 800 * 1024;
 
 pub fn is_peer_support_multi_clipboard(peer_version: &str, peer_platform: &str) -> bool {
@@ -165,6 +167,7 @@ pub struct ConnectionRoundState {
     round: u32,
     state: ConnectionState,
     logged_in: bool,
+    silent_handover_eligible: bool,
     closed: bool,
 }
 
@@ -173,6 +176,7 @@ impl ConnectionRoundState {
         self.round += 1;
         self.state = ConnectionState::Connecting;
         self.logged_in = false;
+        self.silent_handover_eligible = false;
         self.round
     }
 
@@ -189,8 +193,21 @@ impl ConnectionRoundState {
         }
     }
 
+    pub fn set_silent_handover_eligible(&mut self, round: u32, eligible: bool) -> bool {
+        if self.closed || self.is_round_gt(round) || !self.is_connected() || !self.logged_in {
+            false
+        } else {
+            self.silent_handover_eligible = eligible;
+            true
+        }
+    }
+
     pub fn is_logged_in(&self) -> bool {
         !self.closed && self.is_connected() && self.logged_in
+    }
+
+    pub fn is_silent_handover_eligible(&self) -> bool {
+        self.is_logged_in() && self.silent_handover_eligible
     }
 
     pub fn is_round_gt(&self, round: u32) -> bool {
@@ -207,6 +224,7 @@ impl ConnectionRoundState {
         } else {
             self.state = ConnectionState::Disconnected;
             self.logged_in = false;
+            self.silent_handover_eligible = false;
             true
         }
     }
@@ -222,6 +240,7 @@ impl ConnectionRoundState {
     pub fn mark_closed(&mut self) {
         self.closed = true;
         self.logged_in = false;
+        self.silent_handover_eligible = false;
     }
 
     pub fn is_closed(&self) -> bool {
@@ -235,6 +254,7 @@ impl Default for ConnectionRoundState {
             round: 0,
             state: ConnectionState::Connecting,
             logged_in: false,
+            silent_handover_eligible: false,
             closed: false,
         }
     }
@@ -818,75 +838,7 @@ impl<T: InvokeUiSession> Session<T> {
     pub fn swap_modifier_key(&self, msg: &mut KeyEvent) {
         let allow_swap_key = self.get_toggle_option("allow_swap_key".to_string());
         if allow_swap_key {
-            if let Some(key_event::Union::ControlKey(ck)) = msg.union {
-                let ck = ck.enum_value_or_default();
-                let ck = match ck {
-                    ControlKey::Control => ControlKey::Meta,
-                    ControlKey::Meta => ControlKey::Control,
-                    ControlKey::RControl => ControlKey::Meta,
-                    ControlKey::RWin => ControlKey::Control,
-                    _ => ck,
-                };
-                msg.set_control_key(ck);
-            }
-            msg.modifiers = msg
-                .modifiers
-                .iter()
-                .map(|ck| {
-                    let ck = ck.enum_value_or_default();
-                    let ck = match ck {
-                        ControlKey::Control => ControlKey::Meta,
-                        ControlKey::Meta => ControlKey::Control,
-                        ControlKey::RControl => ControlKey::Meta,
-                        ControlKey::RWin => ControlKey::Control,
-                        _ => ck,
-                    };
-                    hbb_common::protobuf::EnumOrUnknown::new(ck)
-                })
-                .collect();
-
-            let code = msg.chr();
-            if code != 0 {
-                let mut peer = self.peer_platform().to_lowercase();
-                peer.retain(|c| !c.is_whitespace());
-
-                let key = match peer.as_str() {
-                    "windows" => {
-                        let key = rdev::win_key_from_scancode(code);
-                        let key = match key {
-                            rdev::Key::ControlLeft => rdev::Key::MetaLeft,
-                            rdev::Key::MetaLeft => rdev::Key::ControlLeft,
-                            rdev::Key::ControlRight => rdev::Key::MetaLeft,
-                            rdev::Key::MetaRight => rdev::Key::ControlLeft,
-                            _ => key,
-                        };
-                        rdev::win_scancode_from_key(key).unwrap_or_default()
-                    }
-                    "macos" => {
-                        let key = rdev::macos_key_from_code(code as _);
-                        let key = match key {
-                            rdev::Key::ControlLeft => rdev::Key::MetaLeft,
-                            rdev::Key::MetaLeft => rdev::Key::ControlLeft,
-                            rdev::Key::ControlRight => rdev::Key::MetaLeft,
-                            rdev::Key::MetaRight => rdev::Key::ControlLeft,
-                            _ => key,
-                        };
-                        rdev::macos_keycode_from_key(key).unwrap_or_default() as _
-                    }
-                    _ => {
-                        let key = rdev::linux_key_from_code(code);
-                        let key = match key {
-                            rdev::Key::ControlLeft => rdev::Key::MetaLeft,
-                            rdev::Key::MetaLeft => rdev::Key::ControlLeft,
-                            rdev::Key::ControlRight => rdev::Key::MetaLeft,
-                            rdev::Key::MetaRight => rdev::Key::ControlLeft,
-                            _ => key,
-                        };
-                        rdev::linux_keycode_from_key(key).unwrap_or_default()
-                    }
-                };
-                msg.set_chr(key);
-            }
+            apply_swap_modifier_key(msg, &self.peer_platform());
         }
     }
 
@@ -1438,14 +1390,21 @@ impl<T: InvokeUiSession> Session<T> {
         if connection_round_state_lock.is_closed() {
             return;
         }
+        let mut should_close_prev = false;
         if self.thread.lock().unwrap().is_some() {
             match connection_round_state_lock.state {
                 ConnectionState::Connecting => return,
-                ConnectionState::Connected => self.send(Data::Close),
+                ConnectionState::Connected => should_close_prev = true,
                 ConnectionState::Disconnected => {}
             }
         }
+        // Advance the round BEFORE sending `Data::Close` so the retiring round's
+        // `io_loop` immediately observes `is_round_gt(prev_round) == true` and
+        // suppresses any late socket reset / `KapiTakeoverClose` callbacks.
         let round = connection_round_state_lock.new_round();
+        if should_close_prev {
+            self.send(Data::Close);
+        }
         drop(connection_round_state_lock);
         #[cfg(all(feature = "flutter", not(target_os = "ios")))]
         if self.is_default() {
@@ -2168,10 +2127,8 @@ impl<T: InvokeUiSession> Interface for Session<T> {
                 .map(|ck| {
                     let ck = ck.enum_value_or_default();
                     let ck = match ck {
-                        ControlKey::Control => ControlKey::Meta,
-                        ControlKey::Meta => ControlKey::Control,
-                        ControlKey::RControl => ControlKey::Meta,
-                        ControlKey::RWin => ControlKey::Control,
+                        ControlKey::Control | ControlKey::RControl => ControlKey::Meta,
+                        ControlKey::Meta | ControlKey::RWin => ControlKey::Control,
                         _ => ck,
                     };
                     hbb_common::protobuf::EnumOrUnknown::new(ck)
@@ -2181,7 +2138,93 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     }
 }
 
+/// Applies Ctrl <-> Cmd swapping to a [KeyEvent] while:
+/// 1. Preserving left/right modifier symmetry (`RControl <-> RWin`), and
+/// 2. Skipping keycode-table remapping of `msg.chr()` in `KeyboardMode::Legacy`
+///    (where `chr` carries a Unicode scalar, so ASCII `'7'`/`';'`/`'6'`/`'>'`
+///    would otherwise collide with macOS keycodes 55/59/54/62).
+pub(crate) fn apply_swap_modifier_key(msg: &mut KeyEvent, peer_platform: &str) {
+    if let Some(key_event::Union::ControlKey(ck)) = msg.union {
+        let ck = ck.enum_value_or_default();
+        let ck = match ck {
+            ControlKey::Control => ControlKey::Meta,
+            ControlKey::Meta => ControlKey::Control,
+            ControlKey::RControl => ControlKey::RWin,
+            ControlKey::RWin => ControlKey::RControl,
+            _ => ck,
+        };
+        msg.set_control_key(ck);
+    }
+    msg.modifiers = msg
+        .modifiers
+        .iter()
+        .map(|ck| {
+            let ck = ck.enum_value_or_default();
+            // `fix_modifiers` in `server/input_service.rs` only inspects left
+            // `ControlKey::Control` / `ControlKey::Meta` flags, so normalize
+            // right-hand modifier flags into those slots when swapping.
+            let ck = match ck {
+                ControlKey::Control | ControlKey::RControl => ControlKey::Meta,
+                ControlKey::Meta | ControlKey::RWin => ControlKey::Control,
+                _ => ck,
+            };
+            hbb_common::protobuf::EnumOrUnknown::new(ck)
+        })
+        .collect();
+
+    let is_legacy = msg.mode.enum_value_or_default() == KeyboardMode::Legacy;
+    let code = msg.chr();
+    if code != 0 && !is_legacy {
+        let mut peer = peer_platform.to_lowercase();
+        peer.retain(|c| !c.is_whitespace());
+
+        let key = match peer.as_str() {
+            "windows" => {
+                let key = rdev::win_key_from_scancode(code);
+                let key = match key {
+                    rdev::Key::ControlLeft => rdev::Key::MetaLeft,
+                    rdev::Key::MetaLeft => rdev::Key::ControlLeft,
+                    rdev::Key::ControlRight => rdev::Key::MetaRight,
+                    rdev::Key::MetaRight => rdev::Key::ControlRight,
+                    _ => key,
+                };
+                rdev::win_scancode_from_key(key).unwrap_or_default()
+            }
+            "macos" => {
+                let key = rdev::macos_key_from_code(code as _);
+                let key = match key {
+                    rdev::Key::ControlLeft => rdev::Key::MetaLeft,
+                    rdev::Key::MetaLeft => rdev::Key::ControlLeft,
+                    rdev::Key::ControlRight => rdev::Key::MetaRight,
+                    rdev::Key::MetaRight => rdev::Key::ControlRight,
+                    _ => key,
+                };
+                rdev::macos_keycode_from_key(key).unwrap_or_default() as _
+            }
+            _ => {
+                let key = rdev::linux_key_from_code(code);
+                let key = match key {
+                    rdev::Key::ControlLeft => rdev::Key::MetaLeft,
+                    rdev::Key::MetaLeft => rdev::Key::ControlLeft,
+                    rdev::Key::ControlRight => rdev::Key::MetaRight,
+                    rdev::Key::MetaRight => rdev::Key::ControlRight,
+                    _ => key,
+                };
+                rdev::linux_keycode_from_key(key).unwrap_or_default()
+            }
+        };
+        msg.set_chr(key);
+    }
+}
+
 impl<T: InvokeUiSession> Session<T> {
+    pub fn can_silent_handover_reconnect(&self) -> bool {
+        self.connection_round_state
+            .lock()
+            .unwrap()
+            .is_silent_handover_eligible()
+    }
+
     pub fn lock_screen(&self) {
         self.send_key_event(&crate::keyboard::client::event_lock_screen());
     }
@@ -2512,5 +2555,93 @@ mod text_clipboard_tests {
         assert!(!session.is_text_clipboard_ready());
         assert!(!session.send_text_clipboard("reconnecting".to_owned()));
         assert_eq!(session.text_clipboard_sent_seq.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn swap_modifier_key_preserves_legacy_chars_and_right_modifiers() {
+        // Legacy mode: ASCII '7' (55 == kVK_Command), ';' (59 == kVK_Control),
+        // '6' (54 == kVK_RightCommand), '>' (62 == kVK_RightControl) must NEVER
+        // be corrupted by macOS keycode-table remapping.
+        for ch in ['7', ';', '6', '>'] {
+            let mut evt = KeyEvent::new();
+            evt.mode = KeyboardMode::Legacy.into();
+            evt.set_chr(ch as u32);
+            evt.modifiers = vec![
+                hbb_common::protobuf::EnumOrUnknown::new(ControlKey::Control),
+                hbb_common::protobuf::EnumOrUnknown::new(ControlKey::RControl),
+            ];
+            apply_swap_modifier_key(&mut evt, "Mac OS");
+            assert_eq!(evt.chr(), ch as u32, "Legacy char '{ch}' must stay intact");
+            assert_eq!(
+                evt.modifiers
+                    .iter()
+                    .map(|m| m.enum_value_or_default())
+                    .collect::<Vec<_>>(),
+                vec![ControlKey::Meta, ControlKey::Meta]
+            );
+        }
+
+        // ControlKey union preserves right-hand modifier identity symmetrically.
+        let mut rctrl_evt = KeyEvent::new();
+        rctrl_evt.set_control_key(ControlKey::RControl);
+        apply_swap_modifier_key(&mut rctrl_evt, "Mac OS");
+        assert_eq!(rctrl_evt.control_key(), ControlKey::RWin);
+        apply_swap_modifier_key(&mut rctrl_evt, "Mac OS");
+        assert_eq!(rctrl_evt.control_key(), ControlKey::RControl);
+
+        // Map mode for macOS: left/right Control <-> left/right Command swap symmetrically.
+        let kvk_lctrl = rdev::macos_keycode_from_key(rdev::Key::ControlLeft).unwrap() as u32;
+        let kvk_lcmd = rdev::macos_keycode_from_key(rdev::Key::MetaLeft).unwrap() as u32;
+        let kvk_rctrl = rdev::macos_keycode_from_key(rdev::Key::ControlRight).unwrap() as u32;
+        let kvk_rcmd = rdev::macos_keycode_from_key(rdev::Key::MetaRight).unwrap() as u32;
+
+        let mut lctrl = KeyEvent::new();
+        lctrl.mode = KeyboardMode::Map.into();
+        lctrl.set_chr(kvk_lctrl);
+        apply_swap_modifier_key(&mut lctrl, "Mac OS");
+        assert_eq!(lctrl.chr(), kvk_lcmd);
+
+        let mut rctrl = KeyEvent::new();
+        rctrl.mode = KeyboardMode::Map.into();
+        rctrl.set_chr(kvk_rctrl);
+        apply_swap_modifier_key(&mut rctrl, "Mac OS");
+        assert_eq!(rctrl.chr(), kvk_rcmd);
+
+        let mut rcmd = KeyEvent::new();
+        rcmd.mode = KeyboardMode::Map.into();
+        rcmd.set_chr(kvk_rcmd);
+        apply_swap_modifier_key(&mut rcmd, "Mac OS");
+        assert_eq!(rcmd.chr(), kvk_rctrl);
+    }
+
+    #[test]
+    fn connection_round_state_tracks_silent_handover_eligibility_across_rounds() {
+        let mut state = ConnectionRoundState::default();
+        let r1 = state.new_round();
+        assert!(!state.is_silent_handover_eligible());
+        state.set_connected();
+        assert!(!state.set_silent_handover_eligible(r1, true));
+        assert!(state.set_logged_in(r1));
+        assert!(!state.is_silent_handover_eligible());
+        assert!(state.set_silent_handover_eligible(r1, true));
+        assert!(state.is_silent_handover_eligible());
+
+        // Starting round 2 immediately supersedes round 1 and resets eligibility.
+        let r2 = state.new_round();
+        assert!(state.is_round_gt(r1));
+        assert!(!state.is_round_gt(r2));
+        assert!(!state.is_silent_handover_eligible());
+        assert!(!state.set_silent_handover_eligible(r1, true));
+
+        state.set_connected();
+        assert!(state.set_logged_in(r2));
+        assert!(state.set_silent_handover_eligible(r2, true));
+        assert!(state.is_silent_handover_eligible());
+
+        // Disconnect or close clears eligibility immediately.
+        assert!(state.set_disconnected(r2));
+        assert!(!state.is_silent_handover_eligible());
+        state.mark_closed();
+        assert!(!state.is_silent_handover_eligible());
     }
 }

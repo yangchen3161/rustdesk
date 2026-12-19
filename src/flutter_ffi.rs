@@ -3157,6 +3157,10 @@ pub fn session_get_common(
             s.text_clipboard_sent_seq
                 .load(std::sync::atomic::Ordering::SeqCst)
                 .to_string()
+        } else if key
+            == crate::ui_session_interface::SESSION_COMMON_KEY_CAN_SILENT_HANDOVER_RECONNECT
+        {
+            s.can_silent_handover_reconnect().to_string()
         } else {
             "".to_owned()
         };

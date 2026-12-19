@@ -297,6 +297,10 @@ async fn wait_for_retry(delay: f32, restarted: tokio::sync::futures::Notified<'_
 #[derive(Clone)]
 pub struct RendezvousMediator {
     addr: TargetAddr<'static>,
+    /// Remote UDP address of the rendezvous server when running in UDP mediator
+    /// mode (`start_udp`). Always `None` in `start_tcp`, where `self.addr` holds
+    /// the local TCP socket address instead of the remote server address.
+    udp_rendezvous_addr: Option<SocketAddr>,
     host: String,
     host_prefix: String,
     keep_alive: i32,
@@ -413,8 +417,13 @@ impl RendezvousMediator {
         let host = check_port(&host, RENDEZVOUS_PORT);
         log::info!("start udp: {host}");
         let (mut socket, mut addr) = new_udp_for(&host, CONNECT_TIMEOUT).await?;
+        let udp_rendezvous_addr = match &addr {
+            TargetAddr::Ip(sock_addr) if !sock_addr.ip().is_unspecified() => Some(*sock_addr),
+            _ => None,
+        };
         let mut rz = Self {
             addr: addr.clone(),
+            udp_rendezvous_addr,
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
@@ -510,6 +519,12 @@ impl RendezvousMediator {
                                     // old UDP socket not work any more after network recover
                                     if let Some((s, new_addr)) = socket_client::rebind_udp_for(&rz.host).await? {
                                         socket = s;
+                                        rz.udp_rendezvous_addr = match &new_addr {
+                                            TargetAddr::Ip(sock_addr) if !sock_addr.ip().is_unspecified() => {
+                                                Some(*sock_addr)
+                                            }
+                                            _ => None,
+                                        };
                                         rz.addr = new_addr.clone();
                                         addr = new_addr;
                                     }
@@ -639,6 +654,7 @@ impl RendezvousMediator {
         crate::secure_tcp(&mut conn, &key).await?;
         let mut rz = Self {
             addr: conn.local_addr().into_target_addr()?,
+            udp_rendezvous_addr: None,
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
@@ -755,47 +771,78 @@ impl RendezvousMediator {
             secure,
         );
 
-        let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
-        // A relay response carrying an answer carries this machine's ICE candidates with it, so
-        // that half goes out only on an encrypted channel. A server that does not complete the
-        // exchange loses the answer, not the relay: the response goes without it, on a fresh
-        // socket since the failed exchange may have consumed a message on this one, and the
-        // controller falls back to its other transports.
-        let mut webrtc_sdp_answer = webrtc_sdp_answer;
-        if !webrtc_sdp_answer.is_empty() {
-            let key = crate::get_key(true).await;
-            if let Err(err) = crate::secure_tcp_required(&mut socket, &key).await {
-                log::warn!("relaying without the WebRTC answer, it cannot be encrypted: {err}");
-                webrtc_sdp_answer = String::new();
-                socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+        // Dial hbbr and register the relay uuid in parallel with sending
+        // RelayResponse to hbbs so the host is already parked on hbbr when the
+        // controller connects, cutting a full host-side RTT on every relay leg.
+        let host = self.host.clone();
+        let uuid_for_resp = uuid.clone();
+        let relay_server_for_resp = relay_server.clone();
+        let send_resp_fut = async move {
+            let mut socket = connect_tcp(&*host, CONNECT_TIMEOUT).await?;
+            // A relay response carrying an answer carries this machine's ICE candidates with it, so
+            // that half goes out only on an encrypted channel. A server that does not complete the
+            // exchange loses the answer, not the relay: the response goes without it, on a fresh
+            // socket since the failed exchange may have consumed a message on this one, and the
+            // controller falls back to its other transports.
+            let mut webrtc_sdp_answer = webrtc_sdp_answer;
+            if !webrtc_sdp_answer.is_empty() {
+                let key = crate::get_key(true).await;
+                if let Err(err) = crate::secure_tcp_required(&mut socket, &key).await {
+                    log::warn!("relaying without the WebRTC answer, it cannot be encrypted: {err}");
+                    webrtc_sdp_answer = String::new();
+                    socket = connect_tcp(&*host, CONNECT_TIMEOUT).await?;
+                }
             }
-        }
 
-        let mut msg_out = Message::new();
-        let mut rr = RelayResponse {
-            socket_addr: socket_addr.into(),
-            version: crate::VERSION.to_owned(),
-            socket_addr_v6,
-            webrtc_sdp_answer,
-            ..Default::default()
+            let mut msg_out = Message::new();
+            let mut rr = RelayResponse {
+                socket_addr: socket_addr.into(),
+                version: crate::VERSION.to_owned(),
+                socket_addr_v6,
+                webrtc_sdp_answer,
+                ..Default::default()
+            };
+            if initiate {
+                rr.uuid = uuid_for_resp;
+                rr.relay_server = relay_server_for_resp;
+                rr.set_id(Config::get_id());
+            }
+            msg_out.set_relay_response(rr);
+            socket.send(&msg_out).await?;
+            Ok::<(), hbb_common::anyhow::Error>(())
         };
-        if initiate {
-            rr.uuid = uuid.clone();
-            rr.relay_server = relay_server.clone();
-            rr.set_id(Config::get_id());
-        }
-        msg_out.set_relay_response(rr);
-        socket.send(&msg_out).await?;
-        crate::create_relay_connection(
-            server,
+        let uuid_for_log = uuid.clone();
+        let dial_relay_fut = crate::connect_relay_stream(
             relay_server,
             uuid,
-            peer_addr,
-            secure,
             is_ipv4(&self.addr),
-            meta,
-        )
-        .await;
+        );
+        let (_, stream_res) = tokio::try_join!(
+            send_resp_fut,
+            async { Ok::<_, hbb_common::anyhow::Error>(dial_relay_fut.await) }
+        )?;
+        match stream_res {
+            Ok(stream) => {
+                if let Err(err) =
+                    crate::create_tcp_connection(server, stream, peer_addr, secure, meta).await
+                {
+                    log::error!(
+                        "Failed to create relay connection for {} with uuid {}: {}",
+                        peer_addr,
+                        uuid_for_log,
+                        err
+                    );
+                }
+            }
+            Err(err) => {
+                log::error!(
+                    "Failed to create relay connection for {} with uuid {}: {}",
+                    peer_addr,
+                    uuid_for_log,
+                    err
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1256,7 +1303,18 @@ impl RendezvousMediator {
     ) -> ResultType<()> {
         let mut msg_out = Message::new();
         msg_out.set_punch_hole_sent(msg_punch);
-        let (socket, addr) = new_direct_udp_for(&self.host).await?;
+        // Reuse the already-resolved remote UDP rendezvous server address in
+        // UDP mediator mode instead of opening a throwaway TCP probe via
+        // `new_direct_udp_for` (up to 1s). In `start_tcp`, `udp_rendezvous_addr`
+        // is `None` (because `self.addr` is our local socket address), so it
+        // cleanly falls back to resolving `&self.host`.
+        let (socket, addr) = if let Some(sock_addr) = self.udp_rendezvous_addr {
+            let local_addr = Config::get_any_listen_addr(sock_addr.is_ipv4());
+            let sock = tokio::net::UdpSocket::bind(local_addr).await?;
+            (Arc::new(sock), sock_addr)
+        } else {
+            new_direct_udp_for(&self.host).await?
+        };
         let data = msg_out.write_to_bytes()?;
         socket.send_to(&data, addr).await?;
         // The reply is out, and with it the answer and the v6 address: declined is the listen
@@ -1847,6 +1905,7 @@ mod tests {
         let host = hbbs.local_addr().unwrap();
         let mediator = RendezvousMediator {
             addr: host.into_target_addr().unwrap(),
+            udp_rendezvous_addr: Some(host),
             host: host.to_string(),
             host_prefix: String::new(),
             keep_alive: 0,
@@ -1875,6 +1934,48 @@ mod tests {
         let sent = sent.punch_hole_sent();
         assert_eq!(sent.webrtc_sdp_answer, "answer");
         assert_eq!(&sent.socket_addr_v6[..], b"v6");
+    }
+
+    #[tokio::test]
+    async fn tcp_mediator_punch_udp_hole_sends_to_host_not_local_addr() {
+        // In `start_tcp`, `self.addr` is the host's own local ephemeral socket
+        // while `udp_rendezvous_addr` is `None`. `punch_udp_hole` must send
+        // `PunchHoleSent` to `self.host` (hbbs), never back to `self.addr`.
+        let fake_local = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let hbbs = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let hbbs_addr = hbbs.local_addr().unwrap();
+        let mediator = RendezvousMediator {
+            addr: fake_local.local_addr().unwrap().into_target_addr().unwrap(),
+            udp_rendezvous_addr: None,
+            host: hbbs_addr.to_string(),
+            host_prefix: String::new(),
+            keep_alive: 0,
+        };
+        let msg_punch = PunchHoleSent {
+            webrtc_sdp_answer: "tcp-mediator-answer".to_owned(),
+            ..Default::default()
+        };
+        mediator
+            .punch_udp_hole(
+                hbbs_addr,
+                crate::server::new_for_test(),
+                msg_punch,
+                connection_meta(None, None),
+                None,
+            )
+            .await
+            .expect("tcp mediator UDP punch reply should succeed");
+        let mut buf = [0u8; 4096];
+        let (n, _) = hbb_common::timeout(3000, hbbs.recv_from(&mut buf))
+            .await
+            .expect("reply must reach hbbs via self.host")
+            .unwrap();
+        let sent = RendezvousMessage::parse_from_bytes(&buf[..n]).unwrap();
+        assert_eq!(sent.punch_hole_sent().webrtc_sdp_answer, "tcp-mediator-answer");
+        assert!(
+            fake_local.try_recv_from(&mut buf).is_err(),
+            "reply must never be misdirected to self.addr (local socket)"
+        );
     }
 
     fn queue(route: &mut IceRoute, candidate: &str) -> bool {
@@ -1913,6 +2014,7 @@ mod tests {
         let host: std::net::SocketAddr = "127.0.0.1:21116".parse().unwrap();
         let mediator = RendezvousMediator {
             addr: host.into_target_addr().unwrap(),
+            udp_rendezvous_addr: Some(host),
             host: host.to_string(),
             host_prefix: String::new(),
             keep_alive: 0,

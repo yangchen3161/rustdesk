@@ -1303,6 +1303,61 @@ class FfiModel with ChangeNotifier {
     _scheduleSilentResumeEscalation();
   }
 
+  bool get isMobileSessionLiveForHandover {
+    final ffi = parent.target;
+    return isMobile &&
+        ffi != null &&
+        !ffi.closed &&
+        _peerCloseGuard.isSessionLive(currentMobileCloseGeneration) &&
+        _peerCloseGuard.isEstablished(currentMobileCloseGeneration) &&
+        _pi.isSet.isTrue &&
+        waitForFirstImage.isFalse &&
+        ffi.imageModel.hasFrame &&
+        _restartReconnectDelayTimer == null &&
+        !silentResumeReconnecting.value &&
+        !_silentResumeRetryPolicy.hasPendingAttempt;
+  }
+
+  bool isCurrentPeerLocalOrLan(String peerId) {
+    if (isDirectIpOrLanPeer(peerId)) return true;
+    final ffi = parent.target;
+    return _direct == true &&
+        (ffi?.lanPeersModel.peers.any((peer) => peer.id == peerId) ?? false);
+  }
+
+  /// Immediately initiates a frame-preserving silent reconnect on mobile when
+  /// OS path monitoring reports a severed route (e.g. Wi-Fi <-> 5G switch or
+  /// offline -> online recovery), avoiding the 6s silence detection wait.
+  bool triggerMobileNetworkHandoverReconnect(
+      SessionID sessionId, String peerId) {
+    final ffi = parent.target;
+    if (!isMobileSessionLiveForHandover ||
+        ffi == null ||
+        _mobileInBackground ||
+        ffi.dialogManager.hasOpenDialogs) {
+      return false;
+    }
+    _peerCloseGuard.clearEstablished(currentMobileCloseGeneration);
+    markMobileForegroundResumed();
+    _restartReconnectDelayTimer?.cancel();
+    _restartReconnectDelayTimer = null;
+    _timer?.cancel();
+    ffi.inputModel.setRelativeMouseMode(false);
+    _silentResumePeerInfoReceived = false;
+    _silentResumeSavedDisplay =
+        pendingMonitorRestore ?? (_pi.isSet.isTrue ? _pi.currentDisplay : null);
+    _cancelPendingMonitorRestore();
+    silentResumeReconnecting.value = true;
+    onSilentReconnectStarted?.call();
+    final localOrLanPeer = isCurrentPeerLocalOrLan(peerId);
+    _silentResumeRetryPolicy.beginInitialAttempt(
+      () => _dispatchSilentResumeReconnect(sessionId),
+      requireInternetValidation: !localOrLanPeer,
+    );
+    _scheduleSilentResumeEscalation();
+    return true;
+  }
+
   bool _handleSilentResumeReconnect(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) {
     if (evt['text'] == kMsgboxTextWaitingForImage) return false;

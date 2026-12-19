@@ -238,7 +238,65 @@ impl LockModesHandler {
 
     #[cfg(target_os = "macos")]
     fn new(key_event: &KeyEvent) -> Self {
-        let event_caps_enabled = Self::is_modifier_enabled(key_event, ControlKey::CapsLock);
+        let is_shortcut_mod_key = match key_event.union {
+            Some(key_event::Union::ControlKey(ck)) => matches!(
+                ck.enum_value_or_default(),
+                ControlKey::Meta
+                    | ControlKey::RWin
+                    | ControlKey::Control
+                    | ControlKey::RControl
+            ),
+            Some(key_event::Union::Chr(code)) if !is_legacy_mode(key_event) => matches!(
+                code as u16,
+                rdev::kVK_Command
+                    | rdev::kVK_RightCommand
+                    | rdev::kVK_Control
+                    | rdev::kVK_RightControl
+            ),
+            _ => false,
+        };
+        let tracked_shortcut_mod_down = {
+            let keys_down = KEYS_DOWN.lock().unwrap();
+            [
+                KeysDown::RdevKey(RawKey::MacVirtualKeycode(rdev::kVK_Command as _)),
+                KeysDown::RdevKey(RawKey::MacVirtualKeycode(rdev::kVK_RightCommand as _)),
+                KeysDown::RdevKey(RawKey::MacVirtualKeycode(rdev::kVK_Control as _)),
+                KeysDown::RdevKey(RawKey::MacVirtualKeycode(rdev::kVK_RightControl as _)),
+                KeysDown::EnigoKey(ControlKey::Meta.value() as u64),
+                KeysDown::EnigoKey(ControlKey::RWin.value() as u64),
+                KeysDown::EnigoKey(ControlKey::Control.value() as u64),
+                KeysDown::EnigoKey(ControlKey::RControl.value() as u64),
+            ]
+            .iter()
+            .any(|k| keys_down.contains_key(k))
+        };
+        let shortcut_mod_down = is_shortcut_mod_key
+            || tracked_shortcut_mod_down
+            || Self::is_modifier_enabled(key_event, ControlKey::Meta)
+            || Self::is_modifier_enabled(key_event, ControlKey::RWin)
+            || Self::is_modifier_enabled(key_event, ControlKey::Control)
+            || Self::is_modifier_enabled(key_event, ControlKey::RControl)
+            || VirtualInput::get_key_state(
+                CGEventSourceStateID::CombinedSessionState,
+                rdev::kVK_Command,
+            )
+            || VirtualInput::get_key_state(
+                CGEventSourceStateID::CombinedSessionState,
+                rdev::kVK_RightCommand,
+            )
+            || VirtualInput::get_key_state(
+                CGEventSourceStateID::CombinedSessionState,
+                rdev::kVK_Control,
+            )
+            || VirtualInput::get_key_state(
+                CGEventSourceStateID::CombinedSessionState,
+                rdev::kVK_RightControl,
+            );
+        // Never hold kVK_CapsLock (AlphaShift) during Cmd/Ctrl shortcut chords
+        // (e.g. Cmd+C/V/A/Z when Windows CapsLock is ON), as Electron/Chrome/
+        // VS Code/Terminal drop shifted shortcut bindings.
+        let event_caps_enabled =
+            !shortcut_mod_down && Self::is_modifier_enabled(key_event, ControlKey::CapsLock);
         // Do not use the following code to detect `local_caps_enabled`.
         // Because the state of get_key_state will not affect simulation of `VIRTUAL_INPUT_STATE` in this file.
         //
@@ -1671,6 +1729,12 @@ pub fn handle_key(evt: &KeyEvent) {
 #[inline]
 #[cfg(target_os = "macos")]
 pub fn handle_key(evt: &KeyEvent) {
+    // Ensure any queued remote clipboard write finishes writing to NSPasteboard
+    // before injecting a key press (e.g. Cmd+V immediately after Windows Ctrl+C).
+    // Fast-paths with a single atomic load (~1ns) when no write is pending.
+    if evt.down || evt.press {
+        crate::clipboard::wait_for_pending_host_clipboard_writes(Duration::from_millis(150));
+    }
     // having GUI, run main GUI thread, otherwise crash
     let evt = evt.clone();
     QUEUE.exec_async(move || handle_key_(&evt));

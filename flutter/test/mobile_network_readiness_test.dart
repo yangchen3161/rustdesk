@@ -1798,5 +1798,122 @@ void main() {
         expect(canvasTaps, 2);
       },
     );
+
+    test(
+      'shouldTriggerImmediateNetworkHandover fires on interface switch or offline recovery, not startup or same-interface roam',
+      () {
+        const unknown0 = NetworkPathSnapshot(
+          satisfied: true,
+          interfaceType: 'unknown',
+          epoch: 0,
+        );
+        const wifi1 = NetworkPathSnapshot(
+          satisfied: true,
+          interfaceType: 'wifi',
+          epoch: 1,
+        );
+        const wifi2 = NetworkPathSnapshot(
+          satisfied: true,
+          interfaceType: 'wifi',
+          epoch: 2,
+        );
+        const cell2 = NetworkPathSnapshot(
+          satisfied: true,
+          interfaceType: 'cellular',
+          epoch: 2,
+        );
+        const offline2 = NetworkPathSnapshot(
+          satisfied: false,
+          interfaceType: 'none',
+          epoch: 2,
+        );
+        const wifi3 = NetworkPathSnapshot(
+          satisfied: true,
+          interfaceType: 'wifi',
+          epoch: 3,
+        );
+
+        expect(
+          shouldTriggerImmediateNetworkHandover(
+            previous: unknown0,
+            current: wifi1,
+          ),
+          isFalse,
+        );
+        expect(
+          shouldTriggerImmediateNetworkHandover(
+            previous: wifi1,
+            current: wifi2,
+          ),
+          isFalse,
+        );
+        expect(
+          shouldTriggerImmediateNetworkHandover(
+            previous: wifi1,
+            current: cell2,
+          ),
+          isTrue,
+        );
+        expect(
+          shouldTriggerImmediateNetworkHandover(
+            previous: cell2,
+            current: wifi3,
+          ),
+          isTrue,
+        );
+        expect(
+          shouldTriggerImmediateNetworkHandover(
+            previous: wifi1,
+            current: offline2,
+          ),
+          isFalse,
+        );
+        // Real offline (localReachable: false) -> online triggers immediate handover.
+        const fullOffline2 = NetworkPathSnapshot(
+          satisfied: false,
+          localReachable: false,
+          interfaceType: 'none',
+          epoch: 2,
+        );
+        expect(
+          shouldTriggerImmediateNetworkHandover(
+            previous: fullOffline2,
+            current: wifi3,
+          ),
+          isTrue,
+        );
+
+        // Same-interface Android NET_CAPABILITY_VALIDATED flapping or isolated
+        // LAN Wi-Fi (`localReachable == true`, `satisfied: false -> true` on the
+        // same interface) must NOT tear down live sessions, while an actual
+        // interface switch (`wifi -> cellular`) still triggers immediately.
+        const lanOnlyWifi = NetworkPathSnapshot(
+          satisfied: false,
+          localReachable: true,
+          interfaceType: 'wifi',
+          epoch: 4,
+        );
+        const fullWifi = NetworkPathSnapshot(
+          satisfied: true,
+          localReachable: true,
+          interfaceType: 'wifi',
+          epoch: 5,
+        );
+        expect(
+          shouldTriggerImmediateNetworkHandover(
+            previous: lanOnlyWifi,
+            current: fullWifi,
+          ),
+          isFalse,
+        );
+        expect(
+          shouldTriggerImmediateNetworkHandover(
+            previous: lanOnlyWifi,
+            current: cell2,
+          ),
+          isTrue,
+        );
+      },
+    );
   });
 }

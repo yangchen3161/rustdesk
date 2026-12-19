@@ -2,6 +2,7 @@ use super::*;
 use std::{
     collections::HashSet,
     ops::{Deref, DerefMut},
+    sync::Condvar,
     thread::{self, JoinHandle},
     time,
 };
@@ -38,7 +39,10 @@ pub trait Reset {
     fn init(&mut self) {}
 }
 
-pub struct ServiceTmpl<T: Subscriber + From<ConnInner>>(Arc<RwLock<ServiceInner<T>>>);
+pub struct ServiceTmpl<T: Subscriber + From<ConnInner>>(
+    Arc<RwLock<ServiceInner<T>>>,
+    Arc<(Mutex<()>, Condvar)>,
+);
 pub struct ServiceSwap<T: Subscriber + From<ConnInner>>(ServiceTmpl<T>);
 pub type GenericService = ServiceTmpl<ConnInner>;
 pub const HIBERNATE_TIMEOUT: u64 = 30;
@@ -105,15 +109,18 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
     }
 
     fn on_subscribe(&self, sub: ConnInner) {
-        let mut lock = self.0.write().unwrap();
-        if lock.subscribes.get(&sub.id()).is_some() {
-            return;
+        {
+            let mut lock = self.0.write().unwrap();
+            if lock.subscribes.get(&sub.id()).is_some() {
+                return;
+            }
+            if lock.need_snapshot {
+                lock.new_subscribes.insert(sub.id(), sub.into());
+            } else {
+                lock.subscribes.insert(sub.id(), sub.into());
+            }
         }
-        if lock.need_snapshot {
-            lock.new_subscribes.insert(sub.id(), sub.into());
-        } else {
-            lock.subscribes.insert(sub.id(), sub.into());
-        }
+        self.notify_wake();
     }
 
     fn on_unsubscribe(&self, id: i32) {
@@ -125,6 +132,7 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
 
     fn join(&self) {
         self.0.write().unwrap().active = false;
+        self.notify_wake();
         let handle = self.0.write().unwrap().handle.take();
         if let Some(handle) = handle {
             if let Err(e) = handle.join() {
@@ -154,18 +162,39 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
 
 impl<T: Subscriber + From<ConnInner>> Clone for ServiceTmpl<T> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self(self.0.clone(), self.1.clone())
     }
 }
 
 impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
     pub fn new(name: String, need_snapshot: bool) -> Self {
-        Self(Arc::new(RwLock::new(ServiceInner::<T> {
-            name,
-            active: true,
-            need_snapshot,
-            ..Default::default()
-        })))
+        Self(
+            Arc::new(RwLock::new(ServiceInner::<T> {
+                name,
+                active: true,
+                need_snapshot,
+                ..Default::default()
+            })),
+            Arc::new((Mutex::new(()), Condvar::new())),
+        )
+    }
+
+    #[inline]
+    fn notify_wake(&self) {
+        if let Ok(_guard) = self.1 .0.lock() {
+            self.1 .1.notify_all();
+        }
+    }
+
+    fn wait_for_wake(&self, timeout: time::Duration) {
+        let Ok(guard) = self.1 .0.lock() else {
+            thread::sleep(timeout);
+            return;
+        };
+        if !self.active() || self.has_subscribes() {
+            return;
+        }
+        let _ = self.1 .1.wait_timeout(guard, timeout);
     }
 
     #[inline]
@@ -329,28 +358,58 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
         let mut callback = callback;
         let thread = thread::spawn(move || {
             let mut error_timeout = HIBERNATE_TIMEOUT;
+            let mut rapid_switches: u32 = 0;
             while sp.active() {
                 if sp.has_subscribes() {
                     log::debug!("Enter {} service inner loop", sp.name());
                     let tm = time::Instant::now();
                     if let Err(err) = callback(sp.clone()) {
-                        log::error!("Error of {} service: {}", sp.name(), err);
-                        if tm.elapsed() > time::Duration::from_millis(MAX_ERROR_TIMEOUT) {
-                            error_timeout = HIBERNATE_TIMEOUT;
+                        let is_intentional_switch = err.to_string() == "SWITCH";
+                        if is_intentional_switch {
+                            if tm.elapsed() > time::Duration::from_millis(MAX_ERROR_TIMEOUT) {
+                                rapid_switches = 0;
+                            } else {
+                                rapid_switches = rapid_switches.saturating_add(1);
+                            }
+                            if rapid_switches <= 3 {
+                                log::info!("{} service quick switch (#{})", sp.name(), rapid_switches);
+                                error_timeout = HIBERNATE_TIMEOUT;
+                                if sp.has_subscribes() {
+                                    continue;
+                                }
+                            } else {
+                                log::error!("Error of {} service (throttled SWITCH): {}", sp.name(), err);
+                                error_timeout = (error_timeout * 2).min(MAX_ERROR_TIMEOUT);
+                                thread::sleep(time::Duration::from_millis(error_timeout));
+                            }
                         } else {
-                            error_timeout *= 2;
+                            rapid_switches = 0;
+                            log::error!("Error of {} service: {}", sp.name(), err);
+                            if tm.elapsed() > time::Duration::from_millis(MAX_ERROR_TIMEOUT) {
+                                error_timeout = HIBERNATE_TIMEOUT;
+                            } else {
+                                error_timeout *= 2;
+                            }
+                            if error_timeout > MAX_ERROR_TIMEOUT {
+                                error_timeout = MAX_ERROR_TIMEOUT;
+                            }
+                            thread::sleep(time::Duration::from_millis(error_timeout));
+                            #[cfg(windows)]
+                            crate::platform::windows::try_change_desktop();
                         }
-                        if error_timeout > MAX_ERROR_TIMEOUT {
-                            error_timeout = MAX_ERROR_TIMEOUT;
-                        }
-                        thread::sleep(time::Duration::from_millis(error_timeout));
-                        #[cfg(windows)]
-                        crate::platform::windows::try_change_desktop();
                     } else {
+                        rapid_switches = 0;
+                        error_timeout = HIBERNATE_TIMEOUT;
                         log::debug!("Exit {} service inner loop", sp.name());
                     }
                 }
-                thread::sleep(time::Duration::from_millis(HIBERNATE_TIMEOUT));
+                if sp.active() {
+                    if !sp.has_subscribes() {
+                        sp.wait_for_wake(time::Duration::from_millis(HIBERNATE_TIMEOUT));
+                    } else {
+                        thread::sleep(time::Duration::from_millis(HIBERNATE_TIMEOUT));
+                    }
+                }
             }
             log::info!("Service {} exit", sp.name());
         });
@@ -383,5 +442,105 @@ impl<T: Subscriber + From<ConnInner>> ServiceSwap<T> {
 impl<T: Subscriber + From<ConnInner>> Drop for ServiceSwap<T> {
     fn drop(&mut self) {
         (self.0).0.write().unwrap().swap_new_subscribes();
+    }
+}
+
+#[cfg(test)]
+mod service_wake_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct DummySub(i32);
+
+    impl From<ConnInner> for DummySub {
+        fn from(c: ConnInner) -> Self {
+            Self(c.id())
+        }
+    }
+
+    impl Subscriber for DummySub {
+        fn id(&self) -> i32 {
+            self.0
+        }
+        fn send(&mut self, _msg: Arc<Message>) {}
+    }
+
+    #[derive(Clone)]
+    struct DummySvc(ServiceTmpl<DummySub>);
+
+    impl Deref for DummySvc {
+        type Target = ServiceTmpl<DummySub>;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl DerefMut for DummySvc {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    #[test]
+    fn service_wakes_on_notify_and_skips_intentional_switch_backoff() {
+        let svc = DummySvc(ServiceTmpl::<DummySub>::new("test_video".to_owned(), false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = calls.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        ServiceTmpl::run(&svc, move |sp| {
+            let n = calls_cb.fetch_add(1, Ordering::SeqCst) + 1;
+            if n <= 2 {
+                hbb_common::bail!("SWITCH");
+            }
+            let _ = done_tx.send(n);
+            sp.on_unsubscribe(1);
+            Ok(())
+        });
+
+        // Give worker thread a moment to park in wait_for_wake.
+        thread::sleep(time::Duration::from_millis(10));
+        let start = time::Instant::now();
+        {
+            let mut lock = svc.0 .0.write().unwrap();
+            lock.subscribes.insert(1, DummySub(1));
+        }
+        svc.notify_wake();
+
+        let final_count = done_rx
+            .recv_timeout(time::Duration::from_millis(200))
+            .expect("service should wake immediately and finish 2 rapid SWITCHes");
+        let elapsed = start.elapsed();
+        svc.join();
+        assert_eq!(final_count, 3);
+        assert!(
+            elapsed < time::Duration::from_millis(85),
+            "2 intentional SWITCHes + wakeup must not pay 90ms+ error backoff, took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn ok_return_with_active_subscriber_sleeps_instead_of_busy_spinning() {
+        let svc = DummySvc(ServiceTmpl::<DummySub>::new("test_clip".to_owned(), false));
+        {
+            let mut lock = svc.0 .0.write().unwrap();
+            lock.subscribes.insert(1, DummySub(1));
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = calls.clone();
+        ServiceTmpl::run(&svc, move |_sp| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        thread::sleep(time::Duration::from_millis(150));
+        let observed = calls.load(Ordering::SeqCst);
+        svc.join();
+        assert!(
+            (2..=7).contains(&observed),
+            "Ok(()) with active subscriber must sleep HIBERNATE_TIMEOUT ({}ms) instead of busy-spinning, got {observed} calls in 150ms",
+            HIBERNATE_TIMEOUT
+        );
     }
 }
