@@ -1802,30 +1802,25 @@ class _KapiControlCenterOverlayState extends State<_KapiControlCenterOverlay> {
           items.add(const KapiMenuActionItem.divider());
           final relLabel = translate('Relative mouse mode');
           for (final t in _snapshot.keyboardToggles) {
-            var label = _extractLabel(t.child);
+            final label = _extractLabel(t.child);
+            String? swapHint;
             if (t.actionId == kShortcutActionToggleSwapCtrlCmd) {
+              String? keys;
               if (isWindows && pi.platform == kPeerPlatformMacOS) {
-                label = isZh
-                    ? (t.value
-                        ? '交换 Control / Command（当前 Ctrl+C/V 复制粘贴）'
-                        : '交换 Control / Command（当前 Win+C/V 复制粘贴）')
-                    : (t.value
-                        ? '$label (Ctrl+C/V copies)'
-                        : '$label (Win+C/V copies)');
+                keys = t.value ? 'Ctrl+C/V' : 'Win+C/V';
               } else if (isMacOS && pi.platform != kPeerPlatformMacOS) {
-                label = isZh
-                    ? (t.value
-                        ? '交换 Control / Command（当前 Cmd+C/V 复制粘贴）'
-                        : '交换 Control / Command（当前 Ctrl+C/V 复制粘贴）')
-                    : (t.value
-                        ? '$label (Cmd+C/V copies)'
-                        : '$label (Ctrl+C/V copies)');
+                keys = t.value ? 'Cmd+C/V' : 'Ctrl+C/V';
+              }
+              if (keys != null) {
+                // The menu title is a single, ellipsized line.
+                swapHint = isZh ? '$keys 复制粘贴' : '$keys Copy/paste';
               }
             }
             final isRelativeMouse =
                 label == relLabel || label == kapiTranslate('Relative mouse mode');
             items.add(KapiMenuActionItem(
               label: label,
+              subtitle: swapHint,
               checked: t.value,
               enabled: t.onChanged != null,
               // Enabling relative mouse mode locks the OS cursor — always dismiss menu.
