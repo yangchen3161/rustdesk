@@ -6,7 +6,11 @@
 
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, SyncSender},
+        Arc, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -16,7 +20,7 @@ use hbb_common::{
     config::{self, Config, LocalConfig},
     log,
     sodiumoxide::crypto::{hash::sha256, sign},
-    tokio::{self, time::interval_at},
+    tokio::{self, sync::Notify, time::interval_at},
 };
 use serde_json::{json, Value};
 
@@ -25,6 +29,33 @@ const UPLOAD_SYSINFO_RETRY_TIMEOUT: Duration = Duration::from_secs(120);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 static STARTED: AtomicBool = AtomicBool::new(false);
+static WAKE_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
+static RESET_CLIENT: AtomicBool = AtomicBool::new(false);
+
+fn wake_notify() -> &'static Arc<Notify> {
+    WAKE_NOTIFY.get_or_init(|| Arc::new(Notify::new()))
+}
+
+/// Immediately wakes the `/api/heartbeat` loop and resets the pooled HTTP client
+/// so stale sockets from before sleep or network/VPN changes are discarded.
+pub fn trigger_immediate_reconnect() {
+    RESET_CLIENT.store(true, Ordering::Release);
+    wake_notify().notify_one();
+}
+
+fn spawn_strategy_timestamp_persister() -> SyncSender<i64> {
+    let (tx, rx) = mpsc::sync_channel::<i64>(1);
+    let _ = std::thread::Builder::new()
+        .name("kapidesk-hbbs-ts-save".to_owned())
+        .spawn(move || {
+            while let Ok(ts) = rx.recv() {
+                if !crate::disk_log::is_disk_shedding() {
+                    LocalConfig::set_option("strategy_timestamp".to_owned(), ts.to_string());
+                }
+            }
+        });
+    tx
+}
 
 pub fn start() {
     if STARTED
@@ -33,9 +64,11 @@ pub fn start() {
     {
         return;
     }
+    let _ = wake_notify();
     std::thread::Builder::new()
         .name("kapidesk-headless-hbbs-sync".to_owned())
         .spawn(|| {
+            crate::power::elevate_current_thread_qos();
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -250,9 +283,21 @@ async fn run_loop() {
     let mut last_upload_attempt: Option<Instant> = None;
     let mut cached_proxy: ProxyKey = None;
     let mut cached_client: Option<reqwest::Client> = None;
+    let mut last_strategy_ts: i64 = LocalConfig::get_option("strategy_timestamp")
+        .parse::<i64>()
+        .unwrap_or(0);
+    let ts_persister = spawn_strategy_timestamp_persister();
+    let notify = wake_notify().clone();
 
     loop {
-        tick.tick().await;
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = notify.notified() => {}
+        }
+        if RESET_CLIENT.swap(false, Ordering::AcqRel) {
+            cached_client = None;
+            last_upload_attempt = None;
+        }
         if config::option2bool("stop-service", &Config::get_option("stop-service")) {
             continue;
         }
@@ -275,7 +320,7 @@ async fn run_loop() {
             continue;
         };
 
-        let username = crate::power::console_user()
+        let username = crate::power::console_user_cached(Duration::from_secs(60))
             .map(|u| u.username)
             .unwrap_or_default();
         if uploaded && (url != last_url || id != last_id || username != last_username) {
@@ -303,9 +348,7 @@ async fn run_loop() {
             }
         }
 
-        let modified_at = LocalConfig::get_option("strategy_timestamp")
-            .parse::<i64>()
-            .unwrap_or(0);
+        let modified_at = last_strategy_ts;
         let hb_payload = json!({
             "id": id,
             "uuid": BASE64.encode(hbb_common::get_uuid()),
@@ -322,11 +365,11 @@ async fn run_loop() {
                 let has_strategy = rsp.contains_key("strategy");
                 if !has_strategy {
                     if let Some(rsp_mod) = rsp.remove("modified_at").and_then(|v| v.as_i64()) {
-                        if rsp_mod != modified_at {
-                            LocalConfig::set_option(
-                                "strategy_timestamp".to_owned(),
-                                rsp_mod.to_string(),
-                            );
+                        if rsp_mod != last_strategy_ts {
+                            last_strategy_ts = rsp_mod;
+                            if !crate::disk_log::is_disk_shedding() {
+                                let _ = ts_persister.try_send(rsp_mod);
+                            }
                         }
                     }
                 }

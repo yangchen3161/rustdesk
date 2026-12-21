@@ -147,6 +147,17 @@ pub enum XpcRpcRequest {
         id: String,
         uuid: String,
     },
+    /// Periodic liveness heartbeat pushed UP from `kapidesk-agent`'s dedicated
+    /// heartbeat runtime to root `kapidesk-daemon` (`work.kapi.kapidesk.daemon`).
+    AgentHeartbeat {
+        agent_pid: u32,
+        console_uid: u32,
+        event_loop_seq: u64,
+        online_state: i64,
+        active_sessions: usize,
+        #[serde(default)]
+        stop_service: bool,
+    },
     Ping,
 }
 
@@ -197,6 +208,7 @@ mod macos_impl {
             ctx: *mut c_void,
         ) -> *mut c_void;
         fn kapi_xpc_server_copy_endpoint(server_handle: *mut c_void) -> *mut c_void;
+        fn kapi_xpc_server_is_alive(server_handle: *mut c_void) -> c_int;
         fn kapi_xpc_endpoint_release(endpoint: *mut c_void);
         fn kapi_xpc_server_stop(server_handle: *mut c_void);
 
@@ -458,6 +470,12 @@ mod macos_impl {
                 ));
             }
             Ok(XpcEndpoint { ptr })
+        }
+
+        /// Returns `true` iff the underlying XPC listener has NOT received
+        /// `XPC_ERROR_CONNECTION_INVALID` or been stopped.
+        pub fn is_alive(&self) -> bool {
+            !self.handle.is_null() && unsafe { kapi_xpc_server_is_alive(self.handle) != 0 }
         }
     }
 
@@ -739,6 +757,30 @@ mod tests {
         let n = client.read(&mut reply).unwrap();
         assert_eq!(&reply[..n], b"hello-xpc-no-tmp");
         assert_eq!(handler.streams.lock().unwrap().len(), 1);
+        assert!(server.is_alive());
+    }
+
+    #[test]
+    fn unregistered_mach_service_listener_reports_not_alive() {
+        let handler = Arc::new(EchoHandler {
+            streams: Mutex::new(Vec::new()),
+        });
+        // Checking in a MachService name not declared in our launchd plist causes
+        // xpc_connection_create_mach_service to deliver XPC_ERROR_CONNECTION_INVALID
+        // asynchronously, flipping `is_alive()` to false.
+        if let Ok(server) = XpcMachServer::start_mach_service(
+            "work.kapi.kapidesk.unregistered.test.listener",
+            handler,
+        ) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while server.is_alive() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !server.is_alive(),
+                "unregistered MachService listener must transition to not-alive"
+            );
+        }
     }
 
     #[test]

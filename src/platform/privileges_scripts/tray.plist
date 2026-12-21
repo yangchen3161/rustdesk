@@ -26,6 +26,8 @@
         <string>/Applications/RustDesk.app/Contents/MacOS/</string>
         <key>ProcessType</key>
         <string>Interactive</string>
+        <key>ExitTimeOut</key>
+        <integer>5</integer>
         <key>StandardErrorPath</key>
         <string>/dev/null</string>
         <key>StandardOutPath</key>

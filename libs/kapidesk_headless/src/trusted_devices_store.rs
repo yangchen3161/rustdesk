@@ -32,6 +32,103 @@ const ENCRYPTION_VERSION: &str = "00";
 const AUTH_OPTIONS: [&str; 2] = ["2fa", keys::OPTION_ENABLE_TRUSTED_DEVICES];
 
 static GRANTS_LOCK: Mutex<()> = Mutex::new(());
+static CACHED_TRUSTED_STORES: Mutex<
+    Option<(Option<serde_json::Value>, Option<serde_json::Value>)>,
+> = Mutex::new(None);
+
+fn extract_trusted_stores(
+    cfg2: &Config2,
+) -> Option<(Option<serde_json::Value>, Option<serde_json::Value>)> {
+    let val = serde_json::to_value(cfg2).ok()?;
+    let obj = val.as_object()?;
+    let legacy = obj
+        .get("trusted_devices")
+        .filter(|v| v.as_str() != Some(""))
+        .cloned();
+    let v2 = obj.get("trusted_devices_v2").cloned();
+    Some((legacy, v2))
+}
+
+fn cache_trusted_stores_from_config2(cfg2: &Config2) {
+    if let Some(pair) = extract_trusted_stores(cfg2) {
+        if let Ok(mut guard) = CACHED_TRUSTED_STORES.lock() {
+            *guard = Some(pair);
+        }
+    }
+}
+
+fn cache_trusted_stores_v2_only(encoded_v2: &str) {
+    // Mirrors `Config2::set_trusted_devices_v2`, which clears legacy `trusted_devices`
+    // and stores `trusted_devices_v2` as `Some(String)` iff non-empty.
+    if let Ok(mut guard) = CACHED_TRUSTED_STORES.lock() {
+        let v2 = (!encoded_v2.is_empty()).then(|| serde_json::Value::String(encoded_v2.to_owned()));
+        *guard = Some((None, v2));
+    }
+}
+
+fn overlay_cached_trusted_stores(cfg2: Config2) -> Config2 {
+    let cached = CACHED_TRUSTED_STORES.lock().ok().and_then(|g| g.clone());
+    let Some((legacy, v2)) = cached else {
+        return cfg2;
+    };
+    let Ok(mut val) = serde_json::to_value(&cfg2) else {
+        return cfg2;
+    };
+    if let Some(obj) = val.as_object_mut() {
+        match legacy {
+            Some(v) => {
+                obj.insert("trusted_devices".to_string(), v);
+            }
+            None => {
+                obj.remove("trusted_devices");
+            }
+        }
+        match v2 {
+            Some(v) => {
+                obj.insert("trusted_devices_v2".to_string(), v);
+            }
+            None => {
+                obj.remove("trusted_devices_v2");
+            }
+        }
+    }
+    serde_json::from_value(val).unwrap_or(cfg2)
+}
+
+/// Returns a `Config2` snapshot suitable for root-sync or `--media-worker` handoff
+/// without ever clobbering disk-persisted `trusted_devices`/`trusted_devices_v2`
+/// when skipping disk reads or if disk read fails.
+///
+/// When `allow_disk_read` is `true`, acquires `GRANTS_LOCK` around
+/// `Config2::get_for_sync()` + cache update (strictly preserving acyclic lock
+/// order `GRANTS_LOCK -> CONFIG2 -> CACHED_TRUSTED_STORES`) so concurrent
+/// `GrantsStorage::write()` / `sync_config_locked()` can never be overwritten by
+/// a stale pre-write read, and reads the small read-only `RustDesk2.toml` even
+/// during `< 100 MiB` low-disk shedding so `--media-worker` enrollments are
+/// never wiped by an older in-memory cache.
+pub fn snapshot_config2_for_sync(allow_disk_read: bool) -> Config2 {
+    if allow_disk_read {
+        if let Ok(_storage) = GrantsStorage::lock() {
+            if let Ok(cfg2) = Config2::get_for_sync() {
+                cache_trusted_stores_from_config2(&cfg2);
+                return cfg2;
+            }
+        }
+    }
+    overlay_cached_trusted_stores(Config2::get())
+}
+
+/// Atomically applies `(Config, Config2)` and `sync_trusted_devices()` under
+/// `GRANTS_LOCK` so concurrent `trusted_devices_store::initialize()` / management
+/// calls can never observe a torn config vs grants scope.
+pub fn sync_config_locked(cfg: Config, cfg2: Config2) -> ResultType<()> {
+    let _storage = GrantsStorage::lock()?;
+    Config::set(cfg);
+    Config2::set(cfg2.clone());
+    cfg2.sync_trusted_devices()?;
+    cache_trusted_stores_from_config2(&cfg2);
+    Ok(())
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Request {
@@ -176,6 +273,7 @@ impl GrantsStorage {
             Err(error) => {
                 log::warn!("Revoking unreadable trusted-device grants: {error}");
                 Config2::set_trusted_devices_v2(String::new())?;
+                cache_trusted_stores_v2_only("");
                 return Ok(Grants::default());
             }
         };
@@ -189,10 +287,13 @@ impl GrantsStorage {
     fn write(&self, grants: &Grants) -> ResultType<()> {
         let ciphertext = symmetric_crypt(&serde_json::to_vec(grants)?, true)
             .map_err(|_| anyhow!("Could not encrypt trusted-device grants"))?;
-        Config2::set_trusted_devices_v2(format!(
+        let encoded = format!(
             "{ENCRYPTION_VERSION}{}",
             base64::encode(&ciphertext, base64::Variant::Original)
-        ))
+        );
+        Config2::set_trusted_devices_v2(encoded.clone())?;
+        cache_trusted_stores_v2_only(&encoded);
+        Ok(())
     }
 }
 
@@ -683,6 +784,30 @@ mod tests {
         };
         let parsed4: serde_json::Value = serde_json::from_str(&after_clear).unwrap();
         assert_eq!(parsed4["devices"].as_array().unwrap().len(), 0);
+
+        // 5. Non-disk-refresh / disk-shedding snapshots must retain last cached trusted_devices_v2
+        // even after an in-memory Config2::set() clears Config2::get()'s private trusted fields.
+        let disk_snap = snapshot_config2_for_sync(true);
+        let (_, disk_v2) = extract_trusted_stores(&disk_snap).unwrap();
+        assert!(disk_v2.is_some());
+
+        // Simulate UI `SetConfig` overwriting in-memory CONFIG2 with empty trusted_devices_v2
+        // (Config2::store keeps disk grants intact, but Config2::get() now returns None).
+        let mut ui_cfg2 = Config2::default();
+        ui_cfg2.options = disk_snap.options.clone();
+        Config2::set(ui_cfg2);
+        let raw_mem = Config2::get();
+        assert!(extract_trusted_stores(&raw_mem).unwrap().1.is_none());
+
+        let mem_snap = snapshot_config2_for_sync(false);
+        assert_eq!(extract_trusted_stores(&mem_snap).unwrap().1, disk_v2);
+        // Even under low-disk shedding (< 100 MiB), allow_disk_read=true still reads
+        // authoritative on-disk grants (read-only 2 KB file) so --media-worker enrollments
+        // are never wiped by an older cache.
+        crate::disk_log::set_disk_shedding_for_test(true);
+        let shed_snap = snapshot_config2_for_sync(true);
+        crate::disk_log::set_disk_shedding_for_test(false);
+        assert_eq!(extract_trusted_stores(&shed_snap).unwrap().1, disk_v2);
 
         *hbb_common::config::APP_NAME.write().unwrap() = prev_app;
         if let Some(dir) = cfg_dir {

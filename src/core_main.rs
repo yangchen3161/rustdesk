@@ -422,7 +422,13 @@ pub fn core_main() -> Option<CoreMainAction> {
             #[cfg(target_os = "macos")]
             {
                 log::info!("start --media-worker with user {}", crate::username());
-                crate::platform::macos::cleanup_stale_config_temp_files_default();
+                let _ = std::thread::Builder::new()
+                    .name("media-worker-temp-cleanup".to_owned())
+                    .spawn(|| {
+                        if !crate::kapi_disk_log::is_host_disk_critically_low() {
+                            crate::platform::macos::cleanup_stale_config_temp_files_default();
+                        }
+                    });
                 crate::platform::macos::disable_macos_app_nap_and_termination();
                 crate::server::start_macos_media_worker();
             }
