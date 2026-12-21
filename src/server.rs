@@ -1235,6 +1235,7 @@ pub fn start_macos_media_worker() {
 
     IS_MACOS_MEDIA_WORKER.store(true, Ordering::Release);
     LOCAL_TEMP_PASSWORD_GEN.store(0, Ordering::Release);
+    crate::platform::macos::elevate_media_worker_priority();
 
     struct StopMainRunLoopGuard;
     impl Drop for StopMainRunLoopGuard {
@@ -1245,21 +1246,14 @@ pub fn start_macos_media_worker() {
     }
 
     // Reap `/usr/bin/caffeinate` and other child processes spawned in `CHILD_PROCESS`,
-    // keep modifier-key release timeouts active, initialize trusted-device storage,
-    // and ensure VideoToolbox hwcodec capabilities are both fetched from agent and probed.
+    // and keep modifier-key release timeouts active.
     check_zombie();
     input_service::fix_key_down_timeout_loop();
-    allow_err!(crate::trusted_devices::initialize());
-    #[cfg(feature = "hwcodec")]
-    {
-        crate::ipc::client_get_hwcodec_config_thread(1);
-        scrap::hwcodec::start_check_process();
-    }
 
     let idle_exit_secs: u64 = std::env::var("KAPIDESK_MEDIA_WORKER_IDLE_EXIT_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(30);
+        .unwrap_or(120);
 
     let worker_pid = std::process::id();
     let svc_name = active_agent_mach_service();
@@ -1276,9 +1270,34 @@ pub fn start_macos_media_worker() {
         .name("media-worker-rt".to_owned())
         .spawn(move || {
             let _stop_guard = StopMainRunLoopGuard;
+            crate::platform::macos::elevate_media_worker_priority();
             let _ = send_rpc(&svc_name, false, &XpcRpcRequest::WorkerHello { worker_pid }, 2000);
 
+            // Run disk-touching trusted-device init and VideoToolbox child-process
+            // probing off the startup critical path so `WorkerPullSession` claims
+            // the incoming remote session immediately even on a 99%-full APFS volume.
+            // Signal `td_init_tx` immediately after `trusted_devices::initialize()`
+            // completes (BEFORE the slow hwcodec probe) so per-session auth waits
+            // cleanly without racing against `load_grants()`.
+            let (td_init_tx, td_init_rx) = tokio::sync::watch::channel(false);
+            let _ = std::thread::Builder::new()
+                .name("media-worker-bg-init".to_owned())
+                .spawn(move || {
+                    allow_err!(crate::trusted_devices::initialize());
+                    let _ = td_init_tx.send(true);
+                    #[cfg(feature = "hwcodec")]
+                    {
+                        crate::ipc::client_get_hwcodec_config_thread(1);
+                        if !crate::kapi_disk_log::is_host_disk_critically_low() {
+                            scrap::hwcodec::start_check_process();
+                        }
+                    }
+                });
+
             let rt = tokio::runtime::Builder::new_multi_thread()
+                .on_thread_start(|| {
+                    crate::platform::macos::elevate_media_worker_priority();
+                })
                 .enable_all()
                 .build()
                 .expect("failed to build media-worker tokio runtime");
@@ -1517,7 +1536,18 @@ pub fn start_macos_media_worker() {
                             let srv = server.clone();
                             let active_c = active.clone();
                             let svc_report = svc_name.clone();
+                            let mut td_ready = td_init_rx.clone();
                             tokio::spawn(async move {
+                                // Ensure background `trusted_devices::initialize()` has reconciled
+                                // scope/expiration before `create_tcp_connection` enters `load_grants()`,
+                                // bounded to 2s so a wedged disk never stalls session setup indefinitely.
+                                if !*td_ready.borrow() {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        td_ready.wait_for(|&done| done),
+                                    )
+                                    .await;
+                                }
                                 let stream = Stream::from(tcp, local_addr);
                                 let cur = active_c.fetch_add(1, Ordering::AcqRel) + 1;
                                 let svc_r1 = svc_report.clone();

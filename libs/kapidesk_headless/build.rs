@@ -12,5 +12,6 @@ fn main() {
         // NO Foundation, NO Flutter, NO VideoToolbox, NO ScreenCaptureKit!
         println!("cargo:rustc-link-lib=framework=IOKit");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
+        println!("cargo:rustc-link-lib=framework=SystemConfiguration");
     }
 }

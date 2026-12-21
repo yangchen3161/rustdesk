@@ -317,6 +317,17 @@ void *kapi_xpc_server_copy_endpoint(void *server_handle) {
     return (void *)xpc_endpoint_create(st->listener);
 }
 
+int kapi_xpc_server_is_alive(void *server_handle) {
+    if (server_handle == NULL) {
+        return 0;
+    }
+    kapi_xpc_server_state_t *st = (kapi_xpc_server_state_t *)server_handle;
+    if (st->listener == NULL) {
+        return 0;
+    }
+    return atomic_load_explicit(&st->stopped, memory_order_acquire) == 0 ? 1 : 0;
+}
+
 void kapi_xpc_endpoint_release(void *endpoint) {
     if (endpoint != NULL) {
         xpc_release((xpc_object_t)endpoint);

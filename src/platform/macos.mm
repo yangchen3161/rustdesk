@@ -16,7 +16,9 @@
 #include <atomic>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <pthread/qos.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -2920,6 +2922,12 @@ extern "C" void MacDisableAppNapAndTermination() {
                                        reason:@"KapiDesk background remote desktop service"] retain];
         }
     });
+}
+
+extern "C" void MacElevateMediaWorkerPriority() {
+    (void)setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_IMPORTANT);
+    (void)setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_IMPORTANT);
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 }
 
 static std::atomic<bool> g_kapiMediaWorkerStopRequested{false};

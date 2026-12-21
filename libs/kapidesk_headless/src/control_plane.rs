@@ -61,6 +61,8 @@ const OPTION_KAPI_AUTO_UNLOCK_PASSWORD_SET: &str = "kapi-auto-unlock-password-se
 
 static CONTROLLING_SESSION_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ROOT_SYNC_NOTIFY: Notify = Notify::const_new();
+static LOCAL_CONFIG_MUTATED: AtomicBool = AtomicBool::new(false);
+static CACHED_STOP_SERVICE: AtomicBool = AtomicBool::new(false);
 static HWCODEC_PROBE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 lazy_static::lazy_static! {
     static ref CACHED_HWCODEC_CONFIG: Mutex<Option<String>> = Mutex::new(None);
@@ -182,7 +184,21 @@ fn revoke_trusted_devices_on_auth_change() {
     }
 }
 
+/// Refreshes the lock-free cached `stop-service` flag from `Config2` so
+/// `kapidesk-agent`'s liveness heartbeat loop never blocks on `CONFIG2.read()`
+/// during a slow APFS write on the control-plane runtime.
+pub fn refresh_cached_stop_service() {
+    let stopped = config::option2bool("stop-service", &Config::get_option("stop-service"));
+    CACHED_STOP_SERVICE.store(stopped, Ordering::Release);
+}
+
+pub fn cached_stop_service() -> bool {
+    CACHED_STOP_SERVICE.load(Ordering::Acquire)
+}
+
 fn notify_root_sync() {
+    LOCAL_CONFIG_MUTATED.store(true, Ordering::Release);
+    refresh_cached_stop_service();
     ROOT_SYNC_NOTIFY.notify_one();
 }
 
@@ -382,6 +398,9 @@ impl XpcServerHandler for AgentXpcHandler {
                     }
                 }
             }
+            XpcRpcRequest::AgentHeartbeat { .. } => {
+                Err("AgentHeartbeat is only accepted by kapidesk-daemon".to_owned())
+            }
         }
     }
 }
@@ -439,7 +458,11 @@ pub async fn serve_daemon_sync_only_ipc_stream(stream: TokioUnixStream) {
         let content = val.get("c");
         match content {
             None | Some(Value::Null) => {
-                let cfg2 = Config2::get_for_sync().unwrap_or_else(|_| Config2::get());
+                let cfg2 = tokio::task::spawn_blocking(|| {
+                    crate::trusted_devices_store::snapshot_config2_for_sync(true)
+                })
+                .await
+                .unwrap_or_else(|_| crate::trusted_devices_store::snapshot_config2_for_sync(false));
                 let pair = (Config::get(), cfg2);
                 if send_json(&mut framed, &json!({"t": "SyncConfig", "c": pair}))
                     .await
@@ -452,11 +475,13 @@ pub async fn serve_daemon_sync_only_ipc_stream(stream: TokioUnixStream) {
                 if let Ok((cfg, mut cfg2)) = serde_json::from_value::<(Config, Config2)>(v.clone())
                 {
                     scrub_auto_unlock_secret_options(&mut cfg2.options);
-                    Config::set(cfg);
-                    Config2::set(cfg2.clone());
-                    if let Err(err) = cfg2.sync_trusted_devices() {
-                        log::warn!("[daemon-ipc] sync_trusted_devices failed: {err}");
-                    }
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(err) = crate::trusted_devices_store::sync_config_locked(cfg, cfg2)
+                        {
+                            log::warn!("[daemon-ipc] sync_config_locked failed: {err}");
+                        }
+                    })
+                    .await;
                     if send_json(&mut framed, &json!({"t": "SyncConfig", "c": null}))
                         .await
                         .is_err()
@@ -578,13 +603,17 @@ async fn handle_ipc_json(
             .await?;
         }
         "CheckHwcodec" => {
-            spawn_hwcodec_probe_if_needed();
+            if !crate::disk_log::is_disk_shedding() {
+                spawn_hwcodec_probe_if_needed();
+            }
         }
         "HwCodecConfig" => match content {
             None | Some(Value::Null) => {
                 let mut cfg = CACHED_HWCODEC_CONFIG.lock().unwrap().clone();
-                if cfg.is_none() {
-                    if let Some(disk_cfg) = load_cached_hwcodec_from_disk() {
+                if cfg.is_none() && !crate::disk_log::is_disk_shedding() {
+                    if let Ok(Some(disk_cfg)) =
+                        tokio::task::spawn_blocking(load_cached_hwcodec_from_disk).await
+                    {
                         *CACHED_HWCODEC_CONFIG.lock().unwrap() = Some(disk_cfg.clone());
                         cfg = Some(disk_cfg);
                     }
@@ -594,10 +623,13 @@ async fn handle_ipc_json(
             Some(v) => {
                 if let Some(s) = v.as_str() {
                     *CACHED_HWCODEC_CONFIG.lock().unwrap() = Some(s.to_owned());
-                    let disk = HwCodecFileConfig {
-                        config: s.to_owned(),
-                    };
-                    hbb_common::config::common_store(&disk, "_hwcodec");
+                    if !crate::disk_log::is_disk_shedding() {
+                        let owned = s.to_owned();
+                        tokio::task::spawn_blocking(move || {
+                            let disk = HwCodecFileConfig { config: owned };
+                            hbb_common::config::common_store(&disk, "_hwcodec");
+                        });
+                    }
                 }
             }
         },
@@ -824,7 +856,11 @@ async fn handle_ipc_json(
         }
         "SyncConfig" => match content {
             None | Some(Value::Null) => {
-                let cfg2 = Config2::get_for_sync().unwrap_or_else(|_| Config2::get());
+                let cfg2 = tokio::task::spawn_blocking(|| {
+                    crate::trusted_devices_store::snapshot_config2_for_sync(true)
+                })
+                .await
+                .unwrap_or_else(|_| crate::trusted_devices_store::snapshot_config2_for_sync(false));
                 let pair = (Config::get(), cfg2);
                 send_json(framed, &json!({"t": "SyncConfig", "c": pair})).await?;
             }
@@ -835,9 +871,13 @@ async fn handle_ipc_json(
                     let prev_id = Config::get_id();
                     let prev_pk = Config::get_key_pair().1;
                     let prev_rs = Config::get_rendezvous_servers();
-                    Config::set(cfg);
-                    Config2::set(cfg2.clone());
-                    let _ = cfg2.sync_trusted_devices();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(err) = crate::trusted_devices_store::sync_config_locked(cfg, cfg2)
+                        {
+                            log::warn!("[agent-ipc] sync_config_locked failed: {err}");
+                        }
+                    })
+                    .await;
                     if prev_id != Config::get_id()
                         || prev_pk != Config::get_key_pair().1
                         || prev_rs != Config::get_rendezvous_servers()
@@ -960,10 +1000,21 @@ pub async fn run_root_config_sync_loop(mut sync_done_tx: Option<tokio::sync::one
 
     let mut last_synced_pair: Option<(Config, Config2)> = None;
     let mut is_root_config_empty = false;
-    let mut initial_synced = false;
 
-    // Phase 1: initial root -> user reconciliation (up to 30 tries with linear backoff)
-    for attempt in 1..=30u64 {
+    // Phase 1: initial root -> user reconciliation.
+    // Bounded to the startup window (~15s / 10 attempts) once local user config
+    // exists or has been mutated, so a late-recovering `kapidesk-daemon` with a
+    // stale `/var/root` snapshot can NEVER roll back user password rotations,
+    // 2FA/trusted-device revocations, or `stop-service=Y`.
+    // Only a completely empty, unmutated user config continues waiting for root
+    // seeding in the background.
+    let mut attempt: u64 = 0;
+    loop {
+        if LOCAL_CONFIG_MUTATED.load(Ordering::Acquire) {
+            log::info!("[root-sync] local config mutated before root sync; advancing to user -> root sync");
+            break;
+        }
+        attempt = attempt.saturating_add(1);
         if let Some(stream) = connect_root_daemon_verified().await {
             let mut framed = Framed::new(stream, BytesCodec::new());
             if send_json(&mut framed, &json!({"t": "SyncConfig", "c": null}))
@@ -979,17 +1030,30 @@ pub async fn run_root_config_sync_loop(mut sync_done_tx: Option<tokio::sync::one
                                 if let Ok((root_cfg, mut root_cfg2)) =
                                     serde_json::from_value::<(Config, Config2)>(c.clone())
                                 {
+                                    if LOCAL_CONFIG_MUTATED.load(Ordering::Acquire) {
+                                        log::info!("[root-sync] local config mutated during root pull; refusing blind overwrite");
+                                        break;
+                                    }
                                     scrub_auto_unlock_secret_options(&mut root_cfg2.options);
                                     if !root_cfg.is_empty() {
                                         let prev_id = Config::get_id();
                                         let prev_pk = Config::get_key_pair().1;
-                                        Config::set(root_cfg.clone());
-                                        Config2::set(root_cfg2.clone());
-                                        if let Err(err) = root_cfg2.sync_trusted_devices() {
-                                            log::warn!(
-                                                "[root-sync] initial sync_trusted_devices failed: {err}"
-                                            );
-                                        }
+                                        let rc_apply = root_cfg.clone();
+                                        let rc2_apply = root_cfg2.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            if let Err(err) =
+                                                crate::trusted_devices_store::sync_config_locked(
+                                                    rc_apply, rc2_apply,
+                                                )
+                                            {
+                                                log::warn!(
+                                                    "[root-sync] initial sync_config_locked failed: {err}"
+                                                );
+                                            }
+                                        })
+                                        .await;
+                                        refresh_cached_stop_service();
+                                        MediaSupervisor::global().notify_config_reload();
                                         if prev_id != Config::get_id()
                                             || prev_pk != Config::get_key_pair().1
                                         {
@@ -1002,7 +1066,6 @@ pub async fn run_root_config_sync_loop(mut sync_done_tx: Option<tokio::sync::one
                                         is_root_config_empty = true;
                                         log::info!("[root-sync] root config empty; will initialize from user config");
                                     }
-                                    initial_synced = true;
                                     break;
                                 }
                             }
@@ -1011,27 +1074,82 @@ pub async fn run_root_config_sync_loop(mut sync_done_tx: Option<tokio::sync::one
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis((attempt * 300).min(3_000))).await;
+        if attempt >= 10 {
+            if let Some(tx) = sync_done_tx.take() {
+                let _ = tx.send(());
+            }
+            if !Config::get().is_empty() || LOCAL_CONFIG_MUTATED.load(Ordering::Acquire) {
+                log::warn!(
+                    "[root-sync] root daemon unavailable during startup while local user config exists; advancing to user -> root sync without overwriting user state"
+                );
+                break;
+            }
+            if attempt == 10 {
+                log::warn!(
+                    "[root-sync] root daemon unavailable and user config empty; continuing background retry every 30s"
+                );
+            }
+        }
+        let delay = if attempt < 10 {
+            Duration::from_millis((attempt * 300).min(3_000))
+        } else {
+            Duration::from_secs(30)
+        };
+        tokio::time::sleep(delay).await;
+    }
+
+    // Strictly initialize trusted-device storage AFTER Phase 1 root -> user
+    // reconciliation finishes so we never race against incoming rotated grants.
+    if !crate::disk_log::is_disk_shedding() {
+        let _ = tokio::task::spawn_blocking(|| {
+            if let Err(err) = crate::trusted_devices_store::initialize() {
+                log::warn!("[root-sync] post-sync trusted_devices initialize failed: {err}");
+            }
+        })
+        .await;
     }
 
     if let Some(tx) = sync_done_tx.take() {
         let _ = tx.send(());
     }
 
-    if !initial_synced {
-        log::warn!("[root-sync] initial pull from root daemon skipped after 30 tries; refusing blind overwrite");
-        return;
-    }
-
-    // Phase 2: steady-state user -> root push loop
+    // Phase 2: steady-state user -> root push loop.
+    // Avoid reading `RustDesk2.toml` from disk every 30s on idle ticks, while
+    // ALWAYS refreshing authoritative disk `trusted_devices_v2` under
+    // `GRANTS_LOCK` right before any actual push so `--media-worker` enrollments
+    // are never clobbered by a cached snapshot.
+    let mut last_disk_sync = Instant::now();
+    let mut woken_by_notify = true;
     loop {
         let cfg = Config::get();
-        let cfg2 = Config2::get_for_sync().unwrap_or_else(|_| Config2::get());
-        let current_pair = (cfg, cfg2);
+        let need_disk_refresh = woken_by_notify
+            || is_root_config_empty
+            || (!crate::disk_log::is_disk_shedding()
+                && last_disk_sync.elapsed() >= Duration::from_secs(300));
+        let cfg2 = if need_disk_refresh {
+            last_disk_sync = Instant::now();
+            tokio::task::spawn_blocking(|| {
+                crate::trusted_devices_store::snapshot_config2_for_sync(true)
+            })
+            .await
+            .unwrap_or_else(|_| crate::trusted_devices_store::snapshot_config2_for_sync(false))
+        } else {
+            crate::trusted_devices_store::snapshot_config2_for_sync(false)
+        };
+        let mut current_pair = (cfg, cfg2);
         let should_push = last_synced_pair.as_ref() != Some(&current_pair)
             || (is_root_config_empty && !current_pair.0.is_empty());
 
         if should_push {
+            if !need_disk_refresh {
+                last_disk_sync = Instant::now();
+                let fresh_cfg2 = tokio::task::spawn_blocking(|| {
+                    crate::trusted_devices_store::snapshot_config2_for_sync(true)
+                })
+                .await
+                .unwrap_or_else(|_| current_pair.1.clone());
+                current_pair.1 = fresh_cfg2;
+            }
             if let Some(stream) = connect_root_daemon_verified().await {
                 let mut framed = Framed::new(stream, BytesCodec::new());
                 let payload = json!({"t": "SyncConfig", "c": [&current_pair.0, &current_pair.1]});
@@ -1054,12 +1172,12 @@ pub async fn run_root_config_sync_loop(mut sync_done_tx: Option<tokio::sync::one
         let sleep_dur = if is_root_config_empty {
             Duration::from_secs(2)
         } else {
-            Duration::from_secs(30)
+            Duration::from_secs(60)
         };
-        tokio::select! {
-            _ = ROOT_SYNC_NOTIFY.notified() => {}
-            _ = tokio::time::sleep(sleep_dur) => {}
-        }
+        woken_by_notify = tokio::select! {
+            _ = ROOT_SYNC_NOTIFY.notified() => true,
+            _ = tokio::time::sleep(sleep_dur) => false,
+        };
     }
 }
 
@@ -1161,43 +1279,61 @@ pub async fn run_legacy_unix_ipc_loop(postfix: String, daemon_sync_only: bool) {
             continue;
         };
 
+        let dir_owned = dir.to_path_buf();
+        let sock_name_owned = sock_name.to_owned();
+        let path_owned = path.clone();
         let dir_mode = if daemon_sync_only { 0o711 } else { 0o700 };
-        let dir_fd = match open_secure_ipc_dir_fd(dir, dir_mode) {
-            Ok(fd) => fd,
-            Err(err) => {
+
+        // Offload all synchronous `/tmp` directory / socket probing & unlinking
+        // off the async worker pool so a stalled APFS volume can never stall IPC.
+        let prep_res = tokio::task::spawn_blocking(move || -> Result<Option<OwnedFd>, String> {
+            let dir_fd = open_secure_ipc_dir_fd(&dir_owned, dir_mode)
+                .map_err(|err| format!("parent dir '{}' unavailable: {}", dir_owned.display(), err))?;
+            // Never unlink a live rival listener's socket.
+            if StdUnixStream::connect(&path_owned).is_ok() {
+                return Ok(None);
+            }
+            if let Ok(c_sock) = CString::new(sock_name_owned.as_str()) {
+                let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_sock.as_ptr(), 0) };
+            }
+            Ok(Some(dir_fd))
+        })
+        .await;
+
+        let dir_fd = match prep_res {
+            Ok(Ok(Some(fd))) => fd,
+            Ok(Ok(None)) => {
                 logged_failures = logged_failures.saturating_add(1);
                 if logged_failures <= 3 || backoff_secs >= 60 {
                     log::warn!(
-                        "[legacy-ipc] parent dir '{}' unavailable (XPC MachService still active; retry in {}s): {}",
-                        dir.display(),
-                        backoff_secs,
-                        err
+                        "[legacy-ipc] socket '{}' is already owned by a live listener (retry in {}s)",
+                        path,
+                        backoff_secs
                     );
                 }
                 tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                 backoff_secs = (backoff_secs * 2).min(60);
                 continue;
             }
-        };
-
-        // Never unlink a live rival listener's socket.
-        if StdUnixStream::connect(&path).is_ok() {
-            logged_failures = logged_failures.saturating_add(1);
-            if logged_failures <= 3 || backoff_secs >= 60 {
-                log::warn!(
-                    "[legacy-ipc] socket '{}' is already owned by a live listener (retry in {}s)",
-                    path,
-                    backoff_secs
-                );
+            Ok(Err(err_msg)) => {
+                logged_failures = logged_failures.saturating_add(1);
+                if logged_failures <= 3 || backoff_secs >= 60 {
+                    log::warn!(
+                        "[legacy-ipc] {} (XPC MachService still active; retry in {}s)",
+                        err_msg,
+                        backoff_secs
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(60);
+                continue;
             }
-            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-            backoff_secs = (backoff_secs * 2).min(60);
-            continue;
-        }
-
-        if let Ok(c_sock) = CString::new(sock_name) {
-            let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_sock.as_ptr(), 0) };
-        }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(60);
+                continue;
+            }
+        };
 
         // Tighten umask around bind so even for the microsecond before chmod,
         // non-daemon sockets are never world-readable/writable.
@@ -1217,14 +1353,21 @@ pub async fn run_legacy_unix_ipc_loop(postfix: String, daemon_sync_only: bool) {
             Ok(listener) => {
                 backoff_secs = 2;
                 logged_failures = 0;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let sock_mode = if daemon_sync_only { 0o666 } else { 0o600 };
-                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(sock_mode));
-                }
+                let path_chmod = path.clone();
                 let pid_name = format!("{sock_name}.pid");
-                let _ = write_pid_file_nofollow(&dir_fd, &pid_name, std::process::id());
+                let _ = tokio::task::spawn_blocking(move || {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let sock_mode = if daemon_sync_only { 0o666 } else { 0o600 };
+                        let _ = std::fs::set_permissions(
+                            &path_chmod,
+                            std::fs::Permissions::from_mode(sock_mode),
+                        );
+                    }
+                    let _ = write_pid_file_nofollow(&dir_fd, &pid_name, std::process::id());
+                })
+                .await;
                 log::info!("[legacy-ipc] listening on {}", path);
                 let self_uid = unsafe { libc::geteuid() };
                 loop {

@@ -92,6 +92,16 @@ pub fn render_daemon_plist(app_bundle: &Path, bundle_id: &str) -> String {
         <string>{wd}/</string>
         <key>ProcessType</key>
         <string>Interactive</string>
+        <key>Nice</key>
+        <integer>-10</integer>
+        <key>LegacyTimers</key>
+        <true/>
+        <key>LowPriorityIO</key>
+        <false/>
+        <key>LowPriorityBackgroundIO</key>
+        <false/>
+        <key>ExitTimeOut</key>
+        <integer>5</integer>
         <key>StandardErrorPath</key>
         <string>/dev/null</string>
         <key>StandardOutPath</key>
@@ -141,6 +151,16 @@ pub fn render_agent_plist(app_bundle: &Path, bundle_id: &str) -> String {
         <string>{wd}/</string>
         <key>ProcessType</key>
         <string>Interactive</string>
+        <key>Nice</key>
+        <integer>-5</integer>
+        <key>LegacyTimers</key>
+        <true/>
+        <key>LowPriorityIO</key>
+        <false/>
+        <key>LowPriorityBackgroundIO</key>
+        <false/>
+        <key>ExitTimeOut</key>
+        <integer>5</integer>
         <key>StandardErrorPath</key>
         <string>/dev/null</string>
         <key>StandardOutPath</key>
@@ -184,6 +204,8 @@ pub fn render_tray_plist(app_bundle: &Path, bundle_id: &str) -> String {
         <string>{wd}/</string>
         <key>ProcessType</key>
         <string>Interactive</string>
+        <key>ExitTimeOut</key>
+        <integer>5</integer>
         <key>StandardErrorPath</key>
         <string>/dev/null</string>
         <key>StandardOutPath</key>
@@ -242,17 +264,25 @@ pub fn write_all_plists_for_bundle(bundle: &Path) -> ResultType<()> {
     }
 }
 
-/// Validates whether a LaunchDaemon plist already uses the Phase 2
-/// `kapidesk-daemon` executable and `work.kapi.kapidesk.daemon` MachService.
+/// Validates whether a LaunchDaemon plist already uses the latest Phase 2
+/// `kapidesk-daemon` executable, `work.kapi.kapidesk.daemon` MachService,
+/// and anti-throttling scheduling keys (`Nice`, `LegacyTimers`, `ExitTimeOut`).
 pub fn is_phase2_daemon_plist(content: &str, bundle: &Path) -> bool {
     let expected_exe = bundle.join("Contents/MacOS/kapidesk-daemon");
     let expected_str = format!("<string>{}</string>", expected_exe.display());
-    content.contains(&expected_str) && content.contains(kapidesk_xpc::MACH_SERVICE_DAEMON)
+    content.contains(&expected_str)
+        && content.contains(kapidesk_xpc::MACH_SERVICE_DAEMON)
+        && content.contains("<key>Nice</key>")
+        && content.contains("<key>LegacyTimers</key>")
+        && content.contains("<key>ExitTimeOut</key>")
 }
 
-/// Validates whether a LaunchAgent plist already uses the Phase 2
-/// `kapidesk-agent` executable and `work.kapi.kapidesk.agent` MachService.
-pub fn is_phase2_agent_plist(content: &str, bundle: &Path) -> bool {
+/// Returns `true` if the on-disk agent plist already targets the Phase 2
+/// headless `kapidesk-agent` executable (even if it predates newer scheduling
+/// keys such as `LegacyTimers` / `ExitTimeOut`). Used by the watchdog to
+/// distinguish older Phase 2 plists from legacy monolithic `RustDesk --server`
+/// plists when migration is skipped under low-disk shedding.
+pub fn is_agent_plist_targeting_headless(content: &str, bundle: &Path) -> bool {
     let expected_exe = bundle.join("Contents/MacOS/kapidesk-agent");
     let expected_str = format!("<string>{}</string>", expected_exe.display());
     content.contains(&expected_str)
@@ -260,12 +290,21 @@ pub fn is_phase2_agent_plist(content: &str, bundle: &Path) -> bool {
         && !content.contains("--server")
 }
 
+/// Validates whether a LaunchAgent plist already uses the latest Phase 2
+/// `kapidesk-agent` executable, `work.kapi.kapidesk.agent` MachService,
+/// and anti-throttling scheduling keys (`LegacyTimers`, `ExitTimeOut`).
+pub fn is_phase2_agent_plist(content: &str, bundle: &Path) -> bool {
+    is_agent_plist_targeting_headless(content, bundle)
+        && content.contains("<key>LegacyTimers</key>")
+        && content.contains("<key>ExitTimeOut</key>")
+}
+
 /// Validates whether the isolated tray LaunchAgent plist references the Phase 2
-/// `kapidesk-tray` executable.
+/// `kapidesk-tray` executable and `ExitTimeOut`.
 pub fn is_phase2_tray_plist(content: &str, bundle: &Path) -> bool {
     let expected_exe = bundle.join("Contents/MacOS/kapidesk-tray");
     let expected_str = format!("<string>{}</string>", expected_exe.display());
-    content.contains(&expected_str)
+    content.contains(&expected_str) && content.contains("<key>ExitTimeOut</key>")
 }
 
 #[cfg(unix)]
@@ -388,19 +427,35 @@ mod tests {
         assert!(daemon.contains("work.kapi.kapidesk.daemon"));
         assert!(daemon.contains("<key>KeepAlive</key>\n        <true/>"));
         assert!(daemon.contains("<key>ProcessType</key>\n        <string>Interactive</string>"));
+        assert!(daemon.contains("<key>Nice</key>\n        <integer>-10</integer>"));
+        assert!(daemon.contains("<key>LegacyTimers</key>\n        <true/>"));
+        assert!(daemon.contains("<key>LowPriorityIO</key>\n        <false/>"));
+        assert!(daemon.contains("<key>LowPriorityBackgroundIO</key>\n        <false/>"));
+        assert!(daemon.contains("<key>ExitTimeOut</key>\n        <integer>5</integer>"));
         assert!(is_phase2_daemon_plist(&daemon, &app));
 
         assert!(agent.contains("kapidesk-agent"));
         assert!(agent.contains("work.kapi.kapidesk.agent"));
         assert!(agent.contains("<string>LoginWindow</string>"));
         assert!(agent.contains("<string>Aqua</string>"));
+        assert!(agent.contains("<key>Nice</key>\n        <integer>-5</integer>"));
+        assert!(agent.contains("<key>LegacyTimers</key>\n        <true/>"));
+        assert!(agent.contains("<key>LowPriorityIO</key>\n        <false/>"));
+        assert!(agent.contains("<key>ExitTimeOut</key>\n        <integer>5</integer>"));
         assert!(!agent.contains("--server"));
         assert!(is_phase2_agent_plist(&agent, &app));
 
         assert!(tray.contains("kapidesk-tray"));
         assert!(tray.contains("work.kapi.kapidesk.tray"));
+        assert!(tray.contains("<key>ExitTimeOut</key>\n        <integer>5</integer>"));
         assert!(!tray.contains("LoginWindow"));
         assert!(is_phase2_tray_plist(&tray, &app));
+
+        // Older Phase 2 plists missing LegacyTimers/ExitTimeOut must trigger one-time migration.
+        let older_phase2_agent = "<string>/Applications/KapiDesk.app/Contents/MacOS/kapidesk-agent</string><key>work.kapi.kapidesk.agent</key>";
+        assert!(!is_phase2_agent_plist(older_phase2_agent, &app));
+        let older_phase2_daemon = "<string>/Applications/KapiDesk.app/Contents/MacOS/kapidesk-daemon</string><key>work.kapi.kapidesk.daemon</key>";
+        assert!(!is_phase2_daemon_plist(older_phase2_daemon, &app));
 
         let legacy_agent = "<string>/Applications/KapiDesk.app/Contents/MacOS/RustDesk</string><string>--server</string>";
         assert!(!is_phase2_agent_plist(legacy_agent, &app));

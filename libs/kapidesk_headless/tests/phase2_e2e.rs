@@ -52,6 +52,7 @@ fn isolate_test_home() {
 #[tokio::test]
 async fn xpc_control_plane_serves_ipc_json_and_options_ack_without_touching_tmp() {
     isolate_test_home();
+    let _guard = SELF_PID_TEST_LOCK.lock().await;
     let (tx, mut rx) = mpsc::unbounded_channel::<StdUnixStream>();
     let handler = Arc::new(AgentXpcHandler::new_for_test(tx));
     let server = XpcMachServer::start_anonymous(handler).unwrap();
@@ -538,4 +539,79 @@ async fn worker_runtime_state_temp_password_config_reload_and_switch_sides_sync(
 
     sup.set_allow_self_pid_for_test(false);
     ipc_task.abort();
+}
+
+#[test]
+fn priority_elevation_and_fast_path_pid_matching_work_on_macos() {
+    kapidesk_headless::power::elevate_process_priority();
+    kapidesk_headless::power::elevate_current_thread_qos();
+
+    let cur_exe = std::env::current_exe().unwrap();
+    let uid = unsafe { libc::geteuid() };
+    let pid = std::process::id();
+
+    assert!(kapidesk_headless::power::pid_matches_exact_path(pid, uid, &cur_exe));
+    assert!(!kapidesk_headless::power::pid_matches_exact_path(pid, uid.saturating_add(1), &cur_exe));
+    assert!(!kapidesk_headless::power::pid_matches_exact_path(1, uid, &cur_exe));
+    assert_eq!(
+        kapidesk_headless::power::find_user_proc_by_exact_path(uid, &cur_exe),
+        Some(pid)
+    );
+    assert!(kapidesk_headless::power::count_user_procs_by_exact_path(uid, &cur_exe) >= 1);
+}
+
+#[test]
+fn xpc_agent_heartbeat_rpc_roundtrips_cleanly() {
+    use kapidesk_xpc::{PeerCredentials, XpcRpcReply, XpcServerHandler};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct HbServer {
+        last_seq: AtomicU64,
+    }
+
+    impl XpcServerHandler for HbServer {
+        fn on_open_ipc(&self, _peer: PeerCredentials, _s: StdUnixStream) -> bool {
+            false
+        }
+
+        fn on_rpc(&self, peer: PeerCredentials, req: XpcRpcRequest) -> Result<XpcRpcReply, String> {
+            match req {
+                XpcRpcRequest::AgentHeartbeat {
+                    agent_pid,
+                    event_loop_seq,
+                    ..
+                } => {
+                    assert_eq!(peer.pid as u32, agent_pid);
+                    self.last_seq.store(event_loop_seq, Ordering::SeqCst);
+                    Ok(XpcRpcReply::json_only(XpcRpcResponse::Ack {
+                        ok: true,
+                        message: "hb ok".to_owned(),
+                    }))
+                }
+                _ => Err("unexpected".to_owned()),
+            }
+        }
+    }
+
+    let handler = Arc::new(HbServer {
+        last_seq: AtomicU64::new(0),
+    });
+    let server = XpcMachServer::start_anonymous(handler.clone()).unwrap();
+    let endpoint = server.copy_endpoint().unwrap();
+
+    let resp = send_rpc_endpoint(
+        &endpoint,
+        &XpcRpcRequest::AgentHeartbeat {
+            agent_pid: std::process::id(),
+            console_uid: unsafe { libc::geteuid() },
+            event_loop_seq: 42,
+            online_state: 1,
+            active_sessions: 0,
+            stop_service: false,
+        },
+        2000,
+    )
+    .unwrap();
+    assert!(matches!(resp, XpcRpcResponse::Ack { ok: true, .. }));
+    assert_eq!(handler.last_seq.load(Ordering::SeqCst), 42);
 }

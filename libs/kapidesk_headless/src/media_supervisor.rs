@@ -436,26 +436,30 @@ impl MediaSupervisor {
         queue.retain(|p| p.desc.session_id != session_id);
     }
 
+    fn snapshot_config_pair_nonblocking() -> (Config, Config2) {
+        let cfg = Config::get();
+        let cfg2 = crate::trusted_devices_store::snapshot_config2_for_sync(true);
+        (cfg, cfg2)
+    }
+
     /// Refreshes authoritative `(Config, Config2)`, `TEMPORARY_PASSWORD`,
     /// `config_gen`, and `temp_password_gen` at dequeue time so concurrent
     /// queued sessions NEVER roll back rotated passwords or revoked trusted devices.
     fn hydrate_handoff_descriptor(&self, mut desc: SessionHandoffDescriptor) -> SessionHandoffDescriptor {
         desc.config_gen = self.config_gen.load(Ordering::Acquire);
         desc.temp_password_gen = self.temp_password_gen.load(Ordering::Acquire);
-        let cfg = Config::get();
-        let cfg2 = Config2::get_for_sync().unwrap_or_else(|_| Config2::get());
-        desc.sync_config_json = serde_json::to_string(&(cfg, cfg2)).ok();
+        let pair = Self::snapshot_config_pair_nonblocking();
+        desc.sync_config_json = serde_json::to_string(&pair).ok();
         desc.temporary_password = Some(password_security::temporary_password());
         desc
     }
 
     fn build_config_reload(&self, cur_gen: u64) -> WorkerConfigReload {
-        let cfg = Config::get();
-        let cfg2 = Config2::get_for_sync().unwrap_or_else(|_| Config2::get());
+        let pair = Self::snapshot_config_pair_nonblocking();
         WorkerConfigReload {
             config_gen: cur_gen,
             temp_password_gen: self.temp_password_gen.load(Ordering::Acquire),
-            sync_config_json: serde_json::to_string(&(cfg, cfg2)).ok(),
+            sync_config_json: serde_json::to_string(&pair).ok(),
             voice_call_input: Config::get_option("voice-call-input"),
             temporary_password: Some(password_security::temporary_password()),
         }
@@ -664,13 +668,19 @@ pub async fn create_tcp_connection(
         temp_password_gen: 0,
     };
 
-    if let Err(err) = supervisor.ensure_media_worker_running() {
+    let sup_spawn = supervisor.clone();
+    let spawn_res = tokio::task::spawn_blocking(move || sup_spawn.ensure_media_worker_running())
+        .await
+        .map_err(|e| hbb_common::anyhow::anyhow!("media worker spawn task failed: {e}"))
+        .and_then(|r| r);
+    if let Err(err) = spawn_res {
         remote.close_webrtc();
         return Err(err);
     }
 
     let claimed = Arc::new(AtomicBool::new(false));
-    let expires_at = Instant::now() + Duration::from_secs(15);
+    const WORKER_HANDOFF_TIMEOUT: Duration = Duration::from_secs(30);
+    let expires_at = Instant::now() + WORKER_HANDOFF_TIMEOUT;
     supervisor.enqueue_pending(PendingSession {
         desc,
         client_fd,
@@ -678,28 +688,34 @@ pub async fn create_tcp_connection(
         claimed: claimed.clone(),
     });
 
-    // Wait up to 15s for the worker to pull the session over XPC. If the worker
-    // was mid idle-exit and terminated right as this session arrived, respawn it
-    // automatically on the next 300ms poll tick.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    // Wait up to 30s for the worker to pull the session over XPC (tolerating
+    // cold page-ins under heavy APFS/swap contention). If the worker was mid
+    // idle-exit and terminated right as this session arrived, respawn it via
+    // `spawn_blocking` so we never block the heartbeat Tokio thread on fork/exec.
+    let deadline = tokio::time::Instant::now() + WORKER_HANDOFF_TIMEOUT;
     while !claimed.load(Ordering::Acquire) {
         if tokio::time::Instant::now() >= deadline {
             break;
         }
-        if !supervisor.allow_self_pid_as_worker.load(Ordering::Acquire)
-            && supervisor.media_worker_pid().is_none()
-        {
-            let _ = supervisor.ensure_media_worker_running();
+        if !supervisor.allow_self_pid_as_worker.load(Ordering::Acquire) {
+            let sup_check = supervisor.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if sup_check.media_worker_pid().is_none() {
+                    let _ = sup_check.ensure_media_worker_running();
+                }
+            })
+            .await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     if !claimed.load(Ordering::Acquire) {
         supervisor.cancel_pending(&session_id);
         remote.close_webrtc();
         bail!(
-            "media worker did not claim handoff session {} within 15s",
-            session_id
+            "media worker did not claim handoff session {} within {}s",
+            session_id,
+            WORKER_HANDOFF_TIMEOUT.as_secs()
         );
     }
 

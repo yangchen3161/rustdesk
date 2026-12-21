@@ -34,6 +34,19 @@ const LOW_DISK_TRIM_INTERVAL: Duration = Duration::from_secs(300);
 const DEFAULT_LOG_SPEC: &str = "info,reqwest=warn,hyper_util=warn,rustls=warn,webrtc-sctp=warn,webrtc=warn,webrtc_ice::agent::agent_internal=error,webrtc::peer_connection=error";
 
 static DISK_LOGGER_HANDLE: OnceLock<Mutex<Option<LoggerHandle>>> = OnceLock::new();
+static GLOBAL_DISK_SHEDDING: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free indicator of whether the host volume is currently in low-disk /
+/// ENOSPC shedding mode (< 100 MiB free or a disk write error occurred).
+/// Used by heartbeat/control-plane/handoff paths to skip non-essential disk I/O.
+pub fn is_disk_shedding() -> bool {
+    GLOBAL_DISK_SHEDDING.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub fn set_disk_shedding_for_test(v: bool) {
+    GLOBAL_DISK_SHEDDING.store(v, Ordering::Relaxed);
+}
 
 pub fn should_shed_disk_writes(free_bytes: Option<u64>, currently_shedding: bool) -> bool {
     match free_bytes {
@@ -43,17 +56,30 @@ pub fn should_shed_disk_writes(free_bytes: Option<u64>, currently_shedding: bool
     }
 }
 
-pub fn is_disk_shed_io_error(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::PermissionDenied {
-        return true;
-    }
+/// Returns `true` for genuine host volume errors (full disk / read-only FS /
+/// quota / I/O error) that affect the entire process, excluding local
+/// log-directory permission errors (`EACCES`/`EPERM`).
+pub fn is_global_volume_shed_io_error(err: &io::Error) -> bool {
     if let Some(code) = err.raw_os_error() {
         #[cfg(unix)]
         {
             return matches!(
                 code,
-                libc::ENOSPC | libc::EROFS | libc::EIO | libc::EACCES | libc::EPERM | libc::EDQUOT
+                libc::ENOSPC | libc::EROFS | libc::EIO | libc::EDQUOT
             );
+        }
+    }
+    false
+}
+
+pub fn is_disk_shed_io_error(err: &io::Error) -> bool {
+    if is_global_volume_shed_io_error(err) || err.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    if let Some(code) = err.raw_os_error() {
+        #[cfg(unix)]
+        {
+            return matches!(code, libc::EACCES | libc::EPERM);
         }
     }
     false
@@ -140,14 +166,36 @@ pub fn prune_old_logs_in_dir(
     removed
 }
 
-pub fn cleanup_stale_config_temp_files_default() -> usize {
-    let Some(dir) = Config::file().parent().map(Path::to_path_buf) else {
-        return 0;
-    };
-    let Ok(entries) = fs::read_dir(&dir) else {
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return true; // fail closed on out-of-range crafted filenames
+        };
+        if unsafe { libc::kill(raw_pid, 0) } == 0 {
+            return true;
+        }
+        io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Removes orphaned `confy` temporary config files (`<stem>.<pid>_ThreadId(...)_<nanos>`)
+/// only when `<pid>` is dead OR the temp file is 0 bytes and at least 30s old,
+/// preventing concurrent startups/trims from unlinking live in-flight writes.
+pub fn cleanup_stale_config_temp_files(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
     let mut removed = 0usize;
+    let now = SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -159,13 +207,39 @@ pub fn cleanup_stale_config_temp_files_default() -> usize {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.contains("_ThreadId(") && !name.ends_with(".toml") {
+        let Some(dot_pos) = name.rfind('.') else {
+            continue;
+        };
+        let ext = &name[dot_pos + 1..];
+        let Some((pid_str, rest)) = ext.split_once("_ThreadId(") else {
+            continue;
+        };
+        if !rest.contains(')') {
+            continue;
+        }
+        let Ok(owner_pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let is_zero_and_old = meta.len() == 0
+            && meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= Duration::from_secs(30));
+        if !is_pid_alive(owner_pid) || is_zero_and_old {
             if fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
         }
     }
     removed
+}
+
+pub fn cleanup_stale_config_temp_files_default() -> usize {
+    let Some(dir) = Config::file().parent().map(Path::to_path_buf) else {
+        return 0;
+    };
+    cleanup_stale_config_temp_files(&dir)
 }
 
 struct BoundedDiskLogWriter {
@@ -179,6 +253,7 @@ impl BoundedDiskLogWriter {
     fn spawn(log_dir: PathBuf, file_stem: String) -> Self {
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_CAPACITY);
         let initial_shed = should_shed_disk_writes(available_disk_bytes(&log_dir), false);
+        GLOBAL_DISK_SHEDDING.store(initial_shed, Ordering::Relaxed);
         let shedding = Arc::new(AtomicBool::new(initial_shed));
         let dropped_full = Arc::new(AtomicU64::new(0));
         let dropped_disk = Arc::new(AtomicU64::new(0));
@@ -265,6 +340,7 @@ fn run_writer_loop(
             let next_shed = should_shed_disk_writes(free, was_shedding);
             if next_shed != was_shedding {
                 shedding.store(next_shed, Ordering::Relaxed);
+                GLOBAL_DISK_SHEDDING.store(next_shed, Ordering::Relaxed);
                 if next_shed {
                     active_file = None;
                 }
@@ -290,6 +366,9 @@ fn run_writer_loop(
                     if let Err(err) = f.flush() {
                         if is_disk_shed_io_error(&err) {
                             shedding.store(true, Ordering::Relaxed);
+                            if is_global_volume_shed_io_error(&err) {
+                                GLOBAL_DISK_SHEDDING.store(true, Ordering::Relaxed);
+                            }
                             active_file = None;
                         }
                     }
@@ -319,6 +398,9 @@ fn run_writer_loop(
                 Err(err) => {
                     if is_disk_shed_io_error(&err) {
                         shedding.store(true, Ordering::Relaxed);
+                        if is_global_volume_shed_io_error(&err) {
+                            GLOBAL_DISK_SHEDDING.store(true, Ordering::Relaxed);
+                        }
                     }
                     dropped_disk.fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -345,6 +427,9 @@ fn run_writer_loop(
         if let Err(err) = write_result {
             if is_disk_shed_io_error(&err) {
                 shedding.store(true, Ordering::Relaxed);
+                if is_global_volume_shed_io_error(&err) {
+                    GLOBAL_DISK_SHEDDING.store(true, Ordering::Relaxed);
+                }
             }
             active_file = None;
             dropped_disk.fetch_add(1, Ordering::Relaxed);
@@ -383,5 +468,35 @@ pub fn init_bounded_disk_log(log_name: &str) {
                 *guard = Some(handle);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_stale_config_temp_files_preserves_live_pid_and_removes_dead_pid() {
+        let dir = std::env::temp_dir().join(format!(
+            "kapidesk-disk-log-temp-cleanup-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let live_temp = dir.join(format!("RustDesk2.{}_ThreadId(1)_12345", std::process::id()));
+        let dead_temp = dir.join("RustDesk2.999999_ThreadId(2)_67890");
+        let real_toml = dir.join("RustDesk2.toml");
+        fs::write(&live_temp, b"in-flight").unwrap();
+        fs::write(&dead_temp, b"stale").unwrap();
+        fs::write(&real_toml, b"real").unwrap();
+
+        let removed = cleanup_stale_config_temp_files(&dir);
+        assert_eq!(removed, 1);
+        assert!(live_temp.exists(), "must not unlink live in-flight confy temp file");
+        assert!(!dead_temp.exists(), "must unlink dead-PID orphaned temp file");
+        assert!(real_toml.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

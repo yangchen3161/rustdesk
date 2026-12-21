@@ -123,6 +123,7 @@ extern "C" {
     fn MacActivateProcessByPid(pid: i32);
     fn MacIsScreenLocked() -> bool;
     fn MacDisableAppNapAndTermination();
+    fn MacElevateMediaWorkerPriority();
     fn MacPrepareMainRunLoop();
     fn MacRunMainRunLoop();
     fn MacStopMainRunLoop();
@@ -1263,6 +1264,15 @@ pub(crate) fn should_hold_idle_sleep_assertion(option_val: &str, on_ac_power: bo
 pub fn disable_macos_app_nap_and_termination() {
     unsafe {
         MacDisableAppNapAndTermination();
+    }
+}
+
+/// Elevates the `--media-worker` process/thread disk I/O policy (`IOPOL_IMPORTANT`)
+/// and QoS (`QOS_CLASS_USER_INTERACTIVE`) so incoming remote-rescue sessions stay
+/// responsive even under heavy host APFS/CPU/swap load.
+pub fn elevate_media_worker_priority() {
+    unsafe {
+        MacElevateMediaWorkerPriority();
     }
 }
 
@@ -3527,6 +3537,10 @@ mod update_tests {
         assert!(rendered_agent.contains("<key>KeepAlive</key>\n        <true/>"));
         assert!(!rendered_agent.contains("SuccessfulExit"));
         assert!(rendered_agent.contains("<key>ProcessType</key>\n        <string>Interactive</string>"));
+        assert!(rendered_agent.contains("<key>Nice</key>\n        <integer>-5</integer>"));
+        assert!(rendered_agent.contains("<key>LegacyTimers</key>\n        <true/>"));
+        assert!(rendered_agent.contains("<key>LowPriorityIO</key>\n        <false/>"));
+        assert!(rendered_agent.contains("<key>ExitTimeOut</key>\n        <integer>5</integer>"));
         assert!(rendered_agent.contains("/Applications/KapiDesk.app/Contents/MacOS/kapidesk-agent"));
         assert!(rendered_agent.contains("<key>work.kapi.kapidesk.agent</key>"));
 
@@ -3542,6 +3556,10 @@ mod update_tests {
             Path::new("/Applications/KapiDesk.app"),
         );
         assert!(rendered_daemon.contains("<key>ProcessType</key>\n        <string>Interactive</string>"));
+        assert!(rendered_daemon.contains("<key>Nice</key>\n        <integer>-10</integer>"));
+        assert!(rendered_daemon.contains("<key>LegacyTimers</key>\n        <true/>"));
+        assert!(rendered_daemon.contains("<key>LowPriorityIO</key>\n        <false/>"));
+        assert!(rendered_daemon.contains("<key>ExitTimeOut</key>\n        <integer>5</integer>"));
         assert!(rendered_daemon.contains("<string>/dev/null</string>"));
         assert!(!rendered_daemon.contains("/var/log/rustdesk_service."));
         assert!(rendered_daemon.contains("/Applications/KapiDesk.app/Contents/MacOS/kapidesk-daemon"));
@@ -3560,6 +3578,7 @@ mod update_tests {
         );
         assert!(rendered_tray.contains("/Applications/KapiDesk.app/Contents/MacOS/kapidesk-tray"));
         assert!(rendered_tray.contains("<key>KeepAlive</key>\n        <true/>"));
+        assert!(rendered_tray.contains("<key>ExitTimeOut</key>\n        <integer>5</integer>"));
         assert!(!rendered_tray.contains("LoginWindow"));
 
         let uninstall = PRIVILEGES_SCRIPTS_DIR

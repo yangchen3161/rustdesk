@@ -128,7 +128,10 @@ else
     fi
   fi
 
-  # Enable and start LaunchAgent for the active console user by default.
+  # Enable and start LaunchAgent for the active console user by default
+  # (also re-enable LoginWindow root domain in case an older updater disabled it).
+  /bin/launchctl enable "user/0/${AGENT_LABEL}" >/dev/null 2>&1 || true
+  /bin/launchctl enable "system/${AGENT_LABEL}" >/dev/null 2>&1 || true
   if [ -n "$CONSOLE_UID" ] && [ -n "$AGENT_PLIST_PATH" ] && [ -f "$AGENT_PLIST_PATH" ] && [ ! -L "$AGENT_PLIST_PATH" ]; then
     log "starting gui/${CONSOLE_UID}/${AGENT_LABEL} (AGENT_WAS=${AGENT_WAS})"
     /bin/launchctl enable "gui/${CONSOLE_UID}/${AGENT_LABEL}" >/dev/null 2>&1 || true
