@@ -429,9 +429,9 @@ async fn race_transports_prefer_webrtc_with_preferred_relay_commit<'a, 'w, T: 'a
                 // arrive on a different route long after this race was entered.
                 #[cfg(any(target_os = "android", target_os = "ios"))]
                 if window_ms < delay.base_ms && delay.verified().await == delay.base_ms {
-                    window
-                        .as_mut()
-                        .reset(window.deadline() + Duration::from_millis(delay.base_ms - window_ms));
+                    let next_deadline =
+                        window.deadline() + Duration::from_millis(delay.base_ms - window_ms);
+                    window.as_mut().reset(next_deadline);
                     window_ms = delay.base_ms;
                     continue;
                 }
