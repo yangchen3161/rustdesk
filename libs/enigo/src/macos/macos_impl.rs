@@ -88,6 +88,7 @@ extern "C" {
         ...
     ) -> *mut MyCGEvent;
     fn CGEventSourceKeyState(stateID: i32, key: u16) -> bool;
+    fn CGEventSourceFlagsState(stateID: i32) -> u64;
 }
 
 #[repr(C)]
@@ -153,6 +154,91 @@ impl Enigo {
         if flag != CGEventFlags::CGEventFlagNull {
             self.flags.remove(flag);
         }
+    }
+
+    fn modifier_down_from_flags(flags: u64, key: &Key) -> Option<bool> {
+        const NX_DEVICELCTLKEYMASK: u64 = 0x0000_0001;
+        const NX_DEVICELSHIFTKEYMASK: u64 = 0x0000_0002;
+        const NX_DEVICERSHIFTKEYMASK: u64 = 0x0000_0004;
+        const NX_DEVICELCMDKEYMASK: u64 = 0x0000_0008;
+        const NX_DEVICERCMDKEYMASK: u64 = 0x0000_0010;
+        const NX_DEVICELALTKEYMASK: u64 = 0x0000_0020;
+        const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
+        const NX_DEVICERCTLKEYMASK: u64 = 0x0000_2000;
+
+        const CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
+        const CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
+        const CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
+        const CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
+
+        let (dev_mask, pair_mask, generic_mask, is_left) = match key {
+            Key::Shift => (
+                NX_DEVICELSHIFTKEYMASK,
+                NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK,
+                CG_EVENT_FLAG_SHIFT,
+                true,
+            ),
+            Key::RightShift => (
+                NX_DEVICERSHIFTKEYMASK,
+                NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK,
+                CG_EVENT_FLAG_SHIFT,
+                false,
+            ),
+            Key::Control => (
+                NX_DEVICELCTLKEYMASK,
+                NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK,
+                CG_EVENT_FLAG_CONTROL,
+                true,
+            ),
+            Key::RightControl => (
+                NX_DEVICERCTLKEYMASK,
+                NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK,
+                CG_EVENT_FLAG_CONTROL,
+                false,
+            ),
+            Key::Alt | Key::Option => (
+                NX_DEVICELALTKEYMASK,
+                NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK,
+                CG_EVENT_FLAG_ALTERNATE,
+                true,
+            ),
+            Key::RightAlt => (
+                NX_DEVICERALTKEYMASK,
+                NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK,
+                CG_EVENT_FLAG_ALTERNATE,
+                false,
+            ),
+            Key::Meta | Key::Command | Key::Super | Key::Windows => (
+                NX_DEVICELCMDKEYMASK,
+                NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK,
+                CG_EVENT_FLAG_COMMAND,
+                true,
+            ),
+            Key::RWin => (
+                NX_DEVICERCMDKEYMASK,
+                NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK,
+                CG_EVENT_FLAG_COMMAND,
+                false,
+            ),
+            _ => return None,
+        };
+
+        if (flags & dev_mask) != 0 {
+            Some(true)
+        } else if (flags & pair_mask) == 0 && (flags & generic_mask) != 0 {
+            Some(is_left)
+        } else {
+            Some(false)
+        }
+    }
+
+    /// Queries modifier state from `CombinedSessionState` (includes both HID and
+    /// Session-injected events such as `rdev::VirtualInput`).
+    pub fn get_combined_modifier_state(&self, key: Key) -> bool {
+        const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
+        let flags =
+            unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE) };
+        Self::modifier_down_from_flags(flags, &key).unwrap_or(false)
     }
 
     // Just check F11 for minimal changes.
@@ -442,6 +528,10 @@ impl KeyboardControllable for Enigo {
                 if let Ok(event) = CGEvent::new_keyboard_event(src.clone(), 0, true) {
                     event.set_string(cluster);
                     self.post(event, None);
+                    if let Ok(event_up) = CGEvent::new_keyboard_event(src.clone(), 0, false) {
+                        event_up.set_string(cluster);
+                        self.post(event_up, None);
+                    }
                 } else {
                     hbb_common::throttled_log!(
                         KEYBOARD_ERROR_LOG_INTERVAL,
@@ -523,6 +613,7 @@ impl KeyboardControllable for Enigo {
                 error,
                 "Cannot map macOS Enigo key-up to a keycode"
             );
+            return;
         }
         if let Some(src) = self.event_source.as_ref() {
             if let Ok(event) = CGEvent::new_keyboard_event(src.clone(), code, false) {
@@ -544,7 +635,14 @@ impl KeyboardControllable for Enigo {
     }
 
     fn get_key_state(&mut self, key: Key) -> bool {
+        let flags = unsafe { CGEventSourceFlagsState(1) };
+        if let Some(down) = Self::modifier_down_from_flags(flags, &key) {
+            return down;
+        }
         let keycode = self.key_to_keycode(key);
+        if keycode == u16::MAX {
+            return false;
+        }
         unsafe { CGEventSourceKeyState(1, keycode) }
     }
 }
@@ -669,10 +767,13 @@ impl Enigo {
             Key::Numpad8 => kVK_ANSI_Keypad8,
             Key::Numpad9 => kVK_ANSI_Keypad9,
             Key::Mute => kVK_Mute,
-            Key::VolumeDown => kVK_VolumeUp,
-            Key::VolumeUp => kVK_VolumeDown,
-            Key::Help => kVK_Help,
+            Key::VolumeDown => kVK_VolumeDown,
+            Key::VolumeUp => kVK_VolumeUp,
+            Key::Help | Key::Insert => kVK_Help,
             Key::Snapshot => kVK_F13,
+            Key::Scroll => kVK_F14,
+            Key::Pause => kVK_F15,
+            Key::Apps => kVK_Context_Menu,
             Key::Clear => kVK_ANSI_KeypadClear,
             Key::Decimal => kVK_ANSI_KeypadDecimal,
             Key::Multiply => kVK_ANSI_KeypadMultiply,
@@ -955,5 +1056,42 @@ mod tests {
             Enigo::modifier_flag_for_key(&Key::Layout('c')),
             CGEventFlags::CGEventFlagNull
         );
+    }
+
+    #[test]
+    fn modifier_down_from_flags_handles_all_left_and_right_modifiers() {
+        assert_eq!(Enigo::modifier_down_from_flags(0x2000_0000, &Key::RightShift), Some(false));
+        assert_eq!(Enigo::modifier_down_from_flags(0x2002_0004, &Key::RightShift), Some(true));
+        assert_eq!(Enigo::modifier_down_from_flags(0x2002_0004, &Key::Shift), Some(false));
+        assert_eq!(Enigo::modifier_down_from_flags(0x2004_2000, &Key::RightControl), Some(true));
+        assert_eq!(Enigo::modifier_down_from_flags(0x2004_2000, &Key::Control), Some(false));
+        assert_eq!(Enigo::modifier_down_from_flags(0x2008_0040, &Key::RightAlt), Some(true));
+        assert_eq!(Enigo::modifier_down_from_flags(0x2008_0040, &Key::Alt), Some(false));
+        assert_eq!(Enigo::modifier_down_from_flags(0x2010_0010, &Key::RWin), Some(true));
+        assert_eq!(Enigo::modifier_down_from_flags(0x2010_0010, &Key::Meta), Some(false));
+
+        // Generic flag without device bits reports on left side only to avoid double release.
+        assert_eq!(Enigo::modifier_down_from_flags(0x2002_0000, &Key::Shift), Some(true));
+        assert_eq!(Enigo::modifier_down_from_flags(0x2002_0000, &Key::RightShift), Some(false));
+        assert_eq!(Enigo::modifier_down_from_flags(0x2002_0004, &Key::Return), None);
+    }
+
+    #[test]
+    fn macos_key_to_keycode_fixes_volume_and_missing_control_keys() {
+        let mut en = Enigo {
+            event_source: None,
+            double_click_interval: 500,
+            last_click_time: None,
+            multiple_click: 1,
+            ignore_flags: false,
+            flags: CGEventFlags::CGEventFlagNull,
+            char_to_vkey_map: Map::new(),
+        };
+        assert_eq!(en.key_to_keycode(Key::VolumeUp), kVK_VolumeUp);
+        assert_eq!(en.key_to_keycode(Key::VolumeDown), kVK_VolumeDown);
+        assert_eq!(en.key_to_keycode(Key::Insert), kVK_Help);
+        assert_eq!(en.key_to_keycode(Key::Scroll), kVK_F14);
+        assert_eq!(en.key_to_keycode(Key::Pause), kVK_F15);
+        assert_eq!(en.key_to_keycode(Key::Apps), kVK_Context_Menu);
     }
 }

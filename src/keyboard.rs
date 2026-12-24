@@ -131,25 +131,91 @@ fn normalize_macos_modifier_event_with(
     (event, is_press)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_modifier_down_from_flags(flags: u64, key: Key) -> Option<bool> {
+    // CoreGraphics CGEventSourceKeyState always returns false for macOS
+    // right-side modifier keycodes (0x3C/0x3E/0x3D/0x36) and folds them onto
+    // the left keycode bit. CGEventSourceFlagsState preserves exact per-side
+    // state via IOLLEvent.h NX_DEVICE*KEYMASK low bits.
+    const NX_DEVICELCTLKEYMASK: u64 = 0x0000_0001;
+    const NX_DEVICELSHIFTKEYMASK: u64 = 0x0000_0002;
+    const NX_DEVICERSHIFTKEYMASK: u64 = 0x0000_0004;
+    const NX_DEVICELCMDKEYMASK: u64 = 0x0000_0008;
+    const NX_DEVICERCMDKEYMASK: u64 = 0x0000_0010;
+    const NX_DEVICELALTKEYMASK: u64 = 0x0000_0020;
+    const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
+    const NX_DEVICERCTLKEYMASK: u64 = 0x0000_2000;
+
+    const CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
+    const CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
+    const CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
+    const CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
+
+    let (dev_mask, pair_mask, generic_mask) = match key {
+        Key::ShiftLeft => (
+            NX_DEVICELSHIFTKEYMASK,
+            NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK,
+            CG_EVENT_FLAG_SHIFT,
+        ),
+        Key::ShiftRight => (
+            NX_DEVICERSHIFTKEYMASK,
+            NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK,
+            CG_EVENT_FLAG_SHIFT,
+        ),
+        Key::ControlLeft => (
+            NX_DEVICELCTLKEYMASK,
+            NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK,
+            CG_EVENT_FLAG_CONTROL,
+        ),
+        Key::ControlRight => (
+            NX_DEVICERCTLKEYMASK,
+            NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK,
+            CG_EVENT_FLAG_CONTROL,
+        ),
+        Key::Alt => (
+            NX_DEVICELALTKEYMASK,
+            NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK,
+            CG_EVENT_FLAG_ALTERNATE,
+        ),
+        Key::AltGr => (
+            NX_DEVICERALTKEYMASK,
+            NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK,
+            CG_EVENT_FLAG_ALTERNATE,
+        ),
+        Key::MetaLeft => (
+            NX_DEVICELCMDKEYMASK,
+            NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK,
+            CG_EVENT_FLAG_COMMAND,
+        ),
+        Key::MetaRight => (
+            NX_DEVICERCMDKEYMASK,
+            NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK,
+            CG_EVENT_FLAG_COMMAND,
+        ),
+        _ => return None,
+    };
+
+    if (flags & dev_mask) != 0 {
+        Some(true)
+    } else if (flags & pair_mask) == 0 && (flags & generic_mask) != 0 {
+        None
+    } else {
+        Some(false)
+    }
+}
+
 #[cfg(all(target_os = "macos", not(test)))]
 fn is_os_modifier_physically_down(key: Key) -> Option<bool> {
+    if !is_macos_modifier_key(key) {
+        return None;
+    }
     extern "C" {
-        fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+        fn CGEventSourceFlagsState(state_id: i32) -> u64;
     }
     // kCGEventSourceStateHIDSystemState = 1 (upstream of Session CGEventTap)
     const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
-    let keycode: u16 = match key {
-        Key::ShiftLeft => 0x38,
-        Key::ShiftRight => 0x3C,
-        Key::ControlLeft => 0x3B,
-        Key::ControlRight => 0x3E,
-        Key::Alt => 0x3A,
-        Key::AltGr => 0x3D,
-        Key::MetaLeft => 0x37,
-        Key::MetaRight => 0x36,
-        _ => return None,
-    };
-    Some(unsafe { CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, keycode) })
+    let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
+    macos_modifier_down_from_flags(flags, key)
 }
 
 #[cfg(all(target_os = "windows", not(test)))]
@@ -976,7 +1042,9 @@ fn start_grab_loop() {
     std::thread::spawn(move || {
         let try_handle_keyboard = move |event: Event, key: Key, is_press: bool| -> Option<Event> {
             // fix #2211：CAPS LOCK don't work
-            if key == Key::CapsLock || key == Key::NumLock {
+            // On macOS, kVK_ANSI_KeypadClear (0x47) decodes to Key::NumLock and has no
+            // OS NumLock lock state, so only skip Key::NumLock on non-macOS platforms.
+            if key == Key::CapsLock || (cfg!(not(target_os = "macos")) && key == Key::NumLock) {
                 return Some(event);
             }
 
@@ -1574,7 +1642,10 @@ pub fn legacy_keyboard_mode(event: &Event, mut key_event: KeyEvent) -> Vec<KeyEv
         key = convert_numpad_keys(key);
     }
 
+    #[cfg(windows)]
     let alt = get_key_state(enigo::Key::Alt);
+    #[cfg(not(windows))]
+    let alt = get_key_state(enigo::Key::Alt) || get_key_state(enigo::Key::RightAlt);
     #[cfg(windows)]
     let ctrl = {
         let mut tmp = get_key_state(enigo::Key::Control) || get_key_state(enigo::Key::RightControl);
@@ -1597,7 +1668,7 @@ pub fn legacy_keyboard_mode(event: &Event, mut key_event: KeyEvent) -> Vec<KeyEv
     #[cfg(windows)]
     let command = crate::platform::windows::get_win_key_state();
     #[cfg(not(windows))]
-    let command = get_key_state(enigo::Key::Meta);
+    let command = get_key_state(enigo::Key::Meta) || get_key_state(enigo::Key::RWin);
     let control_key = match key {
         Key::Alt => Some(ControlKey::Alt),
         Key::AltGr => Some(ControlKey::RAlt),
@@ -1679,7 +1750,13 @@ pub fn legacy_keyboard_mode(event: &Event, mut key_event: KeyEvent) -> Vec<KeyEv
         Key::KpDecimal => Some(ControlKey::Decimal),
         Key::KpMinus => Some(ControlKey::Subtract),
         Key::KpPlus => Some(ControlKey::Add),
-        Key::CapsLock | Key::NumLock | Key::ScrollLock => {
+        #[cfg(target_os = "macos")]
+        Key::NumLock => Some(ControlKey::Clear),
+        #[cfg(not(target_os = "macos"))]
+        Key::NumLock => {
+            return events;
+        }
+        Key::CapsLock | Key::ScrollLock => {
             return events;
         }
         Key::Home => Some(ControlKey::Home),
@@ -1830,13 +1907,31 @@ fn windows_peer_special_key(peer: &str, event: &Event) -> Option<KeyEvent> {
     Some(key_event)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+fn fallback_macos_keycode_from_rdev_key(key: Key) -> Option<u32> {
+    // rdev's macOS keycode table omits PrintScreen/ScrollLock/Pause (Apple HID
+    // maps them to F13/F14/F15), Help (Insert occupies kVK_Help), and Korean
+    // Hangul/Hanja (which shadow Lang1/Lang2 in rdev's Win/Linux tables).
+    match key {
+        Key::PrintScreen => Some(0x69), // kVK_F13
+        Key::ScrollLock => Some(0x6B),  // kVK_F14
+        Key::Pause => Some(0x71),       // kVK_F15
+        Key::Help => Some(0x72),        // kVK_Help
+        Key::Hangul => Some(0x68),      // kVK_JIS_Kana (Lang1)
+        Key::Hanja => Some(0x66),       // kVK_JIS_Eisu (Lang2)
+        _ => None,
+    }
+}
+
 fn _map_keyboard_mode(_peer: &str, event: &Event, mut key_event: KeyEvent) -> Option<KeyEvent> {
-    match event.event_type {
-        EventType::KeyPress(..) => {
+    let _key = match event.event_type {
+        EventType::KeyPress(key) => {
             key_event.down = true;
+            key
         }
-        EventType::KeyRelease(..) => {
+        EventType::KeyRelease(key) => {
             key_event.down = false;
+            key
         }
         _ => return None,
     };
@@ -1853,10 +1948,11 @@ fn _map_keyboard_mode(_peer: &str, event: &Event, mut key_event: KeyEvent) -> Op
         }
         OS_LOWER_MACOS => {
             if hbb_common::config::LocalConfig::get_kb_layout_type() == "ISO" {
-                rdev::win_scancode_to_macos_iso_code(event.position_code)?
+                rdev::win_scancode_to_macos_iso_code(event.position_code)
             } else {
-                rdev::win_scancode_to_macos_code(event.position_code)?
+                rdev::win_scancode_to_macos_code(event.position_code)
             }
+            .or_else(|| fallback_macos_keycode_from_rdev_key(_key))?
         }
         OS_LOWER_ANDROID => rdev::win_scancode_to_android_key_code(event.position_code)?,
         _ => rdev::win_scancode_to_linux_code(event.position_code)?,
@@ -1873,10 +1969,11 @@ fn _map_keyboard_mode(_peer: &str, event: &Event, mut key_event: KeyEvent) -> Op
         OS_LOWER_WINDOWS => rdev::linux_code_to_win_scancode(event.position_code as _)?,
         OS_LOWER_MACOS => {
             if hbb_common::config::LocalConfig::get_kb_layout_type() == "ISO" {
-                rdev::linux_code_to_macos_iso_code(event.position_code as _)?
+                rdev::linux_code_to_macos_iso_code(event.position_code as _)
             } else {
-                rdev::linux_code_to_macos_code(event.position_code as _)?
+                rdev::linux_code_to_macos_code(event.position_code as _)
             }
+            .or_else(|| fallback_macos_keycode_from_rdev_key(_key))?
         }
         OS_LOWER_ANDROID => rdev::linux_code_to_android_key_code(event.position_code as _)?,
         _ => event.position_code as _,
@@ -1887,10 +1984,11 @@ fn _map_keyboard_mode(_peer: &str, event: &Event, mut key_event: KeyEvent) -> Op
         OS_LOWER_LINUX => rdev::usb_hid_code_to_linux_code(event.usb_hid as _)?,
         OS_LOWER_MACOS => {
             if hbb_common::config::LocalConfig::get_kb_layout_type() == "ISO" {
-                rdev::usb_hid_code_to_macos_iso_code(event.usb_hid as _)?
+                rdev::usb_hid_code_to_macos_iso_code(event.usb_hid as _)
             } else {
-                rdev::usb_hid_code_to_macos_code(event.usb_hid as _)?
+                rdev::usb_hid_code_to_macos_code(event.usb_hid as _)
             }
+            .or_else(|| fallback_macos_keycode_from_rdev_key(_key))?
         }
         OS_LOWER_ANDROID => rdev::usb_hid_code_to_android_key_code(event.usb_hid as _)?,
         _ => event.usb_hid as _,
@@ -2283,5 +2381,107 @@ mod sticky_modifier_tests {
         assert!(old_keys.contains_key(&Key::ControlLeft));
         assert!(tracked.is_empty());
         assert!(owner.is_none());
+    }
+
+    #[test]
+    fn macos_modifier_flags_distinguish_all_left_and_right_sides() {
+        let idle = 0x2000_0000u64;
+        for key in [
+            Key::ShiftLeft,
+            Key::ShiftRight,
+            Key::ControlLeft,
+            Key::ControlRight,
+            Key::Alt,
+            Key::AltGr,
+            Key::MetaLeft,
+            Key::MetaRight,
+        ] {
+            assert_eq!(macos_modifier_down_from_flags(idle, key), Some(false));
+        }
+
+        // Right Shift pressed alone (CGEventFlagShift | NX_DEVICERSHIFTKEYMASK)
+        let rshift_flags = 0x2002_0004u64;
+        assert_eq!(
+            macos_modifier_down_from_flags(rshift_flags, Key::ShiftRight),
+            Some(true)
+        );
+        assert_eq!(
+            macos_modifier_down_from_flags(rshift_flags, Key::ShiftLeft),
+            Some(false)
+        );
+        let rshift_press = test_event(EventType::KeyPress(Key::ShiftRight));
+        let (norm_evt, norm_press) =
+            normalize_macos_modifier_event_with(rshift_press, Key::ShiftRight, true, |k| {
+                macos_modifier_down_from_flags(rshift_flags, k)
+            });
+        assert!(norm_press);
+        assert!(matches!(
+            norm_evt.event_type,
+            EventType::KeyPress(Key::ShiftRight)
+        ));
+
+        // Right Control / Right Option / Right Command pressed alone
+        assert_eq!(
+            macos_modifier_down_from_flags(0x2004_2000, Key::ControlRight),
+            Some(true)
+        );
+        assert_eq!(
+            macos_modifier_down_from_flags(0x2004_2000, Key::ControlLeft),
+            Some(false)
+        );
+        assert_eq!(
+            macos_modifier_down_from_flags(0x2008_0040, Key::AltGr),
+            Some(true)
+        );
+        assert_eq!(
+            macos_modifier_down_from_flags(0x2008_0040, Key::Alt),
+            Some(false)
+        );
+        assert_eq!(
+            macos_modifier_down_from_flags(0x2010_0010, Key::MetaRight),
+            Some(true)
+        );
+        assert_eq!(
+            macos_modifier_down_from_flags(0x2010_0010, Key::MetaLeft),
+            Some(false)
+        );
+
+        // Both Shift keys held, then Left Shift released while Right Shift stays held
+        let both_shift = 0x2002_0006u64;
+        assert_eq!(
+            macos_modifier_down_from_flags(both_shift, Key::ShiftLeft),
+            Some(true)
+        );
+        assert_eq!(
+            macos_modifier_down_from_flags(both_shift, Key::ShiftRight),
+            Some(true)
+        );
+        let rshift_only_after_l_up = 0x2000_0004u64;
+        assert_eq!(
+            macos_modifier_down_from_flags(rshift_only_after_l_up, Key::ShiftLeft),
+            Some(false)
+        );
+        assert_eq!(
+            macos_modifier_down_from_flags(rshift_only_after_l_up, Key::ShiftRight),
+            Some(true)
+        );
+
+        // Generic flag without per-side device bits returns None so rdev event is preserved.
+        assert_eq!(
+            macos_modifier_down_from_flags(0x2002_0000, Key::ShiftRight),
+            None
+        );
+        assert_eq!(macos_modifier_down_from_flags(rshift_flags, Key::KeyA), None);
+    }
+
+    #[test]
+    fn fallback_macos_keycodes_cover_unmapped_cross_platform_keys() {
+        assert_eq!(fallback_macos_keycode_from_rdev_key(Key::PrintScreen), Some(0x69));
+        assert_eq!(fallback_macos_keycode_from_rdev_key(Key::ScrollLock), Some(0x6B));
+        assert_eq!(fallback_macos_keycode_from_rdev_key(Key::Pause), Some(0x71));
+        assert_eq!(fallback_macos_keycode_from_rdev_key(Key::Help), Some(0x72));
+        assert_eq!(fallback_macos_keycode_from_rdev_key(Key::Hangul), Some(0x68));
+        assert_eq!(fallback_macos_keycode_from_rdev_key(Key::Hanja), Some(0x66));
+        assert_eq!(fallback_macos_keycode_from_rdev_key(Key::KeyA), None);
     }
 }

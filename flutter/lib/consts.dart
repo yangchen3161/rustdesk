@@ -509,6 +509,7 @@ class AndroidChannel {
 const Map<int, String> logicalKeyMap = <int, String>{
   0x00000000020: 'VK_SPACE',
   0x00000000022: 'VK_QUOTE',
+  0x00000000027: 'VK_QUOTE',
   0x0000000002c: 'VK_COMMA',
   0x0000000002d: 'VK_MINUS',
   0x0000000002f: 'VK_SLASH',
@@ -602,6 +603,8 @@ const Map<int, String> logicalKeyMap = <int, String>{
   0x00200000103: 'RShift',
   0x00200000104: 'VK_MENU',
   0x00200000105: 'RAlt',
+  0x00200000106: 'Meta',
+  0x00200000107: 'RWin',
   0x002000001f0: 'VK_CONTROL',
   0x002000001f2: 'VK_SHIFT',
   0x002000001f4: 'VK_MENU',
@@ -672,9 +675,12 @@ const Map<int, String> physicalKeyMap = <int, String>{
   0x0007002e: 'VK_PLUS', // it is =
   0x0007002f: 'VK_LBRACKET',
   0x00070030: 'VK_RBRACKET',
+  0x00070031: 'VK_BACKSLASH',
   0x00070033: 'VK_SEMICOLON',
   0x00070034: 'VK_QUOTE',
+  0x00070035: '`',
   0x00070036: 'VK_COMMA',
+  0x00070037: '.',
   0x00070038: 'VK_SLASH',
   0x00070039: 'VK_CAPITAL',
   0x0007003a: 'VK_F1',
@@ -689,6 +695,9 @@ const Map<int, String> physicalKeyMap = <int, String>{
   0x00070043: 'VK_F10',
   0x00070044: 'VK_F11',
   0x00070045: 'VK_F12',
+  0x00070046: 'VK_SNAPSHOT',
+  0x00070047: 'VK_SCROLL',
+  0x00070048: 'VK_PAUSE',
   0x00070049: 'VK_INSERT',
   0x0007004a: 'VK_HOME',
   0x0007004b: 'VK_PRIOR', // Page Up
@@ -699,7 +708,7 @@ const Map<int, String> physicalKeyMap = <int, String>{
   0x00070050: 'VK_LEFT',
   0x00070051: 'VK_DOWN',
   0x00070052: 'VK_UP',
-  0x00070053: 'Num Lock', // TODO rust not impl
+  0x00070053: 'Num Lock',
   0x00070054: 'VK_DIVIDE', // numpad
   0x00070055: 'VK_MULTIPLY',
   0x00070056: 'VK_SUBTRACT',
@@ -716,6 +725,7 @@ const Map<int, String> physicalKeyMap = <int, String>{
   0x00070061: 'VK_NUMPAD9',
   0x00070062: 'VK_NUMPAD0',
   0x00070063: 'VK_DECIMAL',
+  0x00070065: 'Apps',
   0x00070075: 'VK_HELP',
   0x00070077: 'VK_SELECT',
   0x00070088: 'VK_KANA',
