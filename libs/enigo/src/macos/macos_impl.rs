@@ -44,6 +44,20 @@ const MOUSE_EVENT_BUTTON_NUMBER_FORWARD: i64 = 4;
 /// The event source user data value of cgevent.
 pub const ENIGO_INPUT_EXTRA_VALUE: i64 = 100;
 
+const NX_DEVICELCTLKEYMASK: u64 = 0x0000_0001;
+const NX_DEVICELSHIFTKEYMASK: u64 = 0x0000_0002;
+const NX_DEVICERSHIFTKEYMASK: u64 = 0x0000_0004;
+const NX_DEVICELCMDKEYMASK: u64 = 0x0000_0008;
+const NX_DEVICERCMDKEYMASK: u64 = 0x0000_0010;
+const NX_DEVICELALTKEYMASK: u64 = 0x0000_0020;
+const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
+const NX_DEVICERCTLKEYMASK: u64 = 0x0000_2000;
+
+const CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
+const CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
+const CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
+const CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
+
 #[allow(improper_ctypes)]
 #[allow(non_snake_case)]
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -76,6 +90,7 @@ extern "C" {
     ) -> Boolean;
 
     fn CGEventPost(tapLocation: CGEventTapLocation, event: *mut MyCGEvent);
+    fn CGEventSetIntegerValueField(event: *mut MyCGEvent, field: u32, value: i64);
     // Actually return CFDataRef which is const here, but for coding convenience, return *mut c_void
     fn TISGetInputSourceProperty(source: TISInputSourceRef, property: *const c_void)
         -> *mut c_void;
@@ -115,6 +130,7 @@ pub struct Enigo {
     multiple_click: i64,
     ignore_flags: bool,
     flags: CGEventFlags,
+    suppressed_modifiers: u64,
     char_to_vkey_map: Map<String, Map<char, CGKeyCode>>,
 }
 
@@ -127,6 +143,137 @@ impl Enigo {
     ///
     pub fn reset_flag(&mut self) {
         self.flags = CGEventFlags::CGEventFlagNull;
+        self.suppressed_modifiers = 0;
+    }
+
+    /// Clear transient modifier suppression accumulated by `key_up` without
+    /// altering `self.flags` (used after mouse-down recovery so Legacy drags
+    /// retain held modifier flags).
+    pub fn clear_suppressed_modifiers(&mut self) {
+        self.suppressed_modifiers = 0;
+    }
+
+    fn modifier_device_mask(key: &Key) -> u64 {
+        match key {
+            Key::Shift => NX_DEVICELSHIFTKEYMASK,
+            Key::RightShift => NX_DEVICERSHIFTKEYMASK,
+            Key::Control => NX_DEVICELCTLKEYMASK,
+            Key::RightControl => NX_DEVICERCTLKEYMASK,
+            Key::Alt | Key::Option => NX_DEVICELALTKEYMASK,
+            Key::RightAlt => NX_DEVICERALTKEYMASK,
+            Key::Meta | Key::Command | Key::Super | Key::Windows => NX_DEVICELCMDKEYMASK,
+            Key::RWin => NX_DEVICERCMDKEYMASK,
+            _ => 0,
+        }
+    }
+
+    fn strip_suppressed_modifiers(raw_flags: u64, suppressed_dev_bits: u64) -> u64 {
+        if suppressed_dev_bits == 0 {
+            return raw_flags;
+        }
+        let mut flags = raw_flags & !suppressed_dev_bits;
+        for (left, right, generic) in [
+            (
+                NX_DEVICELSHIFTKEYMASK,
+                NX_DEVICERSHIFTKEYMASK,
+                CG_EVENT_FLAG_SHIFT,
+            ),
+            (
+                NX_DEVICELCTLKEYMASK,
+                NX_DEVICERCTLKEYMASK,
+                CG_EVENT_FLAG_CONTROL,
+            ),
+            (
+                NX_DEVICELALTKEYMASK,
+                NX_DEVICERALTKEYMASK,
+                CG_EVENT_FLAG_ALTERNATE,
+            ),
+            (
+                NX_DEVICELCMDKEYMASK,
+                NX_DEVICERCMDKEYMASK,
+                CG_EVENT_FLAG_COMMAND,
+            ),
+        ] {
+            let pair = left | right;
+            if (suppressed_dev_bits & pair) != 0 && (flags & pair) == 0 {
+                flags &= !generic;
+            }
+        }
+        flags
+    }
+
+    #[allow(non_upper_case_globals)]
+    fn macos_modifier_key_from_keycode(keycode: u16) -> Option<Key> {
+        match keycode {
+            kVK_Shift => Some(Key::Shift),
+            kVK_RightShift => Some(Key::RightShift),
+            kVK_Control => Some(Key::Control),
+            kVK_RightControl => Some(Key::RightControl),
+            kVK_Option => Some(Key::Alt),
+            kVK_RightOption => Some(Key::RightAlt),
+            kVK_Command => Some(Key::Meta),
+            kVK_RIGHT_COMMAND => Some(Key::RWin),
+            _ => None,
+        }
+    }
+
+    /// Wait briefly until WindowServer reflects a macOS modifier keycode
+    /// transition in both `CombinedSessionState` and `HIDSystemState`, so an
+    /// immediately queued `MouseMoved`/`MouseDown` cannot read stale flags and
+    /// re-latch (on release) or cancel (on press) the modifier. No-op for
+    /// non-modifier keycodes.
+    pub fn wait_for_macos_modifier_keycode(
+        keycode: u16,
+        expected_down: bool,
+        max_wait: std::time::Duration,
+    ) {
+        let Some(key) = Self::macos_modifier_key_from_keycode(keycode) else {
+            return;
+        };
+        const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
+        const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+        let deadline = std::time::Instant::now() + max_wait;
+        loop {
+            let comb =
+                unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE) };
+            let hid = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
+            if Self::modifier_down_from_flags(comb, &key) == Some(expected_down)
+                && Self::modifier_down_from_flags(hid, &key) == Some(expected_down)
+            {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Wait briefly until WindowServer reflects modifier releases issued via
+    /// `key_up` in both `CombinedSessionState` and `HIDSystemState`, so the
+    /// next queued `MouseMoved` / keystroke cannot read stale flags and
+    /// re-latch a just-cleared modifier. No-op when no modifier was released.
+    pub fn wait_until_suppressed_modifiers_cleared(&self, max_wait: std::time::Duration) {
+        if self.suppressed_modifiers == 0 {
+            return;
+        }
+        const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
+        const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+        let deadline = std::time::Instant::now() + max_wait;
+        loop {
+            let comb =
+                unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE) };
+            let hid = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
+            if Self::strip_suppressed_modifiers(comb, self.suppressed_modifiers) == comb
+                && Self::strip_suppressed_modifiers(hid, self.suppressed_modifiers) == hid
+            {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     fn modifier_flag_for_key(key: &Key) -> CGEventFlags {
@@ -157,20 +304,6 @@ impl Enigo {
     }
 
     fn modifier_down_from_flags(flags: u64, key: &Key) -> Option<bool> {
-        const NX_DEVICELCTLKEYMASK: u64 = 0x0000_0001;
-        const NX_DEVICELSHIFTKEYMASK: u64 = 0x0000_0002;
-        const NX_DEVICERSHIFTKEYMASK: u64 = 0x0000_0004;
-        const NX_DEVICELCMDKEYMASK: u64 = 0x0000_0008;
-        const NX_DEVICERCMDKEYMASK: u64 = 0x0000_0010;
-        const NX_DEVICELALTKEYMASK: u64 = 0x0000_0020;
-        const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
-        const NX_DEVICERCTLKEYMASK: u64 = 0x0000_2000;
-
-        const CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
-        const CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
-        const CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
-        const CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
-
         let (dev_mask, pair_mask, generic_mask, is_left) = match key {
             Key::Shift => (
                 NX_DEVICELSHIFTKEYMASK,
@@ -263,6 +396,15 @@ impl Enigo {
     fn post_event(&self, event: CGEvent, force_flags: bool) {
         if !self.ignore_flags && (force_flags || self.flags != CGEventFlags::CGEventFlagNull) {
             event.set_flags(self.flags);
+        } else if self.suppressed_modifiers != 0 {
+            let current = event.get_flags().bits();
+            let cleaned = Self::strip_suppressed_modifiers(current, self.suppressed_modifiers);
+            if cleaned != current {
+                // SAFETY: `cleaned` clears only known modifier bits from `current`,
+                // preserving all raw NX_DEVICE* and system bits that `from_bits_truncate`
+                // on bitflags 1.x would strip.
+                event.set_flags(unsafe { CGEventFlags::from_bits_unchecked(cleaned) });
+            }
         }
         event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, ENIGO_INPUT_EXTRA_VALUE);
         event.post(CGEventTapLocation::HID);
@@ -293,6 +435,7 @@ impl Default for Enigo {
             last_click_time: None,
             ignore_flags: false,
             flags: CGEventFlags::CGEventFlagNull,
+            suppressed_modifiers: 0,
             char_to_vkey_map: Default::default(),
         }
     }
@@ -471,8 +614,15 @@ impl MouseControllable for Enigo {
                         scroll_direction,
                     );
 
-                    CGEventPost(CGEventTapLocation::HID, mouse_ev);
-                    CFRelease(mouse_ev as *const std::ffi::c_void);
+                    if !mouse_ev.is_null() {
+                        CGEventSetIntegerValueField(
+                            mouse_ev,
+                            EventField::EVENT_SOURCE_USER_DATA,
+                            ENIGO_INPUT_EXTRA_VALUE,
+                        );
+                        CGEventPost(CGEventTapLocation::HID, mouse_ev);
+                        CFRelease(mouse_ev as *const std::ffi::c_void);
+                    }
                 }
             }
         }
@@ -497,8 +647,15 @@ impl MouseControllable for Enigo {
                         scroll_direction,
                     );
 
-                    CGEventPost(CGEventTapLocation::HID, mouse_ev);
-                    CFRelease(mouse_ev as *const std::ffi::c_void);
+                    if !mouse_ev.is_null() {
+                        CGEventSetIntegerValueField(
+                            mouse_ev,
+                            EventField::EVENT_SOURCE_USER_DATA,
+                            ENIGO_INPUT_EXTRA_VALUE,
+                        );
+                        CGEventPost(CGEventTapLocation::HID, mouse_ev);
+                        CFRelease(mouse_ev as *const std::ffi::c_void);
+                    }
                 }
             }
         }
@@ -590,6 +747,10 @@ impl KeyboardControllable for Enigo {
     }
 
     fn key_down(&mut self, key: Key) -> crate::ResultType {
+        let dev_mask = Self::modifier_device_mask(&key);
+        if dev_mask != 0 {
+            self.suppressed_modifiers &= !dev_mask;
+        }
         let code = self.key_to_keycode(key);
         if code == u16::MAX {
             return Err("".into());
@@ -606,6 +767,7 @@ impl KeyboardControllable for Enigo {
         // Clear the modifier flag before posting key-up so WindowServer never
         // receives a modifier release event still stamped with that modifier.
         self.remove_flag(&key);
+        let dev_mask = Self::modifier_device_mask(&key);
         let code = self.key_to_keycode(key);
         if code == u16::MAX {
             hbb_common::throttled_log!(
@@ -617,6 +779,9 @@ impl KeyboardControllable for Enigo {
         }
         if let Some(src) = self.event_source.as_ref() {
             if let Ok(event) = CGEvent::new_keyboard_event(src.clone(), code, false) {
+                if dev_mask != 0 {
+                    self.suppressed_modifiers |= dev_mask;
+                }
                 self.post(event, Some(code));
             } else {
                 hbb_common::throttled_log!(
@@ -920,8 +1085,15 @@ impl Enigo {
                         )
                     };
 
-                    CGEventPost(CGEventTapLocation::HID, mouse_ev);
-                    CFRelease(mouse_ev as *const std::ffi::c_void);
+                    if !mouse_ev.is_null() {
+                        CGEventSetIntegerValueField(
+                            mouse_ev,
+                            EventField::EVENT_SOURCE_USER_DATA,
+                            ENIGO_INPUT_EXTRA_VALUE,
+                        );
+                        CGEventPost(CGEventTapLocation::HID, mouse_ev);
+                        CFRelease(mouse_ev as *const std::ffi::c_void);
+                    }
                 }
             }
         }
@@ -1085,6 +1257,7 @@ mod tests {
             multiple_click: 1,
             ignore_flags: false,
             flags: CGEventFlags::CGEventFlagNull,
+            suppressed_modifiers: 0,
             char_to_vkey_map: Map::new(),
         };
         assert_eq!(en.key_to_keycode(Key::VolumeUp), kVK_VolumeUp);
@@ -1093,5 +1266,64 @@ mod tests {
         assert_eq!(en.key_to_keycode(Key::Scroll), kVK_F14);
         assert_eq!(en.key_to_keycode(Key::Pause), kVK_F15);
         assert_eq!(en.key_to_keycode(Key::Apps), kVK_Context_Menu);
+    }
+
+    #[test]
+    fn strip_suppressed_modifiers_clears_released_keys_and_preserves_other_sides() {
+        // Releasing stuck Left Command clears both device bit and generic Command flag.
+        assert_eq!(
+            Enigo::strip_suppressed_modifiers(0x2010_0008, Enigo::modifier_device_mask(&Key::Meta)),
+            0x2000_0000
+        );
+        // Releasing Left Command while Right Shift is legitimately held preserves Right Shift.
+        assert_eq!(
+            Enigo::strip_suppressed_modifiers(0x2012_000C, Enigo::modifier_device_mask(&Key::Meta)),
+            0x2002_0004
+        );
+        // Releasing Left Shift while Right Shift stays held keeps generic Shift + Right Shift bit.
+        assert_eq!(
+            Enigo::strip_suppressed_modifiers(
+                0x2002_0006,
+                Enigo::modifier_device_mask(&Key::Shift)
+            ),
+            0x2002_0004
+        );
+        // Releasing multiple stuck modifiers simultaneously (Shift + Command) clears both.
+        let both =
+            Enigo::modifier_device_mask(&Key::Shift) | Enigo::modifier_device_mask(&Key::Meta);
+        assert_eq!(Enigo::strip_suppressed_modifiers(0x2012_000A, both), 0x2000_0000);
+        // Generic-only Command flag without device bits is still cleared when Meta is suppressed.
+        assert_eq!(
+            Enigo::strip_suppressed_modifiers(0x2010_0000, Enigo::modifier_device_mask(&Key::Meta)),
+            0x2000_0000
+        );
+    }
+
+    #[test]
+    fn macos_modifier_key_from_keycode_covers_all_eight_modifiers() {
+        assert_eq!(Enigo::macos_modifier_key_from_keycode(kVK_Shift), Some(Key::Shift));
+        assert_eq!(
+            Enigo::macos_modifier_key_from_keycode(kVK_RightShift),
+            Some(Key::RightShift)
+        );
+        assert_eq!(
+            Enigo::macos_modifier_key_from_keycode(kVK_Control),
+            Some(Key::Control)
+        );
+        assert_eq!(
+            Enigo::macos_modifier_key_from_keycode(kVK_RightControl),
+            Some(Key::RightControl)
+        );
+        assert_eq!(Enigo::macos_modifier_key_from_keycode(kVK_Option), Some(Key::Alt));
+        assert_eq!(
+            Enigo::macos_modifier_key_from_keycode(kVK_RightOption),
+            Some(Key::RightAlt)
+        );
+        assert_eq!(Enigo::macos_modifier_key_from_keycode(kVK_Command), Some(Key::Meta));
+        assert_eq!(
+            Enigo::macos_modifier_key_from_keycode(kVK_RIGHT_COMMAND),
+            Some(Key::RWin)
+        );
+        assert_eq!(Enigo::macos_modifier_key_from_keycode(kVK_ANSI_A), None);
     }
 }

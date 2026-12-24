@@ -788,20 +788,15 @@ impl VirtualInputState {
     fn new() -> Option<Self> {
         VirtualInput::new(
             CGEventSourceStateID::CombinedSessionState,
-            // Note: `CGEventTapLocation::Session` will be affected by the mouse events.
-            // When we're simulating key events, then move the physical mouse, the key events will be affected.
-            // It looks like https://github.com/rustdesk/rustdesk/issues/9729#issuecomment-2432306822
-            // 1. Press "Command" key in RustDesk
-            // 2. Move the physical mouse
-            // 3. Press "V" key in RustDesk
-            // Then the controlled side just prints "v" instead of pasting.
-            //
-            // Changing `CGEventTapLocation::Session` to `CGEventTapLocation::HID` fixes it.
-            // But we do not consider this as a bug, because it's not a common case,
-            // we consider only RustDesk operates the controlled side.
-            //
-            // https://developer.apple.com/documentation/coregraphics/cgeventtaplocation/
-            CGEventTapLocation::Session,
+            // Post keyboard events on the same HID tap as Enigo mouse/scroll events.
+            // Posting Map/Translate keys on `Session` while Enigo posts mouse events on
+            // `HID` allows a `HID` MouseMoved/MouseDown/Scroll event (inheriting
+            // `CombinedSessionState` modifier flags) to poison `HIDSystemState` and
+            // overtake a `Session` modifier key-up, leaving Command/Ctrl/Shift/Alt stuck
+            // down until pressed again. Privacy Mode's `kCGHIDEventTap` only blocks
+            // physical events whose `kCGEventSourceStateID == HIDSystemState`, whereas
+            // `CombinedSessionState` events pass through cleanly.
+            CGEventTapLocation::HID,
         )
         .map(|virtual_input| Self {
             virtual_input,
@@ -1090,17 +1085,41 @@ pub fn release_device_modifiers() {
             en.key_up(modifier);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        en.wait_until_suppressed_modifiers_cleared(Duration::from_millis(15));
+        en.reset_flag();
+    }
 }
 
 #[inline]
 fn release_record_key(record_key: KeysDown) {
     let func = move || match record_key {
         KeysDown::RdevKey(raw_key) => {
+            #[cfg(target_os = "macos")]
+            {
+                if simulate_(&EventType::KeyRelease(RdevKey::RawKey(raw_key))) {
+                    if let RawKey::MacVirtualKeycode(code) = raw_key {
+                        Enigo::wait_for_macos_modifier_keycode(
+                            code as u16,
+                            false,
+                            Duration::from_millis(15),
+                        );
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             simulate_(&EventType::KeyRelease(RdevKey::RawKey(raw_key)));
         }
         KeysDown::EnigoKey(key) => {
             if let Some(key) = record_key_to_key(key) {
-                ENIGO.lock().unwrap().key_up(key);
+                let mut en = ENIGO.lock().unwrap();
+                en.key_up(key);
+                #[cfg(target_os = "macos")]
+                {
+                    en.wait_until_suppressed_modifiers_cleared(Duration::from_millis(15));
+                    en.clear_suppressed_modifiers();
+                }
                 log::debug!("Fixed {:?} timeout", key);
             }
         }
@@ -1636,7 +1655,10 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
         _ => {}
     }
     #[cfg(target_os = "macos")]
-    if evt_type == MOUSE_TYPE_UP {
+    if evt_type == MOUSE_TYPE_DOWN {
+        en.wait_until_suppressed_modifiers_cleared(Duration::from_millis(15));
+        en.clear_suppressed_modifiers();
+    } else if evt_type == MOUSE_TYPE_UP {
         en.reset_flag();
     }
     #[cfg(not(target_os = "macos"))]
@@ -1889,6 +1911,11 @@ fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool) {
     } else {
         EventType::KeyRelease(RdevKey::RawKey(rawkey))
     };
+    #[cfg(target_os = "macos")]
+    if simulate_(&event_type) {
+        Enigo::wait_for_macos_modifier_keycode(code as u16, keydown, Duration::from_millis(15));
+    }
+    #[cfg(not(target_os = "macos"))]
     simulate_(&event_type);
 }
 
@@ -1906,11 +1933,11 @@ fn sim_rdev_rawkey_virtual(code: u32, keydown: bool) {
 
 #[inline]
 #[cfg(target_os = "macos")]
-fn simulate_(event_type: &EventType) {
+fn simulate_(event_type: &EventType) -> bool {
     unsafe {
         let _lock = VIRTUAL_INPUT_MTX.lock();
         if let Some(input) = VIRTUAL_INPUT_STATE.as_ref() {
-            let _ = input.simulate(&event_type);
+            return input.simulate(&event_type).is_ok();
         } else if matches!(event_type, EventType::KeyRelease(_)) {
             hbb_common::throttled_log!(
                 VirtualInputState::KEY_UP_ERROR_LOG_INTERVAL,
@@ -1919,6 +1946,7 @@ fn simulate_(event_type: &EventType) {
             );
         }
     }
+    false
 }
 
 #[inline]
@@ -2479,7 +2507,10 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
         Some(key_event::Union::ControlKey(ck)) => {
             if is_function_key(&ck) {
                 #[cfg(target_os = "macos")]
-                en.reset_flag();
+                {
+                    en.wait_until_suppressed_modifiers_cleared(Duration::from_millis(15));
+                    en.reset_flag();
+                }
                 return;
             }
             let record_key = ck.value() as u64;
@@ -2510,7 +2541,10 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
     }
 
     #[cfg(target_os = "macos")]
-    en.reset_flag();
+    {
+        en.wait_until_suppressed_modifiers_cleared(Duration::from_millis(15));
+        en.reset_flag();
+    }
     #[cfg(not(target_os = "macos"))]
     release_keys(&mut en, &to_release);
 }

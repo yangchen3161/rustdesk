@@ -14,12 +14,15 @@
 
 #include <CoreGraphics/CoreGraphics.h>
 #include <atomic>
+#include <condition_variable>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <memory>
 #include <pthread/qos.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 #include <map>
@@ -396,8 +399,15 @@ enum KapiExitPillAction : int {
     kKapiExitActionExitAndDisconnect = 2,
 };
 
-static CFMachPortRef g_eventTap = NULL;
+static std::atomic<CFMachPortRef> g_eventTap{NULL};
 static CFRunLoopSourceRef g_runLoopSource = NULL;
+static CFRunLoopRef g_eventTapRunLoop = NULL;
+// Heap-allocated so process exit() while privacy mode is active never invokes
+// a static ~std::thread() destructor on a joinable thread (which would call std::terminate).
+static std::thread *g_eventTapThread = nullptr;
+static double g_eventTapAccumDx = 0.0;
+static double g_eventTapAccumDy = 0.0;
+static CFAbsoluteTime g_eventTapLastDispatchAt = 0.0;
 static std::mutex g_privacyModeMutex;
 static bool g_privacyModeActive = false;
 static bool g_privacyModeUsingWallpaper = false;
@@ -2201,8 +2211,9 @@ CGEventRef MyEventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRe
     // Handle EventTap being disabled by system timeout
     if (type == kCGEventTapDisabledByTimeout) {
         NSLog(@"EventTap was disabled by timeout, re-enabling");
-        if (g_eventTap) {
-            CGEventTapEnable(g_eventTap, true);
+        CFMachPortRef tap = g_eventTap.load(std::memory_order_acquire);
+        if (tap) {
+            CGEventTapEnable(tap, true);
         }
         return event;
     }
@@ -2210,8 +2221,9 @@ CGEventRef MyEventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRe
     // Handle EventTap being disabled by user input
     if (type == kCGEventTapDisabledByUserInput) {
         NSLog(@"EventTap was disabled by user input, re-enabling");
-        if (g_eventTap) {
-            CGEventTapEnable(g_eventTap, true);
+        CFMachPortRef tap = g_eventTap.load(std::memory_order_acquire);
+        if (tap) {
+            CGEventTapEnable(tap, true);
         }
         return event;
     }
@@ -2248,19 +2260,16 @@ CGEventRef MyEventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRe
         if (type == kCGEventMouseMoved ||
             type == kCGEventLeftMouseDragged ||
             type == kCGEventLeftMouseDown) {
-            static double s_accumDx = 0.0;
-            static double s_accumDy = 0.0;
-            static CFAbsoluteTime s_lastDispatchAt = 0.0;
-            s_accumDx += CGEventGetDoubleValueField(event, kCGMouseEventDeltaX);
-            s_accumDy += CGEventGetDoubleValueField(event, kCGMouseEventDeltaY);
+            g_eventTapAccumDx += CGEventGetDoubleValueField(event, kCGMouseEventDeltaX);
+            g_eventTapAccumDy += CGEventGetDoubleValueField(event, kCGMouseEventDeltaY);
             CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
             bool isClick = (type == kCGEventLeftMouseDown);
-            if (isClick || (now - s_lastDispatchAt) >= 0.012) {
-                double dx = s_accumDx;
-                double dy = s_accumDy;
-                s_accumDx = 0.0;
-                s_accumDy = 0.0;
-                s_lastDispatchAt = now;
+            if (isClick || (now - g_eventTapLastDispatchAt) >= 0.012) {
+                double dx = g_eventTapAccumDx;
+                double dy = g_eventTapAccumDy;
+                g_eventTapAccumDx = 0.0;
+                g_eventTapAccumDy = 0.0;
+                g_eventTapLastDispatchAt = now;
                 CGPoint pt = CGEventGetLocation(event);
                 uint64_t epoch = g_privacyModeEpochAtomic.load(std::memory_order_acquire);
                 dispatch_async(dispatch_get_main_queue(), ^{
@@ -2273,59 +2282,148 @@ CGEventRef MyEventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRe
     return event;
 }
 
-// Helper function to set up EventTap on the main thread
-// Returns true if EventTap was successfully created and enabled
-static bool SetupEventTapOnMainThread() {
-    __block bool success = false;
-    
-    void (^setupBlock)(void) = ^{
-        if (g_eventTap) {
-            // Already set up
-            success = true;
-            return;
+static void JoinAndDeleteEventTapThread() {
+    if (g_eventTapThread != nullptr) {
+        if (g_eventTapThread->joinable()) {
+            g_eventTapThread->join();
         }
-        
-        // Note: kCGEventTapDisabledByTimeout and kCGEventTapDisabledByUserInput are special
-        // notification types (0xFFFFFFFE and 0xFFFFFFFF) that are delivered via the callback's
-        // type parameter, not through the event mask. They should NOT be included in eventMask
-        // as bit-shifting by these values causes undefined behavior.
-        CGEventMask eventMask = (1 << kCGEventKeyDown) | (1 << kCGEventKeyUp) |
-                                (1 << kCGEventLeftMouseDown) | (1 << kCGEventLeftMouseUp) |
-                                (1 << kCGEventRightMouseDown) | (1 << kCGEventRightMouseUp) |
-                                (1 << kCGEventOtherMouseDown) | (1 << kCGEventOtherMouseUp) |
-                                (1 << kCGEventLeftMouseDragged) | (1 << kCGEventRightMouseDragged) |
-                                (1 << kCGEventOtherMouseDragged) |
-                                (1 << kCGEventMouseMoved) | (1 << kCGEventScrollWheel);
-        
-        g_eventTap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
-                                      eventMask, MyEventTapCallback, NULL);
-        if (g_eventTap) {
-            g_runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, g_eventTap, 0);
-            CFRunLoopAddSource(CFRunLoopGetMain(), g_runLoopSource, kCFRunLoopCommonModes);
-            CGEventTapEnable(g_eventTap, true);
-            success = true;
-        } else {
-            NSLog(@"MacSetPrivacyMode: Failed to create CGEventTap; input blocking not enabled.");
-            success = false;
-        }
-    };
-    
-    // Execute on main thread to ensure CFRunLoop operations are safe.
-    // Use dispatch_sync if not on main thread, otherwise execute directly to avoid deadlock.
-    //
-    // IMPORTANT: Potential deadlock consideration:
-    // Using dispatch_sync while holding g_privacyModeMutex could deadlock if the main thread
-    // tries to acquire g_privacyModeMutex. Currently this is safe because:
-    // 1. MacSetPrivacyMode (which holds the mutex) is only called from background threads
-    // 2. The main thread never directly calls MacSetPrivacyMode
-    // If this assumption changes in the future, consider releasing the mutex before dispatch_sync
-    // or restructuring the locking strategy.
-    if ([NSThread isMainThread]) {
-        setupBlock();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), setupBlock);
+        delete g_eventTapThread;
+        g_eventTapThread = nullptr;
     }
-    
+}
+
+// Helper function to set up the Privacy Mode EventTap on a dedicated
+// USER_INTERACTIVE CFRunLoop thread (decoupled from CFRunLoopGetMain() so
+// main-queue input processing and modifier settle waits cannot stall HID tap
+// replies or cause same-thread wait inversion).
+// Caller must hold g_privacyModeMutex.
+static bool SetupEventTapOnMainThread() {
+    if (g_eventTap.load(std::memory_order_acquire) != NULL) {
+        return true;
+    }
+    JoinAndDeleteEventTapThread();
+
+    g_eventTapAccumDx = 0.0;
+    g_eventTapAccumDy = 0.0;
+    g_eventTapLastDispatchAt = 0.0;
+
+    struct TapStartupState {
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool ready = false;
+        bool success = false;
+    };
+    auto startup = std::make_shared<TapStartupState>();
+
+    try {
+        g_eventTapThread = new std::thread([startup]() {
+            @autoreleasepool {
+                pthread_setname_np("kapidesk-privacy-tap");
+                pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
+                // Note: kCGEventTapDisabledByTimeout and kCGEventTapDisabledByUserInput are special
+                // notification types (0xFFFFFFFE and 0xFFFFFFFF) that are delivered via the callback's
+                // type parameter, not through the event mask. They should NOT be included in eventMask
+                // as bit-shifting by these values causes undefined behavior.
+                CGEventMask eventMask = (1 << kCGEventKeyDown) | (1 << kCGEventKeyUp) |
+                                        (1 << kCGEventLeftMouseDown) | (1 << kCGEventLeftMouseUp) |
+                                        (1 << kCGEventRightMouseDown) | (1 << kCGEventRightMouseUp) |
+                                        (1 << kCGEventOtherMouseDown) | (1 << kCGEventOtherMouseUp) |
+                                        (1 << kCGEventLeftMouseDragged) | (1 << kCGEventRightMouseDragged) |
+                                        (1 << kCGEventOtherMouseDragged) |
+                                        (1 << kCGEventMouseMoved) | (1 << kCGEventScrollWheel);
+
+                CFMachPortRef tap = CGEventTapCreate(
+                    kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                    eventMask, MyEventTapCallback, NULL);
+                if (!tap) {
+                    NSLog(@"MacSetPrivacyMode: Failed to create CGEventTap; input blocking not enabled.");
+                    std::lock_guard<std::mutex> lk(startup->mtx);
+                    startup->ready = true;
+                    startup->success = false;
+                    startup->cv.notify_one();
+                    return;
+                }
+
+                CFRunLoopSourceRef source =
+                    CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+                if (!source) {
+                    CFMachPortInvalidate(tap);
+                    CFRelease(tap);
+                    NSLog(@"MacSetPrivacyMode: Failed to create CFRunLoopSource for CGEventTap.");
+                    std::lock_guard<std::mutex> lk(startup->mtx);
+                    startup->ready = true;
+                    startup->success = false;
+                    startup->cv.notify_one();
+                    return;
+                }
+
+                CFRunLoopRef rl = CFRunLoopGetCurrent();
+                CFRetain(rl);
+                g_eventTapRunLoop = rl;
+                g_runLoopSource = source;
+                g_eventTap.store(tap, std::memory_order_release);
+
+                CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+                CGEventTapEnable(tap, true);
+
+                // Signal readiness only once CFRunLoopRun() is actively executing so an
+                // immediate TeardownEventTapOnMainThread() cannot race ahead of CFRunLoopRun().
+                CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{
+                    std::lock_guard<std::mutex> lk(startup->mtx);
+                    startup->ready = true;
+                    startup->success = true;
+                    startup->cv.notify_one();
+                });
+                CFRunLoopWakeUp(rl);
+                CFRunLoopRun();
+
+                // Failsafe if the runloop exited unexpectedly before running the startup block.
+                {
+                    std::lock_guard<std::mutex> lk(startup->mtx);
+                    if (!startup->ready) {
+                        startup->ready = true;
+                        startup->success = false;
+                        startup->cv.notify_one();
+                    }
+                }
+            }
+        });
+    } catch (...) {
+        NSLog(@"MacSetPrivacyMode: Failed to spawn EventTap thread.");
+        g_eventTapThread = nullptr;
+        return false;
+    }
+
+    bool success = false;
+    {
+        std::unique_lock<std::mutex> lk(startup->mtx);
+        startup->cv.wait(lk, [&]() { return startup->ready; });
+        success = startup->success;
+    }
+
+    if (!success) {
+        JoinAndDeleteEventTapThread();
+        CFMachPortRef tap = g_eventTap.exchange(NULL, std::memory_order_acq_rel);
+        CFRunLoopRef rl = g_eventTapRunLoop;
+        if (g_runLoopSource) {
+            if (rl) {
+                CFRunLoopRemoveSource(rl, g_runLoopSource, kCFRunLoopCommonModes);
+            }
+            CFRelease(g_runLoopSource);
+            g_runLoopSource = NULL;
+        }
+        if (tap) {
+            CGEventTapEnable(tap, false);
+            CFMachPortInvalidate(tap);
+            CFRelease(tap);
+        }
+        if (rl) {
+            CFRelease(rl);
+            g_eventTapRunLoop = NULL;
+        }
+    }
+
     return success;
 }
 
@@ -2361,38 +2459,51 @@ static void ScheduleEventTapRetryOnMainThread(uint64_t epoch, uint32_t remaining
         });
 }
 
-// Helper function to tear down EventTap on the main thread
+// Helper function to tear down the dedicated Privacy Mode EventTap thread.
+// Caller must hold g_privacyModeMutex.
 static void TeardownEventTapOnMainThread() {
-    void (^teardownBlock)(void) = ^{
-        if (g_eventTap) {
-            CGEventTapEnable(g_eventTap, false);
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), g_runLoopSource, kCFRunLoopCommonModes);
-            CFRelease(g_runLoopSource);
-            CFRelease(g_eventTap);
-            g_eventTap = NULL;
-            g_runLoopSource = NULL;
-        }
-    };
-    
-    // Execute on main thread to ensure CFRunLoop operations are safe.
-    //
-    // NOTE: We use dispatch_sync here instead of dispatch_async because:
-    // 1. TurnOffPrivacyModeInternal() expects EventTap to be fully torn down before
-    //    proceeding with gamma restoration - using async would cause race conditions.
-    // 2. The caller (MacSetPrivacyMode) needs deterministic cleanup order.
-    //
-    // IMPORTANT: Potential deadlock consideration (same as SetupEventTapOnMainThread):
-    // Using dispatch_sync while holding g_privacyModeMutex could deadlock if the main thread
-    // tries to acquire g_privacyModeMutex. Currently this is safe because:
-    // 1. MacSetPrivacyMode (which holds the mutex) is only called from background threads
-    // 2. The main thread never directly calls MacSetPrivacyMode
-    // If this assumption changes in the future, consider releasing the mutex before dispatch_sync
-    // or restructuring the locking strategy.
-    if ([NSThread isMainThread]) {
-        teardownBlock();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), teardownBlock);
+    CFRunLoopRef rl = g_eventTapRunLoop;
+    CFMachPortRef tap = g_eventTap.load(std::memory_order_acquire);
+    CFRunLoopSourceRef source = g_runLoopSource;
+
+    if (rl && g_eventTapThread != nullptr && g_eventTapThread->joinable()) {
+        CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{
+            g_eventTap.store(NULL, std::memory_order_release);
+            if (tap) {
+                CGEventTapEnable(tap, false);
+            }
+            if (source) {
+                CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
+            }
+            if (tap) {
+                CFMachPortInvalidate(tap);
+            }
+            CFRunLoopStop(rl);
+        });
+        CFRunLoopWakeUp(rl);
     }
+    JoinAndDeleteEventTapThread();
+
+    g_eventTap.store(NULL, std::memory_order_release);
+    if (source) {
+        if (rl) {
+            CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
+        }
+        CFRelease(source);
+        g_runLoopSource = NULL;
+    }
+    if (tap) {
+        CGEventTapEnable(tap, false);
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+    }
+    if (rl) {
+        CFRelease(rl);
+        g_eventTapRunLoop = NULL;
+    }
+    g_eventTapAccumDx = 0.0;
+    g_eventTapAccumDy = 0.0;
+    g_eventTapLastDispatchAt = 0.0;
 }
 
 // Applies strict Gamma blackout to EVERY online display (fail-closed if any display
