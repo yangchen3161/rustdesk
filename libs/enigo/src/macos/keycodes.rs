@@ -37,6 +37,7 @@ pub const kVK_F13: u16 = 0x69;
 pub const kVK_F16: u16 = 0x6A;
 pub const kVK_F14: u16 = 0x6B;
 pub const kVK_F10: u16 = 0x6D;
+pub const kVK_Context_Menu: u16 = 0x6E;
 pub const kVK_F12: u16 = 0x6F;
 pub const kVK_F15: u16 = 0x71;
 pub const kVK_Help: u16 = 0x72;

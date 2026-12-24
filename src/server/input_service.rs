@@ -163,6 +163,34 @@ struct LockModesHandler {
 #[cfg(target_os = "macos")]
 struct LockModesHandler;
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_flags_has_shortcut_modifier(flags: u64) -> bool {
+    const CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
+    const CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
+    const NX_DEVICELCTLKEYMASK: u64 = 0x0000_0001;
+    const NX_DEVICELCMDKEYMASK: u64 = 0x0000_0008;
+    const NX_DEVICERCMDKEYMASK: u64 = 0x0000_0010;
+    const NX_DEVICERCTLKEYMASK: u64 = 0x0000_2000;
+    (flags
+        & (CG_EVENT_FLAG_CONTROL
+            | CG_EVENT_FLAG_COMMAND
+            | NX_DEVICELCTLKEYMASK
+            | NX_DEVICERCTLKEYMASK
+            | NX_DEVICELCMDKEYMASK
+            | NX_DEVICERCMDKEYMASK))
+        != 0
+}
+
+#[cfg(target_os = "macos")]
+fn macos_combined_shortcut_modifier_down() -> bool {
+    extern "C" {
+        fn CGEventSourceFlagsState(state_id: i32) -> u64;
+    }
+    const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
+    let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE) };
+    macos_flags_has_shortcut_modifier(flags)
+}
+
 impl LockModesHandler {
     #[inline]
     fn is_modifier_enabled(key_event: &KeyEvent, modifier: ControlKey) -> bool {
@@ -276,22 +304,7 @@ impl LockModesHandler {
             || Self::is_modifier_enabled(key_event, ControlKey::RWin)
             || Self::is_modifier_enabled(key_event, ControlKey::Control)
             || Self::is_modifier_enabled(key_event, ControlKey::RControl)
-            || VirtualInput::get_key_state(
-                CGEventSourceStateID::CombinedSessionState,
-                rdev::kVK_Command,
-            )
-            || VirtualInput::get_key_state(
-                CGEventSourceStateID::CombinedSessionState,
-                rdev::kVK_RightCommand,
-            )
-            || VirtualInput::get_key_state(
-                CGEventSourceStateID::CombinedSessionState,
-                rdev::kVK_Control,
-            )
-            || VirtualInput::get_key_state(
-                CGEventSourceStateID::CombinedSessionState,
-                rdev::kVK_RightControl,
-            );
+            || macos_combined_shortcut_modifier_down();
         // Never hold kVK_CapsLock (AlphaShift) during Cmd/Ctrl shortcut chords
         // (e.g. Cmd+C/V/A/Z when Windows CapsLock is ON), as Electron/Chrome/
         // VS Code/Terminal drop shifted shortcut bindings.
@@ -1070,7 +1083,7 @@ pub fn release_device_modifiers() {
         Key::RWin,
     ] {
         #[cfg(target_os = "macos")]
-        let is_down = en.get_key_state(modifier);
+        let is_down = en.get_combined_modifier_state(modifier);
         #[cfg(not(target_os = "macos"))]
         let is_down = get_modifier_state(modifier, &mut en);
         if is_down {
@@ -1177,11 +1190,11 @@ fn fix_modifier(
     key1: Key,
     en: &mut Enigo,
 ) {
-    // On macOS CGEventSourceKeyState reports per-keycode state (e.g. kVK_Control
-    // vs kVK_RightControl), so avoid OR-ing left/right together and spuriously
-    // emitting/logging key-up for the unpressed side.
+    // On macOS, query CombinedSessionState via CGEventSourceFlagsState so both
+    // Session-injected (Map/Translate) and HID-injected modifiers are detected
+    // with exact per-side (left vs right) precision.
     #[cfg(target_os = "macos")]
-    let is_down = en.get_key_state(key1);
+    let is_down = en.get_combined_modifier_state(key1);
     #[cfg(not(target_os = "macos"))]
     let is_down = get_modifier_state(key1, en);
     if is_down && !modifier_group_contains(modifiers, key0) {
@@ -1591,11 +1604,7 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
                 // TODO: support track pad on win.
 
                 // fix shift + scroll(down/up)
-                if !is_track_pad
-                    && evt
-                        .modifiers
-                        .contains(&EnumOrUnknown::new(ControlKey::Shift))
-                {
+                if !is_track_pad && modifier_group_contains(&evt.modifiers, ControlKey::Shift) {
                     x = y;
                     y = 0;
                 }
@@ -3158,6 +3167,17 @@ mod hotkey_modifier_tests {
         assert!(modifier_group_contains(&rshift, ControlKey::Shift));
         assert!(modifier_group_contains(&ralt, ControlKey::Alt));
         assert!(modifier_group_contains(&rwin, ControlKey::Meta));
+    }
+
+    #[test]
+    fn macos_shortcut_modifier_flags_detect_left_and_right_cmd_ctrl() {
+        assert!(!macos_flags_has_shortcut_modifier(0x2000_0000));
+        assert!(!macos_flags_has_shortcut_modifier(0x2002_0004)); // RShift
+        assert!(!macos_flags_has_shortcut_modifier(0x2008_0040)); // ROption
+        assert!(macos_flags_has_shortcut_modifier(0x2004_0001)); // LCtrl
+        assert!(macos_flags_has_shortcut_modifier(0x2004_2000)); // RCtrl
+        assert!(macos_flags_has_shortcut_modifier(0x2010_0008)); // LCmd
+        assert!(macos_flags_has_shortcut_modifier(0x2010_0010)); // RCmd
     }
 }
 
