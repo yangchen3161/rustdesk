@@ -90,6 +90,8 @@ extern "C" {
     ) -> Boolean;
 
     fn CGEventPost(tapLocation: CGEventTapLocation, event: *mut MyCGEvent);
+    fn CGEventGetFlags(event: *mut MyCGEvent) -> u64;
+    fn CGEventSetFlags(event: *mut MyCGEvent, flags: u64);
     fn CGEventSetIntegerValueField(event: *mut MyCGEvent, field: u32, value: i64);
     // Actually return CFDataRef which is const here, but for coding convenience, return *mut c_void
     fn TISGetInputSourceProperty(source: TISInputSourceRef, property: *const c_void)
@@ -131,6 +133,7 @@ pub struct Enigo {
     ignore_flags: bool,
     flags: CGEventFlags,
     suppressed_modifiers: u64,
+    suppressed_hid_modifiers: u64,
     char_to_vkey_map: Map<String, Map<char, CGKeyCode>>,
 }
 
@@ -144,6 +147,7 @@ impl Enigo {
     pub fn reset_flag(&mut self) {
         self.flags = CGEventFlags::CGEventFlagNull;
         self.suppressed_modifiers = 0;
+        self.suppressed_hid_modifiers = 0;
     }
 
     /// Clear transient modifier suppression accumulated by `key_up` without
@@ -151,6 +155,7 @@ impl Enigo {
     /// retain held modifier flags).
     pub fn clear_suppressed_modifiers(&mut self) {
         self.suppressed_modifiers = 0;
+        self.suppressed_hid_modifiers = 0;
     }
 
     fn modifier_device_mask(key: &Key) -> u64 {
@@ -217,11 +222,25 @@ impl Enigo {
         }
     }
 
+    fn modifier_settled_for_session(comb_flags: u64, key: &Key, expected_down: bool) -> bool {
+        Self::modifier_down_from_flags(comb_flags, key) == Some(expected_down)
+    }
+
+    fn suppressed_modifiers_cleared(
+        comb_flags: u64,
+        hid_flags: u64,
+        suppressed_session: u64,
+        suppressed_hid: u64,
+    ) -> bool {
+        Self::strip_suppressed_modifiers(comb_flags, suppressed_session) == comb_flags
+            && Self::strip_suppressed_modifiers(hid_flags, suppressed_hid) == hid_flags
+    }
+
     /// Wait briefly until WindowServer reflects a macOS modifier keycode
-    /// transition in both `CombinedSessionState` and `HIDSystemState`, so an
-    /// immediately queued `MouseMoved`/`MouseDown` cannot read stale flags and
-    /// re-latch (on release) or cancel (on press) the modifier. No-op for
-    /// non-modifier keycodes.
+    /// transition in `CombinedSessionState` (where both `VirtualInput` and
+    /// `Enigo` inject on `CGEventTapLocation::Session`), so an immediately
+    /// queued `MouseMoved`/`MouseDown`/keystroke inherits the exact updated
+    /// flags without reading stale state. No-op for non-modifier keycodes.
     pub fn wait_for_macos_modifier_keycode(
         keycode: u16,
         expected_down: bool,
@@ -231,15 +250,11 @@ impl Enigo {
             return;
         };
         const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
-        const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
         let deadline = std::time::Instant::now() + max_wait;
         loop {
             let comb =
                 unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE) };
-            let hid = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
-            if Self::modifier_down_from_flags(comb, &key) == Some(expected_down)
-                && Self::modifier_down_from_flags(hid, &key) == Some(expected_down)
-            {
+            if Self::modifier_settled_for_session(comb, &key, expected_down) {
                 break;
             }
             if std::time::Instant::now() >= deadline {
@@ -250,11 +265,11 @@ impl Enigo {
     }
 
     /// Wait briefly until WindowServer reflects modifier releases issued via
-    /// `key_up` in both `CombinedSessionState` and `HIDSystemState`, so the
-    /// next queued `MouseMoved` / keystroke cannot read stale flags and
-    /// re-latch a just-cleared modifier. No-op when no modifier was released.
+    /// `key_up` in `CombinedSessionState` (and in `HIDSystemState` if a stuck
+    /// HID-layer modifier was also released), so the next queued event cannot
+    /// read stale flags. No-op when no modifier was released.
     pub fn wait_until_suppressed_modifiers_cleared(&self, max_wait: std::time::Duration) {
-        if self.suppressed_modifiers == 0 {
+        if self.suppressed_modifiers == 0 && self.suppressed_hid_modifiers == 0 {
             return;
         }
         const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
@@ -263,10 +278,17 @@ impl Enigo {
         loop {
             let comb =
                 unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE) };
-            let hid = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
-            if Self::strip_suppressed_modifiers(comb, self.suppressed_modifiers) == comb
-                && Self::strip_suppressed_modifiers(hid, self.suppressed_modifiers) == hid
-            {
+            let hid = if self.suppressed_hid_modifiers != 0 {
+                unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) }
+            } else {
+                0
+            };
+            if Self::suppressed_modifiers_cleared(
+                comb,
+                hid,
+                self.suppressed_modifiers,
+                self.suppressed_hid_modifiers,
+            ) {
                 break;
             }
             if std::time::Instant::now() >= deadline {
@@ -394,6 +416,10 @@ impl Enigo {
     }
 
     fn post_event(&self, event: CGEvent, force_flags: bool) {
+        self.post_event_at(event, force_flags, CGEventTapLocation::Session);
+    }
+
+    fn post_event_at(&self, event: CGEvent, force_flags: bool, tap: CGEventTapLocation) {
         if !self.ignore_flags && (force_flags || self.flags != CGEventFlags::CGEventFlagNull) {
             event.set_flags(self.flags);
         } else if self.suppressed_modifiers != 0 {
@@ -407,7 +433,27 @@ impl Enigo {
             }
         }
         event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, ENIGO_INPUT_EXTRA_VALUE);
-        event.post(CGEventTapLocation::HID);
+        event.post(tap);
+    }
+
+    unsafe fn post_raw_scroll_event(&self, mouse_ev: *mut MyCGEvent) {
+        if mouse_ev.is_null() {
+            return;
+        }
+        if self.suppressed_modifiers != 0 {
+            let current = CGEventGetFlags(mouse_ev);
+            let cleaned = Self::strip_suppressed_modifiers(current, self.suppressed_modifiers);
+            if cleaned != current {
+                CGEventSetFlags(mouse_ev, cleaned);
+            }
+        }
+        CGEventSetIntegerValueField(
+            mouse_ev,
+            EventField::EVENT_SOURCE_USER_DATA,
+            ENIGO_INPUT_EXTRA_VALUE,
+        );
+        CGEventPost(CGEventTapLocation::Session, mouse_ev);
+        CFRelease(mouse_ev as *const std::ffi::c_void);
     }
 }
 
@@ -436,6 +482,7 @@ impl Default for Enigo {
             ignore_flags: false,
             flags: CGEventFlags::CGEventFlagNull,
             suppressed_modifiers: 0,
+            suppressed_hid_modifiers: 0,
             char_to_vkey_map: Default::default(),
         }
     }
@@ -613,16 +660,7 @@ impl MouseControllable for Enigo {
                         0,
                         scroll_direction,
                     );
-
-                    if !mouse_ev.is_null() {
-                        CGEventSetIntegerValueField(
-                            mouse_ev,
-                            EventField::EVENT_SOURCE_USER_DATA,
-                            ENIGO_INPUT_EXTRA_VALUE,
-                        );
-                        CGEventPost(CGEventTapLocation::HID, mouse_ev);
-                        CFRelease(mouse_ev as *const std::ffi::c_void);
-                    }
+                    self.post_raw_scroll_event(mouse_ev);
                 }
             }
         }
@@ -646,16 +684,7 @@ impl MouseControllable for Enigo {
                         1, // CGWheelCount 1 = y 2 = xy 3 = xyz
                         scroll_direction,
                     );
-
-                    if !mouse_ev.is_null() {
-                        CGEventSetIntegerValueField(
-                            mouse_ev,
-                            EventField::EVENT_SOURCE_USER_DATA,
-                            ENIGO_INPUT_EXTRA_VALUE,
-                        );
-                        CGEventPost(CGEventTapLocation::HID, mouse_ev);
-                        CFRelease(mouse_ev as *const std::ffi::c_void);
-                    }
+                    self.post_raw_scroll_event(mouse_ev);
                 }
             }
         }
@@ -750,6 +779,7 @@ impl KeyboardControllable for Enigo {
         let dev_mask = Self::modifier_device_mask(&key);
         if dev_mask != 0 {
             self.suppressed_modifiers &= !dev_mask;
+            self.suppressed_hid_modifiers &= !dev_mask;
         }
         let code = self.key_to_keycode(key);
         if code == u16::MAX {
@@ -768,6 +798,13 @@ impl KeyboardControllable for Enigo {
         // receives a modifier release event still stamped with that modifier.
         self.remove_flag(&key);
         let dev_mask = Self::modifier_device_mask(&key);
+        let hid_was_down = if dev_mask != 0 {
+            const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+            let hid = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
+            Self::modifier_down_from_flags(hid, &key) == Some(true)
+        } else {
+            false
+        };
         let code = self.key_to_keycode(key);
         if code == u16::MAX {
             hbb_common::throttled_log!(
@@ -789,6 +826,14 @@ impl KeyboardControllable for Enigo {
                     error,
                     "Failed to inject macOS Enigo key-up: could not create keyboard event"
                 );
+            }
+            // If a modifier was stuck in HIDSystemState (e.g. from physical input
+            // or lock-screen unlock), also emit a HID-level release so it clears.
+            if hid_was_down {
+                if let Ok(hid_event) = CGEvent::new_keyboard_event(src.clone(), code, false) {
+                    self.suppressed_hid_modifiers |= dev_mask;
+                    self.post_event_at(hid_event, true, CGEventTapLocation::HID);
+                }
             }
         } else {
             hbb_common::throttled_log!(
@@ -1084,16 +1129,7 @@ impl Enigo {
                             scroll_direction,
                         )
                     };
-
-                    if !mouse_ev.is_null() {
-                        CGEventSetIntegerValueField(
-                            mouse_ev,
-                            EventField::EVENT_SOURCE_USER_DATA,
-                            ENIGO_INPUT_EXTRA_VALUE,
-                        );
-                        CGEventPost(CGEventTapLocation::HID, mouse_ev);
-                        CFRelease(mouse_ev as *const std::ffi::c_void);
-                    }
+                    self.post_raw_scroll_event(mouse_ev);
                 }
             }
         }
@@ -1258,6 +1294,7 @@ mod tests {
             ignore_flags: false,
             flags: CGEventFlags::CGEventFlagNull,
             suppressed_modifiers: 0,
+            suppressed_hid_modifiers: 0,
             char_to_vkey_map: Map::new(),
         };
         assert_eq!(en.key_to_keycode(Key::VolumeUp), kVK_VolumeUp);
@@ -1325,5 +1362,54 @@ mod tests {
             Some(Key::RWin)
         );
         assert_eq!(Enigo::macos_modifier_key_from_keycode(kVK_ANSI_A), None);
+    }
+
+    #[test]
+    fn session_modifier_settle_and_suppression_checks_match_session_tap_semantics() {
+        // Session-tap Control press updates CombinedSessionState while HIDSystemState stays clear.
+        assert!(Enigo::modifier_settled_for_session(
+            0x2004_0001,
+            &Key::Control,
+            true
+        ));
+        assert!(!Enigo::modifier_settled_for_session(
+            0x2000_0000,
+            &Key::Control,
+            true
+        ));
+        assert!(Enigo::modifier_settled_for_session(
+            0x2000_0000,
+            &Key::Control,
+            false
+        ));
+
+        let lctrl = Enigo::modifier_device_mask(&Key::Control);
+        let lcmd = Enigo::modifier_device_mask(&Key::Meta);
+        // Normal Session-only release only waits for CombinedSessionState to clear.
+        assert!(Enigo::suppressed_modifiers_cleared(
+            0x2000_0000,
+            0x2004_0001,
+            lctrl,
+            0
+        ));
+        assert!(!Enigo::suppressed_modifiers_cleared(
+            0x2004_0001,
+            0x2000_0000,
+            lctrl,
+            0
+        ));
+        // When a stuck HID-layer modifier was also released, both states must clear.
+        assert!(!Enigo::suppressed_modifiers_cleared(
+            0x2000_0000,
+            0x2010_0008,
+            lcmd,
+            lcmd
+        ));
+        assert!(Enigo::suppressed_modifiers_cleared(
+            0x2000_0000,
+            0x2000_0000,
+            lcmd,
+            lcmd
+        ));
     }
 }

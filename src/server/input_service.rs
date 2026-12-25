@@ -788,15 +788,12 @@ impl VirtualInputState {
     fn new() -> Option<Self> {
         VirtualInput::new(
             CGEventSourceStateID::CombinedSessionState,
-            // Post keyboard events on the same HID tap as Enigo mouse/scroll events.
-            // Posting Map/Translate keys on `Session` while Enigo posts mouse events on
-            // `HID` allows a `HID` MouseMoved/MouseDown/Scroll event (inheriting
-            // `CombinedSessionState` modifier flags) to poison `HIDSystemState` and
-            // overtake a `Session` modifier key-up, leaving Command/Ctrl/Shift/Alt stuck
-            // down until pressed again. Privacy Mode's `kCGHIDEventTap` only blocks
-            // physical events whose `kCGEventSourceStateID == HIDSystemState`, whereas
-            // `CombinedSessionState` events pass through cleanly.
-            CGEventTapLocation::HID,
+            // Post keyboard events on the same Session tap as Enigo mouse/scroll events.
+            // Keeping both VirtualInput and Enigo on `Session` preserves strict ordering
+            // without polluting `HIDSystemState`, while bypassing third-party active
+            // `kCGHIDEventTap` filters (e.g. WeType / IME / voice-input hooks that swallow
+            // Left Control `kVK_Control`) as well as Privacy Mode's `kCGHIDEventTap`.
+            CGEventTapLocation::Session,
         )
         .map(|virtual_input| Self {
             virtual_input,
