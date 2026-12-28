@@ -6082,6 +6082,7 @@ pub type MediaSender = mpsc::Sender<MediaData>;
 /// * `video_callback` - The callback for video frame. Being called when a video frame is ready.
 pub fn start_video_thread<F, T>(
     session: Session<T>,
+    round: u32,
     display: usize,
     video_receiver: mpsc::Receiver<MediaData>,
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
@@ -6139,6 +6140,14 @@ pub fn start_video_thread<F, T>(
                                 continue;
                             }
                         };
+                        if session
+                            .connection_round_state
+                            .lock()
+                            .unwrap()
+                            .is_round_gt(round)
+                        {
+                            break;
+                        }
                         let display = vf.display as usize;
                         let start = std::time::Instant::now();
                         let format = CodecFormat::from(&vf);
@@ -6267,6 +6276,15 @@ pub fn start_video_thread<F, T>(
                                             &mut duration,
                                         );
                                         continue;
+                                    }
+
+                                    if session
+                                        .connection_round_state
+                                        .lock()
+                                        .unwrap()
+                                        .is_round_gt(round)
+                                    {
+                                        break;
                                     }
 
                                     if need_keyframe && !had_error {

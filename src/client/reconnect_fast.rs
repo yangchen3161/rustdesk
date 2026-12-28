@@ -1805,7 +1805,7 @@ mod tests {
         // Shared ConnectionRoundState invalidates older probe round immediately on reconnect.
         let mut crs = ConnectionRoundState::default();
         let r1 = crs.new_round();
-        crs.set_connected();
+        assert!(crs.set_connected(r1));
         assert!(crs.is_connected());
         assert_eq!(crs.current_round(), r1);
         let r2 = crs.new_round();

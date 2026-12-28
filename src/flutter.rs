@@ -255,7 +255,7 @@ pub struct FlutterHandler {
     // ui session id -> display handler data
     session_handlers: Arc<RwLock<HashMap<SessionID, SessionHandler>>>,
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
-    drop_frames_until_peer_info: Arc<AtomicBool>,
+    pub(crate) drop_frames_until_peer_info: Arc<AtomicBool>,
     peer_info: Arc<RwLock<PeerInfo>>,
     use_texture_render: Arc<AtomicBool>,
 }
@@ -732,16 +732,6 @@ impl SessionHandler {
             }
         }
         // rgba array render will notify every frame
-    }
-
-    /// Resets per-connection render state when starting a reconnect without
-    /// re-emitting stale frames from the previous connection round.
-    pub fn reset_for_reconnect(&self) {
-        self.renderer.reset_all_display_render_type();
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        for handle in self.renderer.all_gpu_handles() {
-            crate::mobile_video::reset_decoder(handle);
-        }
     }
 }
 
@@ -1250,6 +1240,23 @@ impl InvokeUiSession for FlutterHandler {
 
     fn on_connected(&self, _conn_type: ConnType) {}
 
+    fn on_reconnect_started(&self) {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let mut gpu_handles = Vec::new();
+        {
+            for h in self.session_handlers.write().unwrap().values_mut() {
+                h.renderer.reset_all_display_render_type();
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                gpu_handles.extend(h.renderer.all_gpu_handles());
+            }
+        }
+        self.discard_staged_rgba_for_reconnect();
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        for handle in gpu_handles {
+            crate::mobile_video::reset_decoder(handle);
+        }
+    }
+
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool) {
         if msgtype == "custom-error-trusted-device" {
             const ERROR_DURATION_MS: u32 = 10_000;
@@ -1717,10 +1724,7 @@ pub fn session_start_(
                 session.use_texture_render.load(Ordering::Relaxed)
             );
             let session = (*session).clone();
-            std::thread::spawn(move || {
-                let round = session.connection_round_state.lock().unwrap().new_round();
-                io_loop(session, round);
-            });
+            session.start_initial_round();
         }
         Ok(())
     } else {
@@ -2268,20 +2272,6 @@ pub fn session_on_waiting_for_image_dialog_show(session_id: SessionID) {
         if let Some(h) = s.session_handlers.write().unwrap().get_mut(&session_id) {
             h.on_waiting_for_image_dialog_show();
         }
-    }
-}
-
-#[inline]
-pub fn session_reset_for_reconnect(session_id: SessionID) {
-    for s in sessions::get_sessions() {
-        {
-            let mut handlers = s.session_handlers.write().unwrap();
-            let Some(h) = handlers.get_mut(&session_id) else {
-                continue;
-            };
-            h.reset_for_reconnect();
-        }
-        s.discard_staged_rgba_for_reconnect();
     }
 }
 
