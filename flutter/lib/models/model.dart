@@ -4939,6 +4939,44 @@ class CursorModel with ChangeNotifier {
     notifyListeners();
   }
 
+  /// Ensures a trackpad drag starts from a valid coordinate inside [display].
+  /// After `clear()` (sentinel `<= -9000`), anchors to [visibleCenter] (or
+  /// [display.center]); after a monitor switch or resolution shrink that leaves
+  /// the cursor outside [display], clamps it inside [display] so relative mouse
+  /// movement is never permanently dropped.
+  static Offset sanitizeRemoteCursorPosition(
+    Offset position,
+    Rect display, {
+    Offset? visibleCenter,
+    String? peerPlatform,
+  }) {
+    final minX = display.left;
+    final minY = display.top;
+    final maxX = max(
+      minX,
+      display.left +
+          display.width -
+          (peerPlatform == kPeerPlatformWindows ? 0 : 1),
+    );
+    final maxY = max(
+      minY,
+      display.top +
+          display.height -
+          (peerPlatform == kPeerPlatformWindows ? 0 : 1),
+    );
+    if (position.dx <= -9000 || position.dy <= -9000) {
+      final anchor = visibleCenter ?? display.center;
+      return Offset(
+        anchor.dx.clamp(minX, maxX).toDouble(),
+        anchor.dy.clamp(minY, maxY).toDouble(),
+      );
+    }
+    return Offset(
+      position.dx.clamp(minX, maxX).toDouble(),
+      position.dy.clamp(minY, maxY).toDouble(),
+    );
+  }
+
   updatePan(Offset delta, Offset localPosition, bool touchMode) async {
     if (touchMode) {
       await _handleTouchMode(delta, localPosition);
@@ -4947,80 +4985,84 @@ class CursorModel with ChangeNotifier {
     double dx = delta.dx;
     double dy = delta.dy;
     if (!(parent.target?.imageModel.hasFrame ?? false)) return;
+    final displayRect = parent.target?.ffiModel.rect;
+    if (displayRect == null) return;
     final scale = parent.target?.canvasModel.scale ?? 1.0;
     dx /= scale;
     dy /= scale;
     final r = getVisibleRect();
+    final sanitized = CursorModel.sanitizeRemoteCursorPosition(
+      Offset(_x, _y),
+      displayRect,
+      visibleCenter: r.center,
+      peerPlatform: parent.target?.ffiModel.pi.platform,
+    );
+    final startX = sanitized.dx;
+    final startY = sanitized.dy;
     var cx = r.center.dx;
     var cy = r.center.dy;
     var tryMoveCanvasX = false;
-    final displayRect = parent.target?.ffiModel.rect;
     if (dx > 0) {
       final maxCanvasCanMove = _displayOriginX +
-          (displayRect?.width ?? 1280) -
+          displayRect.width -
           r.right.roundToDouble();
-      tryMoveCanvasX = _x + dx > cx && maxCanvasCanMove > 0;
+      tryMoveCanvasX = startX + dx > cx && maxCanvasCanMove > 0;
       if (tryMoveCanvasX) {
         dx = min(dx, maxCanvasCanMove);
       } else {
-        final maxCursorCanMove = r.right - _x;
+        final maxCursorCanMove = r.right - startX;
         dx = min(dx, maxCursorCanMove);
       }
     } else if (dx < 0) {
       final maxCanvasCanMove = _displayOriginX - r.left.roundToDouble();
-      tryMoveCanvasX = _x + dx < cx && maxCanvasCanMove < 0;
+      tryMoveCanvasX = startX + dx < cx && maxCanvasCanMove < 0;
       if (tryMoveCanvasX) {
         dx = max(dx, maxCanvasCanMove);
       } else {
-        final maxCursorCanMove = r.left - _x;
+        final maxCursorCanMove = r.left - startX;
         dx = max(dx, maxCursorCanMove);
       }
     }
     var tryMoveCanvasY = false;
     if (dy > 0) {
       final mayCanvasCanMove = _displayOriginY +
-          (displayRect?.height ?? 720) -
+          displayRect.height -
           r.bottom.roundToDouble();
-      tryMoveCanvasY = _y + dy > cy && mayCanvasCanMove > 0;
+      tryMoveCanvasY = startY + dy > cy && mayCanvasCanMove > 0;
       if (tryMoveCanvasY) {
         dy = min(dy, mayCanvasCanMove);
       } else {
-        final mayCursorCanMove = r.bottom - _y;
+        final mayCursorCanMove = r.bottom - startY;
         dy = min(dy, mayCursorCanMove);
       }
     } else if (dy < 0) {
       final mayCanvasCanMove = _displayOriginY - r.top.roundToDouble();
-      tryMoveCanvasY = _y + dy < cy && mayCanvasCanMove < 0;
+      tryMoveCanvasY = startY + dy < cy && mayCanvasCanMove < 0;
       if (tryMoveCanvasY) {
         dy = max(dy, mayCanvasCanMove);
       } else {
-        final mayCursorCanMove = r.top - _y;
+        final mayCursorCanMove = r.top - startY;
         dy = max(dy, mayCursorCanMove);
       }
     }
 
-    if (dx == 0 && dy == 0) return;
+    if (dx == 0 && dy == 0 && startX == _x && startY == _y) return;
 
     Point<double>? newPos;
-    final rect = parent.target?.ffiModel.rect;
-    if (rect == null) {
-      // unreachable
-      return;
-    }
     newPos = InputModel.getPointInRemoteRect(
         false,
         parent.target?.ffiModel.pi.platform,
         kPointerEventKindMouse,
         kMouseEventTypeDefault,
-        _x + dx,
-        _y + dy,
-        rect,
+        startX + dx,
+        startY + dy,
+        displayRect,
         buttons: kPrimaryButton);
     if (newPos == null) {
       return;
     }
-    dx = newPos.x - _x;
-    dy = newPos.y - _y;
+    dx = newPos.x - startX;
+    dy = newPos.y - startY;
     _x = newPos.x;
     _y = newPos.y;
     if (tryMoveCanvasX && dx != 0) {
@@ -5431,7 +5473,8 @@ class CursorModel with ChangeNotifier {
 
   clear() {
     _x = -10000;
-    _x = -10000;
+    _y = -10000;
+    _blockEvents = false;
     _image = null;
     _firstUpdateMouseTime = null;
     gotMouseControl = true;
@@ -6264,6 +6307,8 @@ class FFI {
   void _clearClosedModels() {
     ffiModel.clear();
     canvasModel.clear();
+    inputModel.adaptiveHandoffInputGuarded = false;
+    inputModel.keyboardInputAllowed = true;
     inputModel.resetModifiers();
     // Dispose relative mouse mode resources to ensure cursor is restored
     inputModel.disposeRelativeMouseMode();

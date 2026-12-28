@@ -4152,7 +4152,85 @@ void main() {
         controller.dispose();
       }
     });
+
+    test(
+        'CursorModel.sanitizeRemoteCursorPosition anchors sentinel and clamps stale out-of-bounds coordinates',
+        () {
+      const shrunkDisplay = Rect.fromLTWH(0, 0, 1352, 878);
+
+      // Uninitialized sentinel from CursorModel.clear() anchors to visible center.
+      final fromSentinel = CursorModel.sanitizeRemoteCursorPosition(
+        const Offset(-10000, -10000),
+        shrunkDisplay,
+        visibleCenter: const Offset(676, 439),
+        peerPlatform: kPeerPlatformMacOS,
+      );
+      expect(fromSentinel, const Offset(676, 439));
+
+      // Stale cursor from 3024x1964 after resolution shrinks to 1352x878 clamps inside display.
+      final fromHigherRes = CursorModel.sanitizeRemoteCursorPosition(
+        const Offset(2000, 1200),
+        shrunkDisplay,
+        visibleCenter: const Offset(676, 439),
+        peerPlatform: kPeerPlatformMacOS,
+      );
+      expect(fromHigherRes, const Offset(1351, 877));
+      expect(
+        InputModel.getPointInRemoteRect(
+          false,
+          kPeerPlatformMacOS,
+          kPointerEventKindMouse,
+          kMouseEventTypeDefault,
+          fromHigherRes.dx - 20,
+          fromHigherRes.dy - 10,
+          shrunkDisplay,
+        ),
+        isNotNull,
+      );
+
+      // Stale cursor from negative-origin secondary monitor (-1920, -98) clamps onto primary (0, 0).
+      final fromSecondaryMonitor = CursorModel.sanitizeRemoteCursorPosition(
+        const Offset(-960, 400),
+        shrunkDisplay,
+        visibleCenter: const Offset(676, 439),
+        peerPlatform: kPeerPlatformMacOS,
+      );
+      expect(fromSecondaryMonitor, const Offset(0, 400));
+
+      // In-bounds cursor stays untouched.
+      final inBounds = CursorModel.sanitizeRemoteCursorPosition(
+        const Offset(500, 300),
+        shrunkDisplay,
+        visibleCenter: const Offset(676, 439),
+        peerPlatform: kPeerPlatformMacOS,
+      );
+      expect(inBounds, const Offset(500, 300));
+    });
+
+    test('CursorModel.clear resets both x and y sentinels and unblocks events',
+        () {
+      final ffi = _FakeCursorFfi();
+      final cursor = CursorModel(WeakReference(ffi));
+      cursor.moveLocal(200, 350);
+      cursor.blockEvents = true;
+      expect(cursor.shouldBlock(10, 10), isTrue);
+
+      cursor.clear();
+      expect(cursor.offset, const Offset(-10000, -10000));
+      expect(cursor.shouldBlock(10, 10), isFalse);
+    });
   });
+}
+
+class _FakeCursorFfi extends Fake implements FFI {
+  @override
+  final common.SessionID sessionId = const Uuid().v4obj();
+
+  @override
+  late final FfiModel ffiModel = FfiModel(WeakReference(this));
+
+  @override
+  late final CanvasModel canvasModel = CanvasModel(WeakReference(this));
 }
 
 class _NoopPainter extends CustomPainter {

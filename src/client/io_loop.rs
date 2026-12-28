@@ -537,15 +537,16 @@ impl<T: InvokeUiSession> Remote<T> {
         .await
         {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
-                if self.is_superseded_round() {
-                    self.handle_disconnected(round);
-                    return;
-                }
-                self.handler
+                if !self
+                    .handler
                     .connection_round_state
                     .lock()
                     .unwrap()
-                    .set_connected();
+                    .set_connected(round)
+                {
+                    self.handle_disconnected(round);
+                    return;
+                }
                 let is_secured = peer.is_secured();
                 let trust = crate::trusted_devices::client::Session::new(
                     &self.handler.lc.read().unwrap(),
@@ -998,14 +999,6 @@ impl<T: InvokeUiSession> Remote<T> {
         while let Ok(d) = self.receiver.try_recv() {
             self.drain_kapi_enroll_secret_on_disconnect(d);
         }
-        #[cfg(all(feature = "flutter", target_os = "android"))]
-        for &display in self.video_threads.keys() {
-            let surface_handle = self
-                .handler
-                .ui_handler
-                .get_mobile_gpu_surface_handle(display);
-            crate::mobile_video::clear_async_render_metrics(surface_handle);
-        }
         // set_disconnected_ok is used to check if new connection round is started.
         let _set_disconnected_ok = self
             .handler
@@ -1013,6 +1006,16 @@ impl<T: InvokeUiSession> Remote<T> {
             .lock()
             .unwrap()
             .set_disconnected(round);
+        #[cfg(all(feature = "flutter", target_os = "android"))]
+        if _set_disconnected_ok {
+            for &display in self.video_threads.keys() {
+                let surface_handle = self
+                    .handler
+                    .ui_handler
+                    .get_mobile_gpu_surface_handle(display);
+                crate::mobile_video::clear_async_render_metrics(surface_handle);
+            }
+        }
 
         #[cfg(not(target_os = "ios"))]
         if self.handler.is_default() && _set_disconnected_ok {
@@ -1802,6 +1805,26 @@ impl<T: InvokeUiSession> Remote<T> {
                             &req_id,
                             crate::kapi_privacy_guard::ERR_REMOTE_UNLOCK_SESSION_NOT_CONNECTED,
                         );
+                    }
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    if self.is_connected && is_fatal_ui_send_error(&err) {
+                        log::warn!(
+                            "Mobile send failed on active session, triggering reconnect: {err}"
+                        );
+                        if !self.is_superseded_round() {
+                            crate::common::reset_network_caches_and_retest();
+                            #[cfg(feature = "flutter")]
+                            self.handler.msgbox(
+                                "restarting-show",
+                                "Connecting...",
+                                "Connection in progress. Please wait.",
+                                "",
+                            );
+                            #[cfg(not(feature = "flutter"))]
+                            self.handler
+                                .msgbox("error", "Connection Error", "Timeout", "");
+                        }
+                        return false;
                     }
                     allow_err!(Err::<(), _>(err));
                 }
@@ -4089,6 +4112,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let round_state = self.handler.connection_round_state.clone();
         crate::client::start_video_thread(
             self.handler.clone(),
+            round,
             display,
             video_receiver,
             video_queue,
@@ -4606,9 +4630,52 @@ fn coalesce_queued_ui_data(
     (first, pending)
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn is_fatal_ui_send_error(err: &hbb_common::anyhow::Error) -> bool {
+    if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+        if matches!(io_err.kind(), std::io::ErrorKind::InvalidInput) {
+            return false;
+        }
+        if io_err.kind() == std::io::ErrorKind::TimedOut
+            && io_err.to_string() == "WebRTC send gate timeout"
+        {
+            return false;
+        }
+        return true;
+    }
+    true
+}
+
 #[cfg(test)]
 mod input_coalesce_tests {
     use super::*;
+
+    #[test]
+    fn fatal_ui_send_error_classifies_transport_failures_vs_overflow() {
+        let overflow = hbb_common::anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Overflow",
+        ));
+        assert!(!is_fatal_ui_send_error(&overflow));
+
+        let gate_timeout = hbb_common::anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "WebRTC send gate timeout",
+        ));
+        assert!(!is_fatal_ui_send_error(&gate_timeout));
+
+        let broken_pipe = hbb_common::anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "broken pipe",
+        ));
+        assert!(is_fatal_ui_send_error(&broken_pipe));
+
+        let send_timeout = hbb_common::anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "WebRTC send timeout",
+        ));
+        assert!(is_fatal_ui_send_error(&send_timeout));
+    }
 
     fn mouse_msg(mask: i32, x: i32, y: i32) -> Data {
         let mut msg = Message::new();

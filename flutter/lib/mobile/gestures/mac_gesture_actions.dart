@@ -418,8 +418,14 @@ class FfiMacGestureActionSink implements MacGestureActionSink {
     if (!ffi.imageModel.hasFrame || display == null) return;
     final canvas = ffi.canvasModel;
     final visible = cursor.getVisibleRect();
-    final position = cursor.offset;
-    final origin = position - Offset(cursor.x, cursor.y);
+    final rawPosition = cursor.offset;
+    final origin = rawPosition - Offset(cursor.x, cursor.y);
+    final position = CursorModel.sanitizeRemoteCursorPosition(
+      rawPosition,
+      display,
+      visibleCenter: visible.center,
+      peerPlatform: ffi.ffiModel.pi.platform,
+    );
 
     (double, bool) constrainAxis(double step, double pos, double visibleStart,
         double visibleEnd, double displayStart, double displayExtent) {
@@ -440,7 +446,7 @@ class FfiMacGestureActionSink implements MacGestureActionSink {
         visible.left, visible.right, origin.dx, display.width);
     final (dy, panY) = constrainAxis(delta.dy / canvas.scale, position.dy,
         visible.top, visible.bottom, origin.dy, display.height);
-    if (dx == 0 && dy == 0) return;
+    if (dx == 0 && dy == 0 && position == rawPosition) return;
     final target = InputModel.getPointInRemoteRect(
         false, ffi.ffiModel.pi.platform, kPointerEventKindMouse,
         kMouseEventTypeDefault, position.dx + dx, position.dy + dy, display);

@@ -180,8 +180,13 @@ impl ConnectionRoundState {
         self.round
     }
 
-    pub fn set_connected(&mut self) {
-        self.state = ConnectionState::Connected;
+    pub fn set_connected(&mut self, round: u32) -> bool {
+        if self.closed || self.is_round_gt(round) {
+            false
+        } else {
+            self.state = ConnectionState::Connected;
+            true
+        }
     }
 
     pub fn set_logged_in(&mut self, round: u32) -> bool {
@@ -1382,18 +1387,68 @@ impl<T: InvokeUiSession> Session<T> {
         }
     }
 
-    pub fn reconnect(&self, force_relay: bool) {
+    pub fn start_initial_round(&self) -> Option<u32> {
+        self.start_initial_round_with(|cloned, round| {
+            std::thread::spawn(move || {
+                io_loop(cloned, round);
+            })
+        })
+    }
+
+    pub(crate) fn start_initial_round_with<F>(&self, spawn_round: F) -> Option<u32>
+    where
+        F: FnOnce(Session<T>, u32) -> std::thread::JoinHandle<()>,
+    {
+        let mut state = self.connection_round_state.lock().unwrap();
+        if state.is_closed() {
+            return None;
+        }
+        let mut thread_lock = self.thread.lock().unwrap();
+        if thread_lock.is_some() {
+            return None;
+        }
+        let round = state.new_round();
+        let cloned = self.clone();
+        *thread_lock = Some(spawn_round(cloned, round));
+        Some(round)
+    }
+
+    pub(crate) fn install_sender_for_round(
+        &self,
+        round: u32,
+        sender: mpsc::UnboundedSender<Data>,
+    ) -> bool {
+        let state = self.connection_round_state.lock().unwrap();
+        if state.is_closed() || state.is_round_gt(round) {
+            return false;
+        }
+        *self.sender.write().unwrap() = Some(sender);
+        true
+    }
+
+    pub fn reconnect(&self, force_relay: bool) -> bool {
+        self.reconnect_with(force_relay, |cloned, round| {
+            std::thread::spawn(move || {
+                io_loop(cloned, round);
+            })
+        })
+    }
+
+    pub(crate) fn reconnect_with<F>(&self, force_relay: bool, spawn_round: F) -> bool
+    where
+        F: FnOnce(Session<T>, u32) -> std::thread::JoinHandle<()>,
+    {
         // 1. If current session is closed or connecting, do not reconnect.
         // 2. If the connection is established, send `Data::Close`.
         // 3. If the connection is disconnected, do nothing.
         let mut connection_round_state_lock = self.connection_round_state.lock().unwrap();
         if connection_round_state_lock.is_closed() {
-            return;
+            return false;
         }
         let mut should_close_prev = false;
         if self.thread.lock().unwrap().is_some() {
             match connection_round_state_lock.state {
-                ConnectionState::Connecting => return,
+                ConnectionState::Connecting => return false,
                 ConnectionState::Connected => should_close_prev = true,
                 ConnectionState::Disconnected => {}
             }
@@ -1410,6 +1465,10 @@ impl<T: InvokeUiSession> Session<T> {
         if self.is_default() {
             crate::flutter::update_text_clipboard_required();
         }
+        // Reset per-round renderer/decoder state strictly after advancing the round
+        // (so any retiring video thread stops decoding) and strictly before spawning
+        // the replacement round (so its PeerInfo cannot race ahead).
+        self.ui_handler.on_reconnect_started();
 
         let cloned = self.clone();
 
@@ -1425,9 +1484,8 @@ impl<T: InvokeUiSession> Session<T> {
         let mut lock = self.thread.lock().unwrap();
         // No need to join the previous thread, because it will exit automatically.
         // And the previous thread will not change important states.
-        *lock = Some(std::thread::spawn(move || {
-            io_loop(cloned, round);
-        }));
+        *lock = Some(spawn_round(cloned, round));
+        true
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -1438,10 +1496,13 @@ impl<T: InvokeUiSession> Session<T> {
         {
             return false;
         }
-        if self.thread.lock().unwrap().is_some()
-            && matches!(connection_round_state_lock.state, ConnectionState::Connecting)
-        {
-            return false;
+        let mut should_close_prev = false;
+        if self.thread.lock().unwrap().is_some() {
+            match connection_round_state_lock.state {
+                ConnectionState::Connecting => return false,
+                ConnectionState::Connected => should_close_prev = true,
+                ConnectionState::Disconnected => {}
+            }
         }
         {
             let mut lc = self.lc.write().unwrap();
@@ -1451,17 +1512,16 @@ impl<T: InvokeUiSession> Session<T> {
             lc.wss_relay_failover_tried = true;
             lc.transient_wss_relay_failover = true;
         }
-        if self.thread.lock().unwrap().is_some()
-            && matches!(connection_round_state_lock.state, ConnectionState::Connected)
-        {
+        let round = connection_round_state_lock.new_round();
+        if should_close_prev {
             self.send(Data::Close);
         }
-        let round = connection_round_state_lock.new_round();
         drop(connection_round_state_lock);
         #[cfg(all(feature = "flutter", not(target_os = "ios")))]
         if self.is_default() {
             crate::flutter::update_text_clipboard_required();
         }
+        self.ui_handler.on_reconnect_started();
 
         let cloned = self.clone();
         self.lc
@@ -1948,6 +2008,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn handle_screenshot_resp(&self, sid: String, msg: String);
     fn handle_terminal_response(&self, response: TerminalResponse);
     fn push_custom_event(&self, _name: &str, _fields: &[(&str, &str)]) {}
+    fn on_reconnect_started(&self) {}
 }
 
 impl<T: InvokeUiSession> Deref for Session<T> {
@@ -2237,15 +2298,11 @@ impl<T: InvokeUiSession> Session<T> {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
-    if handler.is_closed() {
-        return;
-    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let (sender, receiver) = mpsc::unbounded_channel::<Data>();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
-    *handler.sender.write().unwrap() = Some(sender.clone());
-    if handler.is_closed() {
+    if !handler.install_sender_for_round(round, sender.clone()) {
         return;
     }
     let token = LocalConfig::get_option("access_token");
@@ -2407,7 +2464,7 @@ mod text_clipboard_tests {
         assert!(!state.set_logged_in(r1));
         assert!(!state.is_logged_in());
 
-        state.set_connected();
+        assert!(state.set_connected(r1));
         assert!(state.is_connected());
         assert!(!state.is_logged_in());
 
@@ -2417,7 +2474,9 @@ mod text_clipboard_tests {
         let r2 = state.new_round();
         assert!(!state.is_logged_in());
         assert!(!state.set_disconnected(r1));
-        state.set_connected();
+        assert!(!state.set_connected(r1));
+        assert!(!state.is_connected());
+        assert!(state.set_connected(r2));
         assert!(!state.set_logged_in(r1));
         assert!(state.set_logged_in(r2));
         assert!(state.is_logged_in());
@@ -2426,9 +2485,10 @@ mod text_clipboard_tests {
         assert!(!state.is_logged_in());
 
         let r3 = state.new_round();
-        state.set_connected();
+        assert!(state.set_connected(r3));
         assert!(state.set_logged_in(r3));
         state.mark_closed();
+        assert!(!state.set_connected(r3));
         assert!(!state.is_logged_in());
         assert!(!state.set_logged_in(r3));
     }
@@ -2499,7 +2559,7 @@ mod text_clipboard_tests {
 
         // Not logged in yet (even after TCP transport connects).
         let r1 = session.connection_round_state.lock().unwrap().new_round();
-        session.connection_round_state.lock().unwrap().set_connected();
+        assert!(session.connection_round_state.lock().unwrap().set_connected(r1));
         assert!(!session.is_text_clipboard_ready());
         assert!(!session.send_text_clipboard("pre-login".to_owned()));
         assert_eq!(session.text_clipboard_sent_seq.load(Ordering::SeqCst), 0);
@@ -2619,7 +2679,7 @@ mod text_clipboard_tests {
         let mut state = ConnectionRoundState::default();
         let r1 = state.new_round();
         assert!(!state.is_silent_handover_eligible());
-        state.set_connected();
+        assert!(state.set_connected(r1));
         assert!(!state.set_silent_handover_eligible(r1, true));
         assert!(state.set_logged_in(r1));
         assert!(!state.is_silent_handover_eligible());
@@ -2633,7 +2693,7 @@ mod text_clipboard_tests {
         assert!(!state.is_silent_handover_eligible());
         assert!(!state.set_silent_handover_eligible(r1, true));
 
-        state.set_connected();
+        assert!(state.set_connected(r2));
         assert!(state.set_logged_in(r2));
         assert!(state.set_silent_handover_eligible(r2, true));
         assert!(state.is_silent_handover_eligible());
@@ -2643,5 +2703,124 @@ mod text_clipboard_tests {
         assert!(!state.is_silent_handover_eligible());
         state.mark_closed();
         assert!(!state.is_silent_handover_eligible());
+    }
+
+    #[cfg(any(
+        feature = "flutter",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    #[test]
+    fn install_sender_for_round_blocks_stale_round_overwrite_and_preserves_live_input_channel() {
+        #[cfg(feature = "flutter")]
+        type TestHandler = crate::flutter::FlutterHandler;
+        #[cfg(not(feature = "flutter"))]
+        type TestHandler = crate::ui::remote::SciterHandler;
+
+        let session: Session<TestHandler> = Session::default();
+        let r1 = session.connection_round_state.lock().unwrap().new_round();
+        let r2 = session.connection_round_state.lock().unwrap().new_round();
+
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<Data>();
+        assert!(session.install_sender_for_round(r2, tx2));
+
+        // A delayed older round entering io_loop after round 2 must NOT overwrite
+        // `session.sender` with a dead channel whose receiver will be dropped.
+        let (tx1, rx1) = mpsc::unbounded_channel::<Data>();
+        assert!(!session.install_sender_for_round(r1, tx1));
+        drop(rx1);
+
+        session.send(Data::Close);
+        assert!(matches!(rx2.try_recv(), Ok(Data::Close)));
+
+        // Closed sessions must also refuse sender installation.
+        session.close();
+        let (tx3, _rx3) = mpsc::unbounded_channel::<Data>();
+        assert!(!session.install_sender_for_round(r2, tx3));
+    }
+
+    #[cfg(any(
+        feature = "flutter",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    #[test]
+    fn start_initial_round_tracks_thread_so_first_reconnect_guards_connecting_and_closes_prev() {
+        #[cfg(feature = "flutter")]
+        type TestHandler = crate::flutter::FlutterHandler;
+        #[cfg(not(feature = "flutter"))]
+        type TestHandler = crate::ui::remote::SciterHandler;
+
+        let session: Session<TestHandler> = Session::default();
+        let mut spawned_rounds = Vec::new();
+        let r1 = session
+            .start_initial_round_with(|_, round| {
+                spawned_rounds.push(round);
+                std::thread::spawn(|| {})
+            })
+            .expect("initial round should start");
+        assert_eq!(r1, 1);
+        assert_eq!(spawned_rounds, vec![1]);
+        assert!(session.thread.lock().unwrap().is_some());
+
+        // While round 1 is still Connecting, reconnect must be ignored (no concurrent round)
+        // and must NOT arm drop_frames_until_peer_info via on_reconnect_started.
+        let mut reconnect_spawned = false;
+        assert!(!session.reconnect_with(false, |_, _| {
+            reconnect_spawned = true;
+            std::thread::spawn(|| {})
+        }));
+        assert!(!reconnect_spawned);
+        #[cfg(feature = "flutter")]
+        assert!(!session
+            .ui_handler
+            .drop_frames_until_peer_info
+            .load(Ordering::Acquire));
+        assert_eq!(
+            session.connection_round_state.lock().unwrap().current_round(),
+            r1
+        );
+
+        // Once round 1 is Connected, reconnect must advance round, send Data::Close to round 1,
+        // and invoke on_reconnect_started() to reset decoder/frame gate for the new round.
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<Data>();
+        assert!(session.install_sender_for_round(r1, tx1));
+        assert!(session
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .set_connected(r1));
+
+        let mut r2_seen = None;
+        assert!(session.reconnect_with(false, |_, round| {
+            r2_seen = Some(round);
+            std::thread::spawn(|| {})
+        }));
+        assert_eq!(r2_seen, Some(2));
+        assert!(matches!(rx1.try_recv(), Ok(Data::Close)));
+        #[cfg(feature = "flutter")]
+        assert!(session
+            .ui_handler
+            .drop_frames_until_peer_info
+            .load(Ordering::Acquire));
+
+        // Reconnect while round 2 is Connecting must also be ignored without re-arming reset.
+        #[cfg(feature = "flutter")]
+        session
+            .ui_handler
+            .drop_frames_until_peer_info
+            .store(false, Ordering::Release);
+        assert!(!session.reconnect_with(false, |_, _| {
+            panic!("reconnect must not spawn while already Connecting");
+        }));
+        #[cfg(feature = "flutter")]
+        assert!(!session
+            .ui_handler
+            .drop_frames_until_peer_info
+            .load(Ordering::Acquire));
+
+        // After session is closed, reconnect must return false.
+        session.close();
+        assert!(!session.reconnect_with(false, |_, _| {
+            panic!("reconnect must not spawn after close");
+        }));
     }
 }

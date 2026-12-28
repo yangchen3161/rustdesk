@@ -906,6 +906,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     MobileNetworkReadiness.instance.addListener(_onMobileNetworkPathChanged);
 
     inputModel.keyboardInputAllowed = true;
+    inputModel.adaptiveHandoffInputGuarded = false;
+    isSpecialHoldDragActive = false;
+    gFFI.cursorModel.blockEvents = false;
 
     // Wayland sessions may use clipboard-based text input on the controlled side.
     // Require explicit user confirmation before allowing soft-keyboard and
@@ -936,6 +939,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _keepaliveResumeReconnect?.dispose();
     _keepaliveResumeReconnect = null;
     inputModel.adaptiveHandoffInputGuarded = false;
+    isSpecialHoldDragActive = false;
     for (final worker in _keepaliveWorkers) {
       worker.dispose();
     }
