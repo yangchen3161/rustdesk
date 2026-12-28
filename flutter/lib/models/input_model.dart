@@ -1916,6 +1916,46 @@ class InputModel {
       await run;
       return;
     }
+    // On Linux servers, `press: true` on a modifier key evaluates `is_press = false`
+    // and only dispatches key-up. Send explicit down + release for standalone
+    // modifier taps so Windows, Linux, and legacy macOS hosts all register them.
+    if (!alt &&
+        !ctrl &&
+        !shift &&
+        !command &&
+        kMacStandaloneModifierKeyNames.contains(name)) {
+      var sentDown = false;
+      try {
+        await bind.sessionInputKey(
+          sessionId: sessionId,
+          name: name,
+          down: true,
+          press: false,
+          alt: false,
+          ctrl: false,
+          shift: false,
+          command: false,
+        );
+        sentDown = true;
+        await Future<void>.delayed(const Duration(milliseconds: 15));
+      } finally {
+        if (sentDown) {
+          try {
+            await bind.sessionInputKey(
+              sessionId: sessionId,
+              name: name,
+              down: false,
+              press: false,
+              alt: false,
+              ctrl: false,
+              shift: false,
+              command: false,
+            );
+          } catch (_) {}
+        }
+      }
+      return;
+    }
     // Legacy mode ignores or releases Shift on printable Key::Chr events across
     // Windows, Linux, and macOS. Convert Shift-only ANSI keys to their shifted
     // character so `Shift + letter/digit/symbol` works reliably everywhere.
@@ -3359,9 +3399,17 @@ const Map<String, int> kMacVirtualKeyUsbHidCodes = {
   'Meta': kUsbHidCommandLeft,
 };
 
+const Set<String> kMacStandaloneModifierKeyNames = {
+  'VK_CONTROL',
+  'VK_SHIFT',
+  'VK_MENU',
+  'Meta',
+};
+
 /// Unmodified keys that still require `KeyboardMode::Map` on macOS because
-/// Legacy `enigo` either drops them (`VK_INSERT`/`VK_SCROLL`/`VK_PAUSE`) or
-/// strips `SecondaryFn | NumericPad` flags (F-keys, navigation, arrows).
+/// Legacy `enigo` either drops them (`VK_INSERT`/`VK_SCROLL`/`VK_PAUSE`),
+/// strips `SecondaryFn | NumericPad` flags (F-keys, navigation, arrows), or
+/// posts standalone modifiers without hardware modifier flags.
 const Set<String> kMacMapUnmodifiedRequiredKeys = {
   'VK_F1',
   'VK_F2',
@@ -3388,6 +3436,7 @@ const Set<String> kMacMapUnmodifiedRequiredKeys = {
   'VK_RIGHT',
   'VK_UP',
   'VK_DOWN',
+  ...kMacStandaloneModifierKeyNames,
 };
 
 const Map<String, String> _kLegacyShiftedKeyNames = {

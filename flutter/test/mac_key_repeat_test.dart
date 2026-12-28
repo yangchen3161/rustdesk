@@ -855,14 +855,15 @@ void main() {
     });
 
     testWidgets(
-        'Page 2 arrow & Del keys repeat steadily, respecting one-shot vs locked combo modifiers',
+        'Page 2 arrow & Del keys repeat steadily, respecting single-key vs locked combo modifiers',
         (tester) async {
       _configurePhoneViewport(tester);
       final sink = _TestSink();
       await tester.pumpWidget(_buildPanelHarness(sink: sink));
       await _swipeToPage2(tester);
 
-      // 1. One-shot Shift + hold ◀: press #1 sends Shift+VK_LEFT, repeats send plain VK_LEFT.
+      // 1. Single-key mode (comboMode unchecked): tapping Shift sends standalone
+      //    VK_SHIFT without latching, so holding ◀ sends plain VK_LEFT repeats.
       await tester.tap(find.text('Shift'));
       await tester.pump();
 
@@ -872,7 +873,7 @@ void main() {
       await g1.up();
       await tester.pump();
 
-      expect(sink.combos, ['Shift+VK_LEFT', 'VK_LEFT', 'VK_LEFT', 'VK_LEFT']);
+      expect(sink.combos, ['VK_SHIFT', 'VK_LEFT', 'VK_LEFT', 'VK_LEFT', 'VK_LEFT']);
 
       // 2. Locked combo mode + Shift + hold ◀: all ticks preserve Shift+VK_LEFT.
       sink.combos.clear();

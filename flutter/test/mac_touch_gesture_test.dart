@@ -1337,12 +1337,26 @@ void main() {
       expect(find.text('⌘'), findsOneWidget);
       expect(find.text('Q'), findsOneWidget);
 
-      // Tap Cmd then C -> Cmd+VK_C.
+      // With 组合键模式 unchecked (default), tapping ⌘ sends standalone Meta
+      // without latching, so tapping C afterwards sends plain VK_C.
       await tester.tap(find.text('⌘'));
       await tester.pump();
       await tester.tap(find.text('C'));
       await tester.pump();
-      expect(sink.combos, ['Cmd+VK_C']);
+      expect(sink.combos, ['Meta', 'VK_C']);
+
+      // Checking 组合键模式 latches modifiers for combos until unchecked.
+      await tester.tap(find.byKey(const ValueKey('mac-kb-combo-toggle')));
+      await tester.pump();
+      await tester.tap(find.text('⌘'));
+      await tester.pump();
+      await tester.tap(find.text('C'));
+      await tester.pump();
+      expect(sink.combos, ['Meta', 'VK_C', 'Cmd+VK_C']);
+
+      // Unchecking 组合键模式 releases latched modifiers.
+      await tester.tap(find.byKey(const ValueKey('mac-kb-combo-toggle')));
+      await tester.pump();
 
       // Swipe left on PageView to Page 2 (Esc / F1-F12 / inverted-T arrows).
       await tester.drag(find.byType(PageView), const Offset(-320, 0));
@@ -1355,12 +1369,89 @@ void main() {
       await tester.pump();
       await tester.tap(find.text('▲'));
       await tester.pump();
-      expect(sink.combos, ['Cmd+VK_C', 'VK_ESCAPE', 'VK_UP']);
+      expect(sink.combos, ['Meta', 'VK_C', 'Cmd+VK_C', 'VK_ESCAPE', 'VK_UP']);
 
       // Close via header X button.
       await tester.tap(find.byKey(const ValueKey('mac-keyboard-close-btn')));
       await tester.pump();
       expect(closeCount, 1);
+    });
+
+    testWidgets(
+        'PC keyboard modifier keys stay single-key in portrait and landscape unless combo mode is checked',
+        (tester) async {
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+      for (final viewport in const [Size(390, 844), Size(844, 390)]) {
+        tester.view.physicalSize = viewport;
+        tester.view.devicePixelRatio = 1.0;
+
+        final sink = _RecordingSink();
+        final ctrl = MacVirtualKeyboardController();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Align(
+                alignment: Alignment.bottomCenter,
+                child: MacKeyboardPanel(
+                  activeTab: MacKeyboardTab.pcKeyboard,
+                  controller: ctrl,
+                  sink: sink,
+                  peerPlatform: kPeerPlatformMacOS,
+                  onSelectTab: (_) {},
+                  onClose: () {},
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(ctrl.comboMode, isFalse);
+        await tester.tap(find.text('Control'));
+        await tester.tap(find.text('Shift'));
+        await tester.tap(find.text('Option'));
+        await tester.tap(find.text('⌘'));
+        await tester.tap(find.text('A'));
+        await tester.pump();
+
+        expect(ctrl.hasAnyModifier, isFalse);
+        expect(
+          sink.combos,
+          ['VK_CONTROL', 'VK_SHIFT', 'VK_MENU', 'Meta', 'VK_A'],
+        );
+
+        // Checking combo mode enables latching across modifiers.
+        sink.combos.clear();
+        await tester.tap(find.byKey(const ValueKey('mac-kb-combo-toggle')));
+        await tester.pump();
+        expect(ctrl.comboMode, isTrue);
+
+        await tester.tap(find.text('Shift'));
+        await tester.tap(find.text('⌘'));
+        await tester.pump();
+        expect(sink.combos, isEmpty);
+        expect(ctrl.shift, isTrue);
+        expect(ctrl.command, isTrue);
+
+        await tester.tap(find.text('A'));
+        await tester.pump();
+        expect(sink.combos, ['Shift+Cmd+VK_A']);
+        expect(ctrl.shift, isTrue);
+        expect(ctrl.command, isTrue);
+
+        // Unchecking combo mode releases all latched modifiers.
+        await tester.tap(find.byKey(const ValueKey('mac-kb-combo-toggle')));
+        await tester.pump();
+        expect(ctrl.comboMode, isFalse);
+        expect(ctrl.hasAnyModifier, isFalse);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        ctrl.dispose();
+      }
     });
 
     testWidgets(
@@ -3348,6 +3439,53 @@ void main() {
           command: false,
         ),
         const [(0x6A, true), (0x6A, false)],
+      );
+
+      // Standalone modifiers also use Map mode so macOS receives genuine
+      // hardware FlagsChanged down+up (e.g. Shift IME toggle, Option/Command tap).
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_CONTROL',
+          alt: false,
+          ctrl: false,
+          shift: false,
+          command: false,
+        ),
+        const [(0xE0, true), (0xE0, false)],
+      );
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_SHIFT',
+          alt: false,
+          ctrl: false,
+          shift: false,
+          command: false,
+        ),
+        const [(0xE1, true), (0xE1, false)],
+      );
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'VK_MENU',
+          alt: false,
+          ctrl: false,
+          shift: false,
+          command: false,
+        ),
+        const [(0xE2, true), (0xE2, false)],
+      );
+      expect(
+        resolveMacMapShortcutHidSequence(
+          peerPlatform: kPeerPlatformMacOS,
+          vkName: 'Meta',
+          alt: false,
+          ctrl: false,
+          shift: false,
+          command: false,
+        ),
+        const [(0xE3, true), (0xE3, false)],
       );
 
       // Plain unmodified ASCII keys stay on Legacy (so macOS Chinese IME does not hijack them)

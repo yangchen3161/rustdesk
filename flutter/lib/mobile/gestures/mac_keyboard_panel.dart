@@ -17,6 +17,19 @@ enum MacKeyboardTab {
   pcKeyboard,
 }
 
+/// Modifier keys on the virtual PC keyboard that either fire as standalone
+/// single keys (when [MacVirtualKeyboardController.comboMode] is false) or
+/// latch for key/mouse combos (when `comboMode` is true).
+enum MacVirtualModifierKey {
+  ctrl('VK_CONTROL'),
+  shift('VK_SHIFT'),
+  option('VK_MENU'),
+  command('Meta');
+
+  final String vkName;
+  const MacVirtualModifierKey(this.vkName);
+}
+
 /// Pure, unit-testable modifier & combo state machine for the Mac virtual keyboard.
 class MacVirtualKeyboardController extends ChangeNotifier {
   bool comboMode = false;
@@ -69,6 +82,47 @@ class MacVirtualKeyboardController extends ChangeNotifier {
   void toggleCommand() {
     command = !command;
     notifyListeners();
+  }
+
+  /// Handles tapping a modifier button on the virtual PC keyboard.
+  ///
+  /// When [comboMode] is false (default single-key mode), tapping a modifier
+  /// sends it immediately as a standalone key press without latching.
+  /// When [comboMode] is true, tapping latches/toggles the modifier for
+  /// subsequent key combos, repeats, or mouse actions until unchecked.
+  Future<void> tapModifierKey(
+    MacGestureActionSink sink,
+    MacVirtualModifierKey modifier, {
+    bool haptic = true,
+  }) async {
+    if (comboMode) {
+      if (haptic) {
+        sink.triggerHaptic(MacHapticType.selection);
+      }
+      switch (modifier) {
+        case MacVirtualModifierKey.ctrl:
+          toggleCtrl();
+          break;
+        case MacVirtualModifierKey.shift:
+          toggleShift();
+          break;
+        case MacVirtualModifierKey.option:
+          toggleOption();
+          break;
+        case MacVirtualModifierKey.command:
+          toggleCommand();
+          break;
+      }
+      return;
+    }
+
+    if (hasAnyModifier) {
+      clearModifiers();
+    }
+    if (haptic) {
+      sink.triggerHaptic(MacHapticType.selection);
+    }
+    await sink.sendMacCombo(modifier.vkName);
   }
 
   void clearModifiers({bool notify = true}) {
@@ -362,6 +416,11 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
       _currentPage = 0;
       _lastPcLayoutWasLandscape = null;
       _replacePageController(0);
+    } else if (widget.activeTab == MacKeyboardTab.pcKeyboard &&
+        oldWidget.activeTab != MacKeyboardTab.pcKeyboard &&
+        !_ctrl.comboMode &&
+        _ctrl.hasAnyModifier) {
+      _ctrl.clearModifiers(notify: false);
     }
   }
 
@@ -379,6 +438,24 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
   void _pressKey(String vkName) {
     unawaited(_dispatchPanelKey(vkName));
     setState(() {});
+  }
+
+  void _pressModifierKey(MacVirtualModifierKey modifier) {
+    if (_ctrl.comboMode) {
+      unawaited(_ctrl.tapModifierKey(widget.sink, modifier, haptic: false));
+      return;
+    }
+    unawaited(_dispatchStandaloneModifierKey(modifier));
+  }
+
+  Future<void> _dispatchStandaloneModifierKey(
+      MacVirtualModifierKey modifier) async {
+    _inFlightDispatches++;
+    try {
+      await _ctrl.tapModifierKey(widget.sink, modifier, haptic: false);
+    } finally {
+      _inFlightDispatches--;
+    }
   }
 
   @override
@@ -751,22 +828,23 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
                   compactModChip(
                     label: ctrlLabel,
                     active: _ctrl.ctrl,
-                    onTap: () => setState(_ctrl.toggleCtrl),
+                    onTap: () => _pressModifierKey(MacVirtualModifierKey.ctrl),
                   ),
                   compactModChip(
                     label: 'Shift',
                     active: _ctrl.shift,
-                    onTap: () => setState(_ctrl.toggleShift),
+                    onTap: () => _pressModifierKey(MacVirtualModifierKey.shift),
                   ),
                   compactModChip(
                     label: altLabel,
                     active: _ctrl.option,
-                    onTap: () => setState(_ctrl.toggleOption),
+                    onTap: () => _pressModifierKey(MacVirtualModifierKey.option),
                   ),
                   compactModChip(
                     label: metaLabel,
                     active: _ctrl.command,
-                    onTap: () => setState(_ctrl.toggleCommand),
+                    onTap: () =>
+                        _pressModifierKey(MacVirtualModifierKey.command),
                   ),
                 ],
               ),
@@ -1325,22 +1403,22 @@ class _MacKeyboardPanelState extends State<MacKeyboardPanel> {
               _modifierKey(
                 label: ctrlLabel,
                 active: _ctrl.ctrl,
-                onTap: () => setState(_ctrl.toggleCtrl),
+                onTap: () => _pressModifierKey(MacVirtualModifierKey.ctrl),
               ),
               _modifierKey(
                 label: 'Shift',
                 active: _ctrl.shift,
-                onTap: () => setState(_ctrl.toggleShift),
+                onTap: () => _pressModifierKey(MacVirtualModifierKey.shift),
               ),
               _modifierKey(
                 label: altLabel,
                 active: _ctrl.option,
-                onTap: () => setState(_ctrl.toggleOption),
+                onTap: () => _pressModifierKey(MacVirtualModifierKey.option),
               ),
               _modifierKey(
                 label: metaLabel,
                 active: _ctrl.command,
-                onTap: () => setState(_ctrl.toggleCommand),
+                onTap: () => _pressModifierKey(MacVirtualModifierKey.command),
               ),
             ];
           }(),
