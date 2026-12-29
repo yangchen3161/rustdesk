@@ -244,7 +244,59 @@ pub fn load_custom_client() {
     read_custom_client_with_key(raw.trim(), CUSTOM_CLIENT_PK_B64);
 }
 
+fn filter_configured_rendezvous_servers(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let host = part.trim();
+        if host.is_empty() || is_public(host) {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == host) {
+            out.push(host.to_owned());
+        }
+    }
+    out
+}
+
+fn is_explicit_public_rendezvous_server(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && trimmed.split(',').any(|host| is_public(host.trim()))
+}
+
+fn raw_explicit_rendezvous_server() -> String {
+    if let Ok(exe) = config::EXE_RENDEZVOUS_SERVER.read() {
+        if !exe.trim().is_empty() {
+            return exe.trim().to_owned();
+        }
+    }
+    let custom = Config::get_option("custom-rendezvous-server");
+    if !custom.trim().is_empty() {
+        return custom.trim().to_owned();
+    }
+    if let Ok(prod) = config::PROD_RENDEZVOUS_SERVER.read() {
+        if !prod.trim().is_empty() {
+            return prod.trim().to_owned();
+        }
+    }
+    String::new()
+}
+
+pub fn configured_rendezvous_servers() -> Vec<String> {
+    let raw = raw_explicit_rendezvous_server();
+    filter_configured_rendezvous_servers(&raw)
+}
+
+pub fn configured_rendezvous_server() -> String {
+    configured_rendezvous_servers()
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
 pub fn ensure_domestic_ice_servers() {
+    if configured_rendezvous_servers().is_empty() {
+        return;
+    }
     let current = Config::get_option(base::config::keys::OPTION_ICE_SERVERS);
     let trimmed = current.trim();
     if trimmed.is_empty() || trimmed == LEGACY_AUTO_ICE_SERVERS {
@@ -263,7 +315,7 @@ pub fn is_udp_disabled() -> bool {
 }
 
 pub fn using_public_server() -> bool {
-    Config::get_rendezvous_server().contains("rustdesk.com")
+    is_explicit_public_rendezvous_server(&raw_explicit_rendezvous_server())
 }
 
 pub fn get_kcp_cc_enabled() -> bool {
@@ -271,11 +323,7 @@ pub fn get_kcp_cc_enabled() -> bool {
 }
 
 pub async fn get_key(_sync: bool) -> String {
-    let mut key = Config::get_option("key");
-    if key.is_empty() {
-        key = config::RS_PUB_KEY.to_owned();
-    }
-    key
+    Config::get_option("key")
 }
 
 pub fn pk_to_fingerprint(pk: Vec<u8>) -> String {
@@ -395,6 +443,9 @@ pub async fn secure_tcp_required(conn: &mut Stream, key: &str) -> ResultType<()>
 }
 
 pub fn test_nat_type() {
+    if configured_rendezvous_servers().is_empty() {
+        return;
+    }
     std::thread::spawn(|| {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -403,7 +454,7 @@ pub fn test_nat_type() {
             return;
         };
         let _ = rt.block_on(async {
-            let server = Config::get_rendezvous_server();
+            let server = configured_rendezvous_server();
             if server.is_empty() {
                 return;
             }
@@ -454,13 +505,18 @@ pub fn get_api_server(api: String, custom: String) -> String {
     if Config::no_register_device() {
         return String::new();
     }
-    let mut res = if !api.is_empty() {
-        api
+    let api_trimmed = api.trim();
+    let mut res = if !api_trimmed.is_empty() {
+        if is_public(api_trimmed) {
+            String::new()
+        } else {
+            api_trimmed.to_owned()
+        }
     } else {
-        let raw = if !custom.is_empty() {
+        let raw = if !custom.trim().is_empty() {
             custom
         } else {
-            Config::get_rendezvous_server()
+            configured_rendezvous_server()
         };
         let stripped = raw
             .trim()
@@ -585,6 +641,9 @@ pub async fn punch_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static CONFIG_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn punch_magic_bytes_match_rustdesk_wire_protocol() {
@@ -598,6 +657,7 @@ mod tests {
 
     #[test]
     fn custom_client_requires_valid_ed25519_signature_and_applies_settings() {
+        let _guard = CONFIG_TEST_LOCK.lock().unwrap();
         let _ = hbb_common::sodiumoxide::init();
         let (pk, sk) = sign::gen_keypair();
         let pk_b64 = BASE64.encode(&pk.0);
@@ -693,5 +753,26 @@ mod tests {
             get_api_server("".to_owned(), "rs-ny.rustdesk.com".to_owned()),
             ""
         );
+        assert_eq!(
+            get_api_server("https://admin.rustdesk.com".to_owned(), "".to_owned()),
+            ""
+        );
+        assert_eq!(get_api_server("".to_owned(), "".to_owned()), "");
+    }
+
+    #[test]
+    fn headless_unconfigured_state_blocks_public_fallback() {
+        assert!(filter_configured_rendezvous_servers("").is_empty());
+        assert!(filter_configured_rendezvous_servers("rs-ny.rustdesk.com").is_empty());
+        assert_eq!(
+            filter_configured_rendezvous_servers("rs-ny.rustdesk.com, uu.kapi.work, uu.kapi.work"),
+            vec!["uu.kapi.work".to_owned()]
+        );
+        assert!(!is_explicit_public_rendezvous_server(""));
+        assert!(!is_explicit_public_rendezvous_server("uu.kapi.work"));
+        assert!(is_explicit_public_rendezvous_server("rs-ny.rustdesk.com"));
+        assert!(is_explicit_public_rendezvous_server(
+            "uu.kapi.work, rustdesk.com:21116"
+        ));
     }
 }

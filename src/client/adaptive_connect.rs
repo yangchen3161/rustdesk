@@ -114,8 +114,8 @@ pub(crate) fn resolve_probe_peer_credentials(
         let mut server_key = rest.split('?');
         let server = server_key.next().unwrap_or_default();
         let args = server_key.next().unwrap_or_default();
-        let resolved_key = if server == "public" {
-            config::RS_PUB_KEY.to_owned()
+        let resolved_key = if server.eq_ignore_ascii_case("public") || crate::is_public(server) {
+            String::new()
         } else {
             let mut args_map: HashMap<String, &str> = HashMap::new();
             for arg in args.split('&') {

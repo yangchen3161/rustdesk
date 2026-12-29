@@ -2296,6 +2296,21 @@ impl<T: InvokeUiSession> Session<T> {
     }
 }
 
+pub(crate) fn resolve_rendezvous_token_from(access_token: &str, assist_token: &str) -> String {
+    let access = access_token.trim();
+    if !access.is_empty() {
+        return access.to_owned();
+    }
+    assist_token.trim().to_owned()
+}
+
+fn resolve_rendezvous_token() -> String {
+    resolve_rendezvous_token_from(
+        &LocalConfig::get_option("access_token"),
+        &LocalConfig::get_option("kapi-assist-token"),
+    )
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -2305,7 +2320,7 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     if !handler.install_sender_for_round(round, sender.clone()) {
         return;
     }
-    let token = LocalConfig::get_option("access_token");
+    let token = resolve_rendezvous_token();
     let key = crate::get_key(false).await;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if handler.is_port_forward() {
@@ -2822,5 +2837,18 @@ mod text_clipboard_tests {
         assert!(!session.reconnect_with(false, |_, _| {
             panic!("reconnect must not spawn after close");
         }));
+    }
+
+    #[test]
+    fn resolve_rendezvous_token_prefers_access_token_and_falls_back_to_assist_token() {
+        assert_eq!(
+            resolve_rendezvous_token_from("emp-tok", "guest-tok"),
+            "emp-tok"
+        );
+        assert_eq!(
+            resolve_rendezvous_token_from("  ", " guest-tok "),
+            "guest-tok"
+        );
+        assert_eq!(resolve_rendezvous_token_from("", ""), "");
     }
 }

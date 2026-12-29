@@ -15,6 +15,7 @@ import 'package:flutter_hbb/common/widgets/kapi_takeover_ui.dart';
 import 'package:flutter_hbb/common/widgets/kapi_update_widgets.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_assist_widgets.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_macos_service_health.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_peers_panel.dart';
@@ -22,6 +23,7 @@ import 'package:flutter_hbb/desktop/kapidesk/kapi_sso_login.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
 import 'package:flutter_hbb/models/kapi_active_session_service.dart';
+import 'package:flutter_hbb/models/kapi_assist_service.dart';
 import 'package:flutter_hbb/models/kapi_peer_thumbnail_store.dart';
 import 'package:flutter_hbb/models/kapi_privacy_guard.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
@@ -1365,6 +1367,20 @@ class KapiDesktopHomeView extends StatefulWidget {
   State<KapiDesktopHomeView> createState() => _KapiDesktopHomeViewState();
 }
 
+/// Returns true when the configured rendezvous server string points to a
+/// non-empty private server (not blank and not upstream `rustdesk.com`).
+bool isKapiConfiguredRendezvousServer(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return false;
+  for (final part in trimmed.split(',')) {
+    final host = normalizeKapiServerHost(part);
+    if (host.isEmpty) continue;
+    if (host == 'rustdesk.com' || host.endsWith('.rustdesk.com')) continue;
+    return true;
+  }
+  return false;
+}
+
 /// Resolves the effective [SvcStatus] displayed in the KapiDesk desktop header
 /// and sidebar, preventing cold-start / post-resume flashes of red "Not Ready"
 /// before the background daemon IPC poll has settled.
@@ -1526,6 +1542,9 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
       KapiAppUpdateController.instance.addListener(_onKapiUpdateChanged);
       KapiAppUpdateController.instance.ensureStarted();
     }
+    KapiAssistService.instance.guestSessionNotifier
+        .addListener(_onGuestAssistChanged);
+    unawaited(KapiAssistService.instance.loadPersistedGuestSession());
     if (stateGlobal.svcStatus.value == SvcStatus.ready) {
       _connectStatusPolled = true;
     }
@@ -1655,6 +1674,26 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     }
   }
 
+  void _onGuestAssistChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _openAssistCodeDialog() async {
+    final redeemed = await showKapiRedeemAssistCodeDialog(context);
+    if (redeemed != null && mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _leaveGuestAssist() async {
+    await KapiAssistService.instance.leaveGuestSession();
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
   void _onIdFocusChanged() {
     if (_idFocusNode.hasFocus) {
       if (_allPeersLoader.needLoad) {
@@ -1678,6 +1717,8 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     if (isMacOS || isWindows) {
       KapiAppUpdateController.instance.removeListener(_onKapiUpdateChanged);
     }
+    KapiAssistService.instance.guestSessionNotifier
+        .removeListener(_onGuestAssistChanged);
     _allPeersLoader.clear();
     _idFocusNode.removeListener(_onIdFocusChanged);
     _idFocusNode.dispose();
@@ -2181,6 +2222,11 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
             final systemPermissions = _collectPermissions(isOutgoingOnly);
             final isLoggedIn = gFFI.userModel.isLogin;
             final userDisplayName = gFFI.userModel.displayNameOrUserName;
+            final guestAssistSession =
+                KapiAssistService.instance.guestSessionNotifier.value;
+            final hasConfiguredServer = isKapiConfiguredRendezvousServer(
+              bind.mainGetOptionSync(key: 'custom-rendezvous-server'),
+            );
             final showPasswordlessQuickEntry =
                 !isOutgoingOnly && !disableSettings;
             final sameAccountPasswordless = showPasswordlessQuickEntry &&
@@ -2225,12 +2271,18 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
                 disableAccount: disableAccount,
                 isLoggedIn: isLoggedIn,
                 accountDisplayName: userDisplayName,
+                hasConfiguredServer: hasConfiguredServer,
+                guestAssistSession: guestAssistSession,
                 onOpenSsoLogin: () {
                   unawaited(showKapiSsoLoginDialog(
                     context,
                     brandName: brandName,
+                    onEnterAssistCode: () => unawaited(_openAssistCodeDialog()),
                   ));
                 },
+                onOpenAssistCodeDialog: () =>
+                    unawaited(_openAssistCodeDialog()),
+                onLeaveGuestAssist: () => unawaited(_leaveGuestAssist()),
                 onLogout: logOutConfirmDialog,
                 serviceStopped: svcStopped,
                 serviceStatus: svcStatus,
@@ -2361,7 +2413,12 @@ class KapiDesktopHomeContent extends StatefulWidget {
   final bool disableAccount;
   final bool isLoggedIn;
   final String accountDisplayName;
+  final bool hasConfiguredServer;
+  final KapiGuestAssistSession? guestAssistSession;
   final VoidCallback? onOpenSsoLogin;
+  final VoidCallback? onOpenAssistCodeDialog;
+  final VoidCallback? onLeaveGuestAssist;
+  final KapiAssistService? assistService;
   final VoidCallback? onLogout;
   final bool serviceStopped;
   final SvcStatus serviceStatus;
@@ -2436,7 +2493,12 @@ class KapiDesktopHomeContent extends StatefulWidget {
     this.disableAccount = false,
     this.isLoggedIn = false,
     this.accountDisplayName = '',
+    this.hasConfiguredServer = true,
+    this.guestAssistSession,
     this.onOpenSsoLogin,
+    this.onOpenAssistCodeDialog,
+    this.onLeaveGuestAssist,
+    this.assistService,
     this.onLogout,
     required this.serviceStopped,
     required this.serviceStatus,
@@ -2700,7 +2762,15 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
   bool get _isZhUi =>
       kapiTranslate('Configure') == '配置' || kapiTranslate('Login') == '登录';
 
+  bool get _isUnconfiguredIdle =>
+      !isLoggedIn &&
+      widget.guestAssistSession == null &&
+      !widget.hasConfiguredServer;
+
   Color _statusDotColor(KapiDesktopPalette p) {
+    if (_isUnconfiguredIdle) {
+      return p.textMuted;
+    }
     if (serviceStopped || serviceStatus == SvcStatus.connecting) {
       return p.amber;
     }
@@ -2711,6 +2781,9 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
   }
 
   String _sidebarStatusLabel() {
+    if (_isUnconfiguredIdle) {
+      return _isZhUi ? '未登录（未连接）' : 'Not signed in';
+    }
     if (serviceStopped) return kapiTranslate('Service is not running');
     if (serviceStatus == SvcStatus.connecting) {
       return kapiTranslate('connecting_status');
@@ -2733,6 +2806,9 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
       !isOutgoingOnly && !serviceStopped && legacyDaemonState.isLegacyOrBroken;
 
   Color _headerBadgeColor(KapiDesktopPalette p) {
+    if (_isUnconfiguredIdle) {
+      return p.textMuted;
+    }
     if (!serviceStopped && serviceStatus == SvcStatus.ready) {
       if (_hasLegacyOrBrokenDaemon) {
         return legacyDaemonState == KapiMacDaemonState.brokenOrTrashedTarget
@@ -2748,6 +2824,7 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
   }
 
   Color _headerBadgeSoftColor(KapiDesktopPalette p) {
+    if (_isUnconfiguredIdle) return p.subtle;
     final color = _headerBadgeColor(p);
     if (color == p.green) return p.greenSoft;
     if (color == p.danger) return p.dangerSoft;
@@ -2755,6 +2832,9 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
   }
 
   String _headerStatusLabel() {
+    if (_isUnconfiguredIdle) {
+      return _isZhUi ? '未登录（未连接）' : 'Not signed in';
+    }
     if (!serviceStopped && serviceStatus == SvcStatus.ready) {
       if (_hasLegacyOrBrokenDaemon) {
         return _isZhUi ? '需切换服务' : 'Switch Service';
@@ -2928,6 +3008,16 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
+                              if (widget.guestAssistSession != null)
+                                KapiGuestAssistBanner(
+                                  session: widget.guestAssistSession!,
+                                  onLeave: widget.onLeaveGuestAssist ?? () {},
+                                  onConnectTarget: (peerId) => onConnect(
+                                    peerId,
+                                    const KapiConnectRequest(
+                                        KapiConnectMode.remote),
+                                  ),
+                                ),
                               if (presetPasswordWarning != null)
                                 presetPasswordWarning!,
                               if (updateNotice != null)
@@ -3527,51 +3617,95 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
 
   Widget _buildSidebarAccountSlot(KapiDesktopPalette p, bool isZh) {
     if (!isLoggedIn) {
-      return Container(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(9),
-          boxShadow: [
-            BoxShadow(
-              color: const Color(0xFF2563EB).withOpacity(0.22),
-              blurRadius: 12,
-              offset: const Offset(0, 4),
-            ),
-          ],
-        ),
-        child: SizedBox(
-          height: 38,
-          child: ElevatedButton(
-            key: const Key('kapi_home_sidebar_sso_btn'),
-            onPressed: onOpenSsoLogin,
-            style: ElevatedButton.styleFrom(
-              backgroundColor: p.accent,
-              foregroundColor: Colors.white,
-              elevation: 0,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(9),
-              ),
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                const Icon(Icons.verified_user_outlined, size: 14),
-                const SizedBox(width: 7),
-                Flexible(
-                  child: Text(
-                    isZh ? '公司 SSO 登录' : 'Company SSO',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(9),
+              boxShadow: [
+                BoxShadow(
+                  color: const Color(0xFF2563EB).withOpacity(0.22),
+                  blurRadius: 12,
+                  offset: const Offset(0, 4),
                 ),
               ],
             ),
+            child: SizedBox(
+              height: 38,
+              child: ElevatedButton(
+                key: const Key('kapi_home_sidebar_sso_btn'),
+                onPressed: onOpenSsoLogin,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: p.accent,
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(9),
+                  ),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    const Icon(Icons.verified_user_outlined, size: 14),
+                    const SizedBox(width: 7),
+                    Flexible(
+                      child: Text(
+                        isZh ? '公司 SSO 登录' : 'Company SSO',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
-        ),
+          if (widget.onOpenAssistCodeDialog != null &&
+              widget.guestAssistSession == null) ...[
+            const SizedBox(height: 7),
+            SizedBox(
+              height: 34,
+              child: OutlinedButton(
+                key: const Key('kapi_home_sidebar_assist_code_btn'),
+                onPressed: widget.onOpenAssistCodeDialog,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: p.textPrimary,
+                  backgroundColor: p.surface,
+                  side: BorderSide(color: p.borderStrong),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(9),
+                  ),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(Icons.vpn_key_outlined, size: 13.5, color: p.accentText),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        isZh ? '输入外部协助码' : 'Assist Code',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ],
       );
     }
 
@@ -4501,6 +4635,18 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
               _buildQuickConnectBar(p),
               const SizedBox(height: 12),
               _buildLocalHostCard(p),
+              if (isLoggedIn) ...[
+                const SizedBox(height: 12),
+                KapiEmployeeExternalAssistCard(
+                  myDevices: widget.myDevices,
+                  myPeerId: widget.myPeerId,
+                  service: widget.assistService,
+                  onConnectGuest: (peerId) => onConnect(
+                    peerId,
+                    const KapiConnectRequest(KapiConnectMode.remote),
+                  ),
+                ),
+              ],
               if (systemPermissions.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 Container(
@@ -5932,6 +6078,115 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
   }
 
   Widget _buildPeersCard(KapiDesktopPalette p) {
+    if (_isUnconfiguredIdle) {
+      final isZh = _isZhUi;
+      return Container(
+        key: const Key('kapi_home_unconfigured_card'),
+        decoration: BoxDecoration(
+          color: p.surface,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: p.border),
+        ),
+        padding: const EdgeInsets.all(24),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 360),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                KapiBrandLogo(
+                  brandName: brandName,
+                  size: 48,
+                  borderRadius: 13,
+                  showShadow: true,
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  isZh ? '尚未登录或加入协助' : 'Sign in or join external assist',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    color: p.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  isZh
+                      ? '内部员工请使用公司 SSO 登录；外部协助对象请输入员工提供的 8 位临时协助码。'
+                      : 'Sign in with Company SSO, or enter an 8-char external assist code.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: p.textSecondary,
+                    height: 1.45,
+                  ),
+                ),
+                const SizedBox(height: 18),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    if (onOpenSsoLogin != null)
+                      SizedBox(
+                        height: 36,
+                        child: ElevatedButton.icon(
+                          key: const Key('kapi_home_unconfigured_sso_btn'),
+                          onPressed: onOpenSsoLogin,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: p.accent,
+                            foregroundColor: Colors.white,
+                            elevation: 0,
+                            padding: const EdgeInsets.symmetric(horizontal: 14),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          icon: const Icon(Icons.verified_user_outlined,
+                              size: 15),
+                          label: Text(
+                            isZh ? '公司 SSO 登录' : 'Company SSO',
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    if (widget.onOpenAssistCodeDialog != null)
+                      SizedBox(
+                        height: 36,
+                        child: OutlinedButton.icon(
+                          key: const Key('kapi_home_unconfigured_assist_btn'),
+                          onPressed: widget.onOpenAssistCodeDialog,
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: p.textPrimary,
+                            backgroundColor: p.subtle,
+                            side: BorderSide(color: p.borderStrong),
+                            padding: const EdgeInsets.symmetric(horizontal: 14),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          icon: Icon(Icons.vpn_key_outlined,
+                              size: 15, color: p.accentText),
+                          label: Text(
+                            isZh ? '输入外部协助码' : 'Enter Assist Code',
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
     return Container(
       key: const Key('kapi_home_peers_card'),
       decoration: BoxDecoration(

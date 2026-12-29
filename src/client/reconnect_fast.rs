@@ -1399,7 +1399,7 @@ mod tests {
         assert_eq!(key2, "k_other");
         assert_eq!(token2, "");
 
-        // Public server uses built-in RS_PUB_KEY and clears home token.
+        // Public server fallback is disabled: never falls back to RS_PUB_KEY and clears home token.
         let (peer3, key3, token3) = resolve_probe_peer_credentials(
             "111222@public",
             "home_key",
@@ -1407,7 +1407,7 @@ mod tests {
             None,
         );
         assert_eq!(peer3, "111222");
-        assert_eq!(key3, hbb_common::config::RS_PUB_KEY);
+        assert_eq!(key3, "");
         assert_eq!(token3, "");
 
         // Home server peer preserves home key and token.

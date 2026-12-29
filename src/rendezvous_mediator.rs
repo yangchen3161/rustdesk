@@ -348,6 +348,7 @@ impl RendezvousMediator {
         #[cfg(not(feature = "headless"))]
         scrap::codec::test_av1();
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
+        let mut had_configured_servers = !crate::configured_rendezvous_servers().is_empty();
         loop {
             let timeout = Arc::new(RwLock::new(CONNECT_TIMEOUT));
             let conn_start_time = Instant::now();
@@ -355,8 +356,30 @@ impl RendezvousMediator {
             if !config::option2bool("stop-service", &Config::get_option("stop-service"))
                 && !crate::platform::installing_service()
             {
+                let servers = crate::configured_rendezvous_servers();
+                if servers.is_empty() {
+                    had_configured_servers = false;
+                    SHOULD_EXIT.store(false, Ordering::SeqCst);
+                    MANUAL_RESTARTED.store(false, Ordering::SeqCst);
+                    server.write().unwrap().close_connections();
+                    Config::set_key_confirmed(false);
+                    Config::reset_online();
+                    let restarted = MANUAL_RESTART_NOTIFY.notified();
+                    if !MANUAL_RESTARTED.load(Ordering::SeqCst)
+                        && crate::configured_rendezvous_servers().is_empty()
+                    {
+                        wait_for_retry(5.0, restarted).await;
+                    } else {
+                        sleep(0.033).await;
+                    }
+                    continue;
+                }
+                if !had_configured_servers {
+                    had_configured_servers = true;
+                    crate::ensure_domestic_ice_servers();
+                    crate::test_nat_type();
+                }
                 let mut futs = Vec::new();
-                let servers = Config::get_rendezvous_servers();
                 SHOULD_EXIT.store(false, Ordering::SeqCst);
                 MANUAL_RESTARTED.store(false, Ordering::SeqCst);
                 for host in servers.clone() {

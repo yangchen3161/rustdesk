@@ -740,11 +740,17 @@ pub(crate) fn clear_network_caches_for_connect(retest_nat: bool) {
 }
 
 pub fn test_nat_type() {
+    if configured_rendezvous_servers().is_empty() {
+        return;
+    }
     test_ipv6_sync();
     test_nat_only();
 }
 
 fn test_nat_only() {
+    if configured_rendezvous_servers().is_empty() {
+        return;
+    }
     if !NAT_TEST.try_start() {
         return;
     }
@@ -767,9 +773,13 @@ fn test_nat_only() {
 
 #[tokio::main(flavor = "current_thread")]
 async fn test_nat_type_(epoch: u64) -> ResultType<bool> {
+    let server1 = configured_rendezvous_server();
+    if server1.is_empty() {
+        return Ok(false);
+    }
+    let server1 = socket_client::check_port(server1, config::RENDEZVOUS_PORT);
     log::info!("Testing nat ...");
     let start = std::time::Instant::now();
-    let server1 = Config::get_rendezvous_server();
     let server2 = crate::increase_port(&server1, -1);
     let mut msg_out = RendezvousMessage::new();
     let serial = Config::get_serial();
@@ -825,37 +835,50 @@ async fn test_nat_type_(epoch: u64) -> ResultType<bool> {
     Ok(ok)
 }
 
-pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, bool) {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let (mut a, mut b) = get_rendezvous_server_(ms_timeout);
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let (mut a, mut b) = get_rendezvous_server_(ms_timeout).await;
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::get_license_from_exe_name() {
-        if !lic.host.is_empty() {
-            a = lic.host;
-        }
-    }
+fn resolve_rendezvous_server_list(a: &str, mut b: Vec<String>) -> (String, Vec<String>, bool) {
+    let mut a = if a.trim().is_empty() || is_public(a.trim()) {
+        String::new()
+    } else {
+        socket_client::check_port(a.trim(), config::RENDEZVOUS_PORT)
+    };
     let mut b: Vec<String> = b
         .drain(..)
+        .map(|x| x.trim().to_owned())
+        .filter(|x| !x.is_empty() && !is_public(x))
         .map(|x| socket_client::check_port(x, config::RENDEZVOUS_PORT))
         .collect();
-    let c = if b.contains(&a) {
+    let c = if !a.is_empty() && b.contains(&a) {
         b = b.drain(..).filter(|x| x != &a).collect();
         true
     } else {
-        a = b.pop().unwrap_or(a);
+        if let Some(next) = b.pop() {
+            a = next;
+        }
         false
     };
     (a, b, c)
+}
+
+pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, bool) {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let (mut a, b) = get_rendezvous_server_(ms_timeout);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let (mut a, b) = get_rendezvous_server_(ms_timeout).await;
+    #[cfg(windows)]
+    if let Ok(lic) = crate::platform::get_license_from_exe_name() {
+        if !lic.host.is_empty() && !is_public(&lic.host) {
+            a = lic.host;
+        }
+    }
+    resolve_rendezvous_server_list(&a, b)
 }
 
 #[inline]
 #[cfg(any(target_os = "android", target_os = "ios"))]
 fn get_rendezvous_server_(_ms_timeout: u64) -> (String, Vec<String>) {
     (
-        Config::get_rendezvous_server(),
-        Config::get_rendezvous_servers(),
+        configured_rendezvous_server(),
+        configured_rendezvous_servers(),
     )
 }
 
@@ -880,7 +903,7 @@ pub async fn get_nat_type(ms_timeout: u64) -> i32 {
 // used for client to test which server is faster in case stop-servic=Y
 #[tokio::main(flavor = "current_thread")]
 async fn test_rendezvous_server_() {
-    let servers = Config::get_rendezvous_servers();
+    let servers = configured_rendezvous_servers();
     if servers.len() <= 1 {
         return;
     }
@@ -1308,20 +1331,67 @@ pub fn is_setup(name: &str) -> bool {
     !config::is_disable_installation() && name.to_lowercase().ends_with("install.exe")
 }
 
-pub fn get_custom_rendezvous_server(custom: String) -> String {
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.host.is_empty() {
-            return lic.host.clone();
+fn filter_configured_rendezvous_servers<I, S>(raw: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for item in raw {
+        for part in item.as_ref().split(',') {
+            let host = part.trim();
+            if host.is_empty() || is_public(host) {
+                continue;
+            }
+            if !out.iter().any(|existing| existing == host) {
+                out.push(host.to_owned());
+            }
         }
     }
-    if !custom.is_empty() {
-        return custom;
+    out
+}
+
+fn raw_explicit_rendezvous_server(custom: &str) -> String {
+    if let Ok(exe) = config::EXE_RENDEZVOUS_SERVER.read() {
+        if !exe.trim().is_empty() {
+            return exe.trim().to_owned();
+        }
     }
-    if !config::PROD_RENDEZVOUS_SERVER.read().unwrap().is_empty() {
-        return config::PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
+    #[cfg(windows)]
+    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
+        if !lic.host.trim().is_empty() {
+            return lic.host.trim().to_owned();
+        }
     }
-    "".to_owned()
+    if !custom.trim().is_empty() {
+        return custom.trim().to_owned();
+    }
+    if let Ok(prod) = config::PROD_RENDEZVOUS_SERVER.read() {
+        if !prod.trim().is_empty() {
+            return prod.trim().to_owned();
+        }
+    }
+    String::new()
+}
+
+pub fn configured_rendezvous_servers() -> Vec<String> {
+    let raw = raw_explicit_rendezvous_server(&Config::get_option("custom-rendezvous-server"));
+    filter_configured_rendezvous_servers([raw])
+}
+
+pub fn configured_rendezvous_server() -> String {
+    configured_rendezvous_servers()
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+pub fn get_custom_rendezvous_server(custom: String) -> String {
+    let raw = raw_explicit_rendezvous_server(&custom);
+    filter_configured_rendezvous_servers([raw])
+        .into_iter()
+        .next()
+        .unwrap_or_default()
 }
 
 #[inline]
@@ -1345,12 +1415,17 @@ pub fn get_api_server(api: String, custom: String) -> String {
 fn get_api_server_(api: String, custom: String) -> String {
     #[cfg(windows)]
     if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.api.is_empty() {
-            return lic.api.clone();
+        let lic_api = lic.api.trim();
+        if !lic_api.is_empty() && !is_public(lic_api) {
+            return lic_api.to_owned();
         }
     }
-    if !api.is_empty() {
-        return api.to_owned();
+    let api_trimmed = api.trim();
+    if !api_trimmed.is_empty() {
+        if is_public(api_trimmed) {
+            return String::new();
+        }
+        return api_trimmed.to_owned();
     }
     let s0 = get_custom_rendezvous_server(custom);
     if !s0.is_empty() {
@@ -1366,7 +1441,7 @@ fn get_api_server_(api: String, custom: String) -> String {
             return format!("http://{}", s);
         }
     }
-    "https://admin.rustdesk.com".to_owned()
+    String::new()
 }
 
 #[inline]
@@ -1418,6 +1493,9 @@ fn resolve_domestic_ice_servers(current: &str) -> Option<&'static str> {
 }
 
 pub fn ensure_domestic_ice_servers() {
+    if configured_rendezvous_servers().is_empty() {
+        return;
+    }
     let current = Config::get_option(keys::OPTION_ICE_SERVERS);
     if let Some(target) = resolve_domestic_ice_servers(&current) {
         Config::set_option(keys::OPTION_ICE_SERVERS.to_owned(), target.to_owned());
@@ -1522,9 +1600,23 @@ fn tcp_proxy_log_target(url: &str) -> String {
         .unwrap_or_else(|| "<invalid-url>".to_owned())
 }
 
+fn is_explicit_public_rendezvous_server(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && trimmed.split(',').any(|host| is_public(host.trim()))
+}
+
+#[inline]
+fn tcp_proxy_addr_for_server(server: &str) -> String {
+    let trimmed = server.trim();
+    if trimmed.is_empty() || is_public(trimmed) {
+        return String::new();
+    }
+    check_port(trimmed, RENDEZVOUS_PORT)
+}
+
 #[inline]
 fn get_tcp_proxy_addr() -> String {
-    check_port(Config::get_rendezvous_server(), RENDEZVOUS_PORT)
+    tcp_proxy_addr_for_server(&configured_rendezvous_server())
 }
 
 /// Send an HTTP request via the rendezvous server's TCP proxy using protobuf.
@@ -2237,17 +2329,14 @@ pub async fn get_key(sync: bool) -> String {
         }
     }
     #[cfg(target_os = "ios")]
-    let mut key = Config::get_option("key");
+    let key = Config::get_option("key");
     #[cfg(not(target_os = "ios"))]
-    let mut key = if sync {
+    let key = if sync {
         Config::get_option("key")
     } else {
         let mut options = crate::ipc::get_options_async().await;
         options.remove("key").unwrap_or_default()
     };
-    if key.is_empty() {
-        key = config::RS_PUB_KEY.to_owned();
-    }
     key
 }
 
@@ -2531,7 +2620,9 @@ pub fn create_symmetric_key_msg(their_pk_b: [u8; 32]) -> (Bytes, Bytes, secretbo
 
 #[inline]
 pub fn using_public_server() -> bool {
-    crate::get_custom_rendezvous_server(get_option("custom-rendezvous-server")).is_empty()
+    is_explicit_public_rendezvous_server(&raw_explicit_rendezvous_server(&get_option(
+        "custom-rendezvous-server",
+    )))
 }
 
 pub struct ThrottledInterval {
@@ -4094,5 +4185,69 @@ mod tests {
                 defaults.remove(keys::OPTION_SCROLL_STYLE);
             }
         }
+    }
+
+    #[test]
+    fn zero_public_fallback_filters_public_and_empty_servers() {
+        assert_eq!(
+            filter_configured_rendezvous_servers(["", "rs-ny.rustdesk.com", "rustdesk.com:21116"]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            filter_configured_rendezvous_servers(["rs-ny.rustdesk.com, uu.kapi.work, uu.kapi.work"]),
+            vec!["uu.kapi.work".to_owned()]
+        );
+        assert_eq!(
+            get_custom_rendezvous_server("rs-ny.rustdesk.com".to_owned()),
+            ""
+        );
+        assert_eq!(
+            get_custom_rendezvous_server("uu.kapi.work".to_owned()),
+            "uu.kapi.work"
+        );
+        assert_eq!(get_api_server_("".to_owned(), "".to_owned()), "");
+        assert_eq!(
+            get_api_server_("https://admin.rustdesk.com".to_owned(), "".to_owned()),
+            ""
+        );
+        assert_eq!(
+            get_api_server_("".to_owned(), "rs-ny.rustdesk.com".to_owned()),
+            ""
+        );
+        assert_eq!(
+            get_api_server_("https://kapidesk-api.kapi.work".to_owned(), "".to_owned()),
+            "https://kapidesk-api.kapi.work"
+        );
+    }
+
+    #[test]
+    fn unconfigured_state_has_no_public_key_or_tcp_proxy() {
+        assert!(!is_explicit_public_rendezvous_server(""));
+        assert!(!is_explicit_public_rendezvous_server("uu.kapi.work"));
+        assert!(is_explicit_public_rendezvous_server("rs-ny.rustdesk.com"));
+        assert!(is_explicit_public_rendezvous_server(
+            "uu.kapi.work, rustdesk.com:21116"
+        ));
+        assert_eq!(tcp_proxy_addr_for_server(""), "");
+        assert_eq!(tcp_proxy_addr_for_server("rs-ny.rustdesk.com"), "");
+        assert_eq!(
+            tcp_proxy_addr_for_server("uu.kapi.work"),
+            format!("uu.kapi.work:{RENDEZVOUS_PORT}")
+        );
+        assert_eq!(
+            resolve_rendezvous_server_list("", vec!["".to_owned(), "rs-ny.rustdesk.com".to_owned()]),
+            (String::new(), Vec::new(), false)
+        );
+        assert_eq!(
+            resolve_rendezvous_server_list(
+                "uu.kapi.work",
+                vec!["uu.kapi.work".to_owned(), "rs-ny.rustdesk.com".to_owned()]
+            ),
+            (
+                format!("uu.kapi.work:{RENDEZVOUS_PORT}"),
+                Vec::new(),
+                true
+            )
+        );
     }
 }

@@ -7,6 +7,7 @@ import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/kapi_brand_logo.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
+import 'package:flutter_hbb/models/kapi_assist_service.dart';
 import 'package:flutter_hbb/models/kapi_client_bootstrap.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
@@ -136,7 +137,7 @@ String? computeKapiSsoApiServerDefault({
   return kKapiSsoDefaultApiServer;
 }
 
-Future<void> ensureKapiApiServerForSso() async {
+Future<bool> ensureKapiApiServerForSso() async {
   try {
     final currentId = bind.mainGetOptionSync(key: 'custom-rendezvous-server');
     final currentApi = bind.mainGetOptionSync(key: 'api-server');
@@ -147,10 +148,12 @@ Future<void> ensureKapiApiServerForSso() async {
     );
     if (targetApi != null) {
       await bind.mainSetOption(key: 'api-server', value: targetApi);
+      return true;
     }
   } catch (e) {
     debugPrint('ensureKapiApiServerForSso skipped: $e');
   }
+  return false;
 }
 
 @immutable
@@ -596,7 +599,10 @@ Future<bool?> showKapiPureSsoLoginDialog() {
 }
 
 Future<bool?> _runPureSsoDialog() async {
-  await ensureKapiApiServerForSso();
+  final hadEmptyBefore =
+      bind.mainGetOptionSync(key: 'api-server').trim().isEmpty &&
+          bind.mainGetOptionSync(key: 'custom-rendezvous-server').trim().isEmpty;
+  final wroteApi = await ensureKapiApiServerForSso();
   final brandName = resolveKapiDisplayBrandName(bind.mainGetAppNameSync());
 
   final res = await gFFI.dialogManager.show<bool>((setState, close, context) {
@@ -616,6 +622,17 @@ Future<bool?> _runPureSsoDialog() async {
     await UserModel.updateOtherModels();
     final isZh = _isKapiPureSsoZhUi();
     showToast(isZh ? '公司 SSO 登录成功' : _ssoTranslate('Successful'));
+  } else if (hadEmptyBefore && wroteApi) {
+    try {
+      if (bind.mainGetLocalOption(key: 'access_token').trim().isEmpty &&
+          bind.mainGetOptionSync(key: 'custom-rendezvous-server').trim().isEmpty &&
+          normalizeKapiEndpointHost(bind.mainGetOptionSync(key: 'api-server')) ==
+              normalizeKapiEndpointHost(kKapiSsoDefaultApiServer)) {
+        await bind.mainSetOption(key: 'api-server', value: '');
+      }
+    } catch (e) {
+      debugPrint('pure SSO api-server rollback skipped: $e');
+    }
   }
   return res;
 }
@@ -660,6 +677,7 @@ Future<bool> completeKapiPureSsoAuthBody(
     );
     await applyKapiAccountTrustPayload(authBody);
     await applyKapiClientConfigPayload(authBody);
+    await KapiAssistService.instance.clearGuestSessionOnSsoLogin();
     return true;
   }
   return false;

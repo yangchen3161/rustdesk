@@ -506,6 +506,14 @@ pub fn get_sound_inputs() -> Vec<String> {
     a
 }
 
+pub fn parse_options_json_strict(
+    json: &str,
+) -> hbb_common::ResultType<HashMap<String, String>> {
+    let mut map: HashMap<String, String> = serde_json::from_str(json)?;
+    map.retain(|_, v| !v.is_empty());
+    Ok(map)
+}
+
 #[inline]
 pub fn set_options(m: HashMap<String, String>) {
     hbb_common::allow_err!(try_set_options(m));
@@ -1728,7 +1736,7 @@ pub async fn change_id_shared_(id: String, old_id: String) -> &'static str {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let rendezvous_servers = crate::ipc::get_rendezvous_servers(1_000).await;
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    let rendezvous_servers = Config::get_rendezvous_servers();
+    let rendezvous_servers = crate::configured_rendezvous_servers();
 
     let mut futs = Vec::new();
     let err: Arc<Mutex<&str>> = Default::default();
@@ -1916,7 +1924,26 @@ pub fn is_remote_modify_enabled_by_control_permissions() -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_windows_service_video_save_directory;
+    use super::{parse_options_json_strict, validate_windows_service_video_save_directory};
+
+    #[test]
+    fn parse_options_json_strict_allows_empty_and_rejects_malformed() {
+        let empty = parse_options_json_strict("{}").unwrap();
+        assert!(empty.is_empty());
+
+        let cleaned = parse_options_json_strict(
+            r#"{"custom-rendezvous-server":"","relay-server":"uu.kapi.work","key":""}"#,
+        )
+        .unwrap();
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(
+            cleaned.get("relay-server").map(String::as_str),
+            Some("uu.kapi.work")
+        );
+
+        assert!(parse_options_json_strict("").is_err());
+        assert!(parse_options_json_strict("not-json").is_err());
+    }
 
     #[test]
     fn validate_service_video_save_directory() {

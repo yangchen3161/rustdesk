@@ -1108,7 +1108,7 @@ pub fn main_get_options_sync() -> SyncReturn<String> {
 }
 
 pub fn main_set_options(json: String) -> hbb_common::anyhow::Result<()> {
-    let mut map: HashMap<String, String> = serde_json::from_str(&json).unwrap_or(HashMap::new());
+    let mut map = parse_options_json_strict(&json)?;
     crate::kapi_privacy_guard::scrub_auto_unlock_secret_options(&mut map);
     // Preserve live Privacy Guard toggles & preferences across bulk option writes instead of
     // allowing callers to overwrite or silently clear them.
@@ -1150,9 +1150,7 @@ pub fn main_set_options(json: String) -> hbb_common::anyhow::Result<()> {
             }
         }
     }
-    if !map.is_empty() {
-        try_set_options(map)?;
-    }
+    try_set_options(map)?;
     Ok(())
 }
 
