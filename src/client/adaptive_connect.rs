@@ -98,7 +98,7 @@ pub(crate) fn mobile_direct_attempt_timeout_ms(
 /// Resolves `(peer_id, key, token)` for a mobile background direct-P2P probe using the
 /// exact same foreign-server semantics as `Client::_start` / `LoginConfigHandler::initialize`:
 /// - Strips `@other-server` suffix (and any `/r` or `\r` relay tag)
-/// - Uses the foreign server's key (or `RS_PUB_KEY` for `@public`)
+/// - Uses the foreign server's key (empty for disabled `@public` / `*.rustdesk.com` targets)
 /// - ALWAYS clears the home-server `token` when targeting a foreign server so home tokens
 ///   never leak to foreign rendezvous servers.
 pub(crate) fn resolve_probe_peer_credentials(

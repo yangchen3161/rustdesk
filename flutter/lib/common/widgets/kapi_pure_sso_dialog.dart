@@ -126,9 +126,12 @@ String? computeKapiSsoApiServerDefault({
   required String currentApiServer,
   bool allowEmptyIdServer = false,
 }) {
-  if (currentApiServer.trim().isNotEmpty) return null;
+  final trimmedApi = currentApiServer.trim();
+  if (trimmedApi.isNotEmpty && !isKapiPublicRustDeskHost(trimmedApi)) {
+    return null;
+  }
   final trimmedId = currentIdServer.trim();
-  if (trimmedId.isEmpty) {
+  if (trimmedId.isEmpty || isKapiPublicRustDeskHost(trimmedId)) {
     return allowEmptyIdServer ? kKapiSsoDefaultApiServer : null;
   }
   if (normalizeKapiEndpointHost(trimmedId) != kKapiSsoDefaultIdServerHost) {
@@ -599,9 +602,12 @@ Future<bool?> showKapiPureSsoLoginDialog() {
 }
 
 Future<bool?> _runPureSsoDialog() async {
+  final rawApiBefore = bind.mainGetOptionSync(key: 'api-server').trim();
+  final rawIdBefore =
+      bind.mainGetOptionSync(key: 'custom-rendezvous-server').trim();
   final hadEmptyBefore =
-      bind.mainGetOptionSync(key: 'api-server').trim().isEmpty &&
-          bind.mainGetOptionSync(key: 'custom-rendezvous-server').trim().isEmpty;
+      (rawApiBefore.isEmpty || isKapiPublicRustDeskHost(rawApiBefore)) &&
+          (rawIdBefore.isEmpty || isKapiPublicRustDeskHost(rawIdBefore));
   final wroteApi = await ensureKapiApiServerForSso();
   final brandName = resolveKapiDisplayBrandName(bind.mainGetAppNameSync());
 
@@ -624,8 +630,10 @@ Future<bool?> _runPureSsoDialog() async {
     showToast(isZh ? '公司 SSO 登录成功' : _ssoTranslate('Successful'));
   } else if (hadEmptyBefore && wroteApi) {
     try {
+      final currentId =
+          bind.mainGetOptionSync(key: 'custom-rendezvous-server').trim();
       if (bind.mainGetLocalOption(key: 'access_token').trim().isEmpty &&
-          bind.mainGetOptionSync(key: 'custom-rendezvous-server').trim().isEmpty &&
+          (currentId.isEmpty || isKapiPublicRustDeskHost(currentId)) &&
           normalizeKapiEndpointHost(bind.mainGetOptionSync(key: 'api-server')) ==
               normalizeKapiEndpointHost(kKapiSsoDefaultApiServer)) {
         await bind.mainSetOption(key: 'api-server', value: '');

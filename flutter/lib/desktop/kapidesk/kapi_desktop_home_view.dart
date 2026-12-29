@@ -4639,7 +4639,7 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                 const SizedBox(height: 12),
                 KapiEmployeeExternalAssistCard(
                   myDevices: widget.myDevices,
-                  myPeerId: widget.myPeerId,
+                  myPeerId: _effectiveMyPeerId,
                   service: widget.assistService,
                   onConnectGuest: (peerId) => onConnect(
                     peerId,
@@ -6077,6 +6077,242 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
     );
   }
 
+  Widget _buildGuestAssistWorkspaceCard(
+    KapiDesktopPalette p,
+    KapiGuestAssistSession session,
+  ) {
+    final isZh = _isZhUi;
+    if (session.isGuestToEmployee) {
+      final targetTitle = session.targetDeviceName.isNotEmpty
+          ? session.targetDeviceName
+          : (session.targetPeerId.isNotEmpty
+              ? formatID(session.targetPeerId)
+              : (isZh ? '员工设备' : 'Employee Device'));
+      return Container(
+        key: const Key('kapi_guest_assist_workspace_card'),
+        decoration: BoxDecoration(
+          color: p.surface,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: p.border),
+        ),
+        padding: const EdgeInsets.all(24),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 48,
+                  height: 48,
+                  decoration: BoxDecoration(
+                    color: p.accentSoft,
+                    borderRadius: BorderRadius.circular(13),
+                  ),
+                  alignment: Alignment.center,
+                  child: Icon(
+                    Icons.desktop_windows_rounded,
+                    size: 24,
+                    color: p.accentText,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  isZh ? '已授权连接员工设备' : 'Authorized to Connect',
+                  style: TextStyle(
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w700,
+                    color: p.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  isZh
+                      ? '${session.creatorLabel} 已临时授权本机连接以下设备，退出或到期后将自动断开并清理临时配置。'
+                      : '${session.creatorLabel} authorized temporary access to the device below.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: p.textSecondary,
+                    height: 1.45,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Container(
+                  width: double.infinity,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                  decoration: BoxDecoration(
+                    color: p.subtle,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: p.border),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        targetTitle,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: p.textPrimary,
+                        ),
+                      ),
+                      if (session.targetPeerId.isNotEmpty) ...[
+                        const SizedBox(height: 3),
+                        Text(
+                          '${isZh ? '设备码' : 'Device ID'}: ${formatID(session.targetPeerId)}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: p.textSecondary,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    if (session.targetPeerId.isNotEmpty)
+                      SizedBox(
+                        height: 36,
+                        child: ElevatedButton.icon(
+                          key: const Key('kapi_guest_workspace_connect_btn'),
+                          onPressed: () => onConnect(
+                            session.targetPeerId,
+                            const KapiConnectRequest(KapiConnectMode.remote),
+                          ),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: p.accent,
+                            foregroundColor: Colors.white,
+                            elevation: 0,
+                            padding:
+                                const EdgeInsets.symmetric(horizontal: 16),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                          label: Text(
+                            isZh ? '一键连接员工设备' : 'Connect to Employee Device',
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    if (widget.onLeaveGuestAssist != null)
+                      SizedBox(
+                        height: 36,
+                        child: OutlinedButton(
+                          key: const Key('kapi_guest_workspace_leave_btn'),
+                          onPressed: widget.onLeaveGuestAssist,
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: p.danger,
+                            backgroundColor: p.surface,
+                            side: BorderSide(color: p.dangerBorder),
+                            padding:
+                                const EdgeInsets.symmetric(horizontal: 14),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          child: Text(
+                            isZh ? '退出协助' : 'Leave Assist',
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return SingleChildScrollView(
+      key: const Key('kapi_guest_assist_workspace_card'),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 660),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              key: const Key('kapi_guest_workspace_waiting_card'),
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+              decoration: BoxDecoration(
+                color: p.surface,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: p.border),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: p.greenSoft,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    alignment: Alignment.center,
+                    child: Icon(
+                      Icons.check_circle_outline_rounded,
+                      size: 20,
+                      color: p.green,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          isZh
+                              ? '已就绪，等待 ${session.creatorLabel} 连接本机'
+                              : 'Ready · Waiting for ${session.creatorLabel} to connect',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: p.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          isZh
+                              ? '请保持本应用开启；员工将直接向本机发起协助，下方可查看本机设备码与临时访问密码。'
+                              : 'Keep this window open. Your device ID and temporary access password are shown below.',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: p.textSecondary,
+                            height: 1.4,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            _buildLocalHostCard(p),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildPeersCard(KapiDesktopPalette p) {
     if (_isUnconfiguredIdle) {
       final isZh = _isZhUi;
@@ -6186,6 +6422,9 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
           ),
         ),
       );
+    }
+    if (!isLoggedIn && widget.guestAssistSession != null) {
+      return _buildGuestAssistWorkspaceCard(p, widget.guestAssistSession!);
     }
     return Container(
       key: const Key('kapi_home_peers_card'),

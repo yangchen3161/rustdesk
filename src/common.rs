@@ -861,8 +861,10 @@ fn resolve_rendezvous_server_list(a: &str, mut b: Vec<String>) -> (String, Vec<S
 
 pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, bool) {
     #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let (mut a, b) = get_rendezvous_server_(ms_timeout);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let (mut a, b) = get_rendezvous_server_(ms_timeout).await;
     #[cfg(windows)]
     if let Ok(lic) = crate::platform::get_license_from_exe_name() {

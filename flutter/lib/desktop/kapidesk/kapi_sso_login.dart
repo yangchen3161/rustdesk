@@ -60,11 +60,12 @@ String? computeKapiMacApiServerDefault({
   required String initFlag,
   bool forceForExplicitLogin = false,
 }) {
-  if (currentApiServer.trim().isNotEmpty) {
+  final trimmedApi = currentApiServer.trim();
+  if (trimmedApi.isNotEmpty && !isKapiPublicRustDeskHost(trimmedApi)) {
     return null;
   }
   final trimmedId = currentIdServer.trim();
-  if (trimmedId.isEmpty) {
+  if (trimmedId.isEmpty || isKapiPublicRustDeskHost(trimmedId)) {
     return forceForExplicitLogin ? kKapiMacDefaultApiServer : null;
   }
   if (!isKapiDefaultIdServer(trimmedId)) {
@@ -131,7 +132,10 @@ Future<bool> rollbackEphemeralSsoApiServerIfCancelled({
       writeLocalOption ?? ((k, v) => bind.mainSetLocalOption(key: k, value: v));
 
   if (getLocal('access_token').trim().isNotEmpty) return false;
-  if (getOpt('custom-rendezvous-server').trim().isNotEmpty) return false;
+  final currentId = getOpt('custom-rendezvous-server').trim();
+  if (currentId.isNotEmpty && !isKapiPublicRustDeskHost(currentId)) {
+    return false;
+  }
   if (normalizeKapiServerHost(getOpt('api-server')) !=
       normalizeKapiServerHost(kKapiMacDefaultApiServer)) {
     return false;
@@ -608,9 +612,12 @@ Future<bool?> showKapiSsoLoginDialog(
   String? brandName,
   VoidCallback? onEnterAssistCode,
 }) async {
+  final rawApiBefore = bind.mainGetOptionSync(key: 'api-server').trim();
+  final rawIdBefore =
+      bind.mainGetOptionSync(key: 'custom-rendezvous-server').trim();
   final hadEmptyBefore =
-      bind.mainGetOptionSync(key: 'api-server').trim().isEmpty &&
-          bind.mainGetOptionSync(key: 'custom-rendezvous-server').trim().isEmpty;
+      (rawApiBefore.isEmpty || isKapiPublicRustDeskHost(rawApiBefore)) &&
+          (rawIdBefore.isEmpty || isKapiPublicRustDeskHost(rawIdBefore));
   final wroteApi =
       await ensureKapiMacApiServerDefault(forceForExplicitLogin: true);
   final resolvedBrand =

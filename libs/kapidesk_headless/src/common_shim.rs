@@ -514,7 +514,10 @@ pub fn get_api_server(api: String, custom: String) -> String {
         }
     } else {
         let raw = if !custom.trim().is_empty() {
-            custom
+            filter_configured_rendezvous_servers(&custom)
+                .into_iter()
+                .next()
+                .unwrap_or_default()
         } else {
             configured_rendezvous_server()
         };
@@ -756,6 +759,10 @@ mod tests {
         assert_eq!(
             get_api_server("https://admin.rustdesk.com".to_owned(), "".to_owned()),
             ""
+        );
+        assert_eq!(
+            get_api_server("".to_owned(), "rs-ny.rustdesk.com, uu.kapi.work".to_owned()),
+            "http://uu.kapi.work:21114"
         );
         assert_eq!(get_api_server("".to_owned(), "".to_owned()), "");
     }

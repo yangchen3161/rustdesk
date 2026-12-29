@@ -506,18 +506,45 @@ class _KapiEmployeeExternalAssistCardState
     super.dispose();
   }
 
+  String _normalizePeerId(String raw) =>
+      raw.replaceAll(RegExp(r'\s+'), '').trim();
+
+  List<MapEntry<String, String>> _eligibleTargetDevices(bool isZh) {
+    final seen = <String>{};
+    final result = <MapEntry<String, String>>[];
+    final cleanSelfId = _normalizePeerId(widget.myPeerId);
+    for (final dev in widget.myDevices) {
+      if (!dev.isSelf && !dev.peer.ownedByMe) continue;
+      final id = _normalizePeerId(dev.peer.id);
+      if (id.isEmpty || !seen.add(id)) continue;
+      result.add(MapEntry(id, '${dev.displayTitle} · $id'));
+    }
+    if (cleanSelfId.isNotEmpty && seen.add(cleanSelfId)) {
+      result.insert(
+        0,
+        MapEntry(
+          cleanSelfId,
+          '${isZh ? '本机' : 'This Device'} · $cleanSelfId',
+        ),
+      );
+    }
+    return result;
+  }
+
   void _syncDefaultTarget() {
-    final ids = widget.myDevices.map((e) => e.peer.id).toList();
+    final eligible = _eligibleTargetDevices(_isZhAssistUi());
+    final ids = eligible.map((e) => e.key).toList(growable: false);
+    final cleanSelfId = _normalizePeerId(widget.myPeerId);
     if (_selectedTargetPeerId.isNotEmpty &&
         ids.contains(_selectedTargetPeerId)) {
       return;
     }
-    if (widget.myPeerId.isNotEmpty && ids.contains(widget.myPeerId)) {
-      _selectedTargetPeerId = widget.myPeerId;
+    if (cleanSelfId.isNotEmpty && ids.contains(cleanSelfId)) {
+      _selectedTargetPeerId = cleanSelfId;
     } else if (ids.isNotEmpty) {
       _selectedTargetPeerId = ids.first;
-    } else if (widget.myPeerId.isNotEmpty) {
-      _selectedTargetPeerId = widget.myPeerId;
+    } else {
+      _selectedTargetPeerId = '';
     }
   }
 
@@ -686,46 +713,49 @@ class _KapiEmployeeExternalAssistCardState
           ),
           if (_direction == kAssistDirectionGuestToEmployee) ...[
             const SizedBox(height: 10),
-            DropdownButtonFormField<String>(
-              key: const Key('kapi_assist_target_device_dropdown'),
-              value: _selectedTargetPeerId.isNotEmpty
+            Builder(builder: (context) {
+              final targetEntries = _eligibleTargetDevices(isZh);
+              final selectedValue = targetEntries
+                      .any((e) => e.key == _selectedTargetPeerId)
                   ? _selectedTargetPeerId
-                  : null,
-              isExpanded: true,
-              decoration: InputDecoration(
-                isDense: true,
-                labelText: isZh ? '允许外部连接的本人设备' : 'Target Device',
-                labelStyle: TextStyle(fontSize: 12, color: p.textSecondary),
-                filled: true,
-                fillColor: p.subtle,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
-                  borderSide: BorderSide(color: p.borderStrong),
+                  : null;
+              return DropdownButtonFormField<String>(
+                key: const Key('kapi_assist_target_device_dropdown'),
+                value: selectedValue,
+                isExpanded: true,
+                hint: Text(
+                  isZh ? '暂无可选的本人已绑定设备' : 'No owned device available',
+                  style: TextStyle(fontSize: 12, color: p.textMuted),
                 ),
-              ),
-              items: [
-                if (widget.myDevices.isEmpty && widget.myPeerId.isNotEmpty)
-                  DropdownMenuItem(
-                    value: widget.myPeerId,
-                    child: Text(
-                      '${isZh ? '本机' : 'This Device'} · ${widget.myPeerId}',
-                      style: TextStyle(fontSize: 12.5, color: p.textPrimary),
-                    ),
+                decoration: InputDecoration(
+                  isDense: true,
+                  labelText: isZh ? '允许外部连接的本人设备' : 'Target Device',
+                  labelStyle: TextStyle(fontSize: 12, color: p.textSecondary),
+                  filled: true,
+                  fillColor: p.subtle,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(color: p.borderStrong),
                   ),
-                for (final dev in widget.myDevices)
-                  DropdownMenuItem(
-                    value: dev.peer.id,
-                    child: Text(
-                      '${dev.displayTitle} · ${dev.peer.id}',
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12.5, color: p.textPrimary),
+                ),
+                items: [
+                  for (final entry in targetEntries)
+                    DropdownMenuItem(
+                      value: entry.key,
+                      child: Text(
+                        entry.value,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12.5, color: p.textPrimary),
+                      ),
                     ),
-                  ),
-              ],
-              onChanged: (v) {
-                if (v != null) setState(() => _selectedTargetPeerId = v);
-              },
-            ),
+                ],
+                onChanged: targetEntries.isEmpty
+                    ? null
+                    : (v) {
+                        if (v != null) setState(() => _selectedTargetPeerId = v);
+                      },
+              );
+            }),
           ],
           const SizedBox(height: 10),
           Row(

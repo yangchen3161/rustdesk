@@ -86,6 +86,9 @@ class KapiAssistException implements Exception {
         if (message.contains('already active')) {
           return '当前设备码正在其他协助会话中使用';
         }
+        if (message.contains('custom third-party server')) {
+          return '当前客户端已配置自定义第三方服务器，请先清空自定义服务器配置后再使用外部协助码';
+        }
         return '协助码状态冲突，请联系发起员工重新生成';
       case 429:
         return '请求过于频繁或活跃协助数已达上限，请稍后再试';
@@ -175,6 +178,7 @@ class KapiGuestAssistSession {
   final String targetDeviceName;
   final String expiresAt;
   final String provisionedIdServer;
+  final String provisionedRelayServer;
   final String provisionedApiServer;
 
   const KapiGuestAssistSession({
@@ -186,6 +190,7 @@ class KapiGuestAssistSession {
     this.targetDeviceName = '',
     required this.expiresAt,
     required this.provisionedIdServer,
+    this.provisionedRelayServer = '',
     required this.provisionedApiServer,
   });
 
@@ -203,6 +208,8 @@ class KapiGuestAssistSession {
       expiresAt: (json['expires_at'] ?? '').toString().trim(),
       provisionedIdServer:
           (json['provisioned_id_server'] ?? '').toString().trim(),
+      provisionedRelayServer:
+          (json['provisioned_relay_server'] ?? '').toString().trim(),
       provisionedApiServer:
           (json['provisioned_api_server'] ?? '').toString().trim(),
     );
@@ -217,6 +224,8 @@ class KapiGuestAssistSession {
         'target_device_name': targetDeviceName,
         'expires_at': expiresAt,
         'provisioned_id_server': provisionedIdServer,
+        if (provisionedRelayServer.isNotEmpty)
+          'provisioned_relay_server': provisionedRelayServer,
         'provisioned_api_server': provisionedApiServer,
       };
 
@@ -236,6 +245,7 @@ class KapiGuestAssistSession {
       targetDeviceName: targetDeviceName ?? this.targetDeviceName,
       expiresAt: expiresAt ?? this.expiresAt,
       provisionedIdServer: provisionedIdServer,
+      provisionedRelayServer: provisionedRelayServer,
       provisionedApiServer: provisionedApiServer,
     );
   }
@@ -317,9 +327,14 @@ Map<String, String>? computeGuestAssistTeardownOptions({
   removeKey('key');
 
   final currentRelay = (cleaned['relay-server'] ?? '').trim();
+  final currentRelayHost = normalizeKapiBootstrapHost(currentRelay);
+  final provisionedRelayHost =
+      normalizeKapiBootstrapHost(session.provisionedRelayServer);
   if (currentRelay.isEmpty ||
       provisionedHost.isEmpty ||
-      normalizeKapiBootstrapHost(currentRelay) == provisionedHost) {
+      currentRelayHost == provisionedHost ||
+      (provisionedRelayHost.isNotEmpty &&
+          currentRelayHost == provisionedRelayHost)) {
     removeKey('relay-server');
   }
 
@@ -379,6 +394,7 @@ class KapiAssistService {
 
   Timer? _guestPollTimer;
   bool _guestPollInFlight = false;
+  int _sessionGeneration = 0;
 
   KapiAssistService({
     this.apiBaseUrlProvider,
@@ -415,17 +431,27 @@ class KapiAssistService {
   }
 
   /// Restores any persisted guest assist session from `LocalConfig` on startup.
-  /// If already expired or superseded by an employee SSO login, cleans it up immediately.
+  /// If already expired, missing its token, or superseded by an employee SSO
+  /// login, cleans it up immediately.
   Future<KapiGuestAssistSession?> loadPersistedGuestSession() async {
     final token = _getLocal(kOptionKapiAssistToken).trim();
     final rawMeta = _getLocal(kOptionKapiAssistSession).trim();
     final session = KapiGuestAssistSession.tryParse(rawMeta);
     if (session == null || token.isEmpty) {
-      if (rawMeta.isNotEmpty || token.isNotEmpty) {
+      if (session != null) {
+        await teardownGuestSession(
+          sessionOverride: session,
+          closeWindows: false,
+        );
+      } else if (rawMeta.isNotEmpty || token.isNotEmpty) {
+        _sessionGeneration++;
+        stopGuestStatusPolling();
         await _setLocal(kOptionKapiAssistToken, '');
         await _setLocal(kOptionKapiAssistSession, '');
+        guestSessionNotifier.value = null;
+      } else {
+        guestSessionNotifier.value = null;
       }
-      guestSessionNotifier.value = null;
       return null;
     }
     if (_isEmployeeLoggedIn()) {
@@ -436,8 +462,10 @@ class KapiAssistService {
       await teardownGuestSession(sessionOverride: session);
       return null;
     }
+    _sessionGeneration++;
     guestSessionNotifier.value = session;
     startGuestStatusPolling();
+    unawaited(pollGuestStatus());
     return session;
   }
 
@@ -557,10 +585,12 @@ Uri? _tryParseAssistApiBaseUri(String raw) {
   }) async {
     final base = await _resolveEmployeeApiBase();
     final uri = Uri.parse('$base/api/assist/sessions');
+    final cleanTargetPeerId = direction == kAssistDirectionGuestToEmployee
+        ? targetPeerId.replaceAll(RegExp(r'\s+'), '').trim()
+        : '';
     final payload = <String, dynamic>{
       'direction': direction,
-      'target_peer_id':
-          direction == kAssistDirectionGuestToEmployee ? targetPeerId.trim() : '',
+      'target_peer_id': cleanTargetPeerId,
       'ttl_minutes': ttlMinutes,
       'note': note.trim(),
     };
@@ -673,6 +703,27 @@ Uri? _tryParseAssistApiBaseUri(String raw) {
         ? clientCfg.apiServer.trim()
         : base;
 
+    final currentOpts = _readCurrentOptionsMap();
+    final currentId = (currentOpts['custom-rendezvous-server'] ?? '').trim();
+    final targetIdHost = normalizeKapiBootstrapHost(clientCfg.idServer);
+    final blockedByThirdPartyServer = currentId.isNotEmpty &&
+        !isKapiPublicRustDeskHost(currentId) &&
+        normalizeKapiBootstrapHost(currentId) != targetIdHost;
+    if (blockedByThirdPartyServer) {
+      try {
+        await _send(
+          'POST',
+          Uri.parse('$effectiveApi/api/assist/leave'),
+          headers: {'Authorization': 'Bearer $guestToken'},
+        ).timeout(const Duration(seconds: 2));
+      } catch (_) {}
+      throw KapiAssistException(
+        409,
+        'Client is configured with a custom third-party server ($currentId)',
+      );
+    }
+
+    _sessionGeneration++;
     // Persist scoped guest token BEFORE applying options so RendezvousMediator
     // and outbound connects can immediately present it.
     await _setLocal(kOptionKapiAssistToken, guestToken);
@@ -698,6 +749,7 @@ Uri? _tryParseAssistApiBaseUri(String raw) {
       targetDeviceName: (map['target_device_name'] ?? '').toString().trim(),
       expiresAt: (map['expires_at'] ?? '').toString().trim(),
       provisionedIdServer: clientCfg.idServer,
+      provisionedRelayServer: clientCfg.relayServer,
       provisionedApiServer: effectiveApi,
     );
 
@@ -705,6 +757,21 @@ Uri? _tryParseAssistApiBaseUri(String raw) {
     guestSessionNotifier.value = session;
     startGuestStatusPolling();
     return session;
+  }
+
+  Map<String, String> _readCurrentOptionsMap() {
+    try {
+      final rawJson = (readOptionsJson ?? bind.mainGetOptionsSync)().trim();
+      if (rawJson.isEmpty) return <String, String>{};
+      final decoded = jsonDecode(rawJson);
+      if (decoded is! Map) return <String, String>{};
+      return <String, String>{
+        for (final entry in decoded.entries)
+          entry.key.toString(): (entry.value ?? '').toString(),
+      };
+    } catch (_) {
+      return <String, String>{};
+    }
   }
 
   /// Guest: checks local expiry and polls `GET /api/assist/status`.
@@ -725,6 +792,15 @@ Uri? _tryParseAssistApiBaseUri(String raw) {
       return false;
     }
 
+    final polledGeneration = _sessionGeneration;
+    final polledAssistId = session.assistId;
+    final polledToken = token;
+
+    bool isStale() =>
+        polledGeneration != _sessionGeneration ||
+        guestSessionNotifier.value?.assistId != polledAssistId ||
+        _getLocal(kOptionKapiAssistToken).trim() != polledToken;
+
     _guestPollInFlight = true;
     try {
       final base = await _resolveGuestApiBase(session);
@@ -732,8 +808,11 @@ Uri? _tryParseAssistApiBaseUri(String raw) {
       final resp = await _send(
         'GET',
         uri,
-        headers: {'Authorization': 'Bearer $token'},
+        headers: {'Authorization': 'Bearer $polledToken'},
       );
+      if (isStale()) {
+        return guestSessionNotifier.value != null;
+      }
       if (resp.statusCode == 401) {
         await teardownGuestSession(sessionOverride: session);
         return false;
@@ -762,6 +841,9 @@ Uri? _tryParseAssistApiBaseUri(String raw) {
                 .toString()
                 .trim(),
           );
+          if (isStale()) {
+            return guestSessionNotifier.value != null;
+          }
           if (updated.isExpiredAt(_now())) {
             await teardownGuestSession(sessionOverride: updated);
             return false;
@@ -774,6 +856,9 @@ Uri? _tryParseAssistApiBaseUri(String raw) {
       return true;
     } catch (e) {
       debugPrint('pollGuestStatus transient error: $e');
+      if (isStale()) {
+        return guestSessionNotifier.value != null;
+      }
       if (session.isExpiredAt(_now())) {
         await teardownGuestSession(sessionOverride: session);
         return false;
@@ -787,6 +872,8 @@ Uri? _tryParseAssistApiBaseUri(String raw) {
   /// Guest: explicitly leaves the active assist session (`POST /api/assist/leave`)
   /// and tears down local temporary state + active remote windows.
   Future<void> leaveGuestSession() async {
+    _sessionGeneration++;
+    stopGuestStatusPolling();
     final session = guestSessionNotifier.value ??
         KapiGuestAssistSession.tryParse(_getLocal(kOptionKapiAssistSession));
     final token = _getLocal(kOptionKapiAssistToken).trim();
@@ -797,7 +884,7 @@ Uri? _tryParseAssistApiBaseUri(String raw) {
           'POST',
           Uri.parse('$base/api/assist/leave'),
           headers: {'Authorization': 'Bearer $token'},
-        );
+        ).timeout(const Duration(seconds: 3));
       } catch (e) {
         debugPrint('leaveGuestSession server notify failed: $e');
       }
@@ -808,12 +895,37 @@ Uri? _tryParseAssistApiBaseUri(String raw) {
   /// Clears guest assist metadata & token after an employee signs into Company SSO
   /// without erasing the employee's active company server options.
   Future<void> clearGuestSessionOnSsoLogin() async {
+    _sessionGeneration++;
     stopGuestStatusPolling();
     try {
-      final hasGuest = guestSessionNotifier.value != null ||
-          _getLocal(kOptionKapiAssistToken).trim().isNotEmpty ||
+      final session = guestSessionNotifier.value ??
+          KapiGuestAssistSession.tryParse(_getLocal(kOptionKapiAssistSession));
+      final token = _getLocal(kOptionKapiAssistToken).trim();
+      final hasGuest = session != null ||
+          token.isNotEmpty ||
           _getLocal(kOptionKapiAssistSession).trim().isNotEmpty;
       if (!hasGuest) return;
+      if (token.isNotEmpty) {
+        try {
+          final base = await _resolveGuestApiBase(session);
+          await _send(
+            'POST',
+            Uri.parse('$base/api/assist/leave'),
+            headers: {'Authorization': 'Bearer $token'},
+          ).timeout(const Duration(seconds: 2));
+        } catch (e) {
+          debugPrint('clearGuestSessionOnSsoLogin server leave skipped: $e');
+        }
+      }
+      try {
+        if (closeRemoteWindows != null) {
+          await closeRemoteWindows!();
+        } else if (isDesktop) {
+          await rustDeskWinManager.closeAllSubWindows();
+        }
+      } catch (e) {
+        debugPrint('clearGuestSessionOnSsoLogin closeRemoteWindows skipped: $e');
+      }
       await _setLocal(kOptionKapiAssistToken, '');
       await _setLocal(kOptionKapiAssistSession, '');
     } catch (e) {
@@ -825,12 +937,14 @@ Uri? _tryParseAssistApiBaseUri(String raw) {
 
   /// Tears down local guest assist state: stops polling, closes active remote
   /// windows, clears `kapi-assist-token` / `kapi-assist-session`, and safely
-  /// strips temporary server options if not logged into employee SSO.
+  /// strips temporary server options if not logged into employee SSO before
+  /// notifying UI listeners.
   Future<void> teardownGuestSession({
     KapiGuestAssistSession? sessionOverride,
     bool? isEmployeeLoggedInOverride,
     bool closeWindows = true,
   }) async {
+    _sessionGeneration++;
     stopGuestStatusPolling();
     final session = sessionOverride ??
         guestSessionNotifier.value ??
@@ -850,39 +964,38 @@ Uri? _tryParseAssistApiBaseUri(String raw) {
 
     await _setLocal(kOptionKapiAssistToken, '');
     await _setLocal(kOptionKapiAssistSession, '');
-    guestSessionNotifier.value = null;
 
-    if (session == null) return;
-
-    final employeeLoggedIn =
-        isEmployeeLoggedInOverride ?? _isEmployeeLoggedIn();
-    try {
-      final rawJson =
-          (readOptionsJson ?? bind.mainGetOptionsSync)().trim();
-      final Map<String, String> currentOptions;
-      if (rawJson.isEmpty) {
-        currentOptions = <String, String>{};
-      } else {
-        final decoded = jsonDecode(rawJson);
-        if (decoded is! Map) return;
-        currentOptions = <String, String>{
-          for (final entry in decoded.entries)
-            entry.key.toString(): (entry.value ?? '').toString(),
-        };
+    if (session != null) {
+      final employeeLoggedIn =
+          isEmployeeLoggedInOverride ?? _isEmployeeLoggedIn();
+      try {
+        final rawJson =
+            (readOptionsJson ?? bind.mainGetOptionsSync)().trim();
+        if (rawJson.isNotEmpty) {
+          final decoded = jsonDecode(rawJson);
+          if (decoded is Map) {
+            final currentOptions = <String, String>{
+              for (final entry in decoded.entries)
+                entry.key.toString(): (entry.value ?? '').toString(),
+            };
+            final cleaned = computeGuestAssistTeardownOptions(
+              currentOptions: currentOptions,
+              session: session,
+              isEmployeeLoggedIn: employeeLoggedIn,
+            );
+            if (cleaned != null) {
+              await (writeOptionsJson ?? ((j) => bind.mainSetOptions(json: j)))(
+                jsonEncode(cleaned),
+              );
+            }
+          }
+        }
+      } catch (e) {
+        debugPrint('teardownGuestSession option cleanup failed: $e');
       }
-      final cleaned = computeGuestAssistTeardownOptions(
-        currentOptions: currentOptions,
-        session: session,
-        isEmployeeLoggedIn: employeeLoggedIn,
-      );
-      if (cleaned != null) {
-        await (writeOptionsJson ?? ((j) => bind.mainSetOptions(json: j)))(
-          jsonEncode(cleaned),
-        );
-      }
-    } catch (e) {
-      debugPrint('teardownGuestSession option cleanup failed: $e');
     }
+
+    guestSessionNotifier.value = null;
   }
 
   static String _defaultHostname() {
