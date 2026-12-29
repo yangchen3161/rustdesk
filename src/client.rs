@@ -47,7 +47,7 @@ use hbb_common::{
     bail,
     config::{
         self, use_ws, Config, LocalConfig, PeerConfig, PeerInfoSerde, Resolution,
-        CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT, RENDEZVOUS_SERVERS,
+        CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT,
     },
     futures::{
         future::{select_ok, BoxFuture, FutureExt},
@@ -648,19 +648,16 @@ impl Client {
         let (rendezvous_server, servers, contained) = if other_server.is_empty() {
             crate::get_rendezvous_server(1_000).await
         } else {
-            if other_server == PUBLIC_SERVER {
-                (
-                    check_port(RENDEZVOUS_SERVERS[0], RENDEZVOUS_PORT),
-                    RENDEZVOUS_SERVERS[1..]
-                        .iter()
-                        .map(|x| x.to_string())
-                        .collect(),
-                    true,
-                )
-            } else {
-                (check_port(other_server, RENDEZVOUS_PORT), Vec::new(), true)
+            if other_server.eq_ignore_ascii_case(PUBLIC_SERVER)
+                || crate::is_public(other_server)
+            {
+                bail!("Public server connections are disabled. Please sign in with Company SSO or enter an external assist code.");
             }
+            (check_port(other_server, RENDEZVOUS_PORT), Vec::new(), true)
         };
+        if rendezvous_server.is_empty() || crate::is_public(&rendezvous_server) {
+            bail!("Server is not configured. Please sign in with Company SSO or enter an external assist code.");
+        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let (desktop_plan, network_fp_key) = adaptive_connect::prepare_desktop_connect_plan(
             peer,
@@ -2911,11 +2908,7 @@ impl Client {
         key: &str,
         conn: &mut Stream,
     ) -> ResultType<Option<Vec<u8>>> {
-        let rs_pk = get_rs_pk(if key.is_empty() {
-            config::RS_PUB_KEY
-        } else {
-            key
-        });
+        let rs_pk = get_rs_pk(key);
         // A WebRTC channel is peer-authenticated only once its DTLS fingerprint is bound to the
         // verified peer identity below. Once a trusted identity IS established, every binding
         // failure fails closed: any peer able to answer WebRTC also signs its fingerprint, so a
@@ -4915,8 +4908,8 @@ impl LoginConfigHandler {
             let mut server_key = v.next().unwrap_or_default().split('?');
             let server = server_key.next().unwrap_or_default();
             let args = server_key.next().unwrap_or_default();
-            let key = if server == PUBLIC_SERVER {
-                config::RS_PUB_KEY.to_owned()
+            let key = if server.eq_ignore_ascii_case(PUBLIC_SERVER) || crate::is_public(server) {
+                String::new()
             } else {
                 let mut args_map: HashMap<String, &str> = HashMap::new();
                 for arg in args.split('&') {
@@ -5874,7 +5867,7 @@ impl LoginConfigHandler {
     ) -> Message {
         let my_id = Config::get_id();
         let (my_id, pure_id) = if let Some((id, _, _)) = self.other_server.as_ref() {
-            let server = Config::get_rendezvous_server();
+            let server = crate::configured_rendezvous_server();
             (format!("{my_id}@{server}"), id.clone())
         } else {
             (my_id, self.id.clone())
@@ -7837,6 +7830,9 @@ pub mod peer_online {
     async fn create_online_stream() -> ResultType<Stream> {
         let (rendezvous_server, _servers, _contained) =
             crate::get_rendezvous_server(READ_TIMEOUT).await;
+        if rendezvous_server.is_empty() || crate::is_public(&rendezvous_server) {
+            bail!("Server is not configured");
+        }
         let tmp: Vec<&str> = rendezvous_server.split(":").collect();
         if tmp.len() != 2 {
             bail!("Invalid server address: {}", rendezvous_server);

@@ -8,6 +8,7 @@ import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/kapi_brand_logo.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
 import 'package:flutter_hbb/models/kapi_account_trust.dart';
+import 'package:flutter_hbb/models/kapi_assist_service.dart';
 import 'package:flutter_hbb/models/kapi_client_bootstrap.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
@@ -59,11 +60,12 @@ String? computeKapiMacApiServerDefault({
   required String initFlag,
   bool forceForExplicitLogin = false,
 }) {
-  if (currentApiServer.trim().isNotEmpty) {
+  final trimmedApi = currentApiServer.trim();
+  if (trimmedApi.isNotEmpty && !isKapiPublicRustDeskHost(trimmedApi)) {
     return null;
   }
   final trimmedId = currentIdServer.trim();
-  if (trimmedId.isEmpty) {
+  if (trimmedId.isEmpty || isKapiPublicRustDeskHost(trimmedId)) {
     return forceForExplicitLogin ? kKapiMacDefaultApiServer : null;
   }
   if (!isKapiDefaultIdServer(trimmedId)) {
@@ -107,6 +109,40 @@ Future<bool> ensureKapiMacApiServerDefault({
     debugPrint('ensureKapiMacApiServerDefault skipped: $e');
     return false;
   }
+}
+
+/// Rolls back an ephemeral `api-server` written only to open the SSO login
+/// dialog when the user cancels without completing login on an unconfigured install.
+Future<bool> rollbackEphemeralSsoApiServerIfCancelled({
+  required bool wroteEphemeralApiServer,
+  required bool loginSucceeded,
+  String Function(String key)? readOption,
+  Future<void> Function(String key, String value)? writeOption,
+  String Function(String key)? readLocalOption,
+  Future<void> Function(String key, String value)? writeLocalOption,
+}) async {
+  if (!wroteEphemeralApiServer || loginSucceeded) return false;
+  final getOpt =
+      readOption ?? ((k) => bind.mainGetOptionSync(key: k));
+  final setOpt =
+      writeOption ?? ((k, v) => bind.mainSetOption(key: k, value: v));
+  final getLocal =
+      readLocalOption ?? ((k) => bind.mainGetLocalOption(key: k));
+  final setLocal =
+      writeLocalOption ?? ((k, v) => bind.mainSetLocalOption(key: k, value: v));
+
+  if (getLocal('access_token').trim().isNotEmpty) return false;
+  final currentId = getOpt('custom-rendezvous-server').trim();
+  if (currentId.isNotEmpty && !isKapiPublicRustDeskHost(currentId)) {
+    return false;
+  }
+  if (normalizeKapiServerHost(getOpt('api-server')) !=
+      normalizeKapiServerHost(kKapiMacDefaultApiServer)) {
+    return false;
+  }
+  await setOpt('api-server', '');
+  await setLocal(kOptionKapiMacApiServerInit, '');
+  return true;
 }
 
 @immutable
@@ -203,6 +239,7 @@ class KapiSsoLoginDialogContent extends StatelessWidget {
   final VoidCallback onRetryLoad;
   final ValueChanged<String>? onOpenAuthUrl;
   final ValueChanged<String>? onCopyAuthUrl;
+  final VoidCallback? onEnterAssistCode;
   final VoidCallback onClose;
 
   const KapiSsoLoginDialogContent({
@@ -218,6 +255,7 @@ class KapiSsoLoginDialogContent extends StatelessWidget {
     required this.onRetryLoad,
     this.onOpenAuthUrl,
     this.onCopyAuthUrl,
+    this.onEnterAssistCode,
     required this.onClose,
   }) : super(key: key);
 
@@ -429,6 +467,32 @@ class KapiSsoLoginDialogContent extends StatelessWidget {
               ),
             ),
           ],
+          if (onEnterAssistCode != null) ...[
+            const SizedBox(height: 10),
+            SizedBox(
+              height: 36,
+              child: OutlinedButton.icon(
+                key: const Key('kapi_sso_enter_assist_code_btn'),
+                onPressed: onEnterAssistCode,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: p.textPrimary,
+                  side: BorderSide(color: p.borderStrong),
+                  backgroundColor: p.subtle,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                icon: Icon(Icons.vpn_key_outlined, size: 15, color: p.accentText),
+                label: Text(
+                  isZh ? '输入外部协助码' : 'Enter External Assist Code',
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 12),
           Center(
             child: TextButton(
@@ -546,12 +610,27 @@ class KapiSsoLoginDialogContent extends StatelessWidget {
 Future<bool?> showKapiSsoLoginDialog(
   BuildContext context, {
   String? brandName,
+  VoidCallback? onEnterAssistCode,
 }) async {
-  await ensureKapiMacApiServerDefault(forceForExplicitLogin: true);
+  final rawApiBefore = bind.mainGetOptionSync(key: 'api-server').trim();
+  final rawIdBefore =
+      bind.mainGetOptionSync(key: 'custom-rendezvous-server').trim();
+  final hadEmptyBefore =
+      (rawApiBefore.isEmpty || isKapiPublicRustDeskHost(rawApiBefore)) &&
+          (rawIdBefore.isEmpty || isKapiPublicRustDeskHost(rawIdBefore));
+  final wroteApi =
+      await ensureKapiMacApiServerDefault(forceForExplicitLogin: true);
   final resolvedBrand =
       brandName ?? resolveKapiMacBrandName(bind.mainGetAppNameSync());
-  if (!context.mounted) return null;
+  if (!context.mounted) {
+    await rollbackEphemeralSsoApiServerIfCancelled(
+      wroteEphemeralApiServer: hadEmptyBefore && wroteApi,
+      loginSucceeded: false,
+    );
+    return null;
+  }
 
+  var openAssistAfterClose = false;
   final result = await showDialog<bool>(
     context: context,
     barrierDismissible: true,
@@ -562,6 +641,12 @@ Future<bool?> showKapiSsoLoginDialog(
       insetPadding: const EdgeInsets.all(24),
       child: _KapiSsoLoginDialogHost(
         brandName: resolvedBrand,
+        onEnterAssistCode: onEnterAssistCode == null
+            ? null
+            : () {
+                openAssistAfterClose = true;
+                Navigator.of(dialogCtx).pop(false);
+              },
         onDone: (success) => Navigator.of(dialogCtx).pop(success),
       ),
     ),
@@ -572,6 +657,14 @@ Future<bool?> showKapiSsoLoginDialog(
     await UserModel.updateOtherModels();
     final isZh = kapiTranslate('Login') == '登录';
     showToast(isZh ? '公司 SSO 登录成功' : translate('Successful'));
+  } else {
+    await rollbackEphemeralSsoApiServerIfCancelled(
+      wroteEphemeralApiServer: hadEmptyBefore && wroteApi,
+      loginSucceeded: false,
+    );
+    if (openAssistAfterClose && onEnterAssistCode != null) {
+      onEnterAssistCode();
+    }
   }
   return result;
 }
@@ -585,6 +678,7 @@ Future<bool> completeKapiDesktopSsoAuthBody(
   Future<void> Function(String token)? persistAccessToken,
   Future<void> Function(Map<String, dynamic> body)? applyTrustPayload,
   Future<bool> Function(Map<String, dynamic> body)? applyClientConfig,
+  Future<void> Function()? clearGuestAssistSession,
 }) async {
   final resp =
       (parseAuthBody ?? gFFI.userModel.getLoginResponseFromAuthBody)(authBody);
@@ -610,6 +704,11 @@ Future<bool> completeKapiDesktopSsoAuthBody(
     } else {
       await applyKapiClientConfigPayload(authBody);
     }
+    if (clearGuestAssistSession != null) {
+      await clearGuestAssistSession();
+    } else {
+      await KapiAssistService.instance.clearGuestSessionOnSsoLogin();
+    }
     return true;
   }
   return false;
@@ -617,10 +716,12 @@ Future<bool> completeKapiDesktopSsoAuthBody(
 
 class _KapiSsoLoginDialogHost extends StatefulWidget {
   final String brandName;
+  final VoidCallback? onEnterAssistCode;
   final ValueChanged<bool> onDone;
 
   const _KapiSsoLoginDialogHost({
     required this.brandName,
+    this.onEnterAssistCode,
     required this.onDone,
   });
 
@@ -844,6 +945,7 @@ class _KapiSsoLoginDialogHostState extends State<_KapiSsoLoginDialogHost> {
       onRetryLoad: _loadProviders,
       onOpenAuthUrl: _openBrowser,
       onCopyAuthUrl: _copyAuthUrl,
+      onEnterAssistCode: widget.onEnterAssistCode,
       onClose: () {
         if (_activeOp != null) {
           unawaited(_cancelActiveAuth());

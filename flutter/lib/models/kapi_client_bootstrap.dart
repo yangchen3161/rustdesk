@@ -32,6 +32,14 @@ String normalizeKapiBootstrapHost(String raw) {
   return host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
 }
 
+/// Returns true when [raw] points to an upstream RustDesk public host
+/// (`rustdesk.com` or `*.rustdesk.com`), which is disabled and treated as
+/// empty/replaceable during KapiDesk bootstrap and SSO flows.
+bool isKapiPublicRustDeskHost(String raw) {
+  final host = normalizeKapiBootstrapHost(raw);
+  return host == 'rustdesk.com' || host.endsWith('.rustdesk.com');
+}
+
 bool _isSafeOptionString(String raw, {bool forbidWhitespace = false}) {
   if (raw.contains("'") || raw.contains('"') || raw.contains('\\')) {
     return false;
@@ -192,7 +200,8 @@ Map<String, String> computeKapiClientBootstrapOptions({
 
   final currentId = (currentOptions['custom-rendezvous-server'] ?? '').trim();
   final targetIdHost = normalizeKapiBootstrapHost(config.idServer);
-  final bootstrappingFromEmpty = currentId.isEmpty;
+  final bootstrappingFromEmpty =
+      currentId.isEmpty || isKapiPublicRustDeskHost(currentId);
   if (!bootstrappingFromEmpty &&
       normalizeKapiBootstrapHost(currentId) != targetIdHost) {
     return const {};
@@ -207,6 +216,7 @@ Map<String, String> computeKapiClientBootstrapOptions({
   final currentRelayHost = normalizeKapiBootstrapHost(currentRelay);
   final targetRelayHost = normalizeKapiBootstrapHost(config.relayServer);
   if (currentRelay.isEmpty ||
+      isKapiPublicRustDeskHost(currentRelay) ||
       ((currentRelayHost == targetIdHost ||
               currentRelayHost == targetRelayHost) &&
           currentRelay != config.relayServer)) {
@@ -219,7 +229,8 @@ Map<String, String> computeKapiClientBootstrapOptions({
   }
 
   final currentApi = (currentOptions['api-server'] ?? '').trim();
-  if (currentApi.isEmpty && config.apiServer.isNotEmpty) {
+  if ((currentApi.isEmpty || isKapiPublicRustDeskHost(currentApi)) &&
+      config.apiServer.isNotEmpty) {
     updates['api-server'] = config.apiServer;
   }
 
@@ -308,6 +319,7 @@ Future<bool> applyKapiClientConfigPayload(
         normalizeKapiBootstrapHost(apiCandidate) == kKapiBootstrapApiHost;
     final currentId = (currentOptions['custom-rendezvous-server'] ?? '').trim();
     final targetsKapiHost = currentId.isEmpty ||
+        isKapiPublicRustDeskHost(currentId) ||
         normalizeKapiBootstrapHost(currentId) ==
             normalizeKapiBootstrapHost(config.idServer);
 

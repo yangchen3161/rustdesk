@@ -348,6 +348,7 @@ impl RendezvousMediator {
         #[cfg(not(feature = "headless"))]
         scrap::codec::test_av1();
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
+        let mut had_configured_servers = !crate::configured_rendezvous_servers().is_empty();
         loop {
             let timeout = Arc::new(RwLock::new(CONNECT_TIMEOUT));
             let conn_start_time = Instant::now();
@@ -355,8 +356,35 @@ impl RendezvousMediator {
             if !config::option2bool("stop-service", &Config::get_option("stop-service"))
                 && !crate::platform::installing_service()
             {
+                let servers = crate::configured_rendezvous_servers();
+                if servers.is_empty() {
+                    had_configured_servers = false;
+                    SHOULD_EXIT.store(false, Ordering::SeqCst);
+                    MANUAL_RESTARTED.store(false, Ordering::SeqCst);
+                    server.write().unwrap().close_connections();
+                    Config::set_key_confirmed(false);
+                    Config::reset_online();
+                    let restarted = MANUAL_RESTART_NOTIFY.notified();
+                    tokio::pin!(restarted);
+                    restarted.as_mut().enable();
+                    if !MANUAL_RESTARTED.load(Ordering::SeqCst)
+                        && crate::configured_rendezvous_servers().is_empty()
+                    {
+                        select! {
+                            _ = sleep(5.0) => {}
+                            _ = restarted.as_mut() => {}
+                        }
+                    } else {
+                        sleep(0.033).await;
+                    }
+                    continue;
+                }
+                if !had_configured_servers {
+                    had_configured_servers = true;
+                    crate::ensure_domestic_ice_servers();
+                    crate::test_nat_type();
+                }
                 let mut futs = Vec::new();
-                let servers = Config::get_rendezvous_servers();
                 SHOULD_EXIT.store(false, Ordering::SeqCst);
                 MANUAL_RESTARTED.store(false, Ordering::SeqCst);
                 for host in servers.clone() {
@@ -1427,15 +1455,28 @@ impl RendezvousMediator {
         Ok(())
     }
 
+    fn select_non_public_relay_server(
+        configured_relay: &str,
+        provided_by_rendezvous_server: &str,
+        host: &str,
+    ) -> String {
+        let configured = configured_relay.trim();
+        if !configured.is_empty() && !crate::is_public(configured) {
+            return configured.to_owned();
+        }
+        let provided = provided_by_rendezvous_server.trim();
+        if !provided.is_empty() && !crate::is_public(provided) {
+            return provided.to_owned();
+        }
+        crate::increase_port(host, 1)
+    }
+
     fn get_relay_server(&self, provided_by_rendezvous_server: String) -> String {
-        let mut relay_server = Config::get_option("relay-server");
-        if relay_server.is_empty() {
-            relay_server = provided_by_rendezvous_server;
-        }
-        if relay_server.is_empty() {
-            relay_server = crate::increase_port(&self.host, 1);
-        }
-        relay_server
+        Self::select_non_public_relay_server(
+            &Config::get_option("relay-server"),
+            &provided_by_rendezvous_server,
+            &self.host,
+        )
     }
 
     fn check_relay_request(&self, rr: &RequestRelay, now: Instant) -> ResultType<()> {
@@ -2156,6 +2197,37 @@ mod tests {
         assert!(
             saw_host_candidate,
             "full-ICE WebRTC stream must gather at least one LAN `typ host` candidate (gathered: {gathered:?})"
+        );
+    }
+
+    #[test]
+    fn select_non_public_relay_server_rejects_public_rustdesk_hosts() {
+        // Configured public relay must be ignored in favor of non-public server-provided relay.
+        assert_eq!(
+            super::RendezvousMediator::select_non_public_relay_server(
+                "rs-ny.rustdesk.com:21117",
+                "relay.kapi.work:21117",
+                "uu.kapi.work:21116",
+            ),
+            "relay.kapi.work:21117"
+        );
+        // Configured & server-provided public relays must both fall back to host port + 1.
+        assert_eq!(
+            super::RendezvousMediator::select_non_public_relay_server(
+                "rs-ny.rustdesk.com",
+                "relay.rustdesk.com:21117",
+                "uu.kapi.work:21116",
+            ),
+            "uu.kapi.work:21117"
+        );
+        // Valid private configured relay wins over server-provided relay.
+        assert_eq!(
+            super::RendezvousMediator::select_non_public_relay_server(
+                "custom-relay.internal:21117",
+                "relay.kapi.work:21117",
+                "uu.kapi.work:21116",
+            ),
+            "custom-relay.internal:21117"
         );
     }
 }

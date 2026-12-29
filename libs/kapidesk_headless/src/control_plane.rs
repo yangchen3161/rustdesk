@@ -530,7 +530,7 @@ fn check_restart_needed(
         != Config::get_option(base::config::keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK);
     if tls_changed
         || prev_stop != Config::get_option("stop-service")
-        || prev_rs != Config::get_rendezvous_servers().as_slice()
+        || prev_rs != crate::configured_rendezvous_servers().as_slice()
         || prev_ws != Config::get_option(base::config::keys::OPTION_ALLOW_WEBSOCKET)
         || prev_disable_udp != Config::get_option(base::config::keys::OPTION_DISABLE_UDP)
         || prev_api != Config::get_option("api-server")
@@ -707,7 +707,7 @@ async fn handle_ipc_json(
                 if let Ok(mut map) = serde_json::from_value::<HashMap<String, String>>(v.clone()) {
                     scrub_auto_unlock_secret_options(&mut map);
                     let prev_stop = Config::get_option("stop-service");
-                    let prev_rs = Config::get_rendezvous_servers();
+                    let prev_rs = crate::configured_rendezvous_servers();
                     let prev_ws = Config::get_option(base::config::keys::OPTION_ALLOW_WEBSOCKET);
                     let prev_udp = Config::get_option(base::config::keys::OPTION_DISABLE_UDP);
                     let prev_insecure_tls = Config::get_option(
@@ -725,7 +725,14 @@ async fn handle_ipc_json(
                         .await?;
                         return Ok(());
                     }
-                    if config::option2bool("stop-service", &Config::get_option("stop-service")) {
+                    let configured_empty = crate::configured_rendezvous_servers().is_empty();
+                    if config::option2bool("stop-service", &Config::get_option("stop-service"))
+                        || configured_empty
+                    {
+                        if configured_empty {
+                            Config::set_key_confirmed(false);
+                            Config::reset_online();
+                        }
                         MediaSupervisor::global().terminate_worker_if_running();
                     } else {
                         MediaSupervisor::global().notify_config_reload();
@@ -772,11 +779,11 @@ async fn handle_ipc_json(
                                 "salt" => Some(Config::get_salt()),
                                 "rendezvous_server" => Some(format!(
                                     "{},{}",
-                                    Config::get_rendezvous_server(),
-                                    Config::get_rendezvous_servers().join(",")
+                                    crate::configured_rendezvous_server(),
+                                    crate::configured_rendezvous_servers().join(",")
                                 )),
                                 "rendezvous_servers" => {
-                                    Some(Config::get_rendezvous_servers().join(","))
+                                    Some(crate::configured_rendezvous_servers().join(","))
                                 }
                                 "fingerprint" => {
                                     if Config::get_key_confirmed() {
@@ -870,7 +877,7 @@ async fn handle_ipc_json(
                     scrub_auto_unlock_secret_options(&mut cfg2.options);
                     let prev_id = Config::get_id();
                     let prev_pk = Config::get_key_pair().1;
-                    let prev_rs = Config::get_rendezvous_servers();
+                    let prev_rs = crate::configured_rendezvous_servers();
                     let _ = tokio::task::spawn_blocking(move || {
                         if let Err(err) = crate::trusted_devices_store::sync_config_locked(cfg, cfg2)
                         {
@@ -878,13 +885,20 @@ async fn handle_ipc_json(
                         }
                     })
                     .await;
+                    let cur_rs = crate::configured_rendezvous_servers();
                     if prev_id != Config::get_id()
                         || prev_pk != Config::get_key_pair().1
-                        || prev_rs != Config::get_rendezvous_servers()
+                        || prev_rs != cur_rs
                     {
                         RendezvousMediator::restart();
                     }
-                    MediaSupervisor::global().notify_config_reload();
+                    if cur_rs.is_empty() {
+                        Config::set_key_confirmed(false);
+                        Config::reset_online();
+                        MediaSupervisor::global().terminate_worker_if_running();
+                    } else {
+                        MediaSupervisor::global().notify_config_reload();
+                    }
                     notify_root_sync();
                     send_json(framed, &json!({"t": "SyncConfig", "c": null})).await?;
                 }

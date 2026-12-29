@@ -98,7 +98,7 @@ pub(crate) fn mobile_direct_attempt_timeout_ms(
 /// Resolves `(peer_id, key, token)` for a mobile background direct-P2P probe using the
 /// exact same foreign-server semantics as `Client::_start` / `LoginConfigHandler::initialize`:
 /// - Strips `@other-server` suffix (and any `/r` or `\r` relay tag)
-/// - Uses the foreign server's key (or `RS_PUB_KEY` for `@public`)
+/// - Uses the foreign server's key (empty for disabled `@public` / `*.rustdesk.com` targets)
 /// - ALWAYS clears the home-server `token` when targeting a foreign server so home tokens
 ///   never leak to foreign rendezvous servers.
 pub(crate) fn resolve_probe_peer_credentials(
@@ -114,8 +114,8 @@ pub(crate) fn resolve_probe_peer_credentials(
         let mut server_key = rest.split('?');
         let server = server_key.next().unwrap_or_default();
         let args = server_key.next().unwrap_or_default();
-        let resolved_key = if server == "public" {
-            config::RS_PUB_KEY.to_owned()
+        let resolved_key = if server.eq_ignore_ascii_case("public") || crate::is_public(server) {
+            String::new()
         } else {
             let mut args_map: HashMap<String, &str> = HashMap::new();
             for arg in args.split('&') {
