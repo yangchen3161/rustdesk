@@ -32,6 +32,7 @@ const DEFAULT_PIXFMT: AVPixelFormat = AVPixelFormat::AV_PIX_FMT_NV12;
 pub const DEFAULT_FPS: i32 = 30;
 const DEFAULT_GOP: i32 = i32::MAX;
 const DEFAULT_HW_QUALITY: Quality = Quality_Default;
+const VIDEOTOOLBOX_WARMUP_MAX_RETRIES: usize = 6;
 pub const ERR_HEVC_POC: i32 = HwcodecErrno::HWCODEC_ERR_HEVC_COULD_NOT_FIND_POC as i32;
 
 crate::generate_call_macro!(call_yuv, false);
@@ -58,6 +59,17 @@ pub struct HwRamEncoder {
     pub pixfmt: AVPixelFormat,
     bitrate: u32, //kbs
     config: HwRamEncoderConfig,
+    is_videotoolbox: bool,
+    warmed_up: bool,
+    last_pts: Option<i64>,
+}
+
+fn next_frame_pts(ms: i64, last_pts: Option<i64>) -> i64 {
+    last_pts.map_or(ms, |p| ms.max(p.saturating_add(1)))
+}
+
+fn retry_warmup(is_videotoolbox: bool, warmed_up: bool, code: i32, retries: usize) -> bool {
+    is_videotoolbox && !warmed_up && code == -1 && retries < VIDEOTOOLBOX_WARMUP_MAX_RETRIES
 }
 
 impl EncoderApi for HwRamEncoder {
@@ -102,6 +114,9 @@ impl EncoderApi for HwRamEncoder {
                         format,
                         pixfmt: ctx.pixfmt,
                         bitrate,
+                        is_videotoolbox: config.name.ends_with("_videotoolbox"),
+                        warmed_up: false,
+                        last_pts: None,
                         config,
                     }),
                     Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
@@ -139,6 +154,14 @@ impl EncoderApi for HwRamEncoder {
         } else {
             Err(anyhow!("no valid frame"))
         }
+    }
+
+    fn request_keyframe(&mut self) -> ResultType<()> {
+        let mut ctx = self.encoder.ctx.clone();
+        ctx.kbs = self.bitrate as i32;
+        self.encoder = Encoder::new(ctx).map_err(|_| anyhow!("failed to restart RAM encoder"))?;
+        self.warmed_up = false;
+        Ok(())
     }
 
     fn yuvfmt(&self) -> crate::EncodeYuvFormat {
@@ -233,13 +256,24 @@ impl HwRamEncoder {
     }
 
     pub fn encode(&mut self, yuv: &[u8], ms: i64) -> ResultType<Vec<EncodeFrame>> {
-        match self.encoder.encode(yuv, ms) {
-            Ok(v) => {
-                let mut data = Vec::<EncodeFrame>::new();
-                data.append(v);
-                Ok(data)
+        let mut retries = 0;
+        loop {
+            let effective_ms = next_frame_pts(ms, self.last_pts);
+            let result = self.encoder.encode(yuv, effective_ms);
+            self.last_pts = Some(effective_ms);
+            match result {
+                Ok(frames) => {
+                    self.warmed_up |= !frames.is_empty();
+                    return Ok(std::mem::take(frames));
+                }
+                // VideoToolbox can accept the input but have no packet ready yet. Feed the
+                // actual first desktop again, including when the desktop is completely idle.
+                Err(code) if retry_warmup(self.is_videotoolbox, self.warmed_up, code, retries) => {
+                    retries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(code) => bail!("RAM encode failed: {}", code),
             }
-            Err(code) => Err(anyhow!("RAM encode failed: {}", code)),
         }
     }
 
@@ -683,6 +717,10 @@ impl HwCodecConfig {
 pub fn check_available_hwcodec() -> String {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     hwcodec::common::setup_parent_death_signal();
+    serde_json::to_string(&probe_hwcodec_config_in_process()).unwrap_or_default()
+}
+
+fn probe_hwcodec_config_in_process() -> HwCodecConfig {
     let ctx = EncodeContext {
         name: String::from(""),
         mc_name: None,
@@ -714,17 +752,46 @@ pub fn check_available_hwcodec() -> String {
         signature: hwcodec::common::get_gpu_signature(),
     };
     log::debug!("{c:?}");
-    serde_json::to_string(&c).unwrap_or_default()
+    c
+}
+
+#[cfg(target_os = "macos")]
+fn load_or_probe_macos_hwcodec() {
+    let signature = hwcodec::common::get_gpu_signature();
+    let usable = |c: &HwCodecConfig| {
+        c.signature == signature && !c.ram_encode.is_empty() && !c.ram_decode.is_empty()
+    };
+    let cached = CONFIG.lock().unwrap().clone().filter(usable);
+    let cached = cached.or_else(|| {
+        let disk = hbb_common::config::common_load::<HwCodecConfig2>("_hwcodec");
+        serde_json::from_str(&disk.config).ok().filter(usable)
+    });
+    if let Some(config) = cached {
+        *CONFIG.lock().unwrap() = Some(config);
+        *CONFIG_SET_BY_IPC.lock().unwrap() = true;
+    } else {
+        match serde_json::to_string(&probe_hwcodec_config_in_process()) {
+            Ok(config) => HwCodecConfig::set(config),
+            Err(err) => {
+                log::error!("Failed to serialize hwcodec config: {err}");
+                return;
+            }
+        }
+    }
+    crate::codec::Encoder::update(crate::codec::EncodingUpdate::Check);
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn start_check_process() {
-    if !enable_hwcodec_option() || HwCodecConfig::already_set() {
+    if !enable_hwcodec_option() || (!cfg!(target_os = "macos") && HwCodecConfig::already_set()) {
         return;
     }
-    use hbb_common::allow_err;
     use std::sync::Once;
+    #[cfg(target_os = "macos")]
+    let f = load_or_probe_macos_hwcodec;
+    #[cfg(not(target_os = "macos"))]
     let f = || {
+        use hbb_common::allow_err;
         if let Ok(exe) = std::env::current_exe() {
             if let Some(_) = exe.file_name().to_owned() {
                 let arg = "--check-hwcodec-config";
@@ -763,4 +830,35 @@ pub fn start_check_process() {
     ONCE.call_once(|| {
         std::thread::spawn(f);
     });
+}
+
+#[cfg(test)]
+mod warmup_tests {
+    use super::{next_frame_pts, retry_warmup, VIDEOTOOLBOX_WARMUP_MAX_RETRIES};
+
+    #[test]
+    fn pts_advances_across_retries_and_backward_timestamps() {
+        let mut last = None;
+        for (ms, expected) in [(0, 0), (0, 1), (0, 2), (1, 3), (22, 22), (5, 23)] {
+            last = Some(next_frame_pts(ms, last));
+            assert_eq!(last, Some(expected));
+        }
+        assert_eq!(next_frame_pts(0, Some(i64::MAX)), i64::MAX);
+    }
+
+    #[test]
+    fn only_retry_bounded_videotoolbox_startup_delay() {
+        for attempt in 0..VIDEOTOOLBOX_WARMUP_MAX_RETRIES {
+            assert!(retry_warmup(true, false, -1, attempt));
+        }
+        assert!(!retry_warmup(
+            true,
+            false,
+            -1,
+            VIDEOTOOLBOX_WARMUP_MAX_RETRIES
+        ));
+        assert!(!retry_warmup(true, true, -1, 0));
+        assert!(!retry_warmup(false, false, -1, 0));
+        assert!(!retry_warmup(true, false, -2, 0));
+    }
 }

@@ -1,9 +1,13 @@
 pub use self::capturer::{
-    has_active_cg_capturers, is_sck_supported, request_cg_capturers_upgrade_to_sck,
-    set_best_effort_excluded_pids, set_cg_fallback_hook, set_excluded_window_ids, Capturer,
+    cancel_pending_sck_creates, has_active_cg_capturers, is_sck_supported,
+    request_cg_capturers_upgrade_to_sck, set_best_effort_excluded_pids, set_cg_fallback_hook,
+    set_excluded_window_ids, Capturer,
 };
 pub use self::config::Config;
-pub use self::display::Display;
+pub use self::display::{
+    compute_adaptive_capture_dimensions, get_mobile_max_long_edge, set_mobile_max_long_edge,
+    Display,
+};
 pub use self::ffi::{CGError, PixelFormat};
 pub use self::frame::Frame;
 

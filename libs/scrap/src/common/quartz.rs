@@ -15,7 +15,7 @@ impl Capturer {
 
         let f = frame.clone();
         let inner = quartz::Capturer::new(
-            display.0,
+            display.inner,
             display.width(),
             display.height(),
             quartz::PixelFormat::Argb8888,
@@ -26,7 +26,10 @@ impl Capturer {
                 }
             },
         )
-        .map_err(|_| io::Error::from(io::ErrorKind::Other))?;
+        .map_err(|err| match err {
+            quartz::CGError::InvalidConnection => io::Error::from(io::ErrorKind::Interrupted),
+            _ => io::Error::from(io::ErrorKind::Other),
+        })?;
 
         Ok(Capturer {
             inner,
@@ -56,6 +59,13 @@ impl crate::TraitCapturer for Capturer {
             Ok(mut handle) => {
                 let mut frame = None;
                 mem::swap(&mut frame, &mut handle);
+                drop(handle);
+                if frame.is_none() {
+                    frame = self
+                        .inner
+                        .poll_image()
+                        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                }
 
                 match frame {
                     Some(mut frame) => {
@@ -111,47 +121,63 @@ impl<'a> crate::TraitPixelBuffer for PixelBuffer<'a> {
     }
 }
 
-pub struct Display(quartz::Display);
+// Keep display enumeration, encoder setup and capture creation on one scale snapshot.
+pub struct Display {
+    inner: quartz::Display,
+    width: usize,
+    height: usize,
+    scale: f64,
+}
 
 impl Display {
+    fn new(inner: quartz::Display) -> Self {
+        let (width, height, scale) = inner.dimensions();
+        Self {
+            inner,
+            width,
+            height,
+            scale,
+        }
+    }
+
     pub fn primary() -> io::Result<Display> {
-        Ok(Display(quartz::Display::primary()))
+        Ok(Self::new(quartz::Display::primary()))
     }
 
     pub fn all() -> io::Result<Vec<Display>> {
         Ok(quartz::Display::online()
             .map_err(|_| io::Error::from(io::ErrorKind::Other))?
             .into_iter()
-            .map(Display)
+            .map(Self::new)
             .collect())
     }
 
     pub fn width(&self) -> usize {
-        self.0.width()
+        self.width
     }
 
     pub fn height(&self) -> usize {
-        self.0.height()
+        self.height
     }
 
     pub fn scale(&self) -> f64 {
-        self.0.scale()
+        self.scale
     }
 
     pub fn name(&self) -> String {
-        self.0.id().to_string()
+        self.inner.id().to_string()
     }
 
     pub fn is_online(&self) -> bool {
-        self.0.is_online()
+        self.inner.is_online()
     }
 
     pub fn origin(&self) -> (i32, i32) {
-        let o = self.0.bounds().origin;
+        let o = self.inner.bounds().origin;
         (o.x as _, o.y as _)
     }
 
     pub fn is_primary(&self) -> bool {
-        self.0.is_primary()
+        self.inner.is_primary()
     }
 }

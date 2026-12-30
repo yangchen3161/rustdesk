@@ -66,6 +66,41 @@ const DYNAMIC_SCREEN_THRESHOLD: usize = 2; // Allow increase quality ratio if en
 const DELAY_THRESHOLD_150MS: u32 = 150; // 150ms is the threshold for good network condition
 const RESTORE_GUARD_SAMPLES: u8 = 5; // A restored level that congests this soon is lowered
 
+pub(super) struct RefreshRateLimiter {
+    last_refresh_switch_at: Instant,
+    last_keyframe_request_at: Instant,
+}
+
+impl RefreshRateLimiter {
+    // A newly created capture pipeline already starts with a fresh keyframe.
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            last_refresh_switch_at: now,
+            last_keyframe_request_at: now,
+        }
+    }
+
+    pub(super) fn allow_switch(&mut self, now: Instant, congested: bool) -> bool {
+        if congested
+            || now.saturating_duration_since(self.last_refresh_switch_at) < Duration::from_secs(2)
+        {
+            return false;
+        }
+        self.last_refresh_switch_at = now;
+        self.last_keyframe_request_at = now;
+        true
+    }
+
+    pub(super) fn allow_keyframe(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.last_keyframe_request_at) < Duration::from_millis(300)
+        {
+            return false;
+        }
+        self.last_keyframe_request_at = now;
+        true
+    }
+}
+
 #[derive(Default, Debug, Clone)]
 struct UserDelay {
     stall_ticks: u8, // timer ticks the outstanding probe has been out beyond two seconds
@@ -387,6 +422,12 @@ impl VideoQoS {
     // Check if variable bitrate encoding is supported and enabled
     pub fn in_vbr_state(&self) -> bool {
         self.abr_config && self.displays.iter().all(|e| e.1.support_changing_quality)
+    }
+
+    pub(super) fn congested(&self) -> bool {
+        self.users
+            .values()
+            .any(|u| u.delay.needs_bitrate_reduction())
     }
 }
 
@@ -885,6 +926,23 @@ impl RttCalculator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_cooldown_prefers_keyframes_and_recovers_after_congestion() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut limiter = RefreshRateLimiter::new(start);
+        assert!(!limiter.allow_keyframe(at(299)));
+        assert!(!limiter.allow_switch(at(300), false));
+        assert!(limiter.allow_keyframe(at(300)));
+        assert!(!limiter.allow_keyframe(at(550)));
+        assert!(!limiter.allow_switch(at(1999), false));
+        assert!(limiter.allow_switch(at(2000), false));
+        assert!(!limiter.allow_switch(at(2001), false));
+        assert!(!limiter.allow_switch(at(4000), true));
+        assert!(limiter.allow_keyframe(at(4000)));
+        assert!(limiter.allow_switch(at(4100), false));
+    }
 
     fn stable_qos() -> VideoQoS {
         let mut qos = VideoQoS::default();

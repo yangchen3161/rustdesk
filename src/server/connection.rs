@@ -40,7 +40,7 @@ use hbb_common::{
     sleep, timeout,
     tokio::{
         net::TcpStream,
-        sync::mpsc,
+        sync::{mpsc, Notify},
         time::{self, Duration, Instant},
     },
     tokio_util::codec::{BytesCodec, Framed},
@@ -56,7 +56,7 @@ use scrap::camera;
 use serde_derive::Serialize;
 use serde_json::{json, value::Value};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     net::{IpAddr, Ipv6Addr},
     num::NonZeroI64,
     path::PathBuf,
@@ -194,6 +194,7 @@ lazy_static::lazy_static! {
     static ref LOGIN_FAILURES: [Arc::<Mutex<HashMap<String, (i32, i32, i32)>>>; 3] = Default::default();
     static ref SESSIONS: Arc::<Mutex<HashMap<SessionKey, Session>>> = Default::default();
     static ref ALIVE_CONNS: Arc::<Mutex<Vec<i32>>> = Default::default();
+    static ref CONNECTING_CONNS: Mutex<HashMap<i32, ConnectingConn>> = Default::default();
     pub static ref AUTHED_CONNS: Arc::<Mutex<Vec<AuthedConn>>> = Default::default();
     pub static ref CONTROL_PERMISSIONS_ARRAY: Arc::<Mutex<Vec<(i32, ControlPermissions)>>> = Default::default();
     static ref WAKELOCK_SENDER: Arc::<Mutex<std::sync::mpsc::Sender<(usize, usize)>>> = Arc::new(Mutex::new(start_wakelock_thread()));
@@ -320,6 +321,15 @@ fn should_use_terminal_os_login_scope(is_terminal: bool, os_login_username: &str
     cfg!(target_os = "windows") && is_terminal && !os_login_username.trim().is_empty()
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn should_spawn_macos_cm_ipc(
+    authorized: bool,
+    hide_cm: bool,
+    interactive_approval_required: bool,
+) -> bool {
+    !authorized && !hide_cm && interactive_approval_required
+}
+
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 lazy_static::lazy_static! {
     static ref WALLPAPER_REMOVER: Arc<Mutex<Option<WallPaperRemover>>> = Default::default();
@@ -333,6 +343,106 @@ pub struct ConnInner {
     id: i32,
     tx: Option<Sender>,
     tx_video: Option<Sender>,
+    video_queue: Option<VideoOutboundSender>,
+}
+
+const MAX_PENDING_VIDEO_FRAMES_PER_DISPLAY: usize = 4;
+
+#[derive(Default)]
+struct VideoQueueState {
+    pending: VecDeque<(Instant, Arc<Message>)>,
+    awaiting_keyframe: HashSet<usize>,
+}
+
+#[derive(Default)]
+struct OutboundVideoQueue {
+    state: Mutex<VideoQueueState>,
+    ready: Notify,
+}
+
+#[derive(Clone)]
+struct VideoOutboundSender(Arc<OutboundVideoQueue>);
+struct VideoOutboundReceiver(Arc<OutboundVideoQueue>);
+
+#[derive(Debug, PartialEq, Eq)]
+enum VideoEnqueue {
+    Queued,
+    DroppedOverflow,
+    DroppedWaitingKeyframe,
+}
+
+impl OutboundVideoQueue {
+    fn channel() -> (VideoOutboundSender, VideoOutboundReceiver) {
+        let queue = Arc::new(Self::default());
+        (
+            VideoOutboundSender(queue.clone()),
+            VideoOutboundReceiver(queue),
+        )
+    }
+}
+
+fn video_display(msg: &Message) -> Option<usize> {
+    match msg.union.as_ref()? {
+        message::Union::VideoFrame(frame) => Some(frame.display as usize),
+        _ => None, // SwitchDisplay is an ordered barrier, never a candidate for eviction.
+    }
+}
+
+fn is_video_keyframe(msg: &Message) -> bool {
+    use video_frame::Union::*;
+    match msg.video_frame().union.as_ref() {
+        Some(Vp8s(frames) | Vp9s(frames) | Av1s(frames) | H264s(frames) | H265s(frames)) => {
+            frames.frames.iter().any(|f| f.key)
+        }
+        _ => false,
+    }
+}
+
+impl VideoOutboundSender {
+    fn push(&self, conn_id: i32, msg: Arc<Message>) -> VideoEnqueue {
+        let now = Instant::now();
+        let mut state = self.0.state.lock().unwrap();
+        if let Some(display) = video_display(&msg) {
+            if is_video_keyframe(&msg) {
+                state.pending.retain(|(tm, old)| {
+                    if video_display(old) != Some(display) {
+                        return true;
+                    }
+                    video_service::notify_video_frame_fetched(display, conn_id, Some((*tm).into()));
+                    false
+                });
+                state.awaiting_keyframe.remove(&display);
+            } else if state.awaiting_keyframe.contains(&display) {
+                video_service::notify_video_frame_fetched(display, conn_id, Some(now.into()));
+                return VideoEnqueue::DroppedWaitingKeyframe;
+            } else if state
+                .pending
+                .iter()
+                .filter(|(_, queued)| video_display(queued) == Some(display))
+                .count()
+                >= MAX_PENDING_VIDEO_FRAMES_PER_DISPLAY
+            {
+                state.awaiting_keyframe.insert(display);
+                video_service::request_keyframe(display, conn_id, now.into());
+                return VideoEnqueue::DroppedOverflow;
+            }
+        }
+        state.pending.push_back((now, msg));
+        drop(state);
+        self.0.ready.notify_one();
+        VideoEnqueue::Queued
+    }
+}
+
+impl VideoOutboundReceiver {
+    async fn recv(&mut self) -> (Instant, Arc<Message>) {
+        loop {
+            if let Some(next) = self.0.state.lock().unwrap().pending.pop_front() {
+                return next;
+            }
+            self.0.ready.notified().await;
+        }
+    }
 }
 
 struct InputMouse {
@@ -373,6 +483,115 @@ struct Session {
 struct StartCmIpcPara {
     rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
     tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
+}
+
+#[cfg(target_os = "macos")]
+fn still_owns_initial_epoch(conn_id: i32, epoch: u64) -> bool {
+    epoch != 0
+        && privacy_mode::is_in_privacy_mode()
+        && privacy_mode::get_privacy_mode_conn_id() == Some(conn_id)
+        && crate::kapi_privacy_guard::current_privacy_mode_epoch() == epoch
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn auto_unlock_connection_live(conn_id: i32, tx: &Sender, tasks: &tokio::sync::Semaphore) -> bool {
+    !tasks.is_closed() && !tx.is_closed() && raii::AuthedConnID::is_conn_live_remote(conn_id)
+}
+
+#[cfg(target_os = "macos")]
+struct PendingAutoUnlock {
+    conn_id: i32,
+    initial_epoch: u64,
+    already_auto_unlocked: bool,
+    session_key: SessionKey,
+    actor_id: Option<String>,
+    actor_scope: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for PendingAutoUnlock {
+    fn drop(&mut self) {
+        use crate::kapi_privacy_guard as guard;
+        // Balance even a task cancelled before the blocking pool starts it.
+        if self.initial_epoch != 0 {
+            guard::abort_epoch_auto_unlock(self.initial_epoch);
+            if !self.already_auto_unlocked
+                && !guard::epoch_has_submitted_auto_unlock(self.initial_epoch)
+            {
+                guard::clear_session_auto_unlocked(self.conn_id);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl PendingAutoUnlock {
+    fn run(mut self, live: impl Fn() -> bool) -> Option<&'static str> {
+        use crate::kapi_privacy_guard::{self as guard, AutoUnlockOutcome::*};
+        let id = self.conn_id;
+        let epoch = self.initial_epoch;
+        if !live() || !still_owns_initial_epoch(id, epoch) {
+            return None;
+        }
+        let has_password = guard::has_auto_unlock_password();
+        if !live()
+            || !guard::should_attempt_auto_unlock(
+                guard::is_privacy_guard_enabled(),
+                guard::is_auto_unlock_enabled(),
+                self.actor_scope.as_deref(),
+                still_owns_initial_epoch(id, epoch),
+                guard::is_screen_locked_fast(),
+                crate::platform::is_prelogin(),
+                has_password,
+            )
+        {
+            return None;
+        }
+        let delay =
+            guard::compute_auto_unlock_pre_key_delay_ms(guard::recent_lock_on_close_elapsed());
+        let outcome =
+            std::panic::catch_unwind(|| guard::perform_auto_unlock_from_keychain(epoch, delay))
+                .unwrap_or(AbortedAfterSubmit);
+        match outcome {
+            SkippedNotLocked | AbortedBeforeSubmit => return None,
+            CooldownActive => return Some(guard::KAPI_AUTO_UNLOCK_COOLDOWN_DETAILS),
+            Unlocked | AbortedAfterSubmit | FailedWrongOrBlocked => {
+                // Even a timeout can authenticate later. Never clear the pre-submit latch or
+                // reinsert an old ID after a concurrent close has already consumed it.
+                guard::commit_epoch_auto_unlock(epoch);
+                self.initial_epoch = 0;
+                let actor = self.actor_id.as_deref();
+                let scope = self.actor_scope.as_deref();
+                let transferred = privacy_mode::get_privacy_mode_conn_id() != Some(id)
+                    && (raii::AuthedConnID::transfer_auto_unlocked_to_latest_session_remote(
+                        id,
+                        &self.session_key,
+                        true,
+                    )
+                    .is_some()
+                        || raii::AuthedConnID::transfer_auto_unlocked_to_kapi_takeover_successor(
+                            id, actor, scope, None, true,
+                        )
+                        .is_some());
+                if !transferred
+                    && !raii::AuthedConnID::is_conn_live_remote(id)
+                    && (guard::is_session_auto_unlocked(id) || still_owns_initial_epoch(id, epoch))
+                    && Connection::macos_close_privacy_serialized(
+                        id,
+                        &self.session_key,
+                        actor,
+                        scope,
+                        true,
+                        true,
+                        false,
+                    )
+                {
+                    tokio::spawn(lock_screen());
+                }
+            }
+        }
+        (outcome == FailedWrongOrBlocked).then_some(guard::KAPI_AUTO_UNLOCK_FAILED_DETAILS)
+    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -492,7 +711,10 @@ pub struct Connection<'a> {
     cm_login_sent_authorized: bool,
     kapi_active_session_tx: Option<mpsc::UnboundedSender<ActiveSessionCmd>>,
     kapi_privacy_guard_active: bool,
-    kapi_auto_unlock_failed_on_connect: bool,
+    #[cfg(target_os = "macos")]
+    pending_auto_unlock: Option<PendingAutoUnlock>,
+    #[cfg(target_os = "macos")]
+    auto_unlock_tasks: Arc<tokio::sync::Semaphore>,
     show_remote_cursor: bool,
     // by peer
     ip: String,
@@ -581,7 +803,19 @@ enum ActiveSessionCmd {
 
 impl ConnInner {
     pub fn new(id: i32, tx: Option<Sender>, tx_video: Option<Sender>) -> Self {
-        Self { id, tx, tx_video }
+        Self {
+            id,
+            tx,
+            tx_video,
+            video_queue: None,
+        }
+    }
+
+    fn with_video_queue(id: i32, tx: Option<Sender>, video_queue: VideoOutboundSender) -> Self {
+        Self {
+            video_queue: Some(video_queue),
+            ..Self::new(id, tx, None)
+        }
     }
 }
 
@@ -603,6 +837,10 @@ impl Subscriber for ConnInner {
             _ => false,
         };
         let tx = if tx_by_video {
+            if let Some(queue) = &self.video_queue {
+                queue.push(self.id, msg);
+                return;
+            }
             self.tx_video.as_mut()
         } else {
             self.tx.as_mut()
@@ -697,9 +935,22 @@ impl Connection<'_> {
         let tx_from_cm = tx_from_cm_holder.clone();
         let (tx_to_cm, rx_to_cm) = mpsc::unbounded_channel::<ipc::Data>();
         let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
-        let (tx_video, mut rx_video) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
+        let (tx_video, mut rx_video) = OutboundVideoQueue::channel();
         let (tx_input, _rx_input) = std_mpsc::channel();
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
+        let direct_port = Config::get_option("direct-access-port")
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .unwrap_or((config::RENDEZVOUS_PORT + 2) as u16);
+        let transport = infer_transport(
+            delegated_webrtc || stream.is_webrtc(),
+            matches!(stream, Stream::WebSocket(_)),
+            is_kcp,
+            stream.local_addr().port() == direct_port,
+            addr.ip(),
+        );
+        ConnectingConn::register(id, addr, transport, tx_from_authed.clone(), &unauthorized);
         let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
         let (tx_post_seq, rx_post_seq) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -709,11 +960,7 @@ impl Connection<'_> {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tx_cloned = tx.clone();
         let mut conn = Connection {
-            inner: ConnInner {
-                id,
-                tx: Some(tx),
-                tx_video: Some(tx_video),
-            },
+            inner: ConnInner::with_video_queue(id, Some(tx), tx_video),
             require_2fa: crate::auth_2fa::get_2fa(None),
             awaiting_2fa: false,
             trusted_device: None,
@@ -762,7 +1009,10 @@ impl Connection<'_> {
             cm_login_sent_authorized: false,
             kapi_active_session_tx: None,
             kapi_privacy_guard_active: false,
-            kapi_auto_unlock_failed_on_connect: false,
+            #[cfg(target_os = "macos")]
+            pending_auto_unlock: None,
+            #[cfg(target_os = "macos")]
+            auto_unlock_tasks: Arc::new(tokio::sync::Semaphore::new(1)),
             show_remote_cursor: false,
             follow_remote_cursor: false,
             follow_remote_window: false,
@@ -908,13 +1158,155 @@ impl Connection<'_> {
         }
 
         let mut manual_disconnect = false;
-        loop {
+        'connection: loop {
             tokio::select! {
-                // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
+                biased;
 
-                // Both end an unauthorized connection at once, not on the next timer tick:
-                // told to go to make room, or past the grace for its authorization. Neither
-                // fires once the connection has authorized.
+                // A manual disconnect also evicts a pending login. Deliver its no-retry
+                // close reason before the generic eviction path can report a timeout.
+                Some(data) = rx_from_authed.recv() => {
+                    match data {
+                        ipc::Data::Close => {
+                            if privacy_mode::is_privacy_participant(conn.inner.id()) {
+                                log::debug!(
+                                    "#{} ignoring stale privacy Close while participating in active privacy mode",
+                                    conn.inner.id()
+                                );
+                            } else {
+                                conn.kapi_privacy_guard_active = false;
+                                conn.send_before_close(crate::common::make_privacy_mode_msg(
+                                    back_notification::PrivacyModeState::PrvOnByOther,
+                                    String::new(),
+                                ))
+                                .await;
+                                conn.on_close("privacy mode", false).await;
+                                break;
+                            }
+                        }
+                        ipc::Data::KapiRemoteDisconnect => {
+                            manual_disconnect = true;
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            conn.release_pressed_modifiers();
+                            conn.send_close_reason_no_retry("当前远程会话已被设备主人断开")
+                                .await;
+                            conn.on_close("kapi remote disconnect", true).await;
+                            break;
+                        }
+                        ipc::Data::KapiTakeoverClose {
+                            by_conn_id,
+                            by_name,
+                            by_platform,
+                            by_owner,
+                            same_account,
+                        } => {
+                            // Never ignore a verified KapiTakeoverClose even if this connection
+                            // finished arming Privacy Mode after `admit_and_commit`: atomically
+                            // transfer Privacy Mode & AUTO_UNLOCKED_CONN_IDS to the taking-over
+                            // connection first, then exit cleanly without locking the host screen.
+                            let _ = privacy_mode::transfer_privacy_to_kapi_takeover_successor(
+                                conn.inner.id(),
+                                conn.kapi_actor_user_id.as_deref(),
+                                conn.kapi_ticket_scope.as_deref(),
+                                Some(by_conn_id),
+                                false,
+                            );
+                            let _ = raii::AuthedConnID::transfer_auto_unlocked_to_kapi_takeover_successor(
+                                conn.inner.id(),
+                                conn.kapi_actor_user_id.as_deref(),
+                                conn.kapi_ticket_scope.as_deref(),
+                                Some(by_conn_id),
+                                false,
+                            );
+                            conn.kapi_privacy_guard_active = false;
+                            conn.lock_after_session_end = false;
+                            conn.kapi_superseded_by_takeover = true;
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            conn.release_pressed_modifiers();
+                            let reason =
+                                crate::kapi_takeover::format_taken_over_close_reason_with_scope(
+                                    &by_name,
+                                    &by_platform,
+                                    by_owner,
+                                    same_account,
+                                );
+                            conn.send_close_reason_no_retry(&reason).await;
+                            conn.on_close("kapi takeover", true).await;
+                            break;
+                        }
+                        ipc::Data::KapiPeerJoined {
+                            by_conn_id,
+                            by_name,
+                            by_platform,
+                            by_actor_name,
+                            by_owner,
+                            same_account,
+                            view_only,
+                            active_count,
+                        } => {
+                            if by_conn_id != conn.inner.id() && conn.authorized {
+                                let details = crate::kapi_takeover::format_peer_joined_details(
+                                    &by_name,
+                                    &by_platform,
+                                    &by_actor_name,
+                                    by_owner,
+                                    same_account,
+                                    view_only,
+                                    active_count,
+                                );
+                                conn.send(crate::common::make_privacy_mode_msg_with_details(
+                                    back_notification::PrivacyModeState::PrvStateUnknown,
+                                    details,
+                                    String::new(),
+                                ))
+                                .await;
+                            }
+                        }
+                        ipc::Data::PrivacyModeState((_, state, impl_key)) => {
+                            if privacy_mode::is_privacy_participant(conn.inner.id()) {
+                                log::debug!(
+                                    "#{} ignoring stale PrivacyModeState while owning active privacy mode",
+                                    conn.inner.id()
+                                );
+                            } else {
+                                conn.kapi_privacy_guard_active = false;
+                                let msg_out = match state {
+                                    crate::privacy_mode::PrivacyModeState::OffByPeer => {
+                                        crate::common::make_privacy_mode_msg_with_details(
+                                            back_notification::PrivacyModeState::PrvOffSucceeded,
+                                            crate::kapi_privacy_guard::KAPI_PRIVACY_SILENT_DETAILS
+                                                .to_owned(),
+                                            impl_key,
+                                        )
+                                    }
+                                    crate::privacy_mode::PrivacyModeState::OffUnknown => {
+                                        crate::common::make_privacy_mode_msg(
+                                            back_notification::PrivacyModeState::PrvOffUnknown,
+                                            impl_key,
+                                        )
+                                    }
+                                    crate::privacy_mode::PrivacyModeState::OffSucceeded => {
+                                        crate::common::make_privacy_mode_msg_with_details(
+                                            back_notification::PrivacyModeState::PrvOffSucceeded,
+                                            crate::kapi_privacy_guard::KAPI_PRIVACY_SILENT_DETAILS
+                                                .to_owned(),
+                                            impl_key,
+                                        )
+                                    }
+                                };
+                                conn.send(msg_out).await;
+                            }
+                        }
+                        #[cfg(all(target_os = "windows", feature = "flutter"))]
+                        ipc::Data::PrinterData(data) => {
+                            if Self::permission(keys::OPTION_ENABLE_REMOTE_PRINTER, &conn.control_permissions) {
+                                conn.send_printer_request(data).await;
+                            } else {
+                                conn.send_remote_printing_disallowed().await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 _ = unauthorized_evicted(&conn.unauthorized_id) => {
                     conn.on_close("Timeout", true).await;
                     break;
@@ -1240,6 +1632,14 @@ impl Connection<'_> {
                         _ => {}
                     }
                 },
+                Ok(conns) = hbbs_rx.recv() => {
+                    if conns.contains(&id) {
+                        manual_disconnect = true;
+                        conn.send_close_reason_no_retry("Closed manually by web console").await;
+                        conn.on_close("web console", true).await;
+                        break;
+                    }
+                }
                 res = conn.stream.next() => {
                     if let Some(res) = res {
                         match res {
@@ -1269,244 +1669,26 @@ impl Connection<'_> {
                         break;
                     }
                 },
-                _ = conn.file_timer.tick() => {
-                    if !conn.read_jobs.is_empty() {
-                        conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), fs::serialize_transfer_jobs(&conn.read_jobs))));
-                        match fs::handle_read_jobs(&mut conn.read_jobs, conn.stream).await {
-                            Ok(log) => {
-                                if !log.is_empty() {
-                                    conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), log)));
-                                }
-                            }
-                            Err(err) =>  {
-                                conn.on_close(&err.to_string(), false).await;
-                                break;
-                            }
-                        }
-                    } else {
-                        conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
-                    }
-                }
-                Ok(conns) = hbbs_rx.recv() => {
-                    if conns.contains(&id) {
-                        manual_disconnect = true;
-                        conn.send_close_reason_no_retry("Closed manually by web console").await;
-                        conn.on_close("web console", true).await;
+                _ = test_delay_timer.tick() => {
+                    if last_recv_time.elapsed() >= SEC30 {
+                        conn.on_close("Timeout", true).await;
                         break;
                     }
-                }
-                Some((instant, value)) = rx_video.recv() => {
-                    if !conn.video_ack_required {
-                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
-                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
-                        }
+                    // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
+                    if conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
+                        conn.last_test_delay = Some(Instant::now());
+                        let mut msg_out = Message::new();
+                        msg_out.set_test_delay(TestDelay{
+                            last_delay: conn.network_delay,
+                            target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(),
+                            ..Default::default()
+                        });
+                        conn.send(msg_out.into()).await;
                     }
-                    if let Err(err) = conn.stream.send(&value as &Message).await {
-                        conn.on_close(&err.to_string(), false).await;
-                        break;
-                    }
-                },
-                Some((instant, value)) = rx.recv() => {
-                    let latency = instant.elapsed().as_millis() as i64;
-                    #[allow(unused_mut)]
-                    let mut msg = value;
-
-                    if latency > 1000 {
-                        match &msg.union {
-                            Some(message::Union::AudioFrame(_)) => {
-                                // log::info!("audio frame latency {}", instant.elapsed().as_secs_f32());
-                                continue;
-                            }
-                            _ => {}
+                    if conn.is_authed_remote_conn() || conn.view_camera {
+                        if let Some(last_test_delay) = conn.last_test_delay {
+                            video_service::VIDEO_QOS.lock().unwrap().user_delay_response_elapsed(id, last_test_delay.elapsed().as_millis());
                         }
-                    }
-                    match &msg.union {
-                        Some(message::Union::Misc(m)) => {
-                            match &m.union {
-                                Some(misc::Union::StopService(_)) => {
-                                    conn.send_close_reason_no_retry("").await;
-                                    conn.on_close("stop service", false).await;
-                                    break;
-                                }
-                                _ => {},
-                            }
-                        }
-                        Some(message::Union::PeerInfo(_pi)) => {
-                            conn.refresh_video_display(None);
-                            #[cfg(target_os = "macos")]
-                            conn.retina.set_displays(&_pi.displays);
-                        }
-                        Some(message::Union::CursorPosition(pos)) => {
-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            {
-                                if conn.follow_remote_cursor {
-                                    conn.handle_cursor_switch_display(pos.clone()).await;
-                                }
-                            }
-                            #[cfg(target_os = "macos")]
-                            if let Some(new_msg) = conn.retina.on_cursor_pos(&pos, conn.display_idx) {
-                                msg = Arc::new(new_msg);
-                            }
-                        }
-                        Some(message::Union::MultiClipboards(_multi_clipboards)) => {
-                            #[cfg(not(target_os = "ios"))]
-                            if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards) {
-                                if let Err(err) = conn.stream.send(&msg_out).await {
-                                    conn.on_close(&err.to_string(), false).await;
-                                    break;
-                                }
-                                continue;
-                            }
-                        }
-                        _ => {}
-                    }
-
-                    let msg: &Message = &msg;
-                    if let Err(err) = conn.stream.send(msg).await {
-                        conn.on_close(&err.to_string(), false).await;
-                        break;
-                    }
-                },
-                Some(data) = rx_from_authed.recv() => {
-                    match data {
-                        ipc::Data::Close => {
-                            if privacy_mode::is_privacy_participant(conn.inner.id()) {
-                                log::debug!(
-                                    "#{} ignoring stale privacy Close while participating in active privacy mode",
-                                    conn.inner.id()
-                                );
-                            } else {
-                                conn.kapi_privacy_guard_active = false;
-                                conn.send_before_close(crate::common::make_privacy_mode_msg(
-                                    back_notification::PrivacyModeState::PrvOnByOther,
-                                    String::new(),
-                                ))
-                                .await;
-                                conn.on_close("privacy mode", false).await;
-                                break;
-                            }
-                        }
-                        ipc::Data::KapiRemoteDisconnect => {
-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            conn.release_pressed_modifiers();
-                            conn.send_close_reason_no_retry("当前远程会话已被设备主人断开")
-                                .await;
-                            conn.on_close("kapi remote disconnect", true).await;
-                            break;
-                        }
-                        ipc::Data::KapiTakeoverClose {
-                            by_conn_id,
-                            by_name,
-                            by_platform,
-                            by_owner,
-                            same_account,
-                        } => {
-                            // Never ignore a verified KapiTakeoverClose even if this connection
-                            // finished arming Privacy Mode after `admit_and_commit`: atomically
-                            // transfer Privacy Mode & AUTO_UNLOCKED_CONN_IDS to the taking-over
-                            // connection first, then exit cleanly without locking the host screen.
-                            let _ = privacy_mode::transfer_privacy_to_kapi_takeover_successor(
-                                conn.inner.id(),
-                                conn.kapi_actor_user_id.as_deref(),
-                                conn.kapi_ticket_scope.as_deref(),
-                                Some(by_conn_id),
-                                false,
-                            );
-                            let _ = raii::AuthedConnID::transfer_auto_unlocked_to_kapi_takeover_successor(
-                                conn.inner.id(),
-                                conn.kapi_actor_user_id.as_deref(),
-                                conn.kapi_ticket_scope.as_deref(),
-                                Some(by_conn_id),
-                                false,
-                            );
-                            conn.kapi_privacy_guard_active = false;
-                            conn.lock_after_session_end = false;
-                            conn.kapi_superseded_by_takeover = true;
-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            conn.release_pressed_modifiers();
-                            let reason =
-                                crate::kapi_takeover::format_taken_over_close_reason_with_scope(
-                                    &by_name,
-                                    &by_platform,
-                                    by_owner,
-                                    same_account,
-                                );
-                            conn.send_close_reason_no_retry(&reason).await;
-                            conn.on_close("kapi takeover", true).await;
-                            break;
-                        }
-                        ipc::Data::KapiPeerJoined {
-                            by_conn_id,
-                            by_name,
-                            by_platform,
-                            by_actor_name,
-                            by_owner,
-                            same_account,
-                            view_only,
-                            active_count,
-                        } => {
-                            if by_conn_id != conn.inner.id() && conn.authorized {
-                                let details = crate::kapi_takeover::format_peer_joined_details(
-                                    &by_name,
-                                    &by_platform,
-                                    &by_actor_name,
-                                    by_owner,
-                                    same_account,
-                                    view_only,
-                                    active_count,
-                                );
-                                conn.send(crate::common::make_privacy_mode_msg_with_details(
-                                    back_notification::PrivacyModeState::PrvStateUnknown,
-                                    details,
-                                    String::new(),
-                                ))
-                                .await;
-                            }
-                        }
-                        ipc::Data::PrivacyModeState((_, state, impl_key)) => {
-                            if privacy_mode::is_privacy_participant(conn.inner.id()) {
-                                log::debug!(
-                                    "#{} ignoring stale PrivacyModeState while owning active privacy mode",
-                                    conn.inner.id()
-                                );
-                            } else {
-                                conn.kapi_privacy_guard_active = false;
-                                let msg_out = match state {
-                                    crate::privacy_mode::PrivacyModeState::OffByPeer => {
-                                        crate::common::make_privacy_mode_msg_with_details(
-                                            back_notification::PrivacyModeState::PrvOffSucceeded,
-                                            crate::kapi_privacy_guard::KAPI_PRIVACY_SILENT_DETAILS
-                                                .to_owned(),
-                                            impl_key,
-                                        )
-                                    }
-                                    crate::privacy_mode::PrivacyModeState::OffUnknown => {
-                                        crate::common::make_privacy_mode_msg(
-                                            back_notification::PrivacyModeState::PrvOffUnknown,
-                                            impl_key,
-                                        )
-                                    }
-                                    crate::privacy_mode::PrivacyModeState::OffSucceeded => {
-                                        crate::common::make_privacy_mode_msg_with_details(
-                                            back_notification::PrivacyModeState::PrvOffSucceeded,
-                                            crate::kapi_privacy_guard::KAPI_PRIVACY_SILENT_DETAILS
-                                                .to_owned(),
-                                            impl_key,
-                                        )
-                                    }
-                                };
-                                conn.send(msg_out).await;
-                            }
-                        }
-                        #[cfg(all(target_os = "windows", feature = "flutter"))]
-                        ipc::Data::PrinterData(data) => {
-                            if Self::permission(keys::OPTION_ENABLE_REMOTE_PRINTER, &conn.control_permissions) {
-                                conn.send_printer_request(data).await;
-                            } else {
-                                conn.send_remote_printing_disallowed().await;
-                            }
-                        }
-                        _ => {}
                     }
                 }
                 _ = second_timer.tick() => {
@@ -1530,38 +1712,50 @@ impl Connection<'_> {
                 _ = active_session_poll_timer.tick() => {
                     conn.spawn_active_session_command_poll();
                 }
-                _ = test_delay_timer.tick() => {
-                    if last_recv_time.elapsed() >= SEC30 {
-                        conn.on_close("Timeout", true).await;
+                Some(ctrl) = rx.recv() => {
+                    if !conn.send_outbound_control(ctrl).await {
                         break;
                     }
-                    // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
-                    if conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
-                        conn.last_test_delay = Some(Instant::now());
-                        let mut msg_out = Message::new();
-                        msg_out.set_test_delay(TestDelay{
-                            last_delay: conn.network_delay,
-                            target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(),
-                            ..Default::default()
-                        });
-                        conn.send(msg_out.into()).await;
-                    }
-                    if conn.is_authed_remote_conn() || conn.view_camera {
-                        if let Some(last_test_delay) = conn.last_test_delay {
-                            video_service::VIDEO_QOS.lock().unwrap().user_delay_response_elapsed(id, last_test_delay.elapsed().as_millis());
+                }
+                _ = conn.file_timer.tick() => {
+                    if !conn.read_jobs.is_empty() {
+                        conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), fs::serialize_transfer_jobs(&conn.read_jobs))));
+                        match fs::handle_read_jobs(&mut conn.read_jobs, conn.stream).await {
+                            Ok(log) => {
+                                if !log.is_empty() {
+                                    conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), log)));
+                                }
+                            }
+                            Err(err) =>  {
+                                conn.on_close(&err.to_string(), false).await;
+                                break;
+                            }
                         }
+                    } else {
+                        conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
                     }
                 }
-                clip_file = rx_clip.recv() => match clip_file {
-                    Some(_clip) => {
-                        #[cfg(feature = "unix-file-copy-paste")]
-                        if crate::is_support_file_copy_paste(&conn.lr.version)
-                        {
-                            conn.handle_file_clip(_clip).await;
+                Some(_clip) = rx_clip.recv() => {
+                    #[cfg(feature = "unix-file-copy-paste")]
+                    if crate::is_support_file_copy_paste(&conn.lr.version) {
+                        conn.handle_file_clip(_clip).await;
+                    }
+                }
+                (instant, value) = rx_video.recv() => {
+                    // A control message can become ready after select polled its branch.
+                    while let Ok(ctrl) = rx.try_recv() {
+                        if !conn.send_outbound_control(ctrl).await {
+                            break 'connection;
                         }
                     }
-                    None => {
-                        //
+                    if !conn.video_ack_required {
+                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                        }
+                    }
+                    if let Err(err) = conn.stream.send(&value as &Message).await {
+                        conn.on_close(&err.to_string(), false).await;
+                        break;
                     }
                 },
             }
@@ -1573,7 +1767,10 @@ impl Connection<'_> {
         }
 
         video_service::notify_video_frame_fetched_by_conn_id(id, None);
-        if let Err(err) = conn.try_port_forward_loop(&mut rx_from_cm).await {
+        if let Err(err) = conn
+            .try_port_forward_loop(&mut rx_from_cm, &mut rx_from_authed)
+            .await
+        {
             conn.on_close(&err.to_string(), false).await;
             raii::AuthedConnID::check_remove_session(conn.inner.id(), conn.session_key());
         }
@@ -1840,6 +2037,7 @@ impl Connection<'_> {
     async fn try_port_forward_loop(
         &mut self,
         rx_from_cm: &mut mpsc::UnboundedReceiver<Data>,
+        rx_from_authed: &mut mpsc::UnboundedReceiver<Data>,
     ) -> ResultType<()> {
         let mut last_recv_time = Instant::now();
         if let Some(mut forward) = self.port_forward_socket.take() {
@@ -1848,6 +2046,9 @@ impl Connection<'_> {
             let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
             loop {
                 tokio::select! {
+                    Some(ipc::Data::KapiRemoteDisconnect) = rx_from_authed.recv() => {
+                        bail!("KapiDesk remote disconnect");
+                    }
                     Some(data) = rx_from_cm.recv() => {
                         match data {
                             ipc::Data::Close => {
@@ -1906,6 +2107,62 @@ impl Connection<'_> {
             }
         }
         Ok(())
+    }
+
+    #[cfg_attr(target_os = "ios", allow(unused_mut))]
+    async fn send_outbound_control(&mut self, (instant, mut msg): (Instant, Arc<Message>)) -> bool {
+        match &msg.union {
+            Some(message::Union::AudioFrame(_)) if instant.elapsed().as_millis() > 1000 => {
+                return true;
+            }
+            Some(message::Union::Misc(m)) => match &m.union {
+                Some(misc::Union::StopService(_)) => {
+                    self.send_close_reason_no_retry("").await;
+                    self.on_close("stop service", false).await;
+                    return false;
+                }
+                #[cfg(any(windows, target_os = "macos"))]
+                Some(misc::Union::KapiAutoUnlockState(_)) if !self.can_send_auto_unlock_state() => {
+                    return true;
+                }
+                _ => {}
+            },
+            Some(message::Union::PeerInfo(_pi)) => {
+                #[cfg(target_os = "macos")]
+                if self.retina.displays != _pi.displays {
+                    self.retina.set_displays(&_pi.displays);
+                    self.force_refresh_video_display(None);
+                }
+                #[cfg(not(target_os = "macos"))]
+                self.force_refresh_video_display(None);
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Some(message::Union::CursorPosition(pos)) => {
+                if self.follow_remote_cursor {
+                    self.handle_cursor_switch_display(pos.clone()).await;
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(mapped) = self.retina.on_cursor_pos(pos, self.display_idx) {
+                    msg = Arc::new(mapped);
+                }
+            }
+            #[cfg(not(target_os = "ios"))]
+            Some(message::Union::MultiClipboards(clipboards)) => {
+                if let Some(converted) = crate::clipboard::get_msg_if_not_support_multi_clip(
+                    &self.lr.version,
+                    &self.lr.my_platform,
+                    clipboards,
+                ) {
+                    msg = Arc::new(converted);
+                }
+            }
+            _ => {}
+        }
+        if let Err(err) = self.stream.send(&*msg).await {
+            self.on_close(&err.to_string(), false).await;
+            return false;
+        }
+        true
     }
 
     async fn send_permission(&mut self, permission: Permission, enabled: bool) {
@@ -2632,6 +2889,16 @@ impl Connection<'_> {
         }
         self.lr.trusted_device_v2_token.clear();
         self.lr.kapi_account_ticket.clear();
+        if self
+            .unauthorized_id
+            .as_ref()
+            .is_some_and(UnauthorizedID::is_evicted)
+        {
+            // A disconnect can arrive while connecting the tunnel. Drop its socket
+            // before leaving the login loop so it cannot enter raw forwarding.
+            self.on_close("evicted before authorization", false).await;
+            return false;
+        }
         self.authorized = true;
         self.unauthorized_id = None;
         // Releases the budget `check_id_whitelist` charges against this address: only a peer
@@ -3264,6 +3531,22 @@ impl Connection<'_> {
 
             try_activate_screen();
 
+            #[cfg(target_os = "macos")]
+            if self.is_authed_remote_conn() {
+                // Apply the login quality before publishing the first display geometry.
+                if let Some(o) = self.options_in_login.as_mut() {
+                    if let Some(q) = Self::requested_image_quality(o) {
+                        video_service::VIDEO_QOS
+                            .lock()
+                            .unwrap()
+                            .user_image_quality(self.inner.id(), q);
+                        o.image_quality = Default::default();
+                        o.custom_image_quality = 0;
+                    }
+                }
+                sync_macos_mobile_capture_scale();
+            }
+
             #[allow(unused_mut)]
             let mut displays_res = super::display_service::update_get_sync_displays_on_login().await;
             #[cfg(target_os = "macos")]
@@ -3424,16 +3707,16 @@ impl Connection<'_> {
                 if !self.apply_kapi_privacy_guard_on_connect().await {
                     return false;
                 }
-                self.spawn_active_session_open();
-                self.send_kapi_remote_auto_unlock_state(true).await;
                 if !privacy_mode::is_in_privacy_mode()
                     || privacy_mode::is_privacy_participant(self.inner.id())
                 {
                     self.try_sub_monitor_services();
                     if self.kapi_takeover_occurred {
-                        self.refresh_video_display(None);
+                        self.force_refresh_video_display(None);
                     }
                 }
+                self.spawn_kapi_auto_unlock(true);
+                self.spawn_active_session_open();
             } else if auth_conn_type == AuthConnType::Remote {
                 self.spawn_active_session_open();
             }
@@ -3486,11 +3769,14 @@ impl Connection<'_> {
         handed_off
     }
 
-    // Returns `false` when this connection has been superseded by a newer live same-session
-    // sibling or KapiDesk takeover successor and MUST abort immediately without subscribing monitor services.
+    // A superseded connection or an unconfirmed macOS shield must not subscribe to video.
     async fn apply_kapi_privacy_guard_on_connect(&mut self) -> bool {
-        if !self.is_authed_remote_conn() || !privacy_mode::is_privacy_mode_supported() {
+        if !self.is_authed_remote_conn() {
             return true;
+        }
+        if !privacy_mode::is_privacy_mode_supported() {
+            return !cfg!(target_os = "macos")
+                || !crate::kapi_privacy_guard::is_privacy_guard_enabled();
         }
         if !crate::kapi_privacy_guard::is_privacy_guard_enabled() {
             // If manual Privacy Mode was inherited during a KapiDesk takeover or shared via
@@ -3647,12 +3933,9 @@ impl Connection<'_> {
         #[cfg(target_os = "macos")]
         {
             let conn_id = self.inner.id();
-            let still_owns_initial_epoch = |cid: i32, ep: u64| -> bool {
-                ep != 0
-                    && privacy_mode::is_in_privacy_mode()
-                    && privacy_mode::get_privacy_mode_conn_id() == Some(cid)
-                    && crate::kapi_privacy_guard::current_privacy_mode_epoch() == ep
-            };
+            if !privacy_active_for_me || initial_epoch == 0 {
+                return false;
+            }
 
             if still_owns_initial_epoch(conn_id, initial_epoch) {
                 // If we just called `SACLockScreenImmediate` on a previous disconnect (<1.2s ago)
@@ -3672,9 +3955,10 @@ impl Connection<'_> {
                                 })
                                 .await
                                 .unwrap_or(false);
-                                if ok {
-                                    preemptively_blacked_out = true;
+                                if !ok {
+                                    return false;
                                 }
+                                preemptively_blacked_out = true;
                             }
                             for _ in 0..12 {
                                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -3690,21 +3974,22 @@ impl Connection<'_> {
 
                 // Re-enforce Gamma blackout whenever Lock Screen is active (even if auto-unlock
                 // is disabled), because user-session wallpaper overlays cannot cover loginwindow.
-                let mut lock_screen_blackout_ok = true;
+                let mut lock_screen_blacked_out = false;
                 if still_owns_initial_epoch(conn_id, initial_epoch) {
                     if crate::kapi_privacy_guard::is_screen_locked_fast() {
                         let ep = initial_epoch;
-                        lock_screen_blackout_ok = tokio::task::spawn_blocking(move || {
+                        lock_screen_blacked_out = tokio::task::spawn_blocking(move || {
                             crate::kapi_privacy_guard::ensure_blackout_for_lock_screen(ep, true)
                         })
                         .await
                         .unwrap_or(false);
-                        if !lock_screen_blackout_ok {
+                        if !lock_screen_blacked_out {
                             log::error!(
-                                "#{} Privacy Guard failed to ensure Gamma blackout on Lock Screen (epoch={}); aborting auto-unlock",
+                                "#{} Privacy Guard failed to ensure Gamma blackout on Lock Screen (epoch={}); refusing video",
                                 conn_id,
                                 initial_epoch
                             );
+                            return false;
                         }
                     } else if preemptively_blacked_out {
                         let remaining_ms = crate::kapi_privacy_guard::recent_lock_on_close_elapsed()
@@ -3740,139 +4025,36 @@ impl Connection<'_> {
                     );
                 }
 
-                let should_unlock = lock_screen_blackout_ok
+                // Check the Keychain only on the worker. Arm both latches here so a close
+                // or handover during the lookup already sees a pending lock obligation.
+                if lock_screen_blacked_out
                     && still_owns_initial_epoch(conn_id, initial_epoch)
-                    && crate::kapi_privacy_guard::should_attempt_auto_unlock(
-                        crate::kapi_privacy_guard::is_privacy_guard_enabled(),
-                        crate::kapi_privacy_guard::is_auto_unlock_enabled(),
-                        self.kapi_ticket_scope.as_deref(),
-                        true,
-                        crate::kapi_privacy_guard::is_screen_locked_fast(),
-                        crate::platform::is_prelogin(),
-                        crate::kapi_privacy_guard::has_auto_unlock_password(),
-                    );
-                if should_unlock {
-                    let session_key = self.session_key();
+                    && self.kapi_ticket_scope.as_deref() == Some("owner")
+                    && crate::kapi_privacy_guard::is_auto_unlock_enabled()
+                    && !crate::platform::is_prelogin()
+                {
                     let already_auto_unlocked =
                         crate::kapi_privacy_guard::is_session_auto_unlocked(conn_id);
-                    let pre_key_delay_ms =
-                        crate::kapi_privacy_guard::compute_auto_unlock_pre_key_delay_ms(
-                            crate::kapi_privacy_guard::recent_lock_on_close_elapsed(),
-                        );
-                    // Mark BOTH conn_id AND refcounted epoch attempt BEFORE post-mark ownership
-                    // verification so neither a concurrent same-session conn_id handover nor a
-                    // local exit hotkey can ever observe an unmarked auto-unlocked session, and
-                    // an aborting attempt can never erase a sibling connection's live epoch latch.
                     crate::kapi_privacy_guard::mark_session_auto_unlocked(conn_id);
                     crate::kapi_privacy_guard::begin_epoch_auto_unlock(initial_epoch);
-                    if !still_owns_initial_epoch(conn_id, initial_epoch) {
-                        crate::kapi_privacy_guard::abort_epoch_auto_unlock(initial_epoch);
-                        if !already_auto_unlocked
-                            && !crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
-                                initial_epoch,
-                            )
-                        {
-                            crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
-                        }
-                    } else {
-                        let ep = initial_epoch;
-                        // Await bounded auto-unlock completion BEFORE starting monitor capture so:
-                        // 1) remote viewers never see Lock Screen password dots (••••••) being typed,
-                        // 2) ScreenCaptureKit starts directly on the unlocked Aqua desktop (avoiding
-                        //    Lock-Screen -> Desktop SCStream transition stalls), and
-                        // 3) if unlock fails, we immediately fall through to Lock Screen with a hint.
-                        let unlock_outcome = tokio::task::spawn_blocking(move || {
-                            crate::kapi_privacy_guard::perform_auto_unlock_from_keychain(
-                                ep,
-                                pre_key_delay_ms,
-                            )
-                        })
-                        .await
-                        .unwrap_or(crate::kapi_privacy_guard::AutoUnlockOutcome::AbortedAfterSubmit);
-
-                        let actor_id_opt = self.kapi_actor_user_id.as_deref();
-                        let actor_scope_opt = self.kapi_ticket_scope.as_deref();
-                        let propagate_auto_unlocked = |orig_conn_id: i32, sk: &SessionKey| {
-                            crate::kapi_privacy_guard::commit_epoch_auto_unlock(initial_epoch);
-                            if privacy_mode::get_privacy_mode_conn_id() != Some(orig_conn_id)
-                                && (raii::AuthedConnID::transfer_auto_unlocked_to_latest_session_remote(
-                                    orig_conn_id,
-                                    sk,
-                                    true,
-                                )
-                                .is_some()
-                                    || raii::AuthedConnID::transfer_auto_unlocked_to_kapi_takeover_successor(
-                                        orig_conn_id,
-                                        actor_id_opt,
-                                        actor_scope_opt,
-                                        None,
-                                        true,
-                                    )
-                                    .is_some())
-                            {
-                                return;
-                            }
-                            crate::kapi_privacy_guard::mark_session_auto_unlocked(orig_conn_id);
-                        };
-
-                        match unlock_outcome {
-                            crate::kapi_privacy_guard::AutoUnlockOutcome::Unlocked => {
-                                self.kapi_auto_unlock_failed_on_connect = false;
-                                propagate_auto_unlocked(conn_id, &session_key);
-                            }
-                            crate::kapi_privacy_guard::AutoUnlockOutcome::FailedWrongOrBlocked => {
-                                self.kapi_auto_unlock_failed_on_connect = true;
-                                // Fail-closed: Return was already posted and LoginWindow may still
-                                // finish authenticating after the 2.2s grace wait (e.g. FileVault/MDM).
-                                // Keep `session_auto_unlocked` latched; locking an already-locked screen
-                                // on close/hotkey is a harmless no-op.
-                                propagate_auto_unlocked(conn_id, &session_key);
-                                self.send(crate::common::make_privacy_mode_msg_with_details(
-                                    back_notification::PrivacyModeState::PrvStateUnknown,
-                                    crate::kapi_privacy_guard::KAPI_AUTO_UNLOCK_FAILED_DETAILS
-                                        .to_owned(),
-                                    String::new(),
-                                ))
-                                .await;
-                            }
-                            crate::kapi_privacy_guard::AutoUnlockOutcome::AbortedAfterSubmit => {
-                                propagate_auto_unlocked(conn_id, &session_key);
-                            }
-                            crate::kapi_privacy_guard::AutoUnlockOutcome::CooldownActive => {
-                                self.kapi_auto_unlock_failed_on_connect = true;
-                                crate::kapi_privacy_guard::abort_epoch_auto_unlock(initial_epoch);
-                                if !already_auto_unlocked
-                                    && !crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
-                                        initial_epoch,
-                                    )
-                                {
-                                    crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
-                                }
-                                self.send(crate::common::make_privacy_mode_msg_with_details(
-                                    back_notification::PrivacyModeState::PrvStateUnknown,
-                                    crate::kapi_privacy_guard::KAPI_AUTO_UNLOCK_COOLDOWN_DETAILS
-                                        .to_owned(),
-                                    String::new(),
-                                ))
-                                .await;
-                            }
-                            crate::kapi_privacy_guard::AutoUnlockOutcome::SkippedNotLocked
-                            | crate::kapi_privacy_guard::AutoUnlockOutcome::AbortedBeforeSubmit => {
-                                crate::kapi_privacy_guard::abort_epoch_auto_unlock(initial_epoch);
-                                if !already_auto_unlocked
-                                    && !crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(
-                                        initial_epoch,
-                                    )
-                                {
-                                    crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
-                                }
-                            }
-                        }
-                    }
+                    self.pending_auto_unlock = Some(PendingAutoUnlock {
+                        conn_id,
+                        initial_epoch,
+                        already_auto_unlocked,
+                        session_key: self.session_key(),
+                        actor_id: self.kapi_actor_user_id.clone(),
+                        actor_scope: self.kapi_ticket_scope.clone(),
+                    });
                 }
             }
         }
         if self.is_superseded_by_newer_remote_or_handoff() {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        if !privacy_mode::is_privacy_participant(self.inner.id())
+            || crate::kapi_privacy_guard::current_privacy_mode_epoch() != initial_epoch
+        {
             return false;
         }
         true
@@ -3883,19 +4065,79 @@ impl Connection<'_> {
         self.stream.is_secured() || self.delegated_webrtc_secured
     }
 
-    /// Sends current lock-screen & Keychain auto-unlock status exclusively to authenticated,
-    /// E2E-encrypted same-account `owner` remote desktop sessions on supported hosts (macOS).
-    async fn send_kapi_remote_auto_unlock_state(&mut self, allow_prompt: bool) {
-        if !crate::kapi_privacy_guard::is_remote_auto_unlock_supported_platform()
-            || !self.is_stream_secured()
-            || !self.is_authed_remote_conn()
-            || self.kapi_ticket_scope.as_deref() != Some("owner")
-            || !self.peer_keyboard_enabled()
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn spawn_kapi_auto_unlock(&self, _allow_prompt: bool) {}
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn can_send_auto_unlock_state(&self) -> bool {
+        self.is_stream_secured()
+            && self.is_authed_remote_conn()
+            && self.kapi_ticket_scope.as_deref() == Some("owner")
+            && self.peer_keyboard_enabled()
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn queue_auto_unlock_state(tx: &Sender, state: KapiRemoteAutoUnlockState) {
+        let mut misc = Misc::new();
+        misc.set_kapi_auto_unlock_state(state);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        if tx.send((Instant::now(), Arc::new(msg))).is_err() {
+            log::trace!("Auto-unlock state receiver closed");
+        }
+    }
+
+    #[cfg(windows)]
+    fn spawn_kapi_auto_unlock(&self, _allow_prompt: bool) {
+        let Some(tx) = self.inner.tx.as_ref() else {
+            return;
+        };
+        if !tx.is_closed()
+            && self.can_send_auto_unlock_state()
+            && raii::AuthedConnID::is_conn_live_remote(self.inner.id())
         {
+            // Windows has no unlock provider yet. Explicitly report supported=false.
+            Self::queue_auto_unlock_state(tx, KapiRemoteAutoUnlockState::default());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn spawn_kapi_auto_unlock(&mut self, allow_prompt: bool) {
+        let pending = self.pending_auto_unlock.take();
+        let send_state = self.can_send_auto_unlock_state();
+        if pending.is_none() && !send_state {
             return;
         }
-        let saved_password_failed = self.kapi_auto_unlock_failed_on_connect;
-        let state = tokio::task::spawn_blocking(move || {
+        let Some(tx) = self.inner.tx.clone() else {
+            return;
+        };
+        // Coalesce repeat queries while a Keychain lookup is already in flight.
+        let Ok(permit) = self.auto_unlock_tasks.clone().try_acquire_owned() else {
+            return;
+        };
+        let conn_id = self.inner.id();
+        tokio::task::spawn_blocking(move || {
+            let live = || auto_unlock_connection_live(conn_id, &tx, permit.semaphore());
+            let epoch = pending.as_ref().map(|p| p.initial_epoch);
+            let failure = pending.and_then(|p| p.run(live));
+            let current =
+                || live() && epoch.map_or(true, |ep| still_owns_initial_epoch(conn_id, ep));
+            if !current() {
+                return;
+            }
+            if let Some(details) = failure {
+                let msg = crate::common::make_privacy_mode_msg_with_details(
+                    back_notification::PrivacyModeState::PrvStateUnknown,
+                    details.to_owned(),
+                    String::new(),
+                );
+                if tx.send((Instant::now(), Arc::new(msg))).is_err() {
+                    return;
+                }
+            }
+            if !send_state {
+                return;
+            }
             let screen_locked = crate::kapi_privacy_guard::is_screen_locked_fast();
             let is_prelogin = crate::platform::is_prelogin();
             let auto_unlock_configured = crate::kapi_privacy_guard::is_auto_unlock_enabled()
@@ -3907,12 +4149,12 @@ impl Connection<'_> {
                     screen_locked,
                     is_prelogin,
                     auto_unlock_configured,
-                    saved_password_failed,
+                    failure.is_some(),
                 )
             } else {
                 (false, "")
             };
-            KapiRemoteAutoUnlockState {
+            let state = KapiRemoteAutoUnlockState {
                 supported: true,
                 screen_locked,
                 auto_unlock_configured,
@@ -3921,16 +4163,11 @@ impl Connection<'_> {
                 prompt_recommended,
                 prompt_reason: prompt_reason.to_owned(),
                 ..Default::default()
+            };
+            if current() {
+                Self::queue_auto_unlock_state(&tx, state);
             }
-        })
-        .await;
-        if let Ok(state) = state {
-            let mut misc = Misc::new();
-            misc.set_kapi_auto_unlock_state(state);
-            let mut msg = Message::new();
-            msg.set_misc(misc);
-            self.send(msg).await;
-        }
+        });
     }
 
     async fn fetch_kapi_remote_auto_unlock_live_status() -> (bool, bool) {
@@ -4152,7 +4389,6 @@ impl Connection<'_> {
                 return;
             }
             saved_to_host = true;
-            self.kapi_auto_unlock_failed_on_connect = false;
         }
 
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -4574,6 +4810,21 @@ impl Connection<'_> {
     }
 
     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
+        #[cfg(target_os = "macos")]
+        if self.start_cm_ipc_para.is_some() {
+            // Only the click-only and empty/wrong-password branches await host approval.
+            // A successful login can also be unauthorized while waiting for the peer's TOTP.
+            let interactive_approval_required =
+                !self.awaiting_2fa && password::approve_mode() != ApproveMode::Password;
+            if !should_spawn_macos_cm_ipc(
+                authorized,
+                password::hide_cm(),
+                interactive_approval_required,
+            ) {
+                return;
+            }
+            self.try_start_cm_ipc();
+        }
         if authorized && self.cm_login_sent_authorized {
             return;
         }
@@ -4606,6 +4857,11 @@ impl Connection<'_> {
 
     #[inline]
     fn send_to_cm(&mut self, data: ipc::Data) {
+        // Keep both IPC endpoints alive, without accumulating messages for an absent UI.
+        #[cfg(target_os = "macos")]
+        if self.start_cm_ipc_para.is_some() {
+            return;
+        }
         self.tx_to_cm.send(data).ok();
     }
 
@@ -4621,6 +4877,13 @@ impl Connection<'_> {
 
     #[inline]
     fn send_fs(&mut self, data: ipc::FS) {
+        #[cfg(target_os = "macos")]
+        if self.start_cm_ipc_para.is_some() {
+            self.try_start_cm_ipc();
+            if self.authorized {
+                self.try_start_cm(self.lr.my_id.clone(), self.kapi_cm_peer_name(), true);
+            }
+        }
         self.send_to_cm(ipc::Data::FS(data));
     }
 
@@ -5086,6 +5349,11 @@ impl Connection<'_> {
     }
 
     async fn handle_login_request_without_validation(&mut self, lr: &LoginRequest) {
+        if let Some(c) = CONNECTING_CONNS.lock().unwrap().get_mut(&self.inner.id()) {
+            c.info.controller_peer_id.clone_from(&lr.my_id);
+            c.info.controller_name.clone_from(&lr.my_name);
+            c.info.controller_platform.clone_from(&lr.my_platform);
+        }
         self.lr = lr.clone();
         self.peer_argb = crate::str2color(&format!("{}{}", &lr.my_id, &lr.my_platform), 0xff);
         if let Some(o) = lr.option.as_ref() {
@@ -5253,7 +5521,7 @@ impl Connection<'_> {
                 return false;
             }
 
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
             if !should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
                 self.try_start_cm_ipc();
             }
@@ -5509,7 +5777,7 @@ impl Connection<'_> {
                             lr.my_name.clone(),
                             self.authorized,
                         );
-                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        #[cfg(not(target_os = "macos"))]
                         self.try_start_cm_ipc();
                     }
                 }
@@ -6413,12 +6681,12 @@ impl Connection<'_> {
                                 if !self.apply_kapi_privacy_guard_on_connect().await {
                                     return false;
                                 }
-                                self.send_kapi_remote_auto_unlock_state(true).await;
                                 if !privacy_mode::is_in_privacy_mode()
                                     || privacy_mode::is_privacy_participant(self.inner.id())
                                 {
                                     self.try_sub_monitor_services();
                                 }
+                                self.spawn_kapi_auto_unlock(true);
                             }
                         }
                     }
@@ -6443,7 +6711,7 @@ impl Connection<'_> {
                         }
                     }
                     Some(misc::Union::KapiAutoUnlockStateQuery(true)) => {
-                        self.send_kapi_remote_auto_unlock_state(false).await;
+                        self.spawn_kapi_auto_unlock(false);
                     }
                     Some(misc::Union::KapiAutoUnlockEnrollRequest(mut req)) => {
                         self.handle_kapi_remote_auto_unlock_enroll(&mut req).await;
@@ -6734,6 +7002,7 @@ impl Connection<'_> {
                 }
             }
         }
+        #[cfg(not(target_os = "macos"))]
         if is_terminal_os_login {
             self.try_start_cm_ipc();
         }
@@ -6964,11 +7233,19 @@ impl Connection<'_> {
     }
 
     fn refresh_video_display(&self, display: Option<usize>) {
+        self.request_video_refresh(display, video_service::OPTION_REFRESH);
+    }
+
+    fn force_refresh_video_display(&self, display: Option<usize>) {
+        self.request_video_refresh(display, video_service::OPTION_FORCE_REFRESH);
+    }
+
+    fn request_video_refresh(&self, display: Option<usize>, option: &str) {
         video_service::refresh();
         self.server.upgrade().map(|s| {
             s.read().unwrap().set_video_service_opt(
                 display.map(|d| (self.video_source(), d)),
-                video_service::OPTION_REFRESH,
+                option,
                 super::service::SERVICE_OPTION_VALUE_TRUE,
             );
         });
@@ -7307,25 +7584,23 @@ impl Connection<'_> {
         }
     }
 
+    fn requested_image_quality(o: &OptionMessage) -> Option<i32> {
+        let quality = match o.image_quality.enum_value().ok()? {
+            ImageQuality::NotSet => o.custom_image_quality,
+            q => q.value(),
+        };
+        (quality > 0).then_some(quality)
+    }
+
     async fn update_options(&mut self, o: &OptionMessage) {
         log::info!("Option update: {:?}", o);
-        if let Ok(q) = o.image_quality.enum_value() {
-            let image_quality;
-            if let ImageQuality::NotSet = q {
-                if o.custom_image_quality > 0 {
-                    image_quality = o.custom_image_quality;
-                } else {
-                    image_quality = -1;
-                }
-            } else {
-                image_quality = q.value();
-            }
-            if image_quality > 0 {
-                video_service::VIDEO_QOS
-                    .lock()
-                    .unwrap()
-                    .user_image_quality(self.inner.id(), image_quality);
-            }
+        if let Some(q) = Self::requested_image_quality(o) {
+            video_service::VIDEO_QOS
+                .lock()
+                .unwrap()
+                .user_image_quality(self.inner.id(), q);
+            #[cfg(target_os = "macos")]
+            sync_macos_mobile_capture_scale();
         }
         if o.custom_fps > 0 {
             video_service::VIDEO_QOS
@@ -7928,6 +8203,8 @@ impl Connection<'_> {
             return;
         }
         self.closed = true;
+        #[cfg(target_os = "macos")]
+        self.auto_unlock_tasks.close();
         // If voice A,B -> C, and A,B has voice call
         // B disconnects, C will reset the voice call input.
         //
@@ -8149,7 +8426,7 @@ impl Connection<'_> {
         };
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let data = ipc::Data::Close;
-        self.tx_to_cm.send(data).ok();
+        self.send_to_cm(data);
         self.port_forward_socket.take();
         if let Some(mut mux) = self.port_forward_mux.take() {
             mux.close_all();
@@ -8604,7 +8881,15 @@ impl Connection<'_> {
         if self.multi_ui_session {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let d_index = self.retina.displays.iter().enumerate().position(|(i, d)| {
+            let (w, h) = self.retina.logical_size(i, d);
+            (d.x..d.x.saturating_add(w)).contains(&pos.x)
+                && (d.y..d.y.saturating_add(h)).contains(&pos.y)
+        });
+        #[cfg(not(target_os = "macos"))]
         let displays = super::display_service::get_sync_displays();
+        #[cfg(not(target_os = "macos"))]
         let d_index = displays.iter().position(|d| {
             let scale = d.scale;
             pos.x >= d.x
@@ -9720,17 +10005,99 @@ extern "C" fn connection_shutdown_hook() {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_mobile_platform(platform: &str) -> bool {
+    platform.eq_ignore_ascii_case("ios") || platform.eq_ignore_ascii_case("android")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn only_mobile_viewers<'a>(mut platforms: impl Iterator<Item = &'a str>) -> bool {
+    platforms.next().is_some_and(is_mobile_platform) && platforms.all(is_mobile_platform)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mobile_capture_limit(mobile_only: bool, quality: scrap::codec::Quality) -> Option<usize> {
+    (mobile_only && quality.ratio() < scrap::codec::BR_BEST).then_some(1600)
+}
+
+#[cfg(target_os = "macos")]
+fn sync_macos_mobile_capture_scale() {
+    let mobile_only = {
+        let conns = AUTHED_CONNS.lock().unwrap();
+        let platforms = conns
+            .iter()
+            .filter(|c| c.conn_type == AuthConnType::Remote && !c.sender.is_closed())
+            .map(|c| c.controller_platform.as_str());
+        only_mobile_viewers(platforms)
+    };
+    let quality = video_service::VIDEO_QOS.lock().unwrap().latest_quality();
+    scrap::quartz::set_mobile_max_long_edge(mobile_capture_limit(mobile_only, quality));
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Debug, Default)]
 struct Retina {
     displays: Vec<DisplayInfo>,
+    logical_sizes: Vec<(i32, i32)>,
 }
 
 #[cfg(target_os = "macos")]
 impl Retina {
     #[inline]
-    fn set_displays(&mut self, displays: &Vec<DisplayInfo>) {
-        self.displays = displays.clone();
+    fn set_displays(&mut self, displays: &[DisplayInfo]) {
+        self.displays = displays.to_vec();
+        // Rounding each capture axis to an even number makes width/scale insufficient
+        // to recover the logical height. Snapshot the actual bounds off the input path.
+        self.logical_sizes = displays
+            .iter()
+            .map(|d| {
+                d.name
+                    .parse()
+                    .ok()
+                    .map(scrap::quartz::Display::logical_size)
+                    .map(|(w, h)| (w as i32, h as i32))
+                    .unwrap_or_default()
+            })
+            .collect();
+    }
+
+    fn logical_size(&self, current: usize, d: &DisplayInfo) -> (i32, i32) {
+        self.logical_sizes
+            .get(current)
+            .copied()
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .unwrap_or_else(|| {
+                (
+                    (d.width as f64 / d.scale).round() as i32,
+                    (d.height as f64 / d.scale).round() as i32,
+                )
+            })
+    }
+
+    fn map_position(&self, current: usize, x: i32, y: i32, to_video: bool) -> Option<(i32, i32)> {
+        let d = self.displays.get(current)?;
+        let s = d.scale;
+        if !(s > 0.0 && (s - 1.0).abs() > 1e-6) {
+            return None;
+        }
+        let logical = self.logical_size(current, d);
+        let axis = |value: i32, origin: i32, logical: i32, video: i32| {
+            let (from, to) = if to_video {
+                (logical, video)
+            } else {
+                (video, logical)
+            };
+            let offset = value.checked_sub(origin)?;
+            if !(0..from).contains(&offset) || to <= 0 {
+                return None;
+            }
+            let mapped = (offset as f64 * to as f64 / from as f64).round() as i32;
+            origin.checked_add(mapped.clamp(0, to - 1))
+        };
+        Some((
+            axis(x, d.x, logical.0, d.width)?,
+            axis(y, d.y, logical.1, d.height)?,
+        ))
     }
 
     #[inline]
@@ -9744,36 +10111,19 @@ impl Retina {
         {
             return;
         }
-        let Some(d) = self.displays.get(current) else {
-            return;
-        };
-        let s = d.scale;
-        if s > 1.0 && e.x >= d.x && e.y >= d.y && e.x < d.x + d.width && e.y < d.y + d.height {
-            e.x = d.x + ((e.x - d.x) as f64 / s) as i32;
-            e.y = d.y + ((e.y - d.y) as f64 / s) as i32;
+        if let Some((x, y)) = self.map_position(current, e.x, e.y, false) {
+            (e.x, e.y) = (x, y);
         }
     }
 
     #[inline]
     fn on_cursor_pos(&mut self, pos: &CursorPosition, current: usize) -> Option<Message> {
-        let Some(d) = self.displays.get(current) else {
-            return None;
-        };
-        let s = d.scale;
-        if s > 1.0
-            && pos.x >= d.x
-            && pos.y >= d.y
-            && (pos.x - d.x) as f64 * s < d.width as f64
-            && (pos.y - d.y) as f64 * s < d.height as f64
-        {
-            let mut pos = pos.clone();
-            pos.x = d.x + ((pos.x - d.x) as f64 * s) as i32;
-            pos.y = d.y + ((pos.y - d.y) as f64 * s) as i32;
-            let mut msg = Message::new();
-            msg.set_cursor_position(pos);
-            return Some(msg);
-        }
-        None
+        let (x, y) = self.map_position(current, pos.x, pos.y, true)?;
+        let mut pos = pos.clone();
+        (pos.x, pos.y) = (x, y);
+        let mut msg = Message::new();
+        msg.set_cursor_position(pos);
+        Some(msg)
     }
 }
 
@@ -9840,6 +10190,181 @@ pub struct AuthedConn {
     pub controller_peer_id: String,
     pub controller_name: String,
     pub controller_platform: String,
+    pub peer_addr: String,
+    pub transport: String,
+    pub view_only: bool,
+    pub connected_at_epoch_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveSessionInfo {
+    pub conn_id: i32,
+    pub state: String,
+    pub controller_name: String,
+    pub controller_peer_id: String,
+    pub controller_platform: String,
+    pub actor_name: String,
+    pub peer_addr: String,
+    pub transport: String,
+    pub view_only: bool,
+    pub co_connect: bool,
+    pub privacy_active: bool,
+    pub connected_at_epoch_secs: u64,
+}
+
+struct ConnectingConn {
+    info: ActiveSessionInfo,
+    sender: mpsc::UnboundedSender<ipc::Data>,
+    unauthorized: Arc<UnauthorizedShared>,
+}
+
+// TCP erases the underlying socket and ConnectionMeta has no relay bit. Use the
+// direct listener and local addresses as hints. Public TCP punches can look relayed.
+fn infer_transport(
+    webrtc: bool,
+    websocket: bool,
+    kcp: bool,
+    direct_listener: bool,
+    ip: IpAddr,
+) -> &'static str {
+    if webrtc {
+        "webrtc"
+    } else if websocket {
+        "wss_relay"
+    } else if kcp {
+        "udp_relay"
+    } else if direct_listener
+        || ip.is_loopback()
+        || match ip {
+            IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+            IpAddr::V6(v6) => {
+                v6.segments()[0] & 0xfe00 == 0xfc00 || v6.segments()[0] & 0xffc0 == 0xfe80
+            }
+        }
+    {
+        "direct"
+    } else {
+        "tcp_relay"
+    }
+}
+
+impl ConnectingConn {
+    fn register(
+        conn_id: i32,
+        addr: SocketAddr,
+        transport: &str,
+        sender: mpsc::UnboundedSender<ipc::Data>,
+        unauthorized: &UnauthorizedID,
+    ) {
+        let info = ActiveSessionInfo {
+            conn_id,
+            state: "connecting".into(),
+            controller_name: String::new(),
+            controller_peer_id: String::new(),
+            controller_platform: String::new(),
+            actor_name: String::new(),
+            peer_addr: addr.to_string(),
+            transport: transport.to_owned(),
+            view_only: false,
+            co_connect: false,
+            privacy_active: false,
+            connected_at_epoch_secs: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        };
+        CONNECTING_CONNS.lock().unwrap().insert(
+            conn_id,
+            Self {
+                info,
+                sender,
+                unauthorized: unauthorized.shared.clone(),
+            },
+        );
+    }
+}
+
+pub fn list_active_session_infos() -> Vec<ActiveSessionInfo> {
+    let mut sessions = {
+        // Admission publishes under AUTHED_CONNS before finalize_admitted removes
+        // the connecting entry. A single snapshot always prefers the authorized row.
+        let authed = AUTHED_CONNS.lock().unwrap();
+        let connecting = CONNECTING_CONNS.lock().unwrap();
+        let mut rows = HashMap::new();
+        for c in authed.iter().filter(|c| !c.sender.is_closed()) {
+            let state = match c.conn_type {
+                AuthConnType::Remote if c.view_only => "view_only",
+                AuthConnType::Remote => "controlling",
+                AuthConnType::ViewCamera => "camera",
+                other => other.as_str(),
+            };
+            let actor = if c.kapi_actor_name.trim().is_empty() {
+                &c.kapi_actor_username
+            } else {
+                &c.kapi_actor_name
+            };
+            rows.insert(
+                c.conn_id,
+                ActiveSessionInfo {
+                    conn_id: c.conn_id,
+                    state: state.to_owned(),
+                    controller_name: c.controller_name.clone(),
+                    controller_peer_id: c.controller_peer_id.clone(),
+                    controller_platform: c.controller_platform.clone(),
+                    actor_name: actor.clone(),
+                    peer_addr: c.peer_addr.clone(),
+                    transport: c.transport.clone(),
+                    view_only: c.view_only,
+                    co_connect: c.kapi_co_connect,
+                    privacy_active: false,
+                    connected_at_epoch_secs: c.connected_at_epoch_secs,
+                },
+            );
+        }
+        for (&id, c) in connecting.iter().filter(|(_, c)| !c.sender.is_closed()) {
+            rows.entry(id).or_insert_with(|| c.info.clone());
+        }
+        rows.into_values().collect::<Vec<_>>()
+    };
+    // PRIVACY_MODE precedes AUTHED_CONNS in the takeover lock order.
+    for row in &mut sessions {
+        if row.state != "connecting" {
+            row.privacy_active = privacy_mode::is_privacy_participant(row.conn_id);
+        }
+    }
+    sessions.sort_unstable_by_key(|row| row.conn_id);
+    sessions
+}
+
+fn disconnect_incoming(target: Option<i32>) -> usize {
+    let authed = AUTHED_CONNS.lock().unwrap();
+    let connecting = CONNECTING_CONNS.lock().unwrap();
+    let mut seen = HashSet::new();
+    let mut signal = |id, sender: &mpsc::UnboundedSender<ipc::Data>| {
+        target.map_or(true, |wanted| wanted == id)
+            && seen.insert(id)
+            && sender.send(ipc::Data::KapiRemoteDisconnect).is_ok()
+    };
+    let mut count = authed
+        .iter()
+        .filter(|c| signal(c.conn_id, &c.sender))
+        .count();
+    for (&id, c) in connecting.iter() {
+        if signal(id, &c.sender) {
+            c.unauthorized.evicted.store(true, Ordering::Release);
+            c.unauthorized.notify.notify_one();
+            count += 1;
+        }
+    }
+    count
+}
+
+pub fn disconnect_remote_connection(conn_id: i32) -> bool {
+    disconnect_incoming(Some(conn_id)) != 0
+}
+
+pub fn disconnect_all_remote_connections() -> usize {
+    disconnect_incoming(None)
 }
 
 mod raii {
@@ -9859,6 +10384,7 @@ mod raii {
 
     impl Drop for ConnectionID {
         fn drop(&mut self) {
+            CONNECTING_CONNS.lock().unwrap().remove(&self.0);
             let mut active_conns_lock = ALIVE_CONNS.lock().unwrap();
             active_conns_lock.retain(|&c| c != self.0);
         }
@@ -10030,6 +10556,18 @@ mod raii {
                 && crate::is_support_remote_print(&lr.version)
                 && lr.my_platform == hbb_common::whoami::Platform::Windows.to_string();
             let kapi_co_connect = kapi_join_mode.is_co_connect();
+            let (peer_addr, transport, connected_at_epoch_secs) = CONNECTING_CONNS
+                .lock()
+                .unwrap()
+                .get(&conn_id)
+                .map(|c| {
+                    (
+                        c.info.peer_addr.clone(),
+                        c.info.transport.clone(),
+                        c.info.connected_at_epoch_secs,
+                    )
+                })
+                .unwrap_or_default();
             AuthedConn {
                 conn_id,
                 conn_type,
@@ -10044,10 +10582,15 @@ mod raii {
                 controller_peer_id: lr.my_id,
                 controller_name: lr.my_name,
                 controller_platform: lr.my_platform,
+                peer_addr,
+                transport,
+                view_only: kapi_join_mode.is_view_only(),
+                connected_at_epoch_secs,
             }
         }
 
         pub fn finalize_admitted(conn_id: i32, conn_type: AuthConnType) -> Self {
+            CONNECTING_CONNS.lock().unwrap().remove(&conn_id);
             Self::check_wake_lock();
             use std::sync::Once;
             static _ONCE: Once = Once::new();
@@ -10208,6 +10751,10 @@ mod raii {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             clear_relative_mouse_active(self.0);
             AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != self.0);
+            #[cfg(target_os = "macos")]
+            if matches!(self.1, AuthConnType::Remote | AuthConnType::ViewCamera) {
+                sync_macos_mobile_capture_scale();
+            }
             let remote_count = AUTHED_CONNS
                 .lock()
                 .unwrap()
@@ -10368,6 +10915,181 @@ mod test {
         UNAUTHORIZED_CONNS.lock().unwrap().len()
     }
 
+    #[test]
+    fn macos_cm_only_starts_for_visible_interactive_approval() {
+        for login in [
+            "ticket",
+            "trusted grant",
+            "permanent password",
+            "temporary password",
+            "recent session",
+            "switch sides",
+        ] {
+            for hidden in [false, true] {
+                assert!(!should_spawn_macos_cm_ipc(true, hidden, false), "{login}");
+                assert!(!should_spawn_macos_cm_ipc(true, hidden, true), "{login}");
+            }
+        }
+        for prompt in [
+            "click",
+            "both without password",
+            "empty password",
+            "wrong password",
+        ] {
+            assert!(should_spawn_macos_cm_ipc(false, false, true), "{prompt}");
+            assert!(!should_spawn_macos_cm_ipc(false, true, true), "{prompt}");
+        }
+        assert!(!should_spawn_macos_cm_ipc(false, false, false));
+        assert!(!should_spawn_macos_cm_ipc(false, true, false));
+    }
+
+    #[test]
+    fn only_mobile_viewers_below_best_enable_the_capture_limit() {
+        use scrap::codec::{Quality::*, BR_BEST};
+        let limit = |platforms: &[&str], quality| {
+            mobile_capture_limit(only_mobile_viewers(platforms.iter().copied()), quality)
+        };
+        assert_eq!(limit(&[], Balanced), None);
+        assert_eq!(limit(&["iOS", "ANDROID"], Balanced), Some(1600));
+        assert_eq!(limit(&["Android"], Low), Some(1600));
+        assert_eq!(limit(&["ios", "macOS"], Low), None);
+        assert_eq!(limit(&["Windows", "Android"], Balanced), None);
+        assert_eq!(limit(&["ios"], Best), None);
+        assert_eq!(limit(&["android"], Custom(BR_BEST)), None);
+        assert_eq!(limit(&["ios"], Custom(BR_BEST - 0.1)), Some(1600));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn adaptive_mouse_and_cursor_round_trip_to_display_edges() {
+        use scrap::{codec::Quality, quartz::compute_adaptive_capture_dimensions};
+        for (w, h, backing, quality, expected) in [
+            (1352, 878, 2., Quality::Balanced, (1600, 1040)),
+            (1728, 1117, 2., Quality::Balanced, (1600, 1034)),
+            (1920, 1080, 2., Quality::Balanced, (1600, 900)),
+            (1920, 1080, 1., Quality::Balanced, (1920, 1080)),
+            (1920, 1080, 2., Quality::Best, (3840, 2160)),
+        ] {
+            let limit = mobile_capture_limit(true, quality);
+            let (cw, ch, scale) = compute_adaptive_capture_dimensions(w, h, backing, true, limit);
+            assert_eq!((cw, ch), expected);
+            let (w, h, cw, ch) = (w as i32, h as i32, cw as i32, ch as i32);
+            for (x, y) in [(0, 0), (1920, 120), (-1920, -120)] {
+                let mut retina = Retina {
+                    displays: vec![DisplayInfo {
+                        x,
+                        y,
+                        width: cw,
+                        height: ch,
+                        scale,
+                        ..Default::default()
+                    }],
+                    logical_sizes: vec![(w, h)],
+                };
+                for i in 0..cw.max(ch) {
+                    let (vx, vy) = (x + i.min(cw - 1), y + i.min(ch - 1));
+                    let mut mouse = MouseEvent {
+                        x: vx,
+                        y: vy,
+                        ..Default::default()
+                    };
+                    retina.on_mouse_event(&mut mouse, 0);
+                    assert!((x..x + w).contains(&mouse.x) && (y..y + h).contains(&mouse.y));
+                    assert!(((mouse.x - x) as f64 - (vx - x) as f64 / scale).abs() <= 1.);
+                    assert!(
+                        ((mouse.y - y) as f64 - (vy - y) as f64 * h as f64 / ch as f64).abs() <= 1.
+                    );
+                    let pos = CursorPosition {
+                        x: mouse.x,
+                        y: mouse.y,
+                        ..Default::default()
+                    };
+                    let mapped = retina.on_cursor_pos(&pos, 0);
+                    let video = mapped
+                        .as_ref()
+                        .map(Message::cursor_position)
+                        .unwrap_or(&pos);
+                    assert!((x..x + cw).contains(&video.x) && (y..y + ch).contains(&video.y));
+                    assert!((video.x - vx).abs() <= 1 && (video.y - vy).abs() <= 1);
+                }
+                for i in 0..w.max(h) {
+                    let pos = CursorPosition {
+                        x: x + i.min(w - 1),
+                        y: y + i.min(h - 1),
+                        ..Default::default()
+                    };
+                    let mapped = retina.on_cursor_pos(&pos, 0);
+                    let video = mapped
+                        .as_ref()
+                        .map(Message::cursor_position)
+                        .unwrap_or(&pos);
+                    let mut mouse = MouseEvent {
+                        x: video.x,
+                        y: video.y,
+                        ..Default::default()
+                    };
+                    retina.on_mouse_event(&mut mouse, 0);
+                    assert!((mouse.x - pos.x).abs() <= 1 && (mouse.y - pos.y).abs() <= 1);
+                }
+            }
+        }
+    }
+
+    fn queued_frame(display: i32, key: bool) -> Arc<Message> {
+        let mut frame = VideoFrame {
+            display,
+            ..Default::default()
+        };
+        frame.mut_h265s().frames.push(EncodedVideoFrame {
+            key,
+            ..Default::default()
+        });
+        Arc::new(msg(|m| m.set_video_frame(frame)))
+    }
+
+    #[tokio::test]
+    async fn outbound_control_preempts_a_ready_video_burst() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (video, mut rx_video) = OutboundVideoQueue::channel();
+        let mut conn = ConnInner::with_video_queue(71, Some(tx), video);
+        for i in 0..MAX_PENDING_VIDEO_FRAMES_PER_DISPLAY {
+            conn.send(queued_frame(0, i == 0));
+        }
+        let control = Arc::new(msg(|m| m.set_test_delay(Default::default())));
+        conn.send(control.clone());
+        tokio::select! {
+            biased;
+            Some((_, m)) = rx.recv() => assert!(Arc::ptr_eq(&control, &m)),
+            _ = rx_video.recv() => panic!("video overtook ready control"),
+        }
+        assert!(is_video_keyframe(&rx_video.recv().await.1));
+    }
+
+    #[tokio::test]
+    async fn overflow_waits_for_an_idr_and_preserves_other_displays_and_switches() {
+        use VideoEnqueue::*;
+        let (tx, mut rx) = OutboundVideoQueue::channel();
+        let push = |frame| tx.push(72, frame);
+        let other = queued_frame(1, true);
+        let switch = Arc::new(misc_msg(|m| m.set_switch_display(Default::default())));
+        let idr = queued_frame(0, true);
+        assert_eq!(push(queued_frame(0, true)), Queued);
+        assert_eq!(push(other.clone()), Queued);
+        assert_eq!(push(switch.clone()), Queued);
+        for _ in 1..MAX_PENDING_VIDEO_FRAMES_PER_DISPLAY {
+            assert_eq!(push(queued_frame(0, false)), Queued);
+        }
+        assert_eq!(push(queued_frame(0, false)), DroppedOverflow);
+        assert!(is_video_keyframe(&rx.recv().await.1));
+        assert_eq!(push(queued_frame(0, false)), DroppedWaitingKeyframe);
+        assert_eq!(push(idr.clone()), Queued);
+        let delta = queued_frame(0, false);
+        assert_eq!(push(delta.clone()), Queued);
+        for expected in [other, switch, idr, delta] {
+            assert!(Arc::ptr_eq(&expected, &rx.recv().await.1));
+        }
+    }
+
     #[tokio::test]
     async fn tcp_pending_manual_disconnect_has_a_one_second_grace_period() {
         let (host, _peer, _) = stalled_incoming().await;
@@ -10376,6 +11098,46 @@ mod test {
             Some(Duration::from_secs(1))
         );
         assert_eq!(peer_close_timeout(&host, false, false, false), None);
+    }
+
+    #[test]
+    fn pre_auth_manual_disconnect_delivers_close_reason_before_eviction() {
+        let _serial = UNAUTHORIZED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (host, mut controller, addr) = stalled_incoming().await;
+            let id = 93005;
+            let pending = admit_unauthorized(id, addr.ip()).unwrap();
+            let task = tokio::spawn(Connection::start(
+                addr,
+                host,
+                id,
+                Default::default(),
+                Default::default(),
+                pending,
+            ));
+            // The initial challenge confirms the host is listening, before any login.
+            let first = controller.next_timeout(3000).await.unwrap().unwrap();
+            assert!(Message::parse_from_bytes(&first).unwrap().has_hash());
+            assert!(disconnect_remote_connection(id));
+            timeout(3000, async {
+                while let Some(frame) = controller.next().await {
+                    let msg = Message::parse_from_bytes(&frame.unwrap()).unwrap();
+                    if let Some(misc::Union::CloseReason(reason)) = &msg.misc().union {
+                        assert_eq!(reason, "当前远程会话已被设备主人断开");
+                        return;
+                    }
+                }
+                panic!("missing CloseReason");
+            })
+            .await
+            .unwrap();
+            drop(controller);
+            timeout(3000, task).await.unwrap().unwrap();
+        });
     }
 
     #[tokio::test]
@@ -10824,6 +11586,7 @@ mod test {
                 scale: 2.0,
                 ..Default::default()
             }],
+            ..Default::default()
         };
         let mut mouse: MouseEvent = MouseEvent {
             x: 510,
@@ -11152,6 +11915,10 @@ mod test {
             controller_peer_id: String::new(),
             controller_name: String::new(),
             controller_platform: String::new(),
+            peer_addr: "127.0.0.1:3000".into(),
+            transport: "direct".into(),
+            view_only: false,
+            connected_at_epoch_secs: 123,
         };
         let mine = key(7, "peer");
         let remote = AuthConnType::Remote;
@@ -11196,6 +11963,10 @@ mod test {
                     controller_peer_id: format!("peer-{conn_id}"),
                     controller_name: name.to_owned(),
                     controller_platform: "macOS".to_owned(),
+                    peer_addr: "127.0.0.1:3000".into(),
+                    transport: "direct".into(),
+                    view_only: false,
+                    connected_at_epoch_secs: 123,
                 },
                 rx,
             )
@@ -11407,6 +12178,128 @@ mod test {
     static TEST_TAKEOVER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn transport_prefers_negotiated_protocol_over_tcp_address_hints() {
+        let remote = "203.0.113.9".parse().unwrap();
+        let local = "192.168.1.3".parse().unwrap();
+        assert_eq!(infer_transport(true, false, true, false, remote), "webrtc");
+        assert_eq!(
+            infer_transport(false, true, false, false, local),
+            "wss_relay"
+        );
+        assert_eq!(
+            infer_transport(false, false, true, false, local),
+            "udp_relay"
+        );
+        assert_eq!(
+            infer_transport(false, false, false, false, remote),
+            "tcp_relay"
+        );
+        assert_eq!(infer_transport(false, false, false, true, remote), "direct");
+        assert_eq!(infer_transport(false, false, false, false, local), "direct");
+    }
+
+    fn register_test_controller(
+        id: i32,
+        mode: crate::kapi_takeover::JoinMode,
+    ) -> mpsc::UnboundedReceiver<ipc::Data> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let key = SessionKey {
+            peer_id: id.to_string(),
+            name: format!("device-{id}"),
+            session_id: id as u64,
+        };
+        let login = LoginRequest {
+            my_id: key.peer_id.clone(),
+            my_name: key.name.clone(),
+            my_platform: "iOS".into(),
+            ..Default::default()
+        };
+        let conn = raii::AuthedConnID::build_conn(
+            id,
+            AuthConnType::Remote,
+            key,
+            tx,
+            login,
+            mode,
+            None,
+            "username".into(),
+            if mode.is_view_only() {
+                String::new()
+            } else {
+                "Alice".into()
+            },
+            None,
+        );
+        AUTHED_CONNS.lock().unwrap().push(conn);
+        rx
+    }
+
+    #[test]
+    fn active_sessions_deduplicate_admission_and_disconnect_each_target_once() {
+        use crate::kapi_takeover::JoinMode;
+        let _takeover = TEST_TAKEOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pending = UNAUTHORIZED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let addr: SocketAddr = "192.168.1.2:3456".parse().unwrap();
+        let pending = admit_unauthorized(93001, addr.ip()).unwrap();
+        let overlap = admit_unauthorized(93002, addr.ip()).unwrap();
+        let _pending_id = raii::ConnectionID::new(93001);
+        let _admitting_id = raii::ConnectionID::new(93002);
+        let (tx, mut pending_rx) = mpsc::unbounded_channel();
+        let (dup_tx, mut duplicate_rx) = mpsc::unbounded_channel();
+        ConnectingConn::register(93001, addr, "direct", tx, &pending);
+        ConnectingConn::register(93002, addr, "direct", dup_tx, &overlap);
+        let mut controller = register_test_controller(93002, JoinMode::CoConnect);
+        let mut viewer = register_test_controller(93003, JoinMode::ViewOnly);
+        let rows = list_active_session_infos();
+        assert_eq!(
+            rows.iter().map(|c| c.state.as_str()).collect::<Vec<_>>(),
+            ["connecting", "controlling", "view_only"]
+        );
+        assert_eq!(rows[1].actor_name, "Alice");
+        assert_eq!(rows[1].peer_addr, addr.to_string());
+        assert_eq!(rows[1].transport, "direct");
+        assert_eq!(rows[2].actor_name, "username");
+        assert!(rows[2].view_only && rows[2].co_connect);
+        assert!(!disconnect_remote_connection(93999));
+        assert!(disconnect_remote_connection(93002));
+        assert!(matches!(
+            controller.try_recv(),
+            Ok(ipc::Data::KapiRemoteDisconnect)
+        ));
+        assert!(pending_rx.try_recv().is_err() && viewer.try_recv().is_err());
+        assert_eq!(disconnect_all_remote_connections(), 3);
+        for rx in [&mut pending_rx, &mut controller, &mut viewer] {
+            assert!(matches!(rx.try_recv(), Ok(ipc::Data::KapiRemoteDisconnect)));
+            assert!(rx.try_recv().is_err());
+        }
+        assert!(pending.is_evicted() && !overlap.is_evicted() && duplicate_rx.try_recv().is_err());
+        AUTHED_CONNS
+            .lock()
+            .unwrap()
+            .retain(|c| ![93002, 93003].contains(&c.conn_id));
+        drop(_admitting_id);
+        assert!(disconnect_remote_connection(93001));
+        drop(_pending_id);
+        assert!(list_active_session_infos().is_empty());
+    }
+
+    #[test]
+    fn auto_unlock_output_requires_a_live_remote_and_open_control_channel() {
+        let _takeover = TEST_TAKEOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tasks = tokio::sync::Semaphore::new(1);
+        let (tx, rx) = mpsc::unbounded_channel();
+        assert!(!auto_unlock_connection_live(93004, &tx, &tasks));
+        let _remote = register_test_controller(93004, crate::kapi_takeover::JoinMode::Takeover);
+        assert!(auto_unlock_connection_live(93004, &tx, &tasks));
+        drop(rx);
+        assert!(!auto_unlock_connection_live(93004, &tx, &tasks));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        tasks.close();
+        assert!(!auto_unlock_connection_live(93004, &tx, &tasks));
+        AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != 93004);
+    }
+
+    #[test]
     fn co_connect_preserves_existing_session_and_host_disconnect_signals_targets() {
         let _guard = TEST_TAKEOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let make_conn = |conn_id, actor: Option<&str>, scope: Option<&str>, co_connect: bool| {
@@ -11430,6 +12323,10 @@ mod test {
                     controller_peer_id: format!("peer-{conn_id}"),
                     controller_name: format!("dev-{conn_id}"),
                     controller_platform: "macOS".to_owned(),
+                    peer_addr: "127.0.0.1:3000".into(),
+                    transport: "direct".into(),
+                    view_only: false,
+                    connected_at_epoch_secs: 123,
                 },
                 rx,
             )

@@ -18,7 +18,12 @@
 // to-do:
 // https://slhck.info/video/2017/03/01/rate-control.html
 
-use super::{display_service::check_display_changed, service::ServiceTmpl, video_qos::VideoQoS, *};
+use super::{
+    display_service::check_display_changed,
+    service::ServiceTmpl,
+    video_qos::{RefreshRateLimiter, VideoQoS},
+    *,
+};
 #[cfg(target_os = "linux")]
 use crate::common::SimpleCallOnReturn;
 #[cfg(target_os = "linux")]
@@ -63,6 +68,8 @@ use std::{
 };
 
 pub const OPTION_REFRESH: &'static str = "refresh";
+pub const OPTION_FORCE_KEYFRAME: &'static str = "force_keyframe";
+pub(super) const OPTION_FORCE_REFRESH: &str = "force_refresh";
 
 mod static_refresh;
 
@@ -119,8 +126,9 @@ impl DxgiRecoveryState {
     }
 }
 
-type FrameFetchedNotifierSender = UnboundedSender<(i32, Option<Instant>)>;
-type FrameFetchedNotifierReceiver = Arc<TokioMutex<UnboundedReceiver<(i32, Option<Instant>)>>>;
+type FrameFetched = (i32, Option<Instant>, bool);
+type FrameFetchedNotifierSender = UnboundedSender<FrameFetched>;
+type FrameFetchedNotifierReceiver = Arc<TokioMutex<UnboundedReceiver<FrameFetched>>>;
 
 lazy_static::lazy_static! {
     static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<usize, (FrameFetchedNotifierSender, FrameFetchedNotifierReceiver)>> = Mutex::new(HashMap::default());
@@ -146,7 +154,17 @@ struct Screenshot {
 #[inline]
 pub fn notify_video_frame_fetched(display_idx: usize, conn_id: i32, frame_tm: Option<Instant>) {
     if let Some(notifier) = FRAME_FETCHED_NOTIFIERS.lock().unwrap().get(&display_idx) {
-        notifier.0.send((conn_id, frame_tm)).ok();
+        notifier.0.send((conn_id, frame_tm, false)).ok();
+    }
+}
+
+// The producer holds the service write lock while queuing video. Piggyback on the
+// dropped frame's acknowledgement instead of re-entering that lock to set an option.
+pub(super) fn request_keyframe(display_idx: usize, conn_id: i32, frame_tm: Instant) {
+    if let Some(notifier) = FRAME_FETCHED_NOTIFIERS.lock().unwrap().get(&display_idx) {
+        if notifier.0.send((conn_id, Some(frame_tm), true)).is_err() {
+            log::trace!("Video service closed before keyframe request");
+        }
     }
 }
 
@@ -168,7 +186,7 @@ pub fn notify_video_frame_fetched_by_conn_id(conn_id: i32, frame_tm: Option<Inst
     let notifiers = FRAME_FETCHED_NOTIFIERS.lock().unwrap();
     for display_idx in vec_display_idx {
         if let Some(notifier) = notifiers.get(&display_idx) {
-            notifier.0.send((conn_id, frame_tm)).ok();
+            notifier.0.send((conn_id, frame_tm, false)).ok();
         }
     }
 }
@@ -177,6 +195,7 @@ struct VideoFrameController {
     display_idx: usize,
     cur: Instant,
     send_conn_ids: HashSet<i32>,
+    needs_keyframe: bool,
 }
 
 impl VideoFrameController {
@@ -185,6 +204,7 @@ impl VideoFrameController {
             display_idx,
             cur: Instant::now(),
             send_conn_ids: HashSet::new(),
+            needs_keyframe: false,
         }
     }
 
@@ -228,7 +248,8 @@ impl VideoFrameController {
                 // break if timeout
                 // log::error!("blocking wait frame receiving timeout {}", timeout_millis);
             }
-            Ok(Some((id, instant))) => {
+            Ok(Some((id, instant, needs_keyframe))) => {
+                self.needs_keyframe |= needs_keyframe;
                 if let Some(tm) = instant {
                     log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
                 }
@@ -239,7 +260,8 @@ impl VideoFrameController {
             }
         }
         while !receiver_guard.is_empty() {
-            if let Some((id, instant)) = receiver_guard.recv().await {
+            if let Some((id, instant, needs_keyframe)) = receiver_guard.recv().await {
+                self.needs_keyframe |= needs_keyframe;
                 if let Some(tm) = instant {
                     log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
                 }
@@ -783,6 +805,11 @@ fn run(vs: VideoService) -> ResultType<()> {
     #[cfg(windows)]
     let dxgi_recovery_state = vs.dxgi_recovery_state.clone();
     let sp = vs.sp;
+    for opt in [OPTION_REFRESH, OPTION_FORCE_REFRESH, OPTION_FORCE_KEYFRAME] {
+        if sp.is_option_true(opt) {
+            sp.set_option_bool(opt, false);
+        }
+    }
     #[cfg(target_os = "macos")]
     let mac_capture_failure_notifier = vs.mac_capture_failure_notifier.clone();
     let mut c = match get_capturer(vs.source, display_idx, last_portable_service_running) {
@@ -796,6 +823,16 @@ fn run(vs: VideoService) -> ResultType<()> {
         Err(err) => {
             #[cfg(target_os = "macos")]
             if vs.source.is_monitor() {
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
+                {
+                    // Cancellation is generation-wide. Retry displays that still have subscribers.
+                    if sp.ok() {
+                        bail!("SWITCH");
+                    }
+                    return Ok(());
+                }
                 notify_mac_capture_failure(&mac_capture_failure_notifier, &sp, &err);
             }
             return Err(err);
@@ -877,13 +914,10 @@ fn run(vs: VideoService) -> ResultType<()> {
         .set_support_changing_quality(&sp.name(), encoder.support_changing_quality());
     log::info!("initial quality: {quality:?}");
 
-    if sp.is_option_true(OPTION_REFRESH) {
-        sp.set_option_bool(OPTION_REFRESH, false);
-    }
-
     let mut frame_controller = VideoFrameController::new(display_idx);
 
     let start = time::Instant::now();
+    let mut refresh_limiter = RefreshRateLimiter::new(start);
     let mut last_check_displays = time::Instant::now();
     #[cfg(windows)]
     let mut try_gdi = 1;
@@ -931,14 +965,53 @@ fn run(vs: VideoService) -> ResultType<()> {
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
         // one that never does is still switched away from by max_fail_times in handle_one_frame.
-        if sp.is_option_true(OPTION_REFRESH)
-            && refresh_allowed(first_frame, encoder_warmed_up, encoder.latency_free())
-        {
-            if vs.source.is_monitor() {
-                let _ = try_broadcast_display_changed(&sp, display_idx, &c, true);
+        if refresh_allowed(first_frame, encoder_warmed_up, encoder.latency_free()) {
+            let now = Instant::now();
+            let [structural, requested, mut keyframe] =
+                sp.option_flags([OPTION_FORCE_REFRESH, OPTION_REFRESH, OPTION_FORCE_KEYFRAME]);
+            if structural || requested {
+                // A screenshot needs a real raw frame. Leave the request pending on
+                // idle desktops until a frame arrives or a full refresh is allowed.
+                let screenshot = SCREENSHOTS
+                    .lock()
+                    .unwrap()
+                    .contains_key(&(vs.source, display_idx));
+                let congested = !screenshot
+                    && encoder_warmed_up
+                    && encode_fail_counter == 0
+                    && VIDEO_QOS.lock().unwrap().congested();
+                let warming_up =
+                    cfg!(target_os = "macos") && !encoder_warmed_up && !encoder.latency_free();
+                if structural || (!warming_up && refresh_limiter.allow_switch(now, congested)) {
+                    if vs.source.is_monitor() {
+                        try_broadcast_display_changed(&sp, display_idx, &c, true)?;
+                    }
+                    bail!("SWITCH");
+                }
+                if !screenshot {
+                    sp.set_option_bool(OPTION_REFRESH, false);
+                    if encoder_warmed_up && !keyframe {
+                        sp.set_option_bool(OPTION_FORCE_KEYFRAME, true);
+                        keyframe = true;
+                    }
+                }
             }
-            log::info!("switch to refresh");
-            bail!("SWITCH");
+            if encoder_warmed_up && keyframe && refresh_limiter.allow_keyframe(now) {
+                match request_encoder_keyframe(&mut encoder, &encoder_cfg, quality, use_i444) {
+                    Ok(()) => {
+                        sp.set_option_bool(OPTION_FORCE_KEYFRAME, false);
+                        encoder_warmed_up = false;
+                        first_frame = true;
+                        repeat_encode_counter = 0;
+                    }
+                    // Replacement is transactional. Keep the original encoder and retry
+                    // the pending request until a full recovery is allowed.
+                    Err(err) if !refresh_limiter.allow_switch(now, false) => {
+                        log::trace!("Deferred encoder recovery: {err}");
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
         }
         if codec_format != Encoder::negotiated_codec() {
             log::info!(
@@ -993,6 +1066,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
+                        sp.set_option_bool(OPTION_REFRESH, false);
                         let restore_vram = screenshot.restore_vram;
                         let (msg, w, h, data) = match &frame {
                             scrap::Frame::PixelBuffer(f) => match get_rgba_from_pixelbuf(f) {
@@ -1101,7 +1175,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
                 }
-                if !encoder.latency_free() && yuv.len() > 0 {
+                if (first_frame || !encoder.latency_free()) && !yuv.is_empty() {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
                         repeat_encode_counter += 1;
@@ -1124,15 +1198,18 @@ fn run(vs: VideoService) -> ResultType<()> {
                         send_counter += 1;
                     }
                 }
-                static_refresh.try_encode(
-                    &yuv,
-                    spf,
-                    quality,
-                    now,
-                    ms,
-                    &mut encoder,
-                    &mut frame_controller,
-                )?;
+                // A replacement texture encoder cannot repeat its predecessor's texture.
+                if !first_frame {
+                    static_refresh.try_encode(
+                        &yuv,
+                        spf,
+                        quality,
+                        now,
+                        ms,
+                        &mut encoder,
+                        &mut frame_controller,
+                    )?;
+                }
             }
             Err(err) => {
                 #[cfg(windows)]
@@ -1191,6 +1268,9 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
         }
         DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
+        if std::mem::take(&mut frame_controller.needs_keyframe) {
+            sp.set_option_bool(OPTION_FORCE_KEYFRAME, true);
+        }
 
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
@@ -1233,6 +1313,27 @@ impl Drop for Raii {
         VIDEO_QOS.lock().unwrap().remove_display(&self.name);
         DISPLAY_CONN_IDS.lock().unwrap().remove(&self.display_idx);
     }
+}
+
+fn request_encoder_keyframe(
+    encoder: &mut Encoder,
+    config: &EncoderCfg,
+    quality: f32,
+    use_i444: bool,
+) -> ResultType<()> {
+    // The software and texture backends have no force-IDR API. Keep the capturer,
+    // recorder and current quality, replacing only their encoder instance.
+    let mut next = config.clone();
+    match &mut next {
+        #[cfg(feature = "hwcodec")]
+        EncoderCfg::HWRAM(_) => return encoder.request_keyframe(),
+        EncoderCfg::VPX(cfg) => cfg.quality = quality,
+        EncoderCfg::AOM(cfg) => cfg.quality = quality,
+        #[cfg(feature = "vram")]
+        EncoderCfg::VRAM(cfg) => cfg.quality = quality,
+    }
+    *encoder = Encoder::new(next, use_i444)?;
+    Ok(())
 }
 
 fn setup_encoder(
