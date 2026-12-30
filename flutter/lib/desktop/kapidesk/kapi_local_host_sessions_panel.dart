@@ -649,9 +649,6 @@ class _KapiLocalHostSessionsPanelState
             if (session.privacyActive)
               _badge(isZh ? '隐私屏' : 'Privacy', p.accentText, p.accentSoft,
                   icon: Icons.visibility_off_outlined),
-            if (session.coConnect && mode != _HostMode.coControl)
-              _badge(
-                  _HostMode.coControl.label(isZh), p.accentText, p.accentSoft),
             if (transport.isNotEmpty)
               _badge(transport, p.textSecondary, p.subtle),
           ],

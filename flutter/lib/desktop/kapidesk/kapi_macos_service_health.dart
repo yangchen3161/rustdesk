@@ -24,42 +24,65 @@ enum KapiMacDaemonState {
       this == KapiMacDaemonState.brokenOrTrashedTarget;
 }
 
-String _decodeXmlEntities(String raw) => raw
-    .replaceAll('&amp;', '&')
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&quot;', '"')
-    .replaceAll('&apos;', "'");
+String _stripXmlComments(String xml) =>
+    xml.replaceAll(RegExp(r'<!--.*?-->', dotAll: true), '');
 
-/// Extracts the absolute executable path from an XML launchd plist
-/// (`ProgramArguments[0]`, falling back to `Program`).
+String _decodeXmlEntities(String raw) {
+  const named = {'amp': '&', 'lt': '<', 'gt': '>', 'quot': '"', 'apos': "'"};
+  return raw.replaceAllMapped(
+    RegExp(r'&(amp|lt|gt|quot|apos|#(\d+)|#x([0-9a-fA-F]+));'),
+    (match) {
+      final text = named[match[1]];
+      if (text != null) return text;
+      final code = int.tryParse(match[2] ?? match[3]!,
+          radix: match[2] == null ? 16 : 10);
+      return code != null && code >= 0 && code <= 0x10ffff
+          ? String.fromCharCode(code)
+          : match[0]!;
+    },
+  );
+}
+
+/// Returns launchd's absolute `Program` path, using `ProgramArguments[0]`
+/// only when the `Program` key is absent.
 @visibleForTesting
 String? extractMacPlistExecutable(String plistXml) {
-  final progArgsMatch = RegExp(
-    r'<key>\s*ProgramArguments\s*</key>[\s\S]*?<array>[\s\S]*?<string>([\s\S]*?)</string>',
-  ).firstMatch(plistXml);
-  if (progArgsMatch != null) {
-    final decoded = _decodeXmlEntities(progArgsMatch.group(1) ?? '').trim();
-    if (decoded.startsWith('/')) return decoded;
-  }
-  final progMatch = RegExp(
-    r'<key>\s*Program\s*</key>\s*<string>([\s\S]*?)</string>',
-  ).firstMatch(plistXml);
-  if (progMatch != null) {
-    final decoded = _decodeXmlEntities(progMatch.group(1) ?? '').trim();
-    if (decoded.startsWith('/')) return decoded;
-  }
-  return null;
+  final xml = _stripXmlComments(plistXml);
+  final program = RegExp(r'<key>\s*Program\s*</key>').firstMatch(xml);
+  final value = program != null
+      ? RegExp(r'\s*<string>([^<]*)</string>').matchAsPrefix(xml, program.end)
+      : RegExp(r'<key>\s*ProgramArguments\s*</key>\s*<array>\s*'
+              r'<string>([^<]*)</string>')
+          .firstMatch(xml);
+  if (value == null) return null;
+  final path = _decodeXmlEntities(value[1]!).trim();
+  return path.startsWith('/') ? path : null;
 }
 
 bool _hasMachService(String body, String expected) {
-  final services = RegExp(
-    r'<key>\s*MachServices\s*</key>\s*<dict>(.*?)</dict>',
-    dotAll: true,
-  ).firstMatch(body.replaceAll(RegExp(r'<!--.*?-->', dotAll: true), ''));
+  final xml = _stripXmlComments(body);
+  final services =
+      RegExp(r'<key>\s*MachServices\s*</key>\s*<dict\s*>').firstMatch(xml);
   if (services == null) return false;
-  return RegExp(r'<key>\s*' + RegExp.escape(expected) + r'\s*</key>')
-      .hasMatch(services.group(1)!);
+
+  // Only direct children name services. Nested dictionaries hold options.
+  final tokens = RegExp(r'<dict\s*>|</dict\s*>|<key>([^<]*)</key>');
+  final enabledValue = RegExp(r'\s*(?:<true\s*/>|<dict\s*/?>)');
+  var depth = 1;
+  var enabled = false;
+  for (final token in tokens.allMatches(xml, services.end)) {
+    final key = token[1];
+    if (key != null) {
+      if (depth == 1 && _decodeXmlEntities(key).trim() == expected) {
+        enabled = enabledValue.matchAsPrefix(xml, token.end) != null;
+      }
+    } else if (token[0]!.startsWith('</')) {
+      if (--depth == 0) return enabled;
+    } else {
+      depth++;
+    }
+  }
+  return false;
 }
 
 bool _defaultFileExists(String path) {

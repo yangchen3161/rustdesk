@@ -53,7 +53,7 @@ void main() {
       );
     });
 
-    test('falls back to Program key and rejects relative paths', () {
+    test('accepts a standalone Program and rejects relative paths', () {
       const programPlist = '''
 <plist><dict>
   <key>Program</key>
@@ -72,6 +72,19 @@ void main() {
 </dict></plist>
 ''';
       expect(extractMacPlistExecutable(relativePlist), isNull);
+    });
+
+    test('only falls back to argv[0] when Program is absent', () {
+      String? extract(String entry) => extractMacPlistExecutable(
+            '<plist><dict><!-- <key>Program</key><string>/ignored</string> -->'
+            '<key>ProgramArguments</key><array><string>/argv0</string></array>'
+            '$entry</dict></plist>',
+          );
+      expect(extract(''), '/argv0');
+      expect(extract('<key>Program</key><string>/server</string>'), '/server');
+      expect(extract('<key>Program</key><string>relative</string>'), isNull);
+      expect(extract('<key>Program</key><true/>'), isNull);
+      expect(extract('<key>Program</key>'), isNull);
     });
   });
 
@@ -172,9 +185,12 @@ void main() {
     const agentMach = 'work.kapi.kapidesk.agent';
     const daemonMach = 'work.kapi.kapidesk.daemon';
 
-    String plist(String path, String mach) =>
-        '<plist><dict><key>ProgramArguments</key><array><string>$path</string>'
-        '</array><key>MachServices</key><dict><key>$mach</key><true/>'
+    String plist(String path, String mach,
+            {String? program, String value = '<true/>', String before = ''}) =>
+        '<plist><dict>'
+        '${program == null ? '' : '<key>Program</key><string>$program</string>'}'
+        '<key>ProgramArguments</key><array><string>$path</string></array>'
+        '<key>MachServices</key><dict>$before<key>$mach</key>$value'
         '</dict></dict></plist>';
 
     final files = <String, String>{};
@@ -206,6 +222,15 @@ void main() {
       files['$bin/kapidesk-agent'] = 'bin';
       expect(inspect(), KapiMacDaemonState.notInstalled);
       files.remove(kMacLaunchDaemonPlistPath);
+      expect(inspect(), KapiMacDaemonState.notInstalled);
+    });
+
+    test('launchd Program decides the target even when argv[0] disagrees', () {
+      files[kMacLaunchAgentPlistPath] = plist('$bin/kapidesk-server', agentMach,
+          program: '$bin/kapidesk-agent');
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+      files[kMacLaunchAgentPlistPath] = plist('$bin/kapidesk-agent', agentMach,
+          program: '$bin/kapidesk-server');
       expect(inspect(), KapiMacDaemonState.notInstalled);
     });
 
@@ -241,6 +266,50 @@ void main() {
       files[kMacLaunchDaemonPlistPath] = plist('$bin/kapidesk-daemon', 'other')
           .replaceFirst('</dict>', '</dict><key>$daemonMach</key><true/>');
       expect(inspect(), KapiMacDaemonState.legacyTarget);
+    });
+
+    test('disabled agent and daemon MachServices are legacy', () {
+      files[kMacLaunchAgentPlistPath] =
+          plist('$bin/kapidesk-server', agentMach, value: '<false/>');
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+      files[kMacLaunchAgentPlistPath] =
+          plist('$bin/kapidesk-server', agentMach);
+      files[kMacLaunchDaemonPlistPath] =
+          plist('$bin/kapidesk-daemon', daemonMach, value: '<false/>');
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+    });
+
+    test('accepts services following or using nested option dictionaries', () {
+      files[kMacLaunchAgentPlistPath] = plist('$bin/kapidesk-server', agentMach,
+          before: '<key>other</key><dict><key>HideUntilCheckIn</key>'
+              '<true/></dict>');
+      expect(inspect(), KapiMacDaemonState.notInstalled);
+      for (final options in [
+        '<dict><key>ResetAtClose</key><true/></dict>',
+        '<dict/>',
+      ]) {
+        files[kMacLaunchAgentPlistPath] =
+            plist('$bin/kapidesk-server', agentMach, value: options);
+        expect(inspect(), KapiMacDaemonState.notInstalled, reason: options);
+      }
+    });
+
+    test('requires an enabled direct child of MachServices', () {
+      files[kMacLaunchAgentPlistPath] = plist('$bin/kapidesk-server', 'other',
+          value: '<dict><key>$agentMach</key><true/></dict>');
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+      for (final value in ['', '<string>true</string>', '<!-- <true/> -->']) {
+        files[kMacLaunchAgentPlistPath] =
+            plist('$bin/kapidesk-server', agentMach, value: value);
+        expect(inspect(), KapiMacDaemonState.legacyTarget, reason: value);
+      }
+    });
+
+    test('trims and decodes the MachService key, ignoring XML comments', () {
+      files[kMacLaunchAgentPlistPath] = plist(
+          '$bin/kapidesk-server', ' work&#46;kapi.kapidesk.agent ',
+          before: '<!-- <key>$agentMach</key><false/></dict> -->');
+      expect(inspect(), KapiMacDaemonState.notInstalled);
     });
 
     test('server requires the exact server executable and agent MachService',

@@ -279,7 +279,15 @@ void main() {
         for (final badge in badges) {
           expect(find.text(badge), findsOneWidget);
         }
-        expect(find.text(zh ? '协同控制' : 'Co-control'), findsNWidgets(2));
+        final coControl = find.text(zh ? '协同控制' : 'Co-control');
+        final viewOnly = find.text(zh ? '仅观看' : 'View only');
+        final controller = _key('kapi_local_host_session_row_10');
+        final viewer = _key('kapi_local_host_session_row_8');
+        expect(coControl, findsOneWidget);
+        expect(find.descendant(of: controller, matching: coControl),
+            findsOneWidget);
+        expect(find.descendant(of: viewer, matching: viewOnly), findsOneWidget);
+        expect(find.descendant(of: viewer, matching: coControl), findsNothing);
         expect(
           find.descendant(
             of: _all,
@@ -672,9 +680,9 @@ void main() {
       expect(calls, 2);
       expect(find.text('2 connected'), findsOneWidget);
       await tester.tap(_capsule);
-      await tester.pump();
+      await tester.pumpAndSettle();
       expect(_panel, findsOneWidget);
-      expect(_one, findsOneWidget);
+      expect(_one.hitTestable(), findsOneWidget);
       expect(calls, 2);
       await tester.tap(_one);
       await tester.pump();
@@ -777,8 +785,12 @@ void main() {
     });
 
     testWidgets(
-        '280px incoming-only window shows compact controls only when active',
+        'incoming-only capsule scrolls to offscreen controls and reopens them',
         (tester) async {
+      const size = Size(280, 220);
+      final viewport = Offset.zero & size;
+      await tester.binding.setSurfaceSize(size);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
       final targets = <String>[];
       await tester.pumpWidget(home(incoming: true));
       expect(_capsule, findsNothing);
@@ -792,19 +804,25 @@ void main() {
       expect(find.text('8 active'), findsOneWidget);
       expect(tester.getSize(_panel).width, 252);
       expect(_key('kapi_local_host_session_row_13'), findsOneWidget);
-      await tester.tap(_summary);
-      await tester.pump();
-      expect(_one, findsNothing);
+      expect(tester.getTopLeft(_panel).dy, greaterThanOrEqualTo(size.height));
+      expect(_one.hitTestable(), findsNothing);
       await tester.tap(_capsule);
-      await tester.pump();
-      expect(_one, findsOneWidget);
-      expect(_key('kapi_home_local_host_view'), findsNothing);
-      await tester.ensureVisible(_one);
-      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(tester.getRect(_panel).overlaps(viewport), isTrue);
+      expect(_one.hitTestable(), findsOneWidget);
       await tester.tap(_one);
       await tester.pump();
-      await tester.ensureVisible(_all);
+      expect(targets, ['42']);
+      await tester.tapAt(tester.getRect(_summary).intersect(viewport).center);
       await tester.pump();
+      expect(_one, findsNothing);
+      await tester.dragFrom(viewport.center, const Offset(0, 400));
+      await tester.pumpAndSettle();
+      await tester.tap(_capsule);
+      await tester.pumpAndSettle();
+      expect(_one.hitTestable(), findsOneWidget);
+      expect(_key('kapi_home_local_host_view'), findsNothing);
+      expect(_all.hitTestable(), findsOneWidget);
       await tester.tap(_all);
       await tester.pump();
       expect(targets, ['42', 'all']);

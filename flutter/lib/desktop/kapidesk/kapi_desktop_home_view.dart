@@ -2590,6 +2590,7 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
   bool _sharedDevicesExpanded = true;
   bool _sessionsBannerExpanded = true;
   bool _localHostSessionsExpanded = true;
+  final GlobalKey _localHostSessionsPanelKey = GlobalKey();
   late final _localHostPoller = KapiLocalHostSessionsPoller(() {
     if (mounted) setState(() {});
   });
@@ -3981,12 +3982,25 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
     return InkWell(
       key: const Key('kapi_home_controlled_capsule'),
       borderRadius: BorderRadius.circular(999),
-      onTap: () => setState(() {
-        if (!isIncomingOnly) {
-          _activeSection = KapiDesktopNavSection.localHost;
-        }
-        _localHostSessionsExpanded = true;
-      }),
+      onTap: () {
+        setState(() {
+          if (!isIncomingOnly) {
+            _activeSection = KapiDesktopNavSection.localHost;
+          }
+          _localHostSessionsExpanded = true;
+        });
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          final ctx = _localHostSessionsPanelKey.currentContext;
+          if (ctx != null) {
+            Scrollable.ensureVisible(
+              ctx,
+              duration: const Duration(milliseconds: 200),
+              alignment: 0.1,
+            );
+          }
+        });
+      },
       child: Container(
         constraints: BoxConstraints(maxWidth: isIncomingOnly ? 100 : 170),
         padding: EdgeInsets.symmetric(
@@ -4893,6 +4907,7 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
   Widget _buildLocalHostSessionsPanel({bool showEmptyState = true}) {
     final sessions = _effectiveLocalHostSessions;
     return KapiLocalHostSessionsPanel(
+      key: _localHostSessionsPanelKey,
       sessions: sessions,
       disconnectSession:
           sessions.isEmpty || widget.disconnectLocalHostSession == null
