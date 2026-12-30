@@ -10,6 +10,8 @@ const String kMacLaunchAgentPlistPath =
 const String kMacLaunchDaemonPlistPath =
     '/Library/LaunchDaemons/com.carriez.RustDesk_service.plist';
 const String kMacLaunchAgentLabel = 'com.carriez.RustDesk_server';
+const String kMacAgentMachService = 'work.kapi.kapidesk.agent';
+const String kMacDaemonMachService = 'work.kapi.kapidesk.daemon';
 
 enum KapiMacDaemonState {
   healthy,
@@ -50,6 +52,16 @@ String? extractMacPlistExecutable(String plistXml) {
   return null;
 }
 
+bool _hasMachService(String body, String expected) {
+  final services = RegExp(
+    r'<key>\s*MachServices\s*</key>\s*<dict>(.*?)</dict>',
+    dotAll: true,
+  ).firstMatch(body.replaceAll(RegExp(r'<!--.*?-->', dotAll: true), ''));
+  if (services == null) return false;
+  return RegExp(r'<key>\s*' + RegExp.escape(expected) + r'\s*</key>')
+      .hasMatch(services.group(1)!);
+}
+
 bool _defaultFileExists(String path) {
   try {
     return File(path).existsSync();
@@ -80,7 +92,16 @@ KapiMacDaemonState inspectKapiMacDaemonState({
   final plists = [kMacLaunchAgentPlistPath, kMacLaunchDaemonPlistPath];
   var sawExistingPlist = false;
   var sawLegacy = false;
-  final normalizedBundle = (currentAppBundlePath ?? '').trim();
+  final normalizedBundle =
+      (currentAppBundlePath ?? '').trim().replaceFirst(RegExp(r'/+$'), '');
+  final binDir = '$normalizedBundle/Contents/MacOS';
+  final hasDaemonBin =
+      normalizedBundle.isNotEmpty && fileExists('$binDir/kapidesk-daemon');
+  final isNativeServerBundle =
+      hasDaemonBin && fileExists('$binDir/kapidesk-server');
+  final isPhase2AgentBundle = !isNativeServerBundle &&
+      hasDaemonBin &&
+      fileExists('$binDir/kapidesk-agent');
 
   for (final plistPath in plists) {
     if (!fileExists(plistPath)) continue;
@@ -95,25 +116,35 @@ KapiMacDaemonState inspectKapiMacDaemonState({
       sawLegacy = true;
       continue;
     }
-    if (exePath.contains('/.Trash/') || !fileExists(exePath)) {
+    if (exePath.contains('/.Trash/')) {
+      return KapiMacDaemonState.brokenOrTrashedTarget;
+    }
+    // A native server upgrade can remove old binaries before launchd migrates.
+    final isDaemonPlist = plistPath == kMacLaunchDaemonPlistPath;
+    if (isNativeServerBundle &&
+        (isDaemonPlist
+            ? exePath == '$binDir/service'
+            : exePath == '$binDir/kapidesk-agent' ||
+                exePath == '$binDir/RustDesk')) {
+      sawLegacy = true;
+      continue;
+    }
+    if (!fileExists(exePath)) {
       return KapiMacDaemonState.brokenOrTrashedTarget;
     }
     if (normalizedBundle.isEmpty || !exePath.startsWith('$normalizedBundle/')) {
       sawLegacy = true;
       continue;
     }
-    final isPhase2Bundle =
-        fileExists('$normalizedBundle/Contents/MacOS/kapidesk-agent') &&
-            fileExists('$normalizedBundle/Contents/MacOS/kapidesk-daemon');
-    if (isPhase2Bundle) {
-      final isDaemonPlist = plistPath == kMacLaunchDaemonPlistPath;
-      final expectedSuffix = isDaemonPlist
-          ? '/Contents/MacOS/kapidesk-daemon'
-          : '/Contents/MacOS/kapidesk-agent';
-      final expectedMach = isDaemonPlist
-          ? 'work.kapi.kapidesk.daemon'
-          : 'work.kapi.kapidesk.agent';
-      if (!exePath.endsWith(expectedSuffix) || !body.contains(expectedMach)) {
+    if (isNativeServerBundle || isPhase2AgentBundle) {
+      final expectedPath = isDaemonPlist
+          ? '$binDir/kapidesk-daemon'
+          : isNativeServerBundle
+              ? '$binDir/kapidesk-server'
+              : '$binDir/kapidesk-agent';
+      final expectedMach =
+          isDaemonPlist ? kMacDaemonMachService : kMacAgentMachService;
+      if (exePath != expectedPath || !_hasMachService(body, expectedMach)) {
         sawLegacy = true;
       }
     }

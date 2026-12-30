@@ -166,6 +166,117 @@ void main() {
     });
   });
 
+  group('macOS server and Phase 2 launchd targets', () {
+    const bundle = '/Applications/KapiDesk.app';
+    const bin = '$bundle/Contents/MacOS';
+    const agentMach = 'work.kapi.kapidesk.agent';
+    const daemonMach = 'work.kapi.kapidesk.daemon';
+
+    String plist(String path, String mach) =>
+        '<plist><dict><key>ProgramArguments</key><array><string>$path</string>'
+        '</array><key>MachServices</key><dict><key>$mach</key><true/>'
+        '</dict></dict></plist>';
+
+    final files = <String, String>{};
+    setUp(() {
+      files
+        ..clear()
+        ..addAll({
+          '$bin/kapidesk-server': 'bin',
+          '$bin/kapidesk-daemon': 'bin',
+          kMacLaunchAgentPlistPath: plist('$bin/kapidesk-server', agentMach),
+          kMacLaunchDaemonPlistPath: plist('$bin/kapidesk-daemon', daemonMach),
+        });
+    });
+
+    KapiMacDaemonState inspect({bool installed = false}) =>
+        inspectKapiMacDaemonState(
+          daemonInstalled: installed,
+          currentAppBundlePath: '  $bundle///  ',
+          fileExists: files.containsKey,
+          readFile: (path) => files[path],
+        );
+
+    test(
+        'valid server plists defer to the installed flag, even with an old agent',
+        () {
+      expect(inspect(), KapiMacDaemonState.notInstalled);
+      expect(inspect().isLegacyOrBroken, isFalse);
+      expect(inspect(installed: true), KapiMacDaemonState.healthy);
+      files['$bin/kapidesk-agent'] = 'bin';
+      expect(inspect(), KapiMacDaemonState.notInstalled);
+      files.remove(kMacLaunchDaemonPlistPath);
+      expect(inspect(), KapiMacDaemonState.notInstalled);
+    });
+
+    test('old agent plist is legacy whether the agent was removed or retained',
+        () {
+      files[kMacLaunchAgentPlistPath] = plist('$bin/kapidesk-agent', agentMach);
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+      files['$bin/kapidesk-agent'] = 'bin';
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+      expect(inspect(installed: true), KapiMacDaemonState.healthy);
+      files[kMacLaunchDaemonPlistPath] = plist('$bin/missing', daemonMach);
+      expect(inspect(), KapiMacDaemonState.brokenOrTrashedTarget);
+    });
+
+    test('removed RustDesk and service targets in this bundle are legacy', () {
+      files[kMacLaunchAgentPlistPath] = plist('$bin/RustDesk', agentMach);
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+      files[kMacLaunchAgentPlistPath] =
+          plist('$bin/kapidesk-server', agentMach);
+      files[kMacLaunchDaemonPlistPath] = plist('$bin/service', daemonMach);
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+    });
+
+    test('requires exact keys inside the MachServices dictionary', () {
+      files[kMacLaunchAgentPlistPath] =
+          plist('$bin/kapidesk-server', '$agentMach.old');
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+      files[kMacLaunchAgentPlistPath] =
+          plist('$bin/kapidesk-server', agentMach);
+      files[kMacLaunchDaemonPlistPath] =
+          plist('$bin/kapidesk-daemon', '$daemonMach.old');
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+      files[kMacLaunchDaemonPlistPath] = plist('$bin/kapidesk-daemon', 'other')
+          .replaceFirst('</dict>', '</dict><key>$daemonMach</key><true/>');
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+    });
+
+    test('server requires the exact server executable and agent MachService',
+        () {
+      for (final path in [
+        '$bin/RustDesk',
+        '$bundle/Old.app/Contents/MacOS/kapidesk-server',
+        '/Applications/Other.app/Contents/MacOS/kapidesk-server',
+      ]) {
+        files[path] = 'bin';
+        files[kMacLaunchAgentPlistPath] = plist(path, agentMach);
+        expect(inspect(), KapiMacDaemonState.legacyTarget, reason: path);
+      }
+      files[kMacLaunchAgentPlistPath] = plist('$bin/kapidesk-server', '');
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+    });
+
+    test('server rejects service and a daemon missing its MachService', () {
+      files['$bin/service'] = 'bin';
+      files[kMacLaunchDaemonPlistPath] = plist('$bin/service', daemonMach);
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+      files[kMacLaunchDaemonPlistPath] = plist('$bin/kapidesk-daemon', '');
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+    });
+
+    test('Phase 2 accepts the matching agent but still rejects RustDesk', () {
+      files.remove('$bin/kapidesk-server');
+      files['$bin/kapidesk-agent'] = 'bin';
+      files[kMacLaunchAgentPlistPath] = plist('$bin/kapidesk-agent', agentMach);
+      expect(inspect(), KapiMacDaemonState.notInstalled);
+      files['$bin/RustDesk'] = 'bin';
+      files[kMacLaunchAgentPlistPath] = plist('$bin/RustDesk', agentMach);
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+    });
+  });
+
   group('KapiMacServerKickstartController', () {
     test('persists pending flag across Quit & Reopen and kickstarts once when idle',
         () async {
