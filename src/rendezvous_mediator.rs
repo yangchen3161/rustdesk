@@ -37,6 +37,18 @@ use crate::{
     server::{check_zombie, new as new_server, ConnectionMeta, ServerPtr},
 };
 
+// Only kapidesk_headless declares the feature and needs this relative module path.
+#[allow(unexpected_cfgs, unused_attributes)]
+#[path = "."]
+mod relay_transport {
+    #[cfg(not(feature = "headless"))]
+    pub(super) use crate::udp_relay;
+    #[cfg(feature = "headless")]
+    #[path = "udp_relay.rs"]
+    pub(super) mod udp_relay;
+}
+use relay_transport::udp_relay;
+
 type Message = RendezvousMessage;
 
 fn connection_meta(
@@ -308,6 +320,7 @@ pub struct RendezvousMediator {
 
 impl RendezvousMediator {
     pub fn restart() {
+        udp_relay::clear_probe_cache();
         SHOULD_EXIT.store(true, Ordering::SeqCst);
         MANUAL_RESTARTED.store(true, Ordering::SeqCst);
         MANUAL_RESTART_NOTIFY.notify_waiters();
@@ -799,9 +812,6 @@ impl RendezvousMediator {
             secure,
         );
 
-        // Dial hbbr and register the relay uuid in parallel with sending
-        // RelayResponse to hbbs so the host is already parked on hbbr when the
-        // controller connects, cutting a full host-side RTT on every relay leg.
         let host = self.host.clone();
         let uuid_for_resp = uuid.clone();
         let relay_server_for_resp = relay_server.clone();
@@ -840,17 +850,42 @@ impl RendezvousMediator {
             Ok::<(), hbb_common::anyhow::Error>(())
         };
         let uuid_for_log = uuid.clone();
-        let dial_relay_fut = crate::connect_relay_stream(
-            relay_server,
-            uuid,
-            is_ipv4(&self.addr),
-        );
-        let (_, stream_res) = tokio::try_join!(
-            send_resp_fut,
-            async { Ok::<_, hbb_common::anyhow::Error>(dial_relay_fut.await) }
-        )?;
+        let ipv4 = is_ipv4(&self.addr);
+        let mut meta = meta;
+        let stream_res = if udp_relay::cached_udp_relay_supported(&relay_server, None)
+            == Some(false)
+        {
+            // Preserve parallel TCP registration for known legacy relays and proxy/WS users.
+            let (_, result) = tokio::try_join!(send_resp_fut, async {
+                Ok::<_, anyhow::Error>(crate::connect_relay_stream(relay_server, uuid, ipv4).await)
+            })?;
+            result.map(|stream| (stream, None))
+        } else {
+            let key = crate::get_key(true).await;
+            let paired =
+                udp_relay::pair_during(&relay_server, &uuid, &key, None, send_resp_fut).await?;
+            let kcp = match paired {
+                Some(session) => match session.establish(true).await {
+                    Ok(pair) => Some(pair),
+                    Err(e) => {
+                        log::trace!("KDUR accept failed, using TCP: {e}");
+                        None
+                    }
+                },
+                None => None,
+            };
+            if let Some((stream, guard)) = kcp {
+                meta.is_kcp = true;
+                Ok((stream, Some(guard)))
+            } else {
+                crate::connect_relay_stream(relay_server, uuid, ipv4)
+                    .await
+                    .map(|stream| (stream, None))
+            }
+        };
+        // The headless agent starts a media worker here. Adopt exactly one transport.
         match stream_res {
-            Ok(stream) => {
+            Ok((stream, _kcp_guard)) => {
                 if let Err(err) =
                     crate::create_tcp_connection(server, stream, peer_addr, secure, meta).await
                 {
