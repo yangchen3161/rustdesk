@@ -33,11 +33,37 @@ pub fn compute_adaptive_capture_dimensions(
     };
     let long = w.max(h);
     if let Some(limit) = mobile_max_long_edge.filter(|&n| n >= 2 && long > 1920 && long > n) {
-        // Both dimensions must be even for 4:2:0. Round to the closest pair of pixels.
-        let pairs = limit / 2;
-        let scaled =
-            |n| ((n as f64 / long as f64 * pairs as f64).round() as usize).clamp(1, pairs) * 2;
-        (w, h) = (scaled(w), scaled(h));
+        let logical_long = logical_w.max(logical_h);
+        if logical_long <= limit && logical_w % 2 == 0 && logical_h % 2 == 0 {
+            return (logical_w, logical_h, 1.0);
+        }
+        // DisplayInfo carries one width-derived scale for both axes. Search even
+        // 4:2:0 sizes near the limit, preferring the larger size on equal error.
+        let candidate = |pairs: usize| {
+            let scaled = |n| {
+                ((n as f64 * pairs as f64 / logical_long as f64).round() as usize).clamp(1, pairs)
+                    * 2
+            };
+            (scaled(logical_w), scaled(logical_h))
+        };
+        (w, h) = candidate(limit / 2);
+        let mut best_error = f64::INFINITY;
+        for pairs in ((limit.saturating_mul(9) / 20).max(1)..=limit / 2).rev() {
+            let (cw, ch) = candidate(pairs);
+            let scale = cw as f64 / logical_w as f64;
+            let original_h = ch as f64 / scale;
+            let error = (original_h - logical_h as f64).abs();
+            if error < best_error
+                && (cw as f64 / scale).round() as usize == logical_w
+                && original_h.round() as usize == logical_h
+            {
+                (w, h) = (cw, ch);
+                best_error = error;
+                if error == 0.0 {
+                    break;
+                }
+            }
+        }
     }
     let scale = if logical_w > 0 {
         w as f64 / logical_w as f64
@@ -134,14 +160,19 @@ mod tests {
     #[test]
     fn mobile_capture_preserves_aspect_and_obeys_even_limit() {
         for (w, h, expected) in [
-            (1352, 878, (1600, 1040)),
-            (1728, 1117, (1600, 1034)),
+            (1512, 982, (1512, 982)),
+            (1352, 878, (1352, 878)),
+            (982, 1512, (982, 1512)),
+            (1728, 1117, (1448, 936)),
             (1920, 1080, (1600, 900)),
+            (2560, 1440, (1600, 900)),
             (1080, 1920, (900, 1600)),
         ] {
             let (cw, ch, scale) = dimensions(w, h, 2., true, Some(1600));
             assert_eq!((cw, ch), expected);
             assert_eq!(scale, cw as f64 / w as f64);
+            assert_eq!((cw as f64 / scale).round() as usize, w);
+            assert_eq!((ch as f64 / scale).round() as usize, h);
         }
         assert_eq!(dimensions(2048, 1, 1., false, Some(1601)).0, 1600);
         assert_eq!(dimensions(2048, 1, 1., false, Some(2)).1, 2);

@@ -361,7 +361,10 @@ struct OutboundVideoQueue {
 }
 
 #[derive(Clone)]
-struct VideoOutboundSender(Arc<OutboundVideoQueue>);
+struct VideoOutboundSender {
+    queue: Arc<OutboundVideoQueue>,
+    source: VideoSource,
+}
 struct VideoOutboundReceiver(Arc<OutboundVideoQueue>);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -375,7 +378,10 @@ impl OutboundVideoQueue {
     fn channel() -> (VideoOutboundSender, VideoOutboundReceiver) {
         let queue = Arc::new(Self::default());
         (
-            VideoOutboundSender(queue.clone()),
+            VideoOutboundSender {
+                queue: queue.clone(),
+                source: VideoSource::Monitor,
+            },
             VideoOutboundReceiver(queue),
         )
     }
@@ -399,21 +405,39 @@ fn is_video_keyframe(msg: &Message) -> bool {
 }
 
 impl VideoOutboundSender {
+    #[cfg(any(target_os = "macos", test))]
+    fn flush_stale_frames(&self) {
+        let mut state = self.queue.state.lock().unwrap();
+        let VideoQueueState {
+            pending,
+            awaiting_keyframe,
+        } = &mut *state;
+        pending.retain(|(_, msg)| {
+            if let Some(display) = video_display(msg) {
+                awaiting_keyframe.insert(display);
+                return false;
+            }
+            true
+        });
+    }
+
     fn push(&self, conn_id: i32, msg: Arc<Message>) -> VideoEnqueue {
         let now = Instant::now();
-        let mut state = self.0.state.lock().unwrap();
+        let mut state = self.queue.state.lock().unwrap();
         if let Some(display) = video_display(&msg) {
             if is_video_keyframe(&msg) {
-                state.pending.retain(|(tm, old)| {
-                    if video_display(old) != Some(display) {
-                        return true;
-                    }
-                    video_service::notify_video_frame_fetched(display, conn_id, Some((*tm).into()));
-                    false
+                state.pending.retain(|(_, old)| {
+                    video_display(old) != Some(display) || is_video_keyframe(old)
                 });
                 state.awaiting_keyframe.remove(&display);
             } else if state.awaiting_keyframe.contains(&display) {
-                video_service::notify_video_frame_fetched(display, conn_id, Some(now.into()));
+                drop(state);
+                video_service::notify_video_frame_fetched_for_source(
+                    self.source,
+                    display,
+                    conn_id,
+                    Some(Instant::now().into()),
+                );
                 return VideoEnqueue::DroppedWaitingKeyframe;
             } else if state
                 .pending
@@ -423,25 +447,32 @@ impl VideoOutboundSender {
                 >= MAX_PENDING_VIDEO_FRAMES_PER_DISPLAY
             {
                 state.awaiting_keyframe.insert(display);
-                video_service::request_keyframe(display, conn_id, now.into());
+                drop(state);
+                video_service::request_keyframe(
+                    self.source,
+                    display,
+                    conn_id,
+                    Instant::now().into(),
+                );
                 return VideoEnqueue::DroppedOverflow;
             }
         }
         state.pending.push_back((now, msg));
         drop(state);
-        self.0.ready.notify_one();
+        self.queue.ready.notify_one();
         VideoEnqueue::Queued
     }
 }
 
 impl VideoOutboundReceiver {
-    async fn recv(&mut self) -> (Instant, Arc<Message>) {
-        loop {
-            if let Some(next) = self.0.state.lock().unwrap().pending.pop_front() {
-                return next;
-            }
+    async fn ready(&self) {
+        while self.0.state.lock().unwrap().pending.is_empty() {
             self.0.ready.notified().await;
         }
+    }
+
+    fn try_recv(&mut self) -> Option<(Instant, Arc<Message>)> {
+        self.0.state.lock().unwrap().pending.pop_front()
     }
 }
 
@@ -483,6 +514,278 @@ struct Session {
 struct StartCmIpcPara {
     rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
     tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
+    #[cfg(target_os = "macos")]
+    fs_tx: Option<mpsc::Sender<ipc::FS>>,
+}
+
+#[cfg(target_os = "macos")]
+mod unattended_fs {
+    use super::*;
+    use ipc::FS;
+
+    impl StartCmIpcPara {
+        pub(super) async fn send_fs(&mut self, command: FS) {
+            // One ordered worker per file connection. Bound queued blocks when the
+            // peer can send faster than the host disk can write.
+            let sender = self.fs_tx.get_or_insert_with(|| {
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(run(rx, self.tx_from_cm.clone()));
+                tx
+            });
+            if sender.send(command).await.is_err() {
+                log::trace!("Local file transfer worker closed");
+            }
+        }
+    }
+
+    async fn run(mut rx: mpsc::Receiver<FS>, replies: mpsc::UnboundedSender<ipc::Data>) {
+        let mut writes = Vec::new();
+        while let Some(command) = rx.recv().await {
+            if replies.is_closed() {
+                break;
+            }
+            let (id, file_num) = match &command {
+                FS::NewWrite { id, file_num, .. }
+                | FS::WriteBlock { id, file_num, .. }
+                | FS::WriteDone { id, file_num }
+                | FS::WriteError { id, file_num, .. }
+                | FS::CheckDigest { id, file_num, .. }
+                | FS::RemoveFile { id, file_num, .. } => (*id, *file_num),
+                FS::CreateDir { id, .. }
+                | FS::RemoveDir { id, .. }
+                | FS::Rename { id, .. }
+                | FS::CancelWrite { id } => (*id, 0),
+                FS::ReadDir { .. } | FS::ReadEmptyDirs { .. } | FS::SendConfirm(_) => (0, -1),
+                // Connection owns outgoing reads on macOS, including cancellation.
+                FS::ReadFile { .. }
+                | FS::ReadAllFiles { .. }
+                | FS::CancelRead { .. }
+                | FS::SendConfirmForRead { .. }
+                | FS::WriteOffset { .. } => continue,
+            };
+            let reply = match execute(command, &mut writes).await {
+                Ok(Some(msg)) => msg,
+                Ok(None) => continue,
+                Err(err) => fs::new_error(id, err, file_num),
+            };
+            match reply.write_to_bytes() {
+                Ok(bytes) => {
+                    if replies.send(ipc::Data::RawMessage(bytes)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => log::trace!("Cannot serialize file transfer response: {err}"),
+            }
+        }
+    }
+
+    async fn blocking<T: Send + 'static>(
+        work: impl FnOnce() -> ResultType<T> + Send + 'static,
+    ) -> ResultType<T> {
+        tokio::task::spawn_blocking(work).await?
+    }
+
+    async fn execute(
+        command: FS,
+        writes: &mut Vec<fs::TransferJob>,
+    ) -> ResultType<Option<Message>> {
+        let mut response = FileResponse::new();
+        match command {
+            FS::ReadDir {
+                dir,
+                include_hidden,
+            } => {
+                response.set_dir(
+                    blocking(move || {
+                        let path = if dir.is_empty() {
+                            Config::get_home()
+                        } else {
+                            fs::get_path(&dir)
+                        };
+                        fs::read_dir(&path, include_hidden)
+                    })
+                    .await?,
+                );
+            }
+            FS::ReadEmptyDirs {
+                dir,
+                include_hidden,
+            } => {
+                response.set_empty_dirs(
+                    blocking(move || {
+                        Ok(ReadEmptyDirsResponse {
+                            empty_dirs: fs::get_empty_dirs_recursive(&dir, include_hidden)?,
+                            path: dir,
+                            ..Default::default()
+                        })
+                    })
+                    .await?,
+                );
+            }
+            FS::RemoveDir {
+                path,
+                id,
+                recursive,
+            } => {
+                blocking(move || {
+                    let path = fs::get_path(&path);
+                    if recursive {
+                        fs::remove_all_empty_dir(&path)
+                    } else {
+                        Ok(std::fs::remove_dir(path)?)
+                    }
+                })
+                .await?;
+                return Ok(Some(fs::new_done(id, 0)));
+            }
+            FS::CreateDir { path, id } => {
+                blocking(move || fs::create_dir(&path)).await?;
+                return Ok(Some(fs::new_done(id, 0)));
+            }
+            FS::RemoveFile { path, id, file_num } => {
+                blocking(move || fs::remove_file(&path)).await?;
+                return Ok(Some(fs::new_done(id, file_num)));
+            }
+            FS::Rename { path, new_name, id } => {
+                blocking(move || fs::rename_file(&path, &new_name)).await?;
+                return Ok(Some(fs::new_done(id, 0)));
+            }
+            FS::NewWrite {
+                id,
+                path,
+                file_num,
+                files,
+                overwrite_detection,
+                total_size,
+                conn_id,
+            } => {
+                let job = blocking(move || {
+                    let mut job = fs::TransferJob::new_write(
+                        id,
+                        JobType::Generic,
+                        String::new(),
+                        fs::DataSource::FilePath(path.into()),
+                        file_num,
+                        false,
+                        false,
+                        overwrite_detection,
+                    );
+                    job.set_files(
+                        files
+                            .into_iter()
+                            .map(|(name, modified_time)| FileEntry {
+                                name,
+                                modified_time,
+                                ..Default::default()
+                            })
+                            .collect(),
+                    )?;
+                    job.total_size = total_size;
+                    job.conn_id = conn_id;
+                    Ok(job)
+                })
+                .await?;
+                writes.push(job);
+                return Ok(None);
+            }
+            FS::WriteBlock {
+                id,
+                file_num,
+                data,
+                compressed,
+            } => {
+                let job = fs::get_job(id, writes).context("Missing write job")?;
+                job.write(FileTransferBlock {
+                    id,
+                    file_num,
+                    data,
+                    compressed,
+                    ..Default::default()
+                })
+                .await?;
+                return Ok(None);
+            }
+            FS::WriteDone { id, file_num } => {
+                let job = fs::remove_job(id, writes).context("Missing write job")?;
+                tokio::task::spawn_blocking(move || job.modify_time()).await?;
+                return Ok(Some(fs::new_done(id, file_num)));
+            }
+            FS::WriteError { id, file_num, err } => {
+                return Ok(fs::remove_job(id, writes).map(|_| fs::new_error(id, err, file_num)));
+            }
+            FS::CancelWrite { id } => {
+                if let Some(job) = fs::remove_job(id, writes) {
+                    tokio::task::spawn_blocking(move || job.remove_download_file()).await?;
+                }
+                return Ok(None);
+            }
+            FS::CheckDigest {
+                id,
+                file_num,
+                file_size,
+                last_modified,
+                is_upload,
+                is_resume,
+            } => {
+                let job = fs::get_job(id, writes).context("Missing write job")?;
+                let file = job
+                    .files()
+                    .get(file_num as usize)
+                    .context("Invalid file number")?;
+                let fs::DataSource::FilePath(base) = &job.data_source else {
+                    bail!("Missing write path");
+                };
+                let path = fs::get_string(&fs::TransferJob::join(base, &file.name));
+                let digest = FileTransferDigest {
+                    id,
+                    file_num,
+                    file_size,
+                    last_modified,
+                    ..Default::default()
+                };
+                let check =
+                    blocking(move || fs::is_write_need_confirmation(is_resume, &path, &digest))
+                        .await?;
+                job.set_digest(file_size, last_modified);
+                if let fs::DigestCheckResult::NeedConfirm(mut digest) = check {
+                    digest.is_upload = is_upload;
+                    response.set_digest(digest);
+                } else {
+                    let mut req = FileTransferSendConfirmRequest {
+                        id,
+                        file_num,
+                        ..Default::default()
+                    };
+                    if matches!(check, fs::DigestCheckResult::IsSame) {
+                        req.set_skip(true);
+                    } else {
+                        req.set_offset_blk(0);
+                    }
+                    return Ok(Some(fs::new_send_confirm(req)));
+                }
+            }
+            FS::SendConfirm(bytes) => {
+                let req = FileTransferSendConfirmRequest::parse_from_bytes(&bytes)?;
+                if let Some(job) = fs::get_job(req.id, writes) {
+                    job.confirm(&req).await;
+                }
+                return Ok(None);
+            }
+            _ => return Ok(None),
+        }
+        let mut msg = Message::new();
+        msg.set_file_response(response);
+        Ok(Some(msg))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn requires_macos_interactive_ui(msg: &Message) -> bool {
+    match &msg.union {
+        Some(message::Union::Misc(m)) => matches!(&m.union, Some(misc::Union::ChatMessage(_))),
+        Some(message::Union::VoiceCallRequest(req)) => req.is_connect,
+        _ => false,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -496,6 +799,12 @@ fn still_owns_initial_epoch(conn_id: i32, epoch: u64) -> bool {
 #[cfg(any(target_os = "macos", test))]
 fn auto_unlock_connection_live(conn_id: i32, tx: &Sender, tasks: &tokio::sync::Semaphore) -> bool {
     !tasks.is_closed() && !tx.is_closed() && raii::AuthedConnID::is_conn_live_remote(conn_id)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn submitted_unlock_requires_relock(conn_id: i32, transferred: bool) -> bool {
+    // Close may already have consumed the latch with lock-on-exit disabled.
+    !transferred && !raii::AuthedConnID::is_conn_live_remote(conn_id)
 }
 
 #[cfg(target_os = "macos")]
@@ -549,6 +858,11 @@ impl PendingAutoUnlock {
         }
         let delay =
             guard::compute_auto_unlock_pre_key_delay_ms(guard::recent_lock_on_close_elapsed());
+        // The Keychain operation takes this same non-reentrant lock internally.
+        if !guard::run_serialized_with_auto_unlock(|| live() && still_owns_initial_epoch(id, epoch))
+        {
+            return None;
+        }
         let outcome =
             std::panic::catch_unwind(|| guard::perform_auto_unlock_from_keychain(epoch, delay))
                 .unwrap_or(AbortedAfterSubmit);
@@ -573,9 +887,7 @@ impl PendingAutoUnlock {
                             id, actor, scope, None, true,
                         )
                         .is_some());
-                if !transferred
-                    && !raii::AuthedConnID::is_conn_live_remote(id)
-                    && (guard::is_session_auto_unlocked(id) || still_owns_initial_epoch(id, epoch))
+                if submitted_unlock_requires_relock(id, transferred)
                     && Connection::macos_close_privacy_serialized(
                         id,
                         &self.session_key,
@@ -583,7 +895,7 @@ impl PendingAutoUnlock {
                         scope,
                         true,
                         true,
-                        false,
+                        true,
                     )
                 {
                     tokio::spawn(lock_screen());
@@ -947,6 +1259,7 @@ impl Connection<'_> {
             delegated_webrtc || stream.is_webrtc(),
             matches!(stream, Stream::WebSocket(_)),
             is_kcp,
+            is_kcp && matches_configured_relay(addr, &Config::get_option("relay-server")),
             stream.local_addr().port() == direct_port,
             addr.ip(),
         );
@@ -1051,6 +1364,8 @@ impl Connection<'_> {
             start_cm_ipc_para: Some(StartCmIpcPara {
                 rx_to_cm,
                 tx_from_cm,
+                #[cfg(target_os = "macos")]
+                fs_tx: None,
             }),
             auto_disconnect_timer: None,
             authed_conn_id: None,
@@ -1332,6 +1647,7 @@ impl Connection<'_> {
                             if !conn.kapi_join_mode.is_view_only() {
                                 conn.kapi_join_mode = crate::kapi_takeover::JoinMode::CoConnect;
                             }
+                            conn.sync_connecting_conn_metadata();
                             conn.require_2fa.take();
                             if conn.is_remote() && !conn.check_privacy_mode_on().await {
                                 break;
@@ -1741,21 +2057,29 @@ impl Connection<'_> {
                         conn.handle_file_clip(_clip).await;
                     }
                 }
-                (instant, value) = rx_video.recv() => {
+                _ = rx_video.ready() => {
                     // A control message can become ready after select polled its branch.
                     while let Ok(ctrl) = rx.try_recv() {
                         if !conn.send_outbound_control(ctrl).await {
                             break 'connection;
                         }
                     }
+                    // A PeerInfo in the control drain can invalidate the entire queued resolution.
+                    let Some((instant, value)) = rx_video.try_recv() else { continue };
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
-                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                            video_service::notify_video_frame_fetched_for_source(
+                                conn.video_source(), vf.display as usize, id, Some(instant.into()),
+                            );
                         }
                     }
                     if let Err(err) = conn.stream.send(&value as &Message).await {
                         conn.on_close(&err.to_string(), false).await;
                         break;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(misc::Union::SwitchDisplay(sd)) = &value.misc().union {
+                        conn.retina.on_switch_display(sd);
                     }
                 },
             }
@@ -2127,15 +2451,6 @@ impl Connection<'_> {
                 }
                 _ => {}
             },
-            Some(message::Union::PeerInfo(_pi)) => {
-                #[cfg(target_os = "macos")]
-                if self.retina.displays != _pi.displays {
-                    self.retina.set_displays(&_pi.displays);
-                    self.force_refresh_video_display(None);
-                }
-                #[cfg(not(target_os = "macos"))]
-                self.force_refresh_video_display(None);
-            }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             Some(message::Union::CursorPosition(pos)) => {
                 if self.follow_remote_cursor {
@@ -2161,6 +2476,18 @@ impl Connection<'_> {
         if let Err(err) = self.stream.send(&*msg).await {
             self.on_close(&err.to_string(), false).await;
             return false;
+        }
+        if let Some(message::Union::PeerInfo(_pi)) = &msg.union {
+            #[cfg(target_os = "macos")]
+            if self.retina.displays != _pi.displays {
+                self.retina.set_displays(&_pi.displays);
+                if let Some(queue) = &self.inner.video_queue {
+                    queue.flush_stale_frames();
+                }
+                self.force_refresh_video_display(None);
+            }
+            #[cfg(not(target_os = "macos"))]
+            self.force_refresh_video_display(None);
         }
         true
     }
@@ -3614,12 +3941,6 @@ impl Connection<'_> {
                     res.set_error(format!("{}", err));
                 }
                 Ok((displays, primary_display_idx)) => {
-                    // For compatibility with old versions, we need to send the displays to the peer.
-                    // But the displays may be updated later, before creating the video capturer.
-                    #[cfg(target_os = "macos")]
-                    {
-                        self.retina.set_displays(&displays);
-                    }
                     // A separate primary lookup here could race with display hot-plug.
                     self.display_idx = primary_display_idx;
                     pi.displays = displays;
@@ -3677,7 +3998,7 @@ impl Connection<'_> {
             }
             let dir = if is_allowed_dir { &dir } else { "" };
             if !wait_session_id_confirm {
-                self.read_dir(dir, show_hidden);
+                self.read_dir(dir, show_hidden).await;
             } else {
                 self.delayed_read_dir = Some((dir.to_owned(), show_hidden));
             }
@@ -4875,14 +5196,23 @@ impl Connection<'_> {
         });
     }
 
-    #[inline]
-    fn send_fs(&mut self, data: ipc::FS) {
-        #[cfg(target_os = "macos")]
+    #[cfg(target_os = "macos")]
+    fn ensure_macos_cm_ipc_for_interactive_ui(&mut self) {
         if self.start_cm_ipc_para.is_some() {
             self.try_start_cm_ipc();
-            if self.authorized {
-                self.try_start_cm(self.lr.my_id.clone(), self.kapi_cm_peer_name(), true);
-            }
+            self.try_start_cm(
+                self.lr.my_id.clone(),
+                self.kapi_cm_peer_name(),
+                self.authorized,
+            );
+        }
+    }
+
+    #[inline]
+    async fn send_fs(&mut self, data: ipc::FS) {
+        #[cfg(target_os = "macos")]
+        if let Some(pending) = self.start_cm_ipc_para.as_mut() {
+            return pending.send_fs(data).await;
         }
         self.send_to_cm(ipc::Data::FS(data));
     }
@@ -5348,13 +5678,20 @@ impl Connection<'_> {
         }
     }
 
-    async fn handle_login_request_without_validation(&mut self, lr: &LoginRequest) {
+    fn sync_connecting_conn_metadata(&self) {
         if let Some(c) = CONNECTING_CONNS.lock().unwrap().get_mut(&self.inner.id()) {
-            c.info.controller_peer_id.clone_from(&lr.my_id);
-            c.info.controller_name.clone_from(&lr.my_name);
-            c.info.controller_platform.clone_from(&lr.my_platform);
+            c.update_metadata(
+                &self.lr,
+                self.kapi_join_mode,
+                &self.kapi_actor_name,
+                &self.kapi_actor_username,
+            );
         }
+    }
+
+    async fn handle_login_request_without_validation(&mut self, lr: &LoginRequest) {
         self.lr = lr.clone();
+        self.sync_connecting_conn_metadata();
         self.peer_argb = crate::str2color(&format!("{}{}", &lr.my_id, &lr.my_platform), 0xff);
         if let Some(o) = lr.option.as_ref() {
             self.options_in_login = Some(o.clone());
@@ -5417,12 +5754,12 @@ impl Connection<'_> {
             self.trusted_device = None;
             if !self.authorized {
                 self.require_2fa = crate::auth_2fa::get_2fa(None);
+                self.reset_session_scope_for_login();
             }
             self.handle_login_request_without_validation(&lr).await;
             if self.authorized {
                 return true;
             }
-            self.reset_session_scope_for_login();
             if !self.check_id_whitelist().await {
                 return false;
             }
@@ -5481,6 +5818,7 @@ impl Connection<'_> {
                 _ => {
                     self.kapi_force_takeover = lr.kapi_force_takeover;
                     self.kapi_join_mode = crate::kapi_takeover::JoinMode::parse(&lr.kapi_join_mode);
+                    self.sync_connecting_conn_metadata();
                     if !self.should_defer_privacy_check_for_kapi_ticket(&lr)
                         && lr.password.is_empty()
                         && !self.check_privacy_mode_on().await
@@ -5488,6 +5826,11 @@ impl Connection<'_> {
                         return false;
                     }
                 }
+            }
+
+            let source = self.video_source();
+            if let Some(queue) = &mut self.inner.video_queue {
+                queue.source = source;
             }
 
             self.stream.set_send_timeout(
@@ -5582,6 +5925,7 @@ impl Connection<'_> {
                         self.kapi_actor_username = verified.actor_username.clone();
                         self.kapi_actor_name = verified.actor_name.clone();
                         self.kapi_force_takeover = lr.kapi_force_takeover;
+                        self.sync_connecting_conn_metadata();
                         if !self.send_logon_response_and_keep_alive().await {
                             return false;
                         }
@@ -5786,6 +6130,10 @@ impl Connection<'_> {
             if self.port_forward_socket.is_some() {
                 Self::zeroize_kapi_unlock_secrets(&mut msg);
                 return true;
+            }
+            #[cfg(target_os = "macos")]
+            if requires_macos_interactive_ui(&msg) {
+                self.ensure_macos_cm_ipc_for_interactive_ui();
             }
             match msg.union {
                 #[allow(unused_mut)]
@@ -6245,10 +6593,10 @@ impl Connection<'_> {
                         }
                         match fa.union {
                             Some(file_action::Union::ReadEmptyDirs(rd)) => {
-                                self.read_empty_dirs(&rd.path, rd.include_hidden);
+                                self.read_empty_dirs(&rd.path, rd.include_hidden).await;
                             }
                             Some(file_action::Union::ReadDir(rd)) => {
-                                self.read_dir(&rd.path, rd.include_hidden);
+                                self.read_dir(&rd.path, rd.include_hidden).await;
                             }
                             Some(file_action::Union::AllFiles(f)) => {
                                 #[cfg(target_os = "android")]
@@ -6258,7 +6606,8 @@ impl Connection<'_> {
                                         id: f.id,
                                         include_hidden: f.include_hidden,
                                         conn_id: self.inner.id(),
-                                    });
+                                    })
+                                    .await;
                                     return true;
                                 }
                                 if crate::common::need_fs_cm_send_files() {
@@ -6267,7 +6616,8 @@ impl Connection<'_> {
                                         id: f.id,
                                         include_hidden: f.include_hidden,
                                         conn_id: self.inner.id(),
-                                    });
+                                    })
+                                    .await;
                                 } else {
                                     match fs::get_recursive_files(&f.path, f.include_hidden) {
                                         Err(err) => {
@@ -6312,7 +6662,8 @@ impl Connection<'_> {
                                                 include_hidden: s.include_hidden,
                                                 conn_id: self.inner.id(),
                                                 overwrite_detection: od,
-                                            });
+                                            })
+                                            .await;
                                         } else {
                                             // Handle file reading in Connection on non-Windows
                                             let data_source =
@@ -6380,7 +6731,8 @@ impl Connection<'_> {
                                     overwrite_detection: od,
                                     total_size: r.total_size,
                                     conn_id: self.inner.id(),
-                                });
+                                })
+                                .await;
                                 self.post_file_audit(
                                     FileAuditType::RemoteReceive,
                                     &r.path,
@@ -6394,7 +6746,8 @@ impl Connection<'_> {
                                     path: d.path.clone(),
                                     id: d.id,
                                     recursive: d.recursive,
-                                });
+                                })
+                                .await;
                                 self.file_remove_log_control.on_remove_dir(d);
                             }
                             Some(file_action::Union::RemoveFile(f)) => {
@@ -6402,14 +6755,16 @@ impl Connection<'_> {
                                     path: f.path.clone(),
                                     id: f.id,
                                     file_num: f.file_num,
-                                });
+                                })
+                                .await;
                                 self.file_remove_log_control.on_remove_file(f);
                             }
                             Some(file_action::Union::Create(c)) => {
                                 self.send_fs(ipc::FS::CreateDir {
                                     path: c.path.clone(),
                                     id: c.id,
-                                });
+                                })
+                                .await;
                                 self.send_to_cm(ipc::Data::FileTransferLog((
                                     "create_dir".to_string(),
                                     serde_json::to_string(&FileActionLog {
@@ -6422,12 +6777,13 @@ impl Connection<'_> {
                                 )));
                             }
                             Some(file_action::Union::Cancel(c)) => {
-                                self.send_fs(ipc::FS::CancelWrite { id: c.id });
+                                self.send_fs(ipc::FS::CancelWrite { id: c.id }).await;
                                 let _ = self.cm_read_job_ids.remove(&c.id);
                                 self.send_fs(ipc::FS::CancelRead {
                                     id: c.id,
                                     conn_id: self.inner.id(),
-                                });
+                                })
+                                .await;
                                 if let Some(job) = fs::remove_job(c.id, &mut self.read_jobs) {
                                     self.send_to_cm(ipc::Data::FileTransferLog((
                                         "transfer".to_string(),
@@ -6446,10 +6802,11 @@ impl Connection<'_> {
                                         skip: r.skip(),
                                         offset_blk: r.offset_blk(),
                                         conn_id: self.inner.id(),
-                                    });
+                                    })
+                                    .await;
                                 } else {
                                     if let Ok(sc) = r.write_to_bytes() {
-                                        self.send_fs(ipc::FS::SendConfirm(sc));
+                                        self.send_fs(ipc::FS::SendConfirm(sc)).await;
                                     }
                                 }
                             }
@@ -6458,7 +6815,8 @@ impl Connection<'_> {
                                     id: r.id,
                                     path: r.path.clone(),
                                     new_name: r.new_name.clone(),
-                                });
+                                })
+                                .await;
                                 self.send_to_cm(ipc::Data::FileTransferLog((
                                     "rename".to_string(),
                                     serde_json::to_string(&FileRenameLog {
@@ -6480,28 +6838,34 @@ impl Connection<'_> {
                             file_num: block.file_num,
                             data: block.data,
                             compressed: block.compressed,
-                        });
+                        })
+                        .await;
                     }
                     Some(file_response::Union::Done(d)) => {
                         self.send_fs(ipc::FS::WriteDone {
                             id: d.id,
                             file_num: d.file_num,
-                        });
+                        })
+                        .await;
                     }
-                    Some(file_response::Union::Digest(d)) => self.send_fs(ipc::FS::CheckDigest {
-                        id: d.id,
-                        file_num: d.file_num,
-                        file_size: d.file_size,
-                        last_modified: d.last_modified,
-                        is_upload: true,
-                        is_resume: d.is_resume,
-                    }),
+                    Some(file_response::Union::Digest(d)) => {
+                        self.send_fs(ipc::FS::CheckDigest {
+                            id: d.id,
+                            file_num: d.file_num,
+                            file_size: d.file_size,
+                            last_modified: d.last_modified,
+                            is_upload: true,
+                            is_resume: d.is_resume,
+                        })
+                        .await
+                    }
                     Some(file_response::Union::Error(e)) => {
                         self.send_fs(ipc::FS::WriteError {
                             id: e.id,
                             file_num: e.file_num,
                             err: e.error,
-                        });
+                        })
+                        .await;
                     }
                     _ => {}
                 },
@@ -6673,7 +7037,7 @@ impl Connection<'_> {
                             }
                             if self.file_transfer.is_some() {
                                 if let Some((dir, show_hidden)) = self.delayed_read_dir.take() {
-                                    self.read_dir(&dir, show_hidden);
+                                    self.read_dir(&dir, show_hidden).await;
                                 }
                             } else if self.view_camera {
                                 self.try_sub_camera_displays();
@@ -8663,20 +9027,22 @@ impl Connection<'_> {
         }
     }
 
-    fn read_empty_dirs(&mut self, dir: &str, include_hidden: bool) {
+    async fn read_empty_dirs(&mut self, dir: &str, include_hidden: bool) {
         let dir = dir.to_string();
         self.send_fs(ipc::FS::ReadEmptyDirs {
             dir,
             include_hidden,
-        });
+        })
+        .await;
     }
 
-    fn read_dir(&mut self, dir: &str, include_hidden: bool) {
+    async fn read_dir(&mut self, dir: &str, include_hidden: bool) {
         let dir = dir.to_string();
         self.send_fs(ipc::FS::ReadDir {
             dir,
             include_hidden,
-        });
+        })
+        .await;
     }
 
     /// Create a new read job and start processing it (Connection-side).
@@ -8758,7 +9124,25 @@ impl Connection<'_> {
 
     #[inline]
     async fn send(&mut self, msg: Message) {
-        allow_err!(self.stream.send(&msg).await);
+        let result = self.stream.send(&msg).await;
+        // Login, MessageQuery and explicit display switches can bypass the video queue.
+        #[cfg(target_os = "macos")]
+        if result.is_ok() {
+            match &msg.union {
+                Some(message::Union::LoginResponse(res)) if self.is_remote() => {
+                    if let Some(login_response::Union::PeerInfo(pi)) = &res.union {
+                        self.retina.set_displays(&pi.displays);
+                    }
+                }
+                Some(message::Union::Misc(m)) => {
+                    if let Some(misc::Union::SwitchDisplay(sd)) = &m.union {
+                        self.retina.on_switch_display(sd);
+                    }
+                }
+                _ => {}
+            }
+        }
+        allow_err!(result);
     }
 
     pub fn alive_conns() -> Vec<i32> {
@@ -10017,7 +10401,7 @@ fn only_mobile_viewers<'a>(mut platforms: impl Iterator<Item = &'a str>) -> bool
 
 #[cfg(any(target_os = "macos", test))]
 fn mobile_capture_limit(mobile_only: bool, quality: scrap::codec::Quality) -> Option<usize> {
-    (mobile_only && quality.ratio() < scrap::codec::BR_BEST).then_some(1600)
+    (mobile_only && !matches!(quality, scrap::codec::Quality::Best)).then_some(1600)
 }
 
 #[cfg(target_os = "macos")]
@@ -10074,6 +10458,21 @@ impl Retina {
             })
     }
 
+    fn on_switch_display(&mut self, sd: &SwitchDisplay) {
+        let idx = sd.display as usize;
+        let Some(display) = self.displays.get(idx) else {
+            return;
+        };
+        let (logical_w, _) = self.logical_size(idx, display);
+        if sd.width <= 0 || sd.height <= 0 || logical_w <= 0 {
+            return;
+        }
+        let display = &mut self.displays[idx];
+        (display.x, display.y) = (sd.x, sd.y);
+        (display.width, display.height) = (sd.width, sd.height);
+        display.scale = sd.width as f64 / logical_w as f64;
+    }
+
     fn map_position(&self, current: usize, x: i32, y: i32, to_video: bool) -> Option<(i32, i32)> {
         let d = self.displays.get(current)?;
         let s = d.scale;
@@ -10088,7 +10487,7 @@ impl Retina {
                 (video, logical)
             };
             let offset = value.checked_sub(origin)?;
-            if !(0..from).contains(&offset) || to <= 0 {
+            if from <= 0 || !(0..=from).contains(&offset) || to <= 0 {
                 return None;
             }
             let mapped = (offset as f64 * to as f64 / from as f64).round() as i32;
@@ -10218,12 +10617,21 @@ struct ConnectingConn {
     unauthorized: Arc<UnauthorizedShared>,
 }
 
+// A KCP hole punch carries the controller address. Only a matching numeric relay
+// endpoint is positive evidence of relaying; never do DNS on the login path.
+fn matches_configured_relay(addr: SocketAddr, configured: &str) -> bool {
+    crate::check_port(configured.trim(), config::RELAY_PORT)
+        .parse::<SocketAddr>()
+        .is_ok_and(|relay| relay == addr)
+}
+
 // TCP erases the underlying socket and ConnectionMeta has no relay bit. Use the
 // direct listener and local addresses as hints. Public TCP punches can look relayed.
 fn infer_transport(
     webrtc: bool,
     websocket: bool,
     kcp: bool,
+    is_relay: bool,
     direct_listener: bool,
     ip: IpAddr,
 ) -> &'static str {
@@ -10231,9 +10639,10 @@ fn infer_transport(
         "webrtc"
     } else if websocket {
         "wss_relay"
-    } else if kcp {
+    } else if kcp && is_relay {
         "udp_relay"
-    } else if direct_listener
+    } else if kcp
+        || direct_listener
         || ip.is_loopback()
         || match ip {
             IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
@@ -10249,6 +10658,26 @@ fn infer_transport(
 }
 
 impl ConnectingConn {
+    fn update_metadata(
+        &mut self,
+        login: &LoginRequest,
+        mode: crate::kapi_takeover::JoinMode,
+        actor_name: &str,
+        actor_username: &str,
+    ) {
+        self.info.controller_peer_id.clone_from(&login.my_id);
+        self.info.controller_name.clone_from(&login.my_name);
+        self.info.controller_platform.clone_from(&login.my_platform);
+        self.info.view_only = mode.is_view_only();
+        self.info.co_connect = mode.is_co_connect();
+        self.info.actor_name = if actor_name.trim().is_empty() {
+            actor_username
+        } else {
+            actor_name
+        }
+        .to_owned();
+    }
+
     fn register(
         conn_id: i32,
         addr: SocketAddr,
@@ -10944,7 +11373,160 @@ mod test {
     }
 
     #[test]
-    fn only_mobile_viewers_below_best_enable_the_capture_limit() {
+    fn only_explicit_chat_and_incoming_voice_need_ui_after_unattended_login() {
+        assert!(!requires_macos_interactive_ui(&msg(
+            |m| m.set_login_request(LoginRequest::new())
+        )));
+        assert!(!requires_macos_interactive_ui(&msg(
+            |m| m.set_file_action(FileAction::new())
+        )));
+        assert!(requires_macos_interactive_ui(&misc_msg(
+            |m| m.set_chat_message(ChatMessage::new())
+        )));
+        for is_connect in [false, true] {
+            let request = msg(|m| {
+                m.set_voice_call_request(VoiceCallRequest {
+                    is_connect,
+                    ..Default::default()
+                })
+            });
+            assert_eq!(requires_macos_interactive_ui(&request), is_connect);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn file_reply(rx: &mut mpsc::UnboundedReceiver<ipc::Data>) -> Message {
+        let reply = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap();
+        let Some(ipc::Data::RawMessage(bytes)) = reply else {
+            panic!("missing transfer reply")
+        };
+        Message::parse_from_bytes(&bytes).unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn unattended_file_login_reads_directory_without_starting_cm() {
+        let (_tx, rx_to_cm) = mpsc::unbounded_channel();
+        let (tx_from_cm, mut rx) = mpsc::unbounded_channel();
+        let mut start_cm_ipc_para = Some(StartCmIpcPara {
+            rx_to_cm,
+            tx_from_cm,
+            fs_tx: None,
+        });
+        assert!(!should_spawn_macos_cm_ipc(true, false, false));
+        let dir = env!("CARGO_MANIFEST_DIR").to_owned();
+        start_cm_ipc_para
+            .as_mut()
+            .unwrap()
+            .send_fs(ipc::FS::ReadDir {
+                dir: dir.clone(),
+                include_hidden: false,
+            })
+            .await;
+        let message = file_reply(&mut rx).await;
+        let listing = message.file_response().dir();
+        assert_eq!(listing.path, dir);
+        assert!(listing.entries.iter().any(|e| e.name == "Cargo.toml"));
+        assert!(start_cm_ipc_para.is_some());
+        assert!(start_cm_ipc_para.unwrap().rx_to_cm.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn unattended_writes_keep_digest_block_done_and_cancel_in_order() {
+        use ipc::FS;
+        let dir = std::env::temp_dir().join(format!("kapidesk-fs-{}", uuid::Uuid::new_v4()));
+        let (_tx, rx_to_cm) = mpsc::unbounded_channel();
+        let (tx_from_cm, mut rx) = mpsc::unbounded_channel();
+        let mut pending = StartCmIpcPara {
+            rx_to_cm,
+            tx_from_cm,
+            fs_tx: None,
+        };
+        let new_write = |id, name: &str| FS::NewWrite {
+            id,
+            path: fs::get_string(&dir),
+            file_num: 0,
+            files: vec![(name.to_owned(), 1)],
+            total_size: 4,
+            conn_id: 44,
+            overwrite_detection: true,
+        };
+        let block = |id| FS::WriteBlock {
+            id,
+            file_num: 0,
+            data: Bytes::from_static(b"test"),
+            compressed: false,
+        };
+        for command in [
+            FS::CreateDir {
+                id: 3,
+                path: fs::get_string(&dir),
+            },
+            new_write(1, "cancelled"),
+            block(1),
+            FS::CancelWrite { id: 1 },
+            new_write(2, "saved"),
+            FS::CheckDigest {
+                id: 2,
+                file_num: 0,
+                file_size: 4,
+                last_modified: 1,
+                is_upload: true,
+                is_resume: false,
+            },
+        ] {
+            pending.send_fs(command).await;
+        }
+        assert_eq!(file_reply(&mut rx).await.file_response().done().id, 3);
+        let confirm = file_reply(&mut rx).await;
+        let request = confirm.file_action().send_confirm();
+        assert_eq!(request.id, 2);
+        pending
+            .send_fs(FS::SendConfirm(request.write_to_bytes().unwrap()))
+            .await;
+        pending.send_fs(block(2)).await;
+        pending.send_fs(FS::WriteDone { id: 2, file_num: 0 }).await;
+        assert_eq!(file_reply(&mut rx).await.file_response().done().id, 2);
+        assert_eq!(std::fs::read(dir.join("saved")).unwrap(), b"test");
+        assert!(!dir.join("cancelled.download").exists());
+        assert!(!dir.join("cancelled").exists());
+        for (id, command) in [
+            (
+                4,
+                FS::Rename {
+                    id: 4,
+                    path: fs::get_string(&dir.join("saved")),
+                    new_name: "renamed".into(),
+                },
+            ),
+            (
+                5,
+                FS::RemoveFile {
+                    id: 5,
+                    path: fs::get_string(&dir.join("renamed")),
+                    file_num: 0,
+                },
+            ),
+            (
+                6,
+                FS::RemoveDir {
+                    id: 6,
+                    path: fs::get_string(&dir),
+                    recursive: false,
+                },
+            ),
+        ] {
+            pending.send_fs(command).await;
+            assert_eq!(file_reply(&mut rx).await.file_response().done().id, id);
+        }
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn only_explicit_best_exempts_mobile_only_viewers_from_the_capture_limit() {
         use scrap::codec::{Quality::*, BR_BEST};
         let limit = |platforms: &[&str], quality| {
             mobile_capture_limit(only_mobile_viewers(platforms.iter().copied()), quality)
@@ -10955,7 +11537,8 @@ mod test {
         assert_eq!(limit(&["ios", "macOS"], Low), None);
         assert_eq!(limit(&["Windows", "Android"], Balanced), None);
         assert_eq!(limit(&["ios"], Best), None);
-        assert_eq!(limit(&["android"], Custom(BR_BEST)), None);
+        assert_eq!(limit(&["android"], Custom(BR_BEST)), Some(1600));
+        assert_eq!(limit(&["ios"], Custom(1.6)), Some(1600));
         assert_eq!(limit(&["ios"], Custom(BR_BEST - 0.1)), Some(1600));
     }
 
@@ -10964,8 +11547,8 @@ mod test {
     fn adaptive_mouse_and_cursor_round_trip_to_display_edges() {
         use scrap::{codec::Quality, quartz::compute_adaptive_capture_dimensions};
         for (w, h, backing, quality, expected) in [
-            (1352, 878, 2., Quality::Balanced, (1600, 1040)),
-            (1728, 1117, 2., Quality::Balanced, (1600, 1034)),
+            (1352, 878, 2., Quality::Balanced, (1352, 878)),
+            (1728, 1117, 2., Quality::Balanced, (1448, 936)),
             (1920, 1080, 2., Quality::Balanced, (1600, 900)),
             (1920, 1080, 1., Quality::Balanced, (1920, 1080)),
             (1920, 1080, 2., Quality::Best, (3840, 2160)),
@@ -11035,6 +11618,48 @@ mod test {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn switch_display_tracks_mobile_and_mixed_viewer_geometry_at_inclusive_edges() {
+        let mut retina = Retina {
+            displays: vec![DisplayInfo::default()],
+            logical_sizes: vec![(2560, 1440)],
+        };
+        for (x, y) in [(0, 0), (1920, 120)] {
+            let mut sd = SwitchDisplay {
+                x,
+                y,
+                width: 1600,
+                height: 900,
+                ..Default::default()
+            };
+            retina.on_switch_display(&sd);
+            assert_eq!(retina.displays[0].scale, 0.625);
+            for ((vx, vy), (lx, ly)) in [
+                ((1600, 450), (2559, 720)),
+                ((800, 900), (1280, 1439)),
+                ((1600, 900), (2559, 1439)),
+            ] {
+                assert_eq!(
+                    retina.map_position(0, x + vx, y + vy, false),
+                    Some((x + lx, y + ly))
+                );
+            }
+            assert_eq!(retina.map_position(0, x + 1601, y, false), None);
+            (sd.width, sd.height) = (5120, 2880);
+            retina.on_switch_display(&sd);
+            assert_eq!(retina.displays[0].scale, 2.);
+            assert_eq!(
+                retina.map_position(0, x + 2560, y + 1440, false),
+                Some((x + 1280, y + 720))
+            );
+            assert_eq!(
+                retina.map_position(0, x + 1280, y + 720, true),
+                Some((x + 2560, y + 1440))
+            );
+        }
+    }
+
     fn queued_frame(display: i32, key: bool) -> Arc<Message> {
         let mut frame = VideoFrame {
             display,
@@ -11060,13 +11685,51 @@ mod test {
         tokio::select! {
             biased;
             Some((_, m)) = rx.recv() => assert!(Arc::ptr_eq(&control, &m)),
-            _ = rx_video.recv() => panic!("video overtook ready control"),
+            _ = rx_video.ready() => panic!("video overtook ready control"),
         }
-        assert!(is_video_keyframe(&rx_video.recv().await.1));
+        assert!(is_video_keyframe(&rx_video.try_recv().unwrap().1));
+    }
+
+    #[test]
+    fn queued_idrs_survive_new_keyframes_in_order_across_display_switches() {
+        let (tx, mut rx) = OutboundVideoQueue::channel();
+        let first = queued_frame(5, true);
+        let second = queued_frame(5, true);
+        let switch = Arc::new(misc_msg(|m| m.set_switch_display(Default::default())));
+        for m in [
+            first.clone(),
+            queued_frame(5, false),
+            switch.clone(),
+            second.clone(),
+        ] {
+            assert_eq!(tx.push(73, m), VideoEnqueue::Queued);
+        }
+        for expected in [first, switch, second] {
+            assert!(Arc::ptr_eq(&expected, &rx.try_recv().unwrap().1));
+        }
+        assert!(rx.try_recv().is_none());
     }
 
     #[tokio::test]
-    async fn overflow_waits_for_an_idr_and_preserves_other_displays_and_switches() {
+    async fn display_update_discards_stale_video_but_preserves_switch_barriers() {
+        let (tx, mut rx) = OutboundVideoQueue::channel();
+        let switch = Arc::new(misc_msg(|m| m.set_switch_display(Default::default())));
+        tx.push(74, queued_frame(6, true));
+        tx.push(74, switch.clone());
+        tx.push(74, queued_frame(6, false));
+        rx.ready().await;
+        tx.flush_stale_frames();
+        assert!(Arc::ptr_eq(&switch, &rx.try_recv().unwrap().1));
+        assert!(rx.try_recv().is_none());
+        assert_eq!(
+            tx.push(74, queued_frame(6, false)),
+            VideoEnqueue::DroppedWaitingKeyframe
+        );
+        assert_eq!(tx.push(74, queued_frame(6, true)), VideoEnqueue::Queued);
+    }
+
+    #[test]
+    fn overflow_waits_for_an_idr_and_preserves_other_displays_and_switches() {
         use VideoEnqueue::*;
         let (tx, mut rx) = OutboundVideoQueue::channel();
         let push = |frame| tx.push(72, frame);
@@ -11080,13 +11743,13 @@ mod test {
             assert_eq!(push(queued_frame(0, false)), Queued);
         }
         assert_eq!(push(queued_frame(0, false)), DroppedOverflow);
-        assert!(is_video_keyframe(&rx.recv().await.1));
+        assert!(is_video_keyframe(&rx.try_recv().unwrap().1));
         assert_eq!(push(queued_frame(0, false)), DroppedWaitingKeyframe);
         assert_eq!(push(idr.clone()), Queued);
         let delta = queued_frame(0, false);
         assert_eq!(push(delta.clone()), Queued);
         for expected in [other, switch, idr, delta] {
-            assert!(Arc::ptr_eq(&expected, &rx.recv().await.1));
+            assert!(Arc::ptr_eq(&expected, &rx.try_recv().unwrap().1));
         }
     }
 
@@ -12181,21 +12844,40 @@ mod test {
     fn transport_prefers_negotiated_protocol_over_tcp_address_hints() {
         let remote = "203.0.113.9".parse().unwrap();
         let local = "192.168.1.3".parse().unwrap();
-        assert_eq!(infer_transport(true, false, true, false, remote), "webrtc");
+        let relay = SocketAddr::new(remote, config::RELAY_PORT as u16);
+        assert!(matches_configured_relay(relay, "203.0.113.9"));
+        assert!(matches_configured_relay(relay, &relay.to_string()));
+        assert!(!matches_configured_relay(relay, "203.0.113.9:3000"));
+        assert!(!matches_configured_relay(relay, "203.0.113.10"));
+        assert!(!matches_configured_relay(relay, ""));
         assert_eq!(
-            infer_transport(false, true, false, false, local),
+            infer_transport(true, false, true, true, false, remote),
+            "webrtc"
+        );
+        assert_eq!(
+            infer_transport(false, true, false, false, false, local),
             "wss_relay"
         );
         assert_eq!(
-            infer_transport(false, false, true, false, local),
+            infer_transport(false, false, true, false, false, remote),
+            "direct"
+        );
+        assert_eq!(
+            infer_transport(false, false, true, true, false, remote),
             "udp_relay"
         );
         assert_eq!(
-            infer_transport(false, false, false, false, remote),
+            infer_transport(false, false, false, true, false, remote),
             "tcp_relay"
         );
-        assert_eq!(infer_transport(false, false, false, true, remote), "direct");
-        assert_eq!(infer_transport(false, false, false, false, local), "direct");
+        assert_eq!(
+            infer_transport(false, false, false, false, true, remote),
+            "direct"
+        );
+        assert_eq!(
+            infer_transport(false, false, false, false, false, local),
+            "direct"
+        );
     }
 
     fn register_test_controller(
@@ -12232,6 +12914,48 @@ mod test {
         );
         AUTHED_CONNS.lock().unwrap().push(conn);
         rx
+    }
+
+    #[test]
+    fn connecting_viewer_shows_verified_actor_and_join_mode_before_approval() {
+        use crate::kapi_takeover::JoinMode;
+        let _serial = UNAUTHORIZED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let id = 93008;
+        let addr: SocketAddr = "192.168.1.2:3456".parse().unwrap();
+        let pending = admit_unauthorized(id, addr.ip()).unwrap();
+        let _lifetime = raii::ConnectionID::new(id);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        ConnectingConn::register(id, addr, "direct", tx, &pending);
+        let login = LoginRequest {
+            my_id: "peer".into(),
+            my_name: "Phone".into(),
+            my_platform: "iOS".into(),
+            ..Default::default()
+        };
+        let update = |name| {
+            CONNECTING_CONNS
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap()
+                .update_metadata(&login, JoinMode::ViewOnly, name, "alice");
+        };
+        let row = || {
+            list_active_session_infos()
+                .into_iter()
+                .find(|s| s.conn_id == id)
+                .unwrap()
+        };
+        update("");
+        assert_eq!(row().actor_name, "alice");
+        update("Alice");
+        let info = row();
+        assert_eq!(info.state, "connecting");
+        assert!(info.view_only && info.co_connect);
+        assert_eq!(info.actor_name, "Alice");
+        assert_eq!(info.controller_peer_id, "peer");
+        assert_eq!(info.controller_name, "Phone");
+        assert_eq!(info.controller_platform, "iOS");
     }
 
     #[test]
@@ -12281,6 +13005,23 @@ mod test {
         assert!(disconnect_remote_connection(93001));
         drop(_pending_id);
         assert!(list_active_session_infos().is_empty());
+    }
+
+    #[test]
+    fn submitted_unlock_relocks_after_disconnect_even_with_lock_on_exit_disabled() {
+        use crate::kapi_privacy_guard as guard;
+        let _takeover = TEST_TAKEOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let id = 93009;
+        let _remote = register_test_controller(id, crate::kapi_takeover::JoinMode::Takeover);
+        guard::mark_session_auto_unlocked(id);
+        assert!(!submitted_unlock_requires_relock(id, false));
+        assert!(!guard::should_lock_on_close(
+            true, false, false, false, true, true, true, false
+        ));
+        AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != id);
+        guard::clear_session_auto_unlocked(id);
+        assert!(submitted_unlock_requires_relock(id, false));
+        assert!(!submitted_unlock_requires_relock(id, true));
     }
 
     #[test]

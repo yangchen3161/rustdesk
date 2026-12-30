@@ -129,12 +129,14 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
             return;
         }
         #[cfg(target_os = "macos")]
-        if !lock.has_subscribes()
-            && lock
+        if !lock.has_subscribes() {
+            if let Some(display_idx) = lock
                 .name
-                .starts_with(VideoSource::Monitor.service_name_prefix())
-        {
-            scrap::quartz::cancel_pending_sck_creates();
+                .strip_prefix(VideoSource::Monitor.service_name_prefix())
+                .and_then(|idx| idx.parse().ok())
+            {
+                video_service::cancel_pending_monitor_capture(display_idx);
+            }
         }
     }
 

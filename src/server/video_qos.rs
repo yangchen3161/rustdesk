@@ -91,7 +91,11 @@ impl RefreshRateLimiter {
         true
     }
 
-    pub(super) fn allow_keyframe(&mut self, now: Instant) -> bool {
+    pub(super) fn allow_keyframe(&mut self, now: Instant, in_place: bool) -> bool {
+        if !in_place {
+            // Reconstructing just the encoder costs the same cooldown as a full switch.
+            return self.allow_switch(now, false);
+        }
         if now.saturating_duration_since(self.last_keyframe_request_at) < Duration::from_millis(300)
         {
             return false;
@@ -932,16 +936,31 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut limiter = RefreshRateLimiter::new(start);
-        assert!(!limiter.allow_keyframe(at(299)));
+        assert!(!limiter.allow_keyframe(at(299), true));
         assert!(!limiter.allow_switch(at(300), false));
-        assert!(limiter.allow_keyframe(at(300)));
-        assert!(!limiter.allow_keyframe(at(550)));
+        assert!(limiter.allow_keyframe(at(300), true));
+        assert!(!limiter.allow_keyframe(at(550), true));
         assert!(!limiter.allow_switch(at(1999), false));
         assert!(limiter.allow_switch(at(2000), false));
         assert!(!limiter.allow_switch(at(2001), false));
         assert!(!limiter.allow_switch(at(4000), true));
-        assert!(limiter.allow_keyframe(at(4000)));
+        assert!(limiter.allow_keyframe(at(4000), true));
         assert!(limiter.allow_switch(at(4100), false));
+    }
+
+    #[test]
+    fn encoder_rebuild_and_switch_share_a_two_second_cooldown() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut limiter = RefreshRateLimiter::new(start);
+        assert!(!limiter.allow_keyframe(at(310), false));
+        assert!(!limiter.allow_keyframe(at(1999), false));
+        assert!(!limiter.allow_switch(at(2000), true));
+        assert!(limiter.allow_keyframe(at(2000), false));
+        assert!(!limiter.allow_switch(at(3999), false));
+        assert!(limiter.allow_switch(at(4000), false));
+        assert!(!limiter.allow_keyframe(at(5999), false));
+        assert!(limiter.allow_keyframe(at(6000), false));
     }
 
     fn stable_qos() -> VideoQoS {

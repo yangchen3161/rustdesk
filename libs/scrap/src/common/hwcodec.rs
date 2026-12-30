@@ -24,6 +24,14 @@ use hwcodec::{
         ffmpeg_linesize_offset_length, CodecInfo,
     },
 };
+#[cfg(target_os = "macos")]
+use std::{
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Mutex,
+    },
+    time::{Duration, Instant},
+};
 
 #[cfg(all(test, windows, feature = "vram"))]
 mod tests;
@@ -636,7 +644,15 @@ impl HwCodecConfig {
                 ..Default::default()
             }
         }
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(config) = CONFIG.lock().unwrap().clone() {
+                return config;
+            }
+            start_check_process();
+            HwCodecConfig::default()
+        }
+        #[cfg(windows)]
         {
             let config = CONFIG.lock().unwrap().clone();
             match config {
@@ -720,7 +736,51 @@ pub fn check_available_hwcodec() -> String {
     serde_json::to_string(&probe_hwcodec_config_in_process()).unwrap_or_default()
 }
 
+#[cfg(target_os = "macos")]
+fn probe_macos_videotoolbox_encoders(ctx: EncodeContext) -> Vec<CodecInfo> {
+    let candidate = CodecInfo {
+        name: "hevc_videotoolbox".to_owned(),
+        mc_name: None,
+        format: DataFormat::H265,
+        priority: 0,
+        hwdevice: hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE,
+    };
+    let (width, height) = (ctx.width as usize, ctx.height as usize);
+    let Ok((_, _, len)) = ffmpeg_linesize_offset_length(ctx.pixfmt, width, height, ctx.align as _)
+    else {
+        return Vec::new();
+    };
+    if len <= 0 {
+        return Vec::new();
+    }
+    let config = HwRamEncoderConfig {
+        name: candidate.name.clone(),
+        mc_name: None,
+        width,
+        height,
+        quality: crate::codec::BR_BALANCED,
+        keyframe_interval: None,
+    };
+    // The dependency's ARM64 probe submits only once. Use the same bounded
+    // VideoToolbox warm-up as a live encoder, with a probe-only NV12 buffer.
+    let yuv = vec![128; len as usize];
+    match HwRamEncoder::new(EncoderCfg::HWRAM(config), false)
+        .and_then(|mut encoder| encoder.encode(&yuv, 0))
+    {
+        Ok(frames) if frames.iter().any(|f| f.key == 1) => vec![candidate],
+        Ok(_) => Vec::new(),
+        Err(err) => {
+            log::trace!("VideoToolbox capability probe failed: {err}");
+            Vec::new()
+        }
+    }
+}
+
 fn probe_hwcodec_config_in_process() -> HwCodecConfig {
+    probe_hwcodec_for_signature(hwcodec::common::get_gpu_signature())
+}
+
+fn probe_hwcodec_for_signature(signature: u64) -> HwCodecConfig {
     let ctx = EncodeContext {
         name: String::from(""),
         mc_name: None,
@@ -738,25 +798,86 @@ fn probe_hwcodec_config_in_process() -> HwCodecConfig {
     };
     #[cfg(feature = "vram")]
     let vram = crate::vram::check_available_vram();
-    #[cfg(feature = "vram")]
+    #[cfg(all(feature = "vram", not(target_os = "macos")))]
     let vram_string = vram.2;
-    #[cfg(not(feature = "vram"))]
+    #[cfg(not(any(feature = "vram", target_os = "macos")))]
     let vram_string = "".to_owned();
     let c = HwCodecConfig {
+        #[cfg(target_os = "macos")]
+        ram_encode: probe_macos_videotoolbox_encoders(ctx),
+        #[cfg(not(target_os = "macos"))]
         ram_encode: Encoder::available_encoders(ctx, Some(vram_string)),
         ram_decode: Decoder::available_decoders(),
         #[cfg(feature = "vram")]
         vram_encode: vram.0,
         #[cfg(feature = "vram")]
         vram_decode: vram.1,
-        signature: hwcodec::common::get_gpu_signature(),
+        signature,
     };
     log::debug!("{c:?}");
     c
 }
 
 #[cfg(target_os = "macos")]
-fn load_or_probe_macos_hwcodec() {
+struct MacProbeState {
+    state: AtomicU8,
+    last_fail_at: Mutex<Option<Instant>>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacProbeState {
+    const IDLE: u8 = 0;
+    const PROBING: u8 = 1;
+    const READY: u8 = 2;
+    const RETRY_DELAY: Duration = Duration::from_secs(10);
+
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Self::IDLE),
+            last_fail_at: Mutex::new(None),
+        }
+    }
+
+    fn try_begin(&self, now: Instant) -> bool {
+        if self
+            .state
+            .compare_exchange(
+                Self::IDLE,
+                Self::PROBING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        if self
+            .last_fail_at
+            .lock()
+            .unwrap()
+            .is_some_and(|at| now.saturating_duration_since(at) < Self::RETRY_DELAY)
+        {
+            self.state.store(Self::IDLE, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    fn finish(&self, success: bool, now: Instant) {
+        if success {
+            self.state.store(Self::READY, Ordering::Release);
+        } else {
+            *self.last_fail_at.lock().unwrap() = Some(now);
+            self.state.store(Self::IDLE, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+static MACOS_PROBE: MacProbeState = MacProbeState::new();
+
+#[cfg(target_os = "macos")]
+fn load_or_probe_macos_hwcodec() -> bool {
     let signature = hwcodec::common::get_gpu_signature();
     let usable = |c: &HwCodecConfig| {
         c.signature == signature && !c.ram_encode.is_empty() && !c.ram_decode.is_empty()
@@ -770,26 +891,46 @@ fn load_or_probe_macos_hwcodec() {
         *CONFIG.lock().unwrap() = Some(config);
         *CONFIG_SET_BY_IPC.lock().unwrap() = true;
     } else {
-        match serde_json::to_string(&probe_hwcodec_config_in_process()) {
+        let config = probe_hwcodec_for_signature(signature);
+        if config.ram_encode.is_empty() {
+            // A transient failure must not populate the in-memory or disk cache.
+            return false;
+        }
+        match serde_json::to_string(&config) {
             Ok(config) => HwCodecConfig::set(config),
             Err(err) => {
                 log::error!("Failed to serialize hwcodec config: {err}");
-                return;
+                return false;
             }
         }
     }
     crate::codec::Encoder::update(crate::codec::EncodingUpdate::Check);
+    true
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(target_os = "macos")]
 pub fn start_check_process() {
-    if !enable_hwcodec_option() || (!cfg!(target_os = "macos") && HwCodecConfig::already_set()) {
+    if !enable_hwcodec_option() || !MACOS_PROBE.try_begin(Instant::now()) {
+        return;
+    }
+    if let Err(err) = std::thread::Builder::new()
+        .name("hwcodec-probe".into())
+        .spawn(|| {
+            let success = std::panic::catch_unwind(load_or_probe_macos_hwcodec).unwrap_or(false);
+            MACOS_PROBE.finish(success, Instant::now());
+        })
+    {
+        MACOS_PROBE.finish(false, Instant::now());
+        log::warn!("Unable to start hardware codec probe: {err}");
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
+pub fn start_check_process() {
+    if !enable_hwcodec_option() || HwCodecConfig::already_set() {
         return;
     }
     use std::sync::Once;
-    #[cfg(target_os = "macos")]
-    let f = load_or_probe_macos_hwcodec;
-    #[cfg(not(target_os = "macos"))]
     let f = || {
         use hbb_common::allow_err;
         if let Ok(exe) = std::env::current_exe() {
@@ -860,5 +1001,47 @@ mod warmup_tests {
         assert!(!retry_warmup(true, true, -1, 0));
         assert!(!retry_warmup(false, false, -1, 0));
         assert!(!retry_warmup(true, false, -2, 0));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_probe_tests {
+    use super::*;
+
+    #[test]
+    fn transient_failure_retries_after_cooldown_and_success_stays_ready() {
+        let state = MacProbeState::new();
+        let start = Instant::now();
+        assert!(state.try_begin(start));
+        assert!(!state.try_begin(start));
+        state.finish(false, start);
+        assert!(!state.try_begin(start + Duration::from_millis(9999)));
+        assert!(state.try_begin(start + Duration::from_secs(10)));
+        state.finish(true, start + Duration::from_secs(11));
+        assert!(!state.try_begin(start + Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn get_does_not_wait_for_a_pending_probe_and_sees_its_result() {
+        let saved = CONFIG.lock().unwrap().take();
+        assert!(MACOS_PROBE.try_begin(Instant::now()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || tx.send(HwCodecConfig::get()).unwrap());
+        let cold = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.join().unwrap();
+        assert!(cold.ram_encode.is_empty());
+        assert_eq!(cold.signature, 0);
+        *CONFIG.lock().unwrap() = Some(HwCodecConfig {
+            signature: 919,
+            ram_encode: vec![CodecInfo::default()],
+            ..Default::default()
+        });
+        let cached = HwCodecConfig::get();
+        *CONFIG.lock().unwrap() = saved;
+        MACOS_PROBE
+            .state
+            .store(MacProbeState::IDLE, Ordering::Release);
+        assert_eq!(cached.signature, 919);
+        assert_eq!(cached.ram_encode.len(), 1);
     }
 }

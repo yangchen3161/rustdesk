@@ -126,19 +126,22 @@ impl DxgiRecoveryState {
     }
 }
 
+type DisplayKey = (VideoSource, usize);
 type FrameFetched = (i32, Option<Instant>, bool);
 type FrameFetchedNotifierSender = UnboundedSender<FrameFetched>;
 type FrameFetchedNotifierReceiver = Arc<TokioMutex<UnboundedReceiver<FrameFetched>>>;
 
 lazy_static::lazy_static! {
-    static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<usize, (FrameFetchedNotifierSender, FrameFetchedNotifierReceiver)>> = Mutex::new(HashMap::default());
+    static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<DisplayKey, (FrameFetchedNotifierSender, FrameFetchedNotifierReceiver)>> = Mutex::new(HashMap::default());
 
-    // display_idx -> set of conn id.
+    // (source, display_idx) -> set of conn id.
     // Used to record which connections need to be notified when
     // 1. A new frame is received from a web client.
     //   Because web client does not send the display index in message `VideoReceived`.
     // 2. The client is closing.
-    static ref DISPLAY_CONN_IDS: Arc<Mutex<HashMap<usize, HashSet<i32>>>> = Default::default();
+    static ref DISPLAY_CONN_IDS: Arc<Mutex<HashMap<DisplayKey, HashSet<i32>>>> = Default::default();
+    #[cfg(target_os = "macos")]
+    static ref MONITOR_DISPLAY_IDS: Mutex<HashMap<usize, u32>> = Default::default();
     pub static ref VIDEO_QOS: Arc<Mutex<VideoQoS>> = Default::default();
     pub static ref IS_UAC_RUNNING: Arc<Mutex<bool>> = Default::default();
     pub static ref IS_FOREGROUND_WINDOW_ELEVATED: Arc<Mutex<bool>> = Default::default();
@@ -153,15 +156,37 @@ struct Screenshot {
 
 #[inline]
 pub fn notify_video_frame_fetched(display_idx: usize, conn_id: i32, frame_tm: Option<Instant>) {
-    if let Some(notifier) = FRAME_FETCHED_NOTIFIERS.lock().unwrap().get(&display_idx) {
+    notify_video_frame_fetched_for_source(VideoSource::Monitor, display_idx, conn_id, frame_tm);
+}
+
+pub fn notify_video_frame_fetched_for_source(
+    source: VideoSource,
+    display_idx: usize,
+    conn_id: i32,
+    frame_tm: Option<Instant>,
+) {
+    if let Some(notifier) = FRAME_FETCHED_NOTIFIERS
+        .lock()
+        .unwrap()
+        .get(&(source, display_idx))
+    {
         notifier.0.send((conn_id, frame_tm, false)).ok();
     }
 }
 
 // The producer holds the service write lock while queuing video. Piggyback on the
 // dropped frame's acknowledgement instead of re-entering that lock to set an option.
-pub(super) fn request_keyframe(display_idx: usize, conn_id: i32, frame_tm: Instant) {
-    if let Some(notifier) = FRAME_FETCHED_NOTIFIERS.lock().unwrap().get(&display_idx) {
+pub(super) fn request_keyframe(
+    source: VideoSource,
+    display_idx: usize,
+    conn_id: i32,
+    frame_tm: Instant,
+) {
+    if let Some(notifier) = FRAME_FETCHED_NOTIFIERS
+        .lock()
+        .unwrap()
+        .get(&(source, display_idx))
+    {
         if notifier.0.send((conn_id, Some(frame_tm), true)).is_err() {
             log::trace!("Video service closed before keyframe request");
         }
@@ -170,7 +195,7 @@ pub(super) fn request_keyframe(display_idx: usize, conn_id: i32, frame_tm: Insta
 
 #[inline]
 pub fn notify_video_frame_fetched_by_conn_id(conn_id: i32, frame_tm: Option<Instant>) {
-    let vec_display_idx: Vec<usize> = {
+    let vec_display_idx: Vec<DisplayKey> = {
         let display_conn_ids = DISPLAY_CONN_IDS.lock().unwrap();
         display_conn_ids
             .iter()
@@ -192,6 +217,7 @@ pub fn notify_video_frame_fetched_by_conn_id(conn_id: i32, frame_tm: Option<Inst
 }
 
 struct VideoFrameController {
+    source: VideoSource,
     display_idx: usize,
     cur: Instant,
     send_conn_ids: HashSet<i32>,
@@ -199,8 +225,14 @@ struct VideoFrameController {
 }
 
 impl VideoFrameController {
+    #[cfg(test)]
     fn new(display_idx: usize) -> Self {
+        Self::for_source(VideoSource::Monitor, display_idx)
+    }
+
+    fn for_source(source: VideoSource, display_idx: usize) -> Self {
         Self {
+            source,
             display_idx,
             cur: Instant::now(),
             send_conn_ids: HashSet::new(),
@@ -219,7 +251,7 @@ impl VideoFrameController {
             DISPLAY_CONN_IDS
                 .lock()
                 .unwrap()
-                .insert(self.display_idx, self.send_conn_ids.clone());
+                .insert((self.source, self.display_idx), self.send_conn_ids.clone());
         }
     }
 
@@ -234,7 +266,7 @@ impl VideoFrameController {
             match FRAME_FETCHED_NOTIFIERS
                 .lock()
                 .unwrap()
-                .get(&self.display_idx)
+                .get(&(self.source, self.display_idx))
             {
                 Some(notifier) => notifier.1.clone(),
                 None => {
@@ -243,30 +275,20 @@ impl VideoFrameController {
             }
         };
         let mut receiver_guard = receiver.lock().await;
-        match tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
-            Err(_) => {
-                // break if timeout
-                // log::error!("blocking wait frame receiving timeout {}", timeout_millis);
+        let mut consume = |(id, instant, needs_keyframe): FrameFetched| {
+            self.needs_keyframe |= needs_keyframe;
+            if let Some(tm) = instant {
+                log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
             }
-            Ok(Some((id, instant, needs_keyframe))) => {
-                self.needs_keyframe |= needs_keyframe;
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
+            if instant.map_or(true, |tm| tm >= self.cur) && self.send_conn_ids.contains(&id) {
                 fetched_conn_ids.insert(id);
             }
-            Ok(None) => {
-                // this branch would never be reached
-            }
+        };
+        if let Ok(Some(event)) = tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
+            consume(event);
         }
-        while !receiver_guard.is_empty() {
-            if let Some((id, instant, needs_keyframe)) = receiver_guard.recv().await {
-                self.needs_keyframe |= needs_keyframe;
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
-            }
+        while let Ok(event) = receiver_guard.try_recv() {
+            consume(event);
         }
     }
 }
@@ -473,15 +495,19 @@ pub fn get_service_name(source: VideoSource, idx: usize) -> String {
     format!("{}{}", source.service_name_prefix(), idx)
 }
 
-pub fn new(source: VideoSource, idx: usize) -> GenericService {
-    let _ = FRAME_FETCHED_NOTIFIERS
+fn register_frame_notifier(source: VideoSource, idx: usize) {
+    FRAME_FETCHED_NOTIFIERS
         .lock()
         .unwrap()
-        .entry(idx)
+        .entry((source, idx))
         .or_insert_with(|| {
             let (tx, rx) = unbounded_channel();
             (tx, Arc::new(TokioMutex::new(rx)))
         });
+}
+
+pub fn new(source: VideoSource, idx: usize) -> GenericService {
+    register_frame_notifier(source, idx);
     let vs = VideoService {
         sp: GenericService::new(get_service_name(source, idx), true),
         idx,
@@ -625,6 +651,18 @@ impl DerefMut for CapturerInfo {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn cancel_pending_monitor_capture(display_idx: usize) {
+    let cached = MONITOR_DISPLAY_IDS
+        .lock()
+        .unwrap()
+        .get(&display_idx)
+        .copied();
+    if let Some(id) = cached.or_else(|| Display::all().ok()?.get(display_idx).map(Display::id)) {
+        scrap::quartz::cancel_pending_sck_creates_for_display(id);
+    }
+}
+
 fn get_capturer_monitor(
     current: usize,
     portable_service_running: bool,
@@ -701,6 +739,11 @@ fn get_capturer_monitor(
             log::info!("In privacy mode, the peer side cannot watch the screen");
         }
     }
+    #[cfg(target_os = "macos")]
+    MONITOR_DISPLAY_IDS
+        .lock()
+        .unwrap()
+        .insert(current, display.id());
     let capturer = create_capturer(
         capturer_privacy_mode_id,
         display,
@@ -771,7 +814,7 @@ fn get_capturer(
 }
 
 fn run(vs: VideoService) -> ResultType<()> {
-    let mut _raii = Raii::new(vs.idx, vs.sp.name());
+    let mut _raii = Raii::new(vs.source, vs.idx, vs.sp.name());
     // Wayland only support one video capturer for now. It is ok to call ensure_inited() here.
     //
     // ensure_inited() is needed because clear() may be called.
@@ -827,7 +870,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
                 {
-                    // Cancellation is generation-wide. Retry displays that still have subscribers.
+                    // A new viewer may have joined after the last viewer cancelled creation.
                     if sp.ok() {
                         bail!("SWITCH");
                     }
@@ -914,7 +957,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         .set_support_changing_quality(&sp.name(), encoder.support_changing_quality());
     log::info!("initial quality: {quality:?}");
 
-    let mut frame_controller = VideoFrameController::new(display_idx);
+    let mut frame_controller = VideoFrameController::for_source(vs.source, display_idx);
 
     let start = time::Instant::now();
     let mut refresh_limiter = RefreshRateLimiter::new(start);
@@ -969,34 +1012,42 @@ fn run(vs: VideoService) -> ResultType<()> {
             let now = Instant::now();
             let [structural, requested, mut keyframe] =
                 sp.option_flags([OPTION_FORCE_REFRESH, OPTION_REFRESH, OPTION_FORCE_KEYFRAME]);
-            if structural || requested {
+            #[cfg(feature = "vram")]
+            let input_texture = encoder.input_texture();
+            #[cfg(not(feature = "vram"))]
+            let input_texture = false;
+            let can_recover = can_recover_keyframe_without_switch(input_texture, !yuv.is_empty());
+            if structural || requested || (keyframe && !can_recover) {
                 // A screenshot needs a real raw frame. Leave the request pending on
                 // idle desktops until a frame arrives or a full refresh is allowed.
                 let screenshot = SCREENSHOTS
                     .lock()
                     .unwrap()
                     .contains_key(&(vs.source, display_idx));
-                let congested = !screenshot
+                let congested = can_recover
+                    && !screenshot
                     && encoder_warmed_up
                     && encode_fail_counter == 0
                     && VIDEO_QOS.lock().unwrap().congested();
-                let warming_up =
-                    cfg!(target_os = "macos") && !encoder_warmed_up && !encoder.latency_free();
-                if structural || (!warming_up && refresh_limiter.allow_switch(now, congested)) {
+                if structural || refresh_limiter.allow_switch(now, congested) {
                     if vs.source.is_monitor() {
                         try_broadcast_display_changed(&sp, display_idx, &c, true)?;
                     }
                     bail!("SWITCH");
                 }
-                if !screenshot {
+                if !screenshot && can_recover && encoder_warmed_up {
                     sp.set_option_bool(OPTION_REFRESH, false);
-                    if encoder_warmed_up && !keyframe {
+                    if !keyframe {
                         sp.set_option_bool(OPTION_FORCE_KEYFRAME, true);
                         keyframe = true;
                     }
                 }
             }
-            if encoder_warmed_up && keyframe && refresh_limiter.allow_keyframe(now) {
+            if encoder_warmed_up
+                && keyframe
+                && can_recover
+                && refresh_limiter.allow_keyframe(now, encoder.supports_in_place_keyframe())
+            {
                 match request_encoder_keyframe(&mut encoder, &encoder_cfg, quality, use_i444) {
                     Ok(()) => {
                         sp.set_option_bool(OPTION_FORCE_KEYFRAME, false);
@@ -1004,12 +1055,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                         first_frame = true;
                         repeat_encode_counter = 0;
                     }
-                    // Replacement is transactional. Keep the original encoder and retry
-                    // the pending request until a full recovery is allowed.
-                    Err(err) if !refresh_limiter.allow_switch(now, false) => {
+                    Err(err) => {
+                        // Retain the working encoder and let a full switch retry after cooldown.
+                        sp.set_option_bool(OPTION_REFRESH, true);
                         log::trace!("Deferred encoder recovery: {err}");
                     }
-                    Err(err) => return Err(err),
                 }
             }
         }
@@ -1263,11 +1313,16 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
             frame_controller.try_wait_next(&mut fetched_conn_ids, 300);
             // break if all connections have received current frame
-            if fetched_conn_ids.len() >= frame_controller.send_conn_ids.len() {
+            if fetched_conn_ids.len() >= frame_controller.send_conn_ids.len()
+                || sp.is_option_true(OPTION_FORCE_REFRESH)
+            {
                 break;
             }
         }
-        DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
+        DISPLAY_CONN_IDS
+            .lock()
+            .unwrap()
+            .remove(&(vs.source, display_idx));
         if std::mem::take(&mut frame_controller.needs_keyframe) {
             sp.set_option_bool(OPTION_FORCE_KEYFRAME, true);
         }
@@ -1284,16 +1339,18 @@ fn run(vs: VideoService) -> ResultType<()> {
 }
 
 struct Raii {
+    source: VideoSource,
     display_idx: usize,
     name: String,
     try_vram: bool,
 }
 
 impl Raii {
-    fn new(display_idx: usize, name: String) -> Self {
+    fn new(source: VideoSource, display_idx: usize, name: String) -> Self {
         log::info!("new video service: {}", name);
         VIDEO_QOS.lock().unwrap().new_display(name.clone());
         Raii {
+            source,
             display_idx,
             name,
             try_vram: true,
@@ -1311,7 +1368,17 @@ impl Drop for Raii {
         #[cfg(feature = "vram")]
         Encoder::update(scrap::codec::EncodingUpdate::Check);
         VIDEO_QOS.lock().unwrap().remove_display(&self.name);
-        DISPLAY_CONN_IDS.lock().unwrap().remove(&self.display_idx);
+        DISPLAY_CONN_IDS
+            .lock()
+            .unwrap()
+            .remove(&(self.source, self.display_idx));
+        #[cfg(target_os = "macos")]
+        if self.source.is_monitor() {
+            MONITOR_DISPLAY_IDS
+                .lock()
+                .unwrap()
+                .remove(&self.display_idx);
+        }
     }
 }
 
@@ -1321,8 +1388,10 @@ fn request_encoder_keyframe(
     quality: f32,
     use_i444: bool,
 ) -> ResultType<()> {
-    // The software and texture backends have no force-IDR API. Keep the capturer,
-    // recorder and current quality, replacing only their encoder instance.
+    if encoder.supports_in_place_keyframe() {
+        return encoder.request_keyframe();
+    }
+    // Keep the capturer, recorder and current quality, replacing only the encoder.
     let mut next = config.clone();
     match &mut next {
         #[cfg(feature = "hwcodec")]
@@ -1543,8 +1612,12 @@ fn check_privacy_mode_changed(
 
 #[inline]
 fn refresh_allowed(unfed: bool, warmed_up: bool, latency_free: bool) -> bool {
-    // Only VideoToolbox has been seen to need this; other platforms keep refreshing as before.
-    !cfg!(target_os = "macos") || unfed || warmed_up || latency_free
+    let warming_up = cfg!(target_os = "macos") && !unfed && !warmed_up && !latency_free;
+    !warming_up
+}
+
+fn can_recover_keyframe_without_switch(input_texture: bool, has_cached_yuv: bool) -> bool {
+    !input_texture && has_cached_yuv
 }
 
 #[inline]
@@ -1850,11 +1923,78 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 #[cfg(test)]
 mod tests {
     use super::{
-        build_mac_capture_failure_message, classify_mac_capture_failure, message, refresh_allowed,
-        MacCaptureFailureKind, MacCaptureFailureNotifier, MAC_ERR_TITLE_CAPTURE_FAILED,
-        MAC_ERR_TITLE_SCREEN_RECORDING, MAC_ERR_TITLE_SERVICE_OUTDATED,
+        build_mac_capture_failure_message, can_recover_keyframe_without_switch,
+        classify_mac_capture_failure, message, notify_video_frame_fetched, refresh_allowed,
+        register_frame_notifier, request_keyframe, MacCaptureFailureKind,
+        MacCaptureFailureNotifier, RefreshRateLimiter, VideoFrameController, VideoSource,
+        FRAME_FETCHED_NOTIFIERS, MAC_ERR_TITLE_CAPTURE_FAILED, MAC_ERR_TITLE_SCREEN_RECORDING,
+        MAC_ERR_TITLE_SERVICE_OUTDATED,
     };
-    use std::collections::HashSet;
+    use std::{
+        collections::HashSet,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn stale_fetch_cannot_release_a_new_frame_but_still_requests_recovery() {
+        let source = VideoSource::Monitor;
+        let idx = 711;
+        register_frame_notifier(source, idx);
+        let mut controller = VideoFrameController::for_source(source, idx);
+        controller.send_conn_ids.insert(17);
+        let mut fetched = HashSet::new();
+        let stale = controller.cur - Duration::from_millis(1);
+        notify_video_frame_fetched(idx, 17, Some(stale));
+        request_keyframe(source, idx, 17, stale);
+        controller.try_wait_next(&mut fetched, 50);
+        assert!(fetched.is_empty());
+        assert!(controller.needs_keyframe);
+        notify_video_frame_fetched(idx, 17, Some(controller.cur));
+        controller.try_wait_next(&mut fetched, 50);
+        assert!(fetched.contains(&17));
+        FRAME_FETCHED_NOTIFIERS
+            .lock()
+            .unwrap()
+            .remove(&(source, idx));
+    }
+
+    #[test]
+    fn camera_zero_cannot_consume_monitor_zero_overflow() {
+        use VideoSource::{Camera, Monitor};
+        register_frame_notifier(Monitor, 0);
+        register_frame_notifier(Camera, 0);
+        let mut monitor = VideoFrameController::for_source(Monitor, 0);
+        let mut camera = VideoFrameController::for_source(Camera, 0);
+        monitor.send_conn_ids.insert(18);
+        camera.send_conn_ids.insert(18);
+        request_keyframe(Monitor, 0, 18, Instant::now());
+        let mut fetched = HashSet::new();
+        camera.try_wait_next(&mut fetched, 5);
+        assert!(fetched.is_empty() && !camera.needs_keyframe);
+        monitor.try_wait_next(&mut fetched, 50);
+        assert!(fetched.contains(&18) && monitor.needs_keyframe);
+        let mut notifiers = FRAME_FETCHED_NOTIFIERS.lock().unwrap();
+        notifiers.remove(&(Camera, 0));
+        notifiers.remove(&(Monitor, 0));
+    }
+
+    #[test]
+    fn stalled_unfed_capture_can_switch_after_cooldown() {
+        let start = Instant::now();
+        let mut limiter = RefreshRateLimiter::new(start);
+        assert!(!can_recover_keyframe_without_switch(false, false));
+        assert!(
+            refresh_allowed(true, false, false)
+                && limiter.allow_switch(start + Duration::from_secs(2), false)
+        );
+    }
+
+    #[test]
+    fn texture_encoders_need_a_fresh_capture_on_static_desktops() {
+        assert!(!can_recover_keyframe_without_switch(true, false));
+        assert!(!can_recover_keyframe_without_switch(true, true));
+        assert!(can_recover_keyframe_without_switch(false, true));
+    }
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {

@@ -1,5 +1,5 @@
 pub use self::capturer::{
-    cancel_pending_sck_creates, has_active_cg_capturers, is_sck_supported,
+    cancel_pending_sck_creates_for_display, has_active_cg_capturers, is_sck_supported,
     request_cg_capturers_upgrade_to_sck, set_best_effort_excluded_pids, set_cg_fallback_hook,
     set_excluded_window_ids, Capturer,
 };

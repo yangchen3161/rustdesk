@@ -4,7 +4,6 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
 };
 
 use block::{Block, ConcreteBlock};
@@ -18,8 +17,8 @@ use super::frame::Frame;
 extern "C" {
     fn ScrapSckIsSupported() -> bool;
     fn ScrapSckHasStrictExcludedWindows() -> bool;
-    fn ScrapSckCancelPendingCreates();
-    fn ScrapSckCreateCancelGeneration() -> u64;
+    fn ScrapSckCancelPendingCreatesForDisplay(display_id: u32);
+    fn ScrapSckCreateCancelGenerationForDisplay(display_id: u32) -> u64;
     fn ScrapCGDisplayCopyBGRA(
         display_id: u32,
         width: usize,
@@ -45,8 +44,8 @@ static CG_UPGRADE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static CG_FALLBACK_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
 static CG_EXCLUSION_GATE: Mutex<()> = Mutex::new(());
 
-pub fn cancel_pending_sck_creates() {
-    unsafe { ScrapSckCancelPendingCreates() }
+pub fn cancel_pending_sck_creates_for_display(display_id: u32) {
+    unsafe { ScrapSckCancelPendingCreatesForDisplay(display_id) }
 }
 
 pub fn is_sck_supported() -> bool {
@@ -123,29 +122,24 @@ extern "C" fn sck_stop_trampoline(user_data: *mut c_void) {
 struct CgCapture(u64);
 
 impl CgCapture {
-    fn begin() -> Result<Self, CGError> {
+    fn begin(display_id: u32, generation: u64) -> Result<Self, CGError> {
         // Serialize registration with the check + publication of non-empty exclusions.
         // Never call into the main queue while holding either Rust mutex.
         let capture = {
             let _gate = CG_EXCLUSION_GATE.lock().unwrap();
-            let generation = CG_UPGRADE_GENERATION.load(Ordering::Acquire);
+            if unsafe { ScrapSckCreateCancelGenerationForDisplay(display_id) } != generation {
+                return Err(CGError::InvalidConnection);
+            }
+            if unsafe { ScrapSckHasStrictExcludedWindows() } {
+                return Err(CGError::InvalidOperation);
+            }
+            let upgrade = CG_UPGRADE_GENERATION.load(Ordering::Acquire);
             ACTIVE_CG_CAPTURERS.fetch_add(1, Ordering::AcqRel);
-            Self(generation)
+            Self(upgrade)
         };
         let hook = *CG_FALLBACK_HOOK.lock().unwrap();
-        if let Some(downgrade) = hook {
-            downgrade();
-            // The hook applies Gamma synchronously but clears the strict IDs on its
-            // exclusion queue. Never start CG if the downgrade failed or is unconfirmed.
-            for _ in 0..10 {
-                if !unsafe { ScrapSckHasStrictExcludedWindows() } {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        if unsafe { ScrapSckHasStrictExcludedWindows() } {
-            return Err(CGError::InvalidOperation);
+        if let Some(hook) = hook {
+            hook();
         }
         Ok(capture)
     }
@@ -196,8 +190,8 @@ impl Capturer {
 
         // Prefer ScreenCaptureKit (SCStream) on macOS 12.3+ for BGRA capture so privacy
         // wallpaper windows can be natively excluded via SCContentFilter(excludingWindows:).
+        let generation = unsafe { ScrapSckCreateCancelGenerationForDisplay(display.id()) };
         if matches!(format, PixelFormat::Argb8888) && is_sck_supported() {
-            let generation = unsafe { ScrapSckCreateCancelGeneration() };
             let h = handler_arc.clone();
             let ctx = Box::into_raw(Box::new(SckCallbackContext {
                 handler: Box::new(move |frame| h(frame)),
@@ -227,13 +221,13 @@ impl Capturer {
             unsafe {
                 drop(Box::from_raw(ctx));
             }
-            if unsafe { ScrapSckCreateCancelGeneration() } != generation {
+            if unsafe { ScrapSckCreateCancelGenerationForDisplay(display.id()) } != generation {
                 return Err(CGError::InvalidConnection);
             }
         }
 
         // Fallback: legacy CGDisplayStream (macOS < 12.3 or prelogin/SCStream failure).
-        let capture = CgCapture::begin()?;
+        let capture = CgCapture::begin(display.id(), generation)?;
         let stopped = Arc::new(AtomicBool::new(false));
         let cg_stopped = Arc::new(Mutex::new(false));
         let cloned_cg_stopped = cg_stopped.clone();
@@ -404,5 +398,22 @@ impl Drop for Capturer {
             }
             CapturerBackend::Image(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_display_cannot_fall_back_to_cg_or_cancel_another_display() {
+        let generation = |id| unsafe { ScrapSckCreateCancelGenerationForDisplay(id) };
+        let (first, second) = (generation(101), generation(102));
+        cancel_pending_sck_creates_for_display(101);
+        assert!(matches!(
+            CgCapture::begin(101, first),
+            Err(CGError::InvalidConnection)
+        ));
+        assert_eq!(generation(102), second);
     }
 }

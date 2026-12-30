@@ -168,6 +168,10 @@ impl Display {
         self.inner.id().to_string()
     }
 
+    pub fn id(&self) -> u32 {
+        self.inner.id()
+    }
+
     pub fn is_online(&self) -> bool {
         self.inner.is_online()
     }

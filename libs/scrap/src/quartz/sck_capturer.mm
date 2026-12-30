@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 #if !__has_feature(objc_arc)
@@ -111,8 +112,8 @@ struct SckCapturerBox {
 };
 
 static std::timed_mutex g_sckUpdateMutex;
-static std::atomic<uint64_t> g_sckCreateCancelGen{0};
 static std::mutex g_sckStateMutex;
+static std::unordered_map<uint32_t, uint64_t> g_sckDisplayCancelGen;
 static std::vector<uint32_t> g_excludedWindowIDs;
 // Best-effort excluded process IDs (e.g. host `--cm` status bar window). Kept
 // strictly separate from fail-closed Privacy Wallpaper `g_excludedWindowIDs` so
@@ -130,26 +131,37 @@ static dispatch_queue_t GetSckBestEffortQueue() {
     return queue;
 }
 
-static bool CreateCancelled(uint64_t createGen) {
-    return g_sckCreateCancelGen.load(std::memory_order_acquire) != createGen;
+struct SckCreateGeneration {
+    uint32_t displayId;
+    uint64_t generation;
+};
+
+static uint64_t GenerationForDisplayLocked(uint32_t displayId) {
+    const auto it = g_sckDisplayCancelGen.find(displayId);
+    return it == g_sckDisplayCancelGen.end() ? 0 : it->second;
+}
+
+static bool CreateCancelledForDisplay(const SckCreateGeneration &createGen) {
+    std::lock_guard<std::mutex> lock(g_sckStateMutex);
+    return GenerationForDisplayLocked(createGen.displayId) != createGen.generation;
 }
 
 static bool WaitForSck(dispatch_semaphore_t sem, int64_t timeoutMs,
-                       const uint64_t *createGen = nullptr) {
+                       const SckCreateGeneration *createGen = nullptr) {
     if (!createGen) {
         return dispatch_semaphore_wait(
             sem, dispatch_time(DISPATCH_TIME_NOW, timeoutMs * NSEC_PER_MSEC)) == 0;
     }
     using namespace std::chrono;
     const auto deadline = steady_clock::now() + milliseconds(timeoutMs);
-    while (!CreateCancelled(*createGen)) {
+    while (!CreateCancelledForDisplay(*createGen)) {
         const auto left = duration_cast<nanoseconds>(deadline - steady_clock::now());
         if (left <= nanoseconds::zero()) {
             return false;
         }
         const auto slice = std::min(left, nanoseconds(milliseconds(25)));
         if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, slice.count())) == 0) {
-            return !CreateCancelled(*createGen);
+            return !CreateCancelledForDisplay(*createGen);
         }
     }
     return false;
@@ -205,9 +217,9 @@ static void AbortAndStopSckBox(const std::shared_ptr<SckCapturerBox> &box) {
     }
 }
 
-static id FetchShareableContentSync(int64_t timeoutMs, const uint64_t *createGen = nullptr) {
+static id FetchShareableContentSync(int64_t timeoutMs, const SckCreateGeneration *createGen = nullptr) {
     const auto &sck = GetSckSymbols();
-    if (!sck.supported || (createGen && CreateCancelled(*createGen))) {
+    if (!sck.supported || (createGen && CreateCancelledForDisplay(*createGen))) {
         return nil;
     }
     if ([NSThread isMainThread]) {
@@ -316,7 +328,7 @@ static id BuildContentFilter(id scDisplay, NSArray *excludedWindows) {
 // immediately emits a fresh post-exclusion frame even on a completely static desktop.
 // Caller must hold box.stream_op_mutex.
 static void NudgeSckStreamFrameLocked(id streamObj, const SckCapturerBox &box,
-                                      const uint64_t *createGen = nullptr) {
+                                      const SckCreateGeneration *createGen = nullptr) {
     if (!box.alive.load(std::memory_order_acquire) ||
         box.stopped.load(std::memory_order_acquire)) {
         return;
@@ -560,12 +572,14 @@ extern "C" bool ScrapSckHasStrictExcludedWindows(void) {
     return !g_excludedWindowIDs.empty();
 }
 
-extern "C" void ScrapSckCancelPendingCreates(void) {
-    g_sckCreateCancelGen.fetch_add(1, std::memory_order_acq_rel);
+extern "C" void ScrapSckCancelPendingCreatesForDisplay(uint32_t displayId) {
+    std::lock_guard<std::mutex> lock(g_sckStateMutex);
+    ++g_sckDisplayCancelGen[displayId];
 }
 
-extern "C" uint64_t ScrapSckCreateCancelGeneration(void) {
-    return g_sckCreateCancelGen.load(std::memory_order_acquire);
+extern "C" uint64_t ScrapSckCreateCancelGenerationForDisplay(uint32_t displayId) {
+    std::lock_guard<std::mutex> lock(g_sckStateMutex);
+    return GenerationForDisplayLocked(displayId);
 }
 
 // Some macOS sessions reject both stream APIs. Resolve this legacy API at runtime
@@ -603,7 +617,8 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                                         ScrapSckFrameCallback frame_cb,
                                         ScrapSckStopCallback stop_cb,
                                         void *user_data) {
-    const uint64_t createGen = g_sckCreateCancelGen.load(std::memory_order_acquire);
+    const SckCreateGeneration createGen{
+        display_id, ScrapSckCreateCancelGenerationForDisplay(display_id)};
     const auto &sck = GetSckSymbols();
     if (!sck.supported || width == 0 || height == 0 || frame_cb == nullptr) {
         return nullptr;
@@ -614,7 +629,7 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
     if (@available(macOS 12.3, *)) {
         @autoreleasepool {
             id content = FetchShareableContentSync(500, &createGen);
-            if (!content || CreateCancelled(createGen)) {
+            if (!content || CreateCancelledForDisplay(createGen)) {
                 return nullptr;
             }
             id scDisplay = FindDisplayInContent(content, display_id);
@@ -638,7 +653,7 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                 return nullptr;
             }
             id filter = BuildContentFilter(scDisplay, excludedWindows);
-            if (!filter || CreateCancelled(createGen)) {
+            if (!filter || CreateCancelledForDisplay(createGen)) {
                 return nullptr;
             }
 
@@ -669,7 +684,7 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                 initWithFilter:(SCContentFilter *)filter
                  configuration:cfg
                       delegate:box->delegate];
-            if (!stream || CreateCancelled(createGen)) {
+            if (!stream || CreateCancelledForDisplay(createGen)) {
                 return nullptr;
             }
             NSError *addErr = nil;
@@ -694,7 +709,7 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                 }
                 dispatch_semaphore_signal(startSem);
             }];
-            if (!WaitForSck(startSem, 600, &createGen) || !startedOk || CreateCancelled(createGen)) {
+            if (!WaitForSck(startSem, 600, &createGen) || !startedOk || CreateCancelledForDisplay(createGen)) {
                 AbortAndStopSckBox(box);
                 return nullptr;
             }
@@ -707,9 +722,9 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
             {
                 std::unique_lock<std::timed_mutex> updateLock(g_sckUpdateMutex, std::defer_lock);
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
-                while (!CreateCancelled(createGen) && std::chrono::steady_clock::now() < deadline &&
+                while (!CreateCancelledForDisplay(createGen) && std::chrono::steady_clock::now() < deadline &&
                        !updateLock.try_lock_for(std::chrono::milliseconds(25))) {}
-                if (!updateLock.owns_lock() || CreateCancelled(createGen)) {
+                if (!updateLock.owns_lock() || CreateCancelledForDisplay(createGen)) {
                     if (updateLock.owns_lock()) {
                         updateLock.unlock();
                     }
@@ -741,7 +756,7 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                         }
                     }
                     id refreshedContent = FetchShareableContentSync(400, &createGen);
-                    if (CreateCancelled(createGen)) {
+                    if (CreateCancelledForDisplay(createGen)) {
                         updateLock.unlock();
                         AbortAndStopSckBox(box);
                         return nullptr;
@@ -815,7 +830,7 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                         }
                     }
                 }
-                if (box->stopped.load(std::memory_order_acquire) || CreateCancelled(createGen)) {
+                if (box->stopped.load(std::memory_order_acquire) || CreateCancelledForDisplay(createGen)) {
                     updateLock.unlock();
                     AbortAndStopSckBox(box);
                     return nullptr;
@@ -825,7 +840,7 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                     // best-effort PID drift while allocating the retry gen
                     // under g_sckStateMutex to eliminate startup TOCTOU races.
                     std::unique_lock<std::mutex> lock(g_sckStateMutex);
-                    if (CreateCancelled(createGen)) {
+                    if (GenerationForDisplayLocked(display_id) != createGen.generation) {
                         lock.unlock();
                         updateLock.unlock();
                         AbortAndStopSckBox(box);
@@ -865,7 +880,7 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                 }
             }
 
-            if (CreateCancelled(createGen)) {
+            if (CreateCancelledForDisplay(createGen)) {
                 AbortAndStopSckBox(box);
                 return nullptr;
             }
@@ -978,7 +993,7 @@ extern "C" bool ScrapSckSetExcludedWindowIDs(const uint32_t *window_ids, uint32_
 
     if (@available(macOS 12.3, *)) {
         @autoreleasepool {
-            id content = FetchShareableContentSync(2000);
+            id content = FetchShareableContentSync(500);
             if (!content) {
                 return false;
             }
@@ -1034,8 +1049,7 @@ extern "C" bool ScrapSckSetExcludedWindowIDs(const uint32_t *window_ids, uint32_
                               ok = (error == nil);
                               dispatch_semaphore_signal(sem);
                           }];
-                dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC);
-                if (dispatch_semaphore_wait(sem, deadline) != 0 || !ok) {
+                if (!WaitForSck(sem, 400) || !ok) {
                     if (box->alive.load(std::memory_order_acquire) &&
                         !box->stopped.load(std::memory_order_acquire)) {
                         allOk = false;

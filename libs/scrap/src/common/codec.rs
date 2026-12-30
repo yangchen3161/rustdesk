@@ -68,6 +68,10 @@ pub trait EncoderApi {
         Ok(())
     }
 
+    fn supports_in_place_keyframe(&self) -> bool {
+        false
+    }
+
     fn yuvfmt(&self) -> EncodeYuvFormat;
 
     #[cfg(feature = "vram")]
