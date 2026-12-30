@@ -391,7 +391,17 @@ static void Divider(NSView *parent, CGFloat y, CGFloat width) {
         Divider(surface, h-62, w);
         [self button:@"全部断开" in:surface frame:NSMakeRect(w-109, h-47, 93, 32) action:@selector(disconnectAll:)];
     }
-    if (!self.panel.visible) [self.panel orderFrontRegardless];
+    if (!self.panel.visible) {
+        [self.panel orderFrontRegardless];
+        // Ask the host to refresh its window snapshot after WindowServer sees the panel.
+        // This one-shot Status must not update the model or rearm the polling timer.
+        kapi_tray_poll_cb poll = self.pollCb;
+        dispatch_async(self.rpcQueue, ^{
+            @autoreleasepool {
+                kapi_tray_free_string(poll());
+            }
+        });
+    }
 }
 
 - (void)handleOpen:(id)sender {

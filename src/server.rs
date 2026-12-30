@@ -244,6 +244,8 @@ impl LiveConnMeta {
         if let Some(meta) = LIVE_CONN_META.lock().unwrap().get_mut(&id) {
             meta.ever_authed = true;
         }
+        #[cfg(target_os = "macos")]
+        native_host::note_session_activity();
     }
 
     fn mark_closing(id: i32) {
@@ -293,6 +295,12 @@ impl<'a> LiveConnection<'a> {
                     .as_secs(),
             },
         );
+        #[cfg(target_os = "macos")]
+        {
+            drop(live);
+            drop(host);
+            native_host::note_session_activity();
+        }
         Ok((Self { id, server, stop }, unauthorized))
     }
 }
@@ -2163,6 +2171,9 @@ mod windows_gui_startup_tests {
 }
 
 #[cfg(target_os = "macos")]
+pub use native_host::set_best_effort_excluded_pids_for_source;
+
+#[cfg(target_os = "macos")]
 pub mod native_host {
     use super::{
         audio_service, count_remote_video_sessions, disconnect_all_remote_sessions,
@@ -2206,11 +2217,11 @@ pub mod native_host {
     };
     use serde_json::{json, Value};
     use std::{
-        collections::HashMap,
+        collections::{BTreeMap, HashMap},
         os::unix::net::UnixStream as StdUnixStream,
         path::Path,
         sync::{
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
             Arc, Mutex,
         },
         time::Duration,
@@ -2222,8 +2233,50 @@ pub mod native_host {
     static LOCAL_CONFIG_MUTATED: AtomicBool = AtomicBool::new(false);
     static ROOT_SYNC_NOTIFY: Notify = Notify::const_new();
     static ROOT_IMPORT: Mutex<()> = Mutex::new(());
+    static CAPTURE_EXCLUSIONS: Mutex<BTreeMap<&'static str, Vec<i32>>> =
+        Mutex::new(BTreeMap::new());
     static TRAY_EXCLUDED_PIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
-    static CM_EXCLUDED_PIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    static SESSION_ACTIVITY_GEN: AtomicU64 = AtomicU64::new(0);
+    static LAST_TRAY_EXCLUSION_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+    static TRAY_POST_SHOW_PENDING: AtomicBool = AtomicBool::new(false);
+
+    fn update_capture_exclusions(
+        sources: &mut BTreeMap<&'static str, Vec<i32>>,
+        source: &'static str,
+        pids: &[i32],
+    ) -> Vec<i32> {
+        if pids.is_empty() {
+            sources.remove(source);
+        } else {
+            sources.insert(source, pids.to_vec());
+        }
+        let mut merged: Vec<_> = sources
+            .values()
+            .flatten()
+            .copied()
+            .filter(|&pid| pid > 0)
+            .collect();
+        merged.sort_unstable();
+        merged.dedup();
+        merged
+    }
+
+    pub fn set_best_effort_excluded_pids_for_source(source: &'static str, pids: &[i32]) {
+        // Serialize publication too. SCK replaces the whole list and schedules its filter work
+        // asynchronously, even for unchanged PIDs whose windows have just appeared.
+        let mut sources = CAPTURE_EXCLUSIONS.lock().unwrap();
+        let merged = update_capture_exclusions(&mut sources, source, pids);
+        scrap::quartz::set_best_effort_excluded_pids(&merged);
+    }
+
+    pub(super) fn note_session_activity() {
+        SESSION_ACTIVITY_GEN.fetch_add(1, Ordering::Release);
+        let mut tray = TRAY_EXCLUDED_PIDS.lock().unwrap();
+        if !tray.is_empty() {
+            update_tray_pids(&mut tray, None);
+            set_best_effort_excluded_pids_for_source("tray", &tray);
+        }
+    }
 
     fn is_sibling_tray(host: &Path, peer: &Path) -> bool {
         host.parent()
@@ -2256,21 +2309,31 @@ pub mod native_host {
         previous != pids.len()
     }
 
-    // ScreenCaptureKit replaces the entire PID list. On integration, CM register/drop
-    // can publish through refresh_capture_exclusions(None, Some(&pids)) as well.
-    pub(crate) fn refresh_capture_exclusions(peer: Option<i32>, cm_snapshot: Option<&[i32]>) {
-        let candidate = peer.and_then(tray_peer_pid);
-        let mut tray = TRAY_EXCLUDED_PIDS.lock().unwrap();
-        if !update_tray_pids(&mut tray, candidate) && cm_snapshot.is_none() {
+    fn register_tray_peer_if_matching(pid: i32) {
+        let Some(candidate) = tray_peer_pid(pid) else {
             return;
+        };
+        let active = !LIVE_CONN_META.lock().unwrap().is_empty();
+        refresh_tray_exclusions(Some(candidate), active);
+    }
+
+    fn refresh_tray_exclusions(candidate: Option<i32>, active: bool) -> bool {
+        let mut tray = TRAY_EXCLUDED_PIDS.lock().unwrap();
+        let changed = update_tray_pids(&mut tray, candidate);
+        let mut refresh = changed;
+        if candidate.is_some() && active {
+            let generation = SESSION_ACTIVITY_GEN.load(Ordering::Acquire);
+            let advanced = generation > LAST_TRAY_EXCLUSION_SESSION_GEN.load(Ordering::Relaxed);
+            // The first Status may be the very response that causes AppKit to create the panel.
+            // Also refresh on the following post-orderFront RPC, then leave timer polls alone.
+            let pending = TRAY_POST_SHOW_PENDING.swap(advanced || changed, Ordering::Relaxed);
+            refresh |= advanced || pending;
+            LAST_TRAY_EXCLUSION_SESSION_GEN.store(generation, Ordering::Relaxed);
         }
-        let mut cm = CM_EXCLUDED_PIDS.lock().unwrap();
-        if let Some(snapshot) = cm_snapshot {
-            cm.clear();
-            cm.extend_from_slice(snapshot);
+        if refresh {
+            set_best_effort_excluded_pids_for_source("tray", &tray);
         }
-        let pids: Vec<_> = tray.iter().chain(cm.iter()).copied().collect();
-        scrap::quartz::set_best_effort_excluded_pids(&pids);
+        refresh
     }
 
     // Serialize only the first edit against a late root snapshot. Once the
@@ -2320,7 +2383,6 @@ pub mod native_host {
                 bail!("disconnect {target} failed: {message}")
             }
             Ok(_) => bail!("XPC disconnect {target} failed: unexpected reply"),
-            Err(_) if conn_id.is_none() && crate::common::is_server_running() => Ok(()),
             Err(err) => bail!("XPC disconnect {target} failed: {err}"),
         }
     }
@@ -2332,8 +2394,7 @@ pub mod native_host {
         {
             let mut pids = TRAY_EXCLUDED_PIDS.lock().unwrap();
             pids.clear();
-            CM_EXCLUDED_PIDS.lock().unwrap().clear();
-            scrap::quartz::set_best_effort_excluded_pids(&[]);
+            set_best_effort_excluded_pids_for_source("tray", &[]);
         }
         crate::platform::macos::stop_macos_main_runloop();
     }
@@ -2379,7 +2440,7 @@ pub mod native_host {
             if !self.authorize(peer) {
                 return Err("unauthorized agent peer".into());
             }
-            refresh_capture_exclusions(Some(peer.pid), None);
+            register_tray_peer_if_matching(peer.pid);
             let agent_pid = std::process::id();
             let response = match req {
                 XpcRpcRequest::Ping => XpcRpcResponse::Pong { agent_pid },
@@ -2443,15 +2504,22 @@ pub mod native_host {
         }
     }
 
-    pub fn agent_xpc_required() -> bool {
-        if std::env::var_os("XPC_SERVICE_NAME").is_some() {
-            return true;
-        }
-        if std::env::var_os("KAPIDESK_ALLOW_NO_XPC").as_deref() == Some("1".as_ref()) {
+    fn is_agent_xpc_required(
+        allow_no_xpc: &str,
+        xpc_service_name: &str,
+        agent_mach_override: &str,
+        exe_path: Option<&Path>,
+    ) -> bool {
+        if ["1", "true", "yes"]
+            .iter()
+            .any(|value| allow_no_xpc.trim().eq_ignore_ascii_case(value))
+        {
             return false;
         }
-        std::env::var_os(ENV_AGENT_MACH_SERVICE).is_some()
-            || std::env::current_exe().is_ok_and(|exe| {
+        let name = xpc_service_name.trim();
+        (!name.is_empty() && name != "0" && !name.starts_with("application."))
+            || !agent_mach_override.trim().is_empty()
+            || exe_path.is_some_and(|exe| {
                 exe.starts_with("/Applications")
                     && exe
                         .parent()
@@ -2460,10 +2528,19 @@ pub mod native_host {
             })
     }
 
+    pub fn agent_xpc_required() -> bool {
+        is_agent_xpc_required(
+            &std::env::var("KAPIDESK_ALLOW_NO_XPC").unwrap_or_default(),
+            &std::env::var("XPC_SERVICE_NAME").unwrap_or_default(),
+            &std::env::var(ENV_AGENT_MACH_SERVICE).unwrap_or_default(),
+            std::env::current_exe().ok().as_deref(),
+        )
+    }
+
     pub async fn wait_for_xpc_invalidation(xpc: Arc<XpcMachServer>) {
         while xpc.is_alive() {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            refresh_capture_exclusions(None, None);
+            refresh_tray_exclusions(None, false);
         }
     }
 
@@ -3063,6 +3140,45 @@ pub mod native_host {
         use kapidesk_xpc::{open_ipc_stream_endpoint, send_rpc_endpoint};
 
         #[test]
+        fn capture_exclusions_merge_and_clear_sources_independently() {
+            let mut sources = BTreeMap::new();
+            let mut update =
+                |source, pids: &[i32]| update_capture_exclusions(&mut sources, source, pids);
+            assert_eq!(update("tray", &[9, 3, 9]), [3, 9]);
+            assert_eq!(update("cm", &[7, 3]), [3, 7, 9]);
+            assert_eq!(update("tray", &[5]), [3, 5, 7]);
+            assert_eq!(update("cm", &[11, 7, 7]), [5, 7, 11]);
+            assert_eq!(update("tray", &[]), [7, 11]);
+            assert!(update("cm", &[]).is_empty());
+        }
+
+        #[test]
+        fn session_activity_refreshes_an_unchanged_tray_pid_after_panel_ordering() {
+            if host_session_tests::run_isolated(
+                "server::native_host::tests::session_activity_refreshes_an_unchanged_tray_pid_after_panel_ordering",
+            ) {
+                return;
+            }
+            let pid = Some(std::process::id() as i32);
+            assert!(refresh_tray_exclusions(pid, false));
+            assert!(!refresh_tray_exclusions(pid, false));
+
+            let host = new_for_test();
+            let addr = "192.0.2.19:4321".parse().unwrap();
+            let (live, _slot) = LiveConnection::register(&host, addr, "direct").unwrap();
+            assert!(refresh_tray_exclusions(pid, true));
+            assert!(!refresh_tray_exclusions(None, false)); // watchdog prune
+            assert!(refresh_tray_exclusions(pid, true)); // panel now visible
+            assert!(!refresh_tray_exclusions(pid, true)); // periodic Status
+            host.write().unwrap().add_monitor_connection(
+                crate::server::ConnInner::new(live.id, None, None),
+                &vec![],
+                0,
+            );
+            assert!(refresh_tray_exclusions(pid, true));
+        }
+
+        #[test]
         fn tray_exclusions_deduplicate_and_prune_exited_pids() {
             let host = Path::new("/Applications/KapiDesk.app/Contents/MacOS/kapidesk-server");
             assert!(is_sibling_tray(host, &host.with_file_name("kapidesk-tray")));
@@ -3087,6 +3203,24 @@ pub mod native_host {
             assert!(child.wait().unwrap().success());
             assert!(update_tray_pids(&mut pids, None));
             assert!(pids.is_empty());
+        }
+
+        #[test]
+        fn xpc_requirement_distinguishes_launch_agents_from_terminal_shells() {
+            let installed = Some(Path::new(
+                "/Applications/KapiDesk.app/Contents/MacOS/kapidesk-server",
+            ));
+            let dev = Some(Path::new("/tmp/debug/kapidesk-server"));
+            let label = "com.carriez.RustDesk_server";
+            for allow in ["1", " TRUE ", "Yes"] {
+                assert!(!is_agent_xpc_required(allow, label, "override", installed));
+            }
+            for shell in ["0", "application.com.apple.Terminal.123", "  "] {
+                assert!(!is_agent_xpc_required("", shell, "  ", dev));
+            }
+            assert!(is_agent_xpc_required("", label, "", dev));
+            assert!(is_agent_xpc_required("", "0", "", installed));
+            assert!(is_agent_xpc_required("false", "", "test.agent", dev));
         }
 
         #[tokio::test]
@@ -3179,7 +3313,12 @@ pub mod native_host {
             assert!(local.stop.try_recv().is_err());
             drop((local, _slot));
             crate::common::set_server_running(true);
-            finish_host_disconnect(None, offline()).unwrap();
+            assert_eq!(
+                finish_host_disconnect(None, offline())
+                    .unwrap_err()
+                    .to_string(),
+                "XPC disconnect all sessions failed: timeout"
+            );
             assert!(finish_host_disconnect(None, rejected()).is_err());
             assert!(finish_host_disconnect(Some(42), offline()).is_err());
         }

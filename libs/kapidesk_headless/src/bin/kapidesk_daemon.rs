@@ -433,27 +433,40 @@ fn bootout_and_bootstrap_user_agent(uid: u32, label: &str, plist_path: &str) {
     }
 }
 
+fn loginwindow_launchctl(args: &[&str]) -> bool {
+    Command::new("/bin/launchctl")
+        .args(args)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn reload_loginwindow_agent_plist(plist: &str) {
+    if !Path::new(plist).is_file() || is_stop_service_enabled_for_home("/var/root") {
+        return;
+    }
+    let target = format!("user/0/{}", plists::AGENT_LABEL);
+    loginwindow_launchctl(&["enable", &target]);
+    loginwindow_launchctl(&["enable", &format!("system/{}", plists::AGENT_LABEL)]);
+    // A successful bootstrap already starts the job. Only kick an existing job as a fallback.
+    if !loginwindow_launchctl(&["bootstrap", "loginwindow", plist])
+        && !loginwindow_launchctl(&["load", "-S", "LoginWindow", plist])
+        && !loginwindow_launchctl(&["kickstart", "-k", &target])
+    {
+        log::warn!("[watchdog] could not start the LoginWindow LaunchAgent");
+    }
+}
+
 fn reload_loginwindow_agent(bundle: &Path) {
-    let launchctl = |args: &[&str]| {
-        Command::new("/bin/launchctl")
-            .args(args)
-            .status()
-            .is_ok_and(|status| status.success())
-    };
     let target = format!("user/0/{}", plists::AGENT_LABEL);
     let plist = plists::AGENT_PLIST_PATH;
-    if !launchctl(&["bootout", &target]) {
-        launchctl(&["unload", "-S", "LoginWindow", plist]);
+    if !loginwindow_launchctl(&["bootout", &target]) {
+        loginwindow_launchctl(&["unload", "-S", "LoginWindow", plist]);
     }
     let legacy = bundle.join("Contents/MacOS/kapidesk-agent");
     if let Some(pid) = power::find_user_proc_by_exact_path(0, &legacy) {
         terminate_hung_loginwindow_agent(pid, &legacy);
     }
-    if !launchctl(&["load", "-S", "LoginWindow", plist])
-        && !launchctl(&["bootstrap", "loginwindow", plist])
-    {
-        log::warn!("[migration] could not reload the LoginWindow LaunchAgent");
-    }
+    reload_loginwindow_agent_plist(plist);
 }
 
 /// Automatically migrates legacy or older Phase 2 plists (e.g. when a user
@@ -595,6 +608,30 @@ fn resolve_loginwindow_agent_pid_and_exe(
     resolve_bundle_host(cached, 0, bundle)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LoginWindowAction {
+    Noop,
+    Monitor,
+    Migrate,
+    RecoverMissing,
+}
+
+fn decide_loginwindow_action(
+    running_exe: Option<&Path>,
+    plist_current: bool,
+    stop_service: bool,
+    ready: bool,
+) -> LoginWindowAction {
+    match running_exe {
+        _ if stop_service => LoginWindowAction::Noop,
+        Some(exe) if ready && exe.ends_with("kapidesk-agent") => LoginWindowAction::Migrate,
+        Some(_) => LoginWindowAction::Monitor,
+        None if !ready => LoginWindowAction::Noop,
+        None if !plist_current => LoginWindowAction::Migrate,
+        None => LoginWindowAction::RecoverMissing,
+    }
+}
+
 fn spawn_headless_watchdog(
     heartbeats: Arc<HeartbeatRegistry>,
     xpc_server: Option<Arc<XpcMachServer>>,
@@ -615,6 +652,7 @@ fn spawn_headless_watchdog(
             let mut hung_tracker = WatchdogTracker::new(30);
             let mut tray_tracker = WatchdogTracker::new(20);
             let mut loginwindow_hung_tracker = WatchdogTracker::new(30);
+            let mut loginwindow_missing_tracker = WatchdogTracker::new(15);
 
             let mut tracked_gui_uid: Option<u32> = None;
             let mut cached_gui_agent_pid: Option<u32> = None;
@@ -682,14 +720,42 @@ fn spawn_headless_watchdog(
                     gui_agent_first_seen = None;
 
                     let running = resolve_loginwindow_agent_pid_and_exe(&mut cached_lw_agent_pid, &bundle);
-                    if last_plist_audit.map_or(true, |ts| {
-                        now.saturating_duration_since(ts) >= WATCHDOG_DISK_RECHECK_INTERVAL
-                    }) {
+                    let ready = if running.is_some() {
+                        loginwindow_missing_tracker.note_healthy();
+                        agent_exe.ends_with("kapidesk-server") && last_plist_audit.map_or(true, |ts| {
+                            now.saturating_duration_since(ts) >= WATCHDOG_DISK_RECHECK_INTERVAL
+                        })
+                    } else {
+                        loginwindow_missing_tracker.healthy_since = None;
+                        lw_agent_first_seen = None;
+                        cached_lw_stop_service = None;
+                        loginwindow_missing_tracker.ready_for_action(now)
+                    };
+                    let (current, stopped) = if running.is_none() && ready {
+                        let path = Path::new(plists::AGENT_PLIST_PATH);
+                        if !path.is_file() {
+                            continue;
+                        }
+                        let current = plists::read_plist_bounded(path)
+                            .is_some_and(|s| plists::is_phase2_agent_plist(&s, &bundle));
+                        (current, is_stop_service_enabled_for_home("/var/root"))
+                    } else {
+                        (false, false)
+                    };
+                    let action = decide_loginwindow_action(
+                        running.as_ref().map(|(_, exe)| exe.as_path()), current, stopped, ready,
+                    );
+                    if matches!(action, LoginWindowAction::Migrate | LoginWindowAction::RecoverMissing) {
                         last_plist_audit = Some(now);
-                        if agent_exe.ends_with("kapidesk-server")
-                            && running.as_ref().map_or(true, |(_, exe)| exe.ends_with("kapidesk-agent"))
-                            && auto_migrate_legacy_plists_if_needed(&bundle)
-                        {
+                        let migrated = action == LoginWindowAction::Migrate
+                            && auto_migrate_legacy_plists_if_needed(&bundle);
+                        if running.is_none() {
+                            if !migrated {
+                                reload_loginwindow_agent_plist(plists::AGENT_PLIST_PATH);
+                            }
+                            loginwindow_missing_tracker.record_action(now);
+                        }
+                        if migrated {
                             cached_lw_agent_pid = None;
                             lw_agent_first_seen = None;
                             cached_lw_stop_service = None;
@@ -756,8 +822,6 @@ fn spawn_headless_watchdog(
                                 }
                             }
                         }
-                    } else {
-                        lw_agent_first_seen = None;
                     }
                     continue;
                 };
@@ -768,6 +832,7 @@ fn spawn_headless_watchdog(
                 cached_lw_stop_service = None;
 
                 if tracked_gui_uid != Some(console.uid) {
+                    loginwindow_missing_tracker = WatchdogTracker::new(15);
                     tracked_gui_uid = Some(console.uid);
                     cached_gui_agent_pid = None;
                     cached_gui_tray_pid = None;
@@ -1049,6 +1114,34 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_loginwindow_host_recovers_even_with_a_current_plist() {
+        use LoginWindowAction::*;
+        assert_eq!(
+            decide_loginwindow_action(None, true, false, true),
+            RecoverMissing
+        );
+        assert_eq!(decide_loginwindow_action(None, true, true, true), Noop);
+        assert_eq!(decide_loginwindow_action(None, true, false, false), Noop);
+        assert_eq!(decide_loginwindow_action(None, false, false, true), Migrate);
+    }
+
+    #[test]
+    fn loginwindow_migrates_legacy_and_monitors_native_hosts() {
+        let legacy = Some(Path::new("Contents/MacOS/kapidesk-agent"));
+        let native = Some(Path::new("Contents/MacOS/kapidesk-server"));
+        for current in [false, true] {
+            assert_eq!(
+                decide_loginwindow_action(legacy, current, false, true),
+                LoginWindowAction::Migrate
+            );
+            assert_eq!(
+                decide_loginwindow_action(native, current, false, true),
+                LoginWindowAction::Monitor
+            );
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

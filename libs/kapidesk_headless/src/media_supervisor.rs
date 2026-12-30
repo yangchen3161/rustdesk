@@ -19,14 +19,17 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    io,
     net::SocketAddr,
     os::unix::io::{FromRawFd, IntoRawFd, OwnedFd},
     path::PathBuf,
+    pin::Pin,
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
         Arc, Condvar, Mutex, RwLock,
     },
+    task::{Context as TaskContext, Poll},
     time::{Duration, Instant},
 };
 
@@ -41,12 +44,12 @@ use hbb_common::{
     protobuf::Message as _,
     rendezvous_proto::{ControlPermissions, ControlledContext, RendezvousMessage, RequestRelay},
     socket_client,
-    tcp::{new_listener, FramedStream},
+    tcp::{new_listener, DynTcpStream, FramedStream},
     timeout,
     tls::{self, TlsType},
     tokio::{
         self,
-        io::{AsyncRead, AsyncWrite},
+        io::{AsyncRead, AsyncWrite, ReadBuf},
         net::{TcpListener, TcpStream},
         sync::{mpsc, Notify},
         task::JoinSet,
@@ -928,6 +931,41 @@ where
     Stream::Tcp(FramedStream::from(peer, local_addr))
 }
 
+// Apple Native TLS can start reading before its HTTP tunnel has flushed the handshake.
+struct FlushBeforeRead<S>(S);
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FlushBeforeRead<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        // A pending flush must still allow inbound frames to make progress.
+        if let Poll::Ready(Err(err)) = Pin::new(&mut self.0).poll_flush(cx) {
+            return Poll::Ready(Err(err));
+        }
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for FlushBeforeRead<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
 async fn connect_websocket_relay(endpoint: &str, request: RendezvousMessage) -> ResultType<Stream> {
     let url = url::Url::parse(endpoint)?;
     let host = url.host_str().context("missing WebSocket relay host")?;
@@ -959,7 +997,17 @@ async fn connect_websocket_relay(endpoint: &str, request: RendezvousMessage) -> 
             None => FramedStream::new(target.as_str(), None, CONNECT_TIMEOUT).await?,
         };
         let local_addr = tcp.local_addr();
-        let socket = tcp.0.into_inner();
+        let mut socket = tcp.0.into_inner();
+        if cfg!(any(target_os = "macos", target_os = "ios"))
+            && url.scheme() == "wss"
+            && matches!(mode, TlsType::NativeTls)
+            && proxy.as_ref().is_some_and(|conf| {
+                url::Url::parse(&conf.proxy)
+                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            })
+        {
+            socket = DynTcpStream(Box::new(FlushBeforeRead(socket)));
+        }
         match client_async_tls_with_config(endpoint, socket, None, connector).await {
             Ok((mut ws, _)) => {
                 tls::upsert_tls_cache(endpoint, mode, insecure);
@@ -1027,6 +1075,30 @@ async fn create_relay_connection_(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn proxy_read_flushes_buffered_writes_even_when_the_reply_is_ready() {
+        use hbb_common::tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, BufWriter};
+
+        let (socket, mut proxy) = duplex(1);
+        let mut tunnel = FlushBeforeRead(BufWriter::new(socket));
+        tunnel.write_all(b"a").await.unwrap();
+        proxy.write_all(b"1").await.unwrap();
+        assert_eq!(
+            timeout(1000, tunnel.read_u8()).await.unwrap().unwrap(),
+            b'1'
+        );
+        assert_eq!(timeout(1000, proxy.read_u8()).await.unwrap().unwrap(), b'a');
+
+        // Two bytes cannot flush into a one-byte tunnel until the proxy reads again.
+        tunnel.write_all(b"bc").await.unwrap();
+        proxy.write_all(b"2").await.unwrap();
+        assert_eq!(
+            timeout(1000, tunnel.read_u8()).await.unwrap().unwrap(),
+            b'2'
+        );
+        assert_eq!(timeout(1000, proxy.read_u8()).await.unwrap().unwrap(), b'b');
+    }
 
     #[tokio::test]
     async fn websocket_backpressure_does_not_delay_input_or_eof() {
