@@ -68,7 +68,7 @@ const PRIVILEGED_UPDATE_BODY: &str = r#"
 	    set expected_bundle_id_q to quoted form of expected_bundle_id
 
 	    set check_source to "if [ -n " & expected_sha256_q & " ]; then test -f " & source_path_q & "; else test -d " & source_path_q & "; fi;"
-	    set kill_others to "pids=$( (pgrep -x '" & app_name & "' || true; pgrep -x 'kapidesk-server' || true; pgrep -x 'kapidesk-agent' || true; pgrep -x 'kapidesk-tray' || true; pgrep -x 'kapidesk-daemon' || true) | grep -vx " & cur_pid & " | sort -u || true); if [ -n \"$pids\" ]; then echo \"$pids\" | xargs kill -9 || true; fi;"
+	    set kill_others to "pids=$(/bin/ps -axo pid=,command= | /usr/bin/awk -v root=" & quoted form of (app_bundle & "/Contents/MacOS/") & " -v gui=" & quoted form of app_name & " -v skip=" & quoted form of cur_pid & " 'function is_exe(name, path) { path = root name; return $0 == path || index($0, path \" \") == 1 } $1 ~ /^[0-9]+$/ && $1 > 1 && $1 != skip { pid = $1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, \"\"); if (is_exe(gui) || is_exe(\"kapidesk-server\") || is_exe(\"kapidesk-agent\") || is_exe(\"kapidesk-tray\") || is_exe(\"kapidesk-daemon\") || is_exe(\"service\")) print pid }' || true); if [ -n \"$pids\" ]; then echo \"$pids\" | /usr/bin/xargs /bin/kill -9 || true; fi;"
 	    -- Rehash the root-owned copy in a clean environment before staging bytes.
 	    set prepare_verified to "verified_dir=$(/usr/bin/mktemp -d /tmp/.rustdeskupdate-verified.XXXXXX); /bin/chmod 0700 \"$verified_dir\"; verified_app=\"$verified_dir/" & app_name & ".app\"; dmg_attached=0; if [ -n " & expected_sha256_q & " ]; then verified_dmg=\"$verified_dir/update.dmg\"; /bin/cp " & source_path_q & " \"$verified_dmg\"; /usr/sbin/chown root:wheel \"$verified_dmg\"; /bin/chmod 0400 \"$verified_dmg\"; actual_sha256=$(/usr/bin/env -i /usr/bin/shasum -a 256 \"$verified_dmg\"); actual_sha256=${actual_sha256%% *}; if [ \"$actual_sha256\" != " & expected_sha256_q & " ]; then echo 'Update DMG SHA256 mismatch' >&2; exit 1; fi; dmg_mount=\"$verified_dir/mount\"; /bin/mkdir \"$dmg_mount\"; dmg_attached=1; /usr/bin/hdiutil attach -readonly -nobrowse -mountpoint \"$dmg_mount\" \"$verified_dmg\" >/dev/null; /usr/bin/ditto \"$dmg_mount/" & app_name & ".app\" \"$verified_app\"; /usr/bin/hdiutil detach \"$dmg_mount\" -force >/dev/null; dmg_attached=0; /bin/rm -f \"$verified_dmg\"; else /usr/bin/ditto " & source_path_q & " \"$verified_app\"; fi; /usr/sbin/chown -R root:wheel \"$verified_app\"; /bin/chmod -R go-w \"$verified_app\";"
 	    set validate_verified_app to "candidate_bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$verified_app/Contents/Info.plist\"); if [ -z " & expected_bundle_id_q & " ] || [ \"$candidate_bundle_id\" != " & expected_bundle_id_q & " ]; then echo 'Update app bundle identifier mismatch' >&2; exit 1; fi; if [ -e " & app_bundle_q & " ]; then installed_bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' " & installed_info_q & "); if [ \"$installed_bundle_id\" != " & expected_bundle_id_q & " ]; then echo 'Installed app bundle identifier mismatch' >&2; exit 1; fi; fi;"
@@ -3104,6 +3104,61 @@ pub(crate) fn get_bundle_id() -> Option<String> {
 mod tests {
     use super::*;
     use kapidesk_headless::plists;
+
+    #[test]
+    fn updater_selects_only_installed_bundle_processes_except_itself() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+
+        for script in [
+            PRIVILEGED_UPDATE_BODY,
+            include_str!("privileges_scripts/update.scpt"),
+        ] {
+            let line = script
+                .lines()
+                .find(|s| s.contains("set kill_others to"))
+                .unwrap();
+            assert!(line.contains("/bin/ps -axo pid=,command="));
+            assert!(line.contains(r#"quoted form of (app_bundle & "/Contents/MacOS/")"#));
+            assert!(line.contains("quoted form of cur_pid"));
+            assert!(!line.contains("pgrep"));
+            // Run only the real awk selector against synthetic ps output, never the kill command.
+            let selector = line.split('\'').nth(1).unwrap().replace("\\\"", "\"");
+            let root = "/Applications/Kapi Desk.app/Contents/MacOS/";
+            let mut awk = Command::new("/usr/bin/awk")
+                .args([
+                    "-v",
+                    &format!("root={root}"),
+                    "-v",
+                    "gui=Kapi Desk",
+                    "-v",
+                    "skip=22",
+                ])
+                .arg(selector)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = format!(
+                "  11 {root}kapidesk-server --server\n12 {root}Kapi Desk\n\
+                 13 {root}kapidesk-agent\n14 {root}kapidesk-tray\n\
+                 15 {root}kapidesk-daemon\n16 {root}service --arg\n\
+                 21 /tmp/Test.app/Contents/MacOS/kapidesk-server --server\n\
+                 22 {root}kapidesk-server\n23 {root}kapidesk-server-debug\n\
+                 24 /bin/sh {root}kapidesk-server\n25 {root}Other/kapidesk-tray\n"
+            );
+            awk.stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let output = awk.wait_with_output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"11\n12\n13\n14\n15\n16\n");
+        }
+    }
 
     #[test]
     fn installer_and_watchdog_agree_on_native_agent() {

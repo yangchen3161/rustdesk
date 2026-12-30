@@ -937,7 +937,7 @@ def build_flutter_dmg(version, features):
         # Build the native host separately so GUI features cannot be unified into it.
         system2(
             'MACOSX_DEPLOYMENT_TARGET=12.3 cargo build --locked --release --bin kapidesk-server '
-            '--no-default-features --features use_dasp,hwcodec,screencapturekit')
+            '--no-default-features --features use_dasp,hwcodec,screencapturekit,unix-file-copy-paste')
         system2(
             'MACOSX_DEPLOYMENT_TARGET=12.3 cargo build --locked --release --bins -p kapidesk_headless -p kapidesk_tray')
         # Leave the GUI dylib, with the Flutter project's deployment target, last.

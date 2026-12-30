@@ -219,22 +219,38 @@ fn host_servers() -> Vec<ServerPtr> {
 }
 
 // The mediator can abandon a successful relay dial before handing us its stream.
-fn remember_relay_local_addr(addr: SocketAddr) {
+pub(crate) fn record_relay_local_addr(local_addr: SocketAddr) {
     let mut relays = RELAY_LOCAL_ADDRS.lock().unwrap();
     let now = Instant::now();
     relays.retain(|_, at| now.duration_since(*at) <= RELAY_LOCAL_ADDR_TTL);
-    if relays.len() >= 256 && !relays.contains_key(&addr) {
+    if relays.len() >= 256 && !relays.contains_key(&local_addr) {
         if let Some((&oldest, _)) = relays.iter().min_by_key(|(_, at)| **at) {
             relays.remove(&oldest);
         }
     }
-    relays.insert(addr, now);
+    relays.insert(local_addr, now);
 }
 
 struct LiveConnMeta {
     peer_addr: String,
     transport: &'static str,
     connected_at_epoch_secs: u64,
+    ever_authed: bool,
+    closing: bool,
+}
+
+impl LiveConnMeta {
+    fn mark_authed(id: i32) {
+        if let Some(meta) = LIVE_CONN_META.lock().unwrap().get_mut(&id) {
+            meta.ever_authed = true;
+        }
+    }
+
+    fn mark_closing(id: i32) {
+        if let Some(meta) = LIVE_CONN_META.lock().unwrap().get_mut(&id) {
+            meta.closing = true;
+        }
+    }
 }
 
 struct LiveConnection<'a> {
@@ -269,6 +285,8 @@ impl<'a> LiveConnection<'a> {
             LiveConnMeta {
                 peer_addr: addr.to_string(),
                 transport,
+                ever_authed: false,
+                closing: false,
                 connected_at_epoch_secs: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -369,26 +387,48 @@ pub fn list_active_session_snapshots() -> Vec<LocalHostSessionSnapshot> {
             )
         })
         .collect();
-    for session in sessions.values_mut() {
-        session.privacy_active = crate::privacy_mode::is_privacy_participant(session.conn_id);
-    }
     // Coordinator: merge connection::list_active_session_infos() here after
     // media-hotpath lands, setting view_only and state for matching conn_ids.
-    for (&conn_id, meta) in LIVE_CONN_META.lock().unwrap().iter() {
-        let session = sessions
-            .entry(conn_id)
-            .or_insert_with(|| LocalHostSessionSnapshot {
+    merge_live_connection_metadata(&mut sessions);
+    let mut sessions: Vec<_> = sessions.into_values().collect();
+    for session in &mut sessions {
+        if session.state != "connecting" {
+            session.privacy_active = crate::privacy_mode::is_privacy_participant(session.conn_id);
+        }
+    }
+    sessions.sort_unstable_by_key(|s| (s.state == "connecting", s.conn_id));
+    sessions
+}
+
+fn merge_live_connection_metadata(sessions: &mut HashMap<i32, LocalHostSessionSnapshot>) {
+    use std::collections::hash_map::Entry;
+
+    for (&conn_id, meta) in LIVE_CONN_META.lock().unwrap().iter_mut() {
+        // The TCP shutdown can outlive both the subscriber and AUTHED_CONNS entry.
+        let session = match sessions.entry(conn_id) {
+            Entry::Occupied(row) => {
+                meta.ever_authed = true;
+                row.into_mut()
+            }
+            Entry::Vacant(_) if meta.ever_authed || meta.closing => continue,
+            Entry::Vacant(row) => row.insert(LocalHostSessionSnapshot {
                 conn_id,
                 state: "connecting".into(),
                 ..Default::default()
-            });
+            }),
+        };
         session.peer_addr = meta.peer_addr.clone();
         session.transport = meta.transport.into();
         session.connected_at_epoch_secs = meta.connected_at_epoch_secs;
     }
-    let mut sessions: Vec<_> = sessions.into_values().collect();
-    sessions.sort_unstable_by_key(|s| (s.state == "connecting", s.conn_id));
-    sessions
+}
+
+fn signal_authenticated_disconnect(c: &AuthedConn) -> bool {
+    if let Some(meta) = LIVE_CONN_META.lock().unwrap().get_mut(&c.conn_id) {
+        meta.ever_authed = true;
+        meta.closing = true;
+    }
+    c.sender.send(Data::KapiRemoteDisconnect).is_ok()
 }
 
 fn signal_authenticated(conn_id: i32) -> Option<bool> {
@@ -397,7 +437,7 @@ fn signal_authenticated(conn_id: i32) -> Option<bool> {
         .unwrap()
         .iter()
         .find(|c| c.conn_id == conn_id)
-        .map(|c| c.sender.send(Data::KapiRemoteDisconnect).is_ok())
+        .map(signal_authenticated_disconnect)
 }
 
 pub fn disconnect_remote_session(conn_id: i32) -> bool {
@@ -414,7 +454,7 @@ pub fn disconnect_all_remote_sessions() -> usize {
         .lock()
         .unwrap()
         .iter()
-        .filter(|c| c.sender.send(Data::KapiRemoteDisconnect).is_ok())
+        .filter(|c| signal_authenticated_disconnect(c))
         .map(|c| c.conn_id)
         .collect();
     for server in host_servers() {
@@ -459,6 +499,48 @@ mod host_session_tests {
     }
 
     #[test]
+    fn graceful_shutdown_does_not_resurrect_connecting_rows() {
+        if run_isolated(
+            "server::host_session_tests::graceful_shutdown_does_not_resurrect_connecting_rows",
+        ) {
+            return;
+        }
+        let server = new_for_test();
+        let addr = "192.0.2.39:4321".parse().unwrap();
+        let (live, _slot) = LiveConnection::register(&server, addr, "direct").unwrap();
+        assert_eq!(list_active_session_snapshots()[0].state, "connecting");
+        let conn = ConnInner::new(live.id, None, None);
+        server
+            .write()
+            .unwrap()
+            .add_monitor_connection(conn.clone(), &vec![], 0);
+        server.write().unwrap().remove_connection(&conn);
+        // No authenticated row remains, but the TCP guard is still alive.
+        assert!(list_active_session_snapshots().is_empty());
+        drop((live, _slot));
+
+        // A short-lived connection may close between two status polls.
+        let (closing, _slot) = LiveConnection::register(&server, addr, "direct").unwrap();
+        let conn = ConnInner::new(closing.id, None, None);
+        server.write().unwrap().remove_connection(&conn);
+        assert!(list_active_session_snapshots().is_empty());
+
+        // Non-video sessions may only be observed through AUTHED_CONNS.
+        let (file, _file_slot) = LiveConnection::register(&server, addr, "direct").unwrap();
+        let mut authed = HashMap::from([(
+            file.id,
+            LocalHostSessionSnapshot {
+                conn_id: file.id,
+                state: "file_transfer".into(),
+                ..Default::default()
+            },
+        )]);
+        merge_live_connection_metadata(&mut authed);
+        assert_eq!(authed[&file.id].transport, "direct");
+        assert!(list_active_session_snapshots().is_empty());
+    }
+
+    #[test]
     fn list_active_session_snapshots_and_disconnect_across_hosts() {
         if run_isolated(
             "server::host_session_tests::list_active_session_snapshots_and_disconnect_across_hosts",
@@ -482,6 +564,7 @@ mod host_session_tests {
         assert!(!disconnect_remote_session(98003));
         let id = snapshots[1].conn_id;
         assert!(disconnect_remote_session(id));
+        assert_eq!(list_active_session_snapshots().len(), 1);
         assert!(b.stop.try_recv().unwrap().1.misc().stop_service());
         assert!(a.stop.try_recv().is_err());
 
@@ -492,6 +575,7 @@ mod host_session_tests {
             .connections
             .insert(98003, ConnInner::new(98003, Some(tx), None));
         assert_eq!(disconnect_all_remote_sessions(), 2);
+        assert!(list_active_session_snapshots().is_empty());
         assert!(a.stop.try_recv().unwrap().1.misc().stop_service());
         assert!(b.stop.try_recv().unwrap().1.misc().stop_service());
         assert!(rx.try_recv().is_err());
@@ -546,19 +630,19 @@ pub async fn create_tcp_connection(
     let addr = hbb_common::try_into_v4(addr);
     let transport = if stream.is_webrtc() || meta.delegated_webrtc_dtls_fingerprint.is_some() {
         "webrtc"
-    } else if meta.is_kcp {
-        "udp_relay"
     } else if matches!(stream, Stream::WebSocket(_)) {
         "wss_relay"
-    } else if RELAY_LOCAL_ADDRS
-        .lock()
-        .unwrap()
-        .remove(&stream.local_addr())
-        .is_some_and(|at| at.elapsed() <= RELAY_LOCAL_ADDR_TTL)
-    {
-        "tcp_relay"
     } else {
-        "direct"
+        let is_relay = RELAY_LOCAL_ADDRS
+            .lock()
+            .unwrap()
+            .remove(&stream.local_addr())
+            .is_some_and(|at| at.elapsed() <= RELAY_LOCAL_ADDR_TTL);
+        match (is_relay, meta.is_kcp) {
+            (true, true) => "udp_relay",
+            (true, false) => "tcp_relay",
+            (false, _) => "direct",
+        }
     };
     let (mut live, unauthorized) = LiveConnection::register(&server, addr, transport)?;
     let id = live.id;
@@ -566,7 +650,10 @@ pub async fn create_tcp_connection(
     // Before the handshake, so its read is bounded too; lifted again at authorization.
     stream.set_max_packet_length(MAX_UNAUTHORIZED_MESSAGE);
     let delegated_webrtc_secured = tokio::select! {
-        Some(_) = live.stop.recv() => return Ok(()),
+        Some(_) = live.stop.recv() => {
+            LiveConnMeta::mark_closing(id);
+            return Ok(());
+        }
         handshake = identity_handshake(
             &mut stream,
             secure,
@@ -607,6 +694,7 @@ pub async fn create_tcp_connection(
     tokio::select! {
         _ = &mut session => {}
         Some(_) = live.stop.recv() => {
+            LiveConnMeta::mark_closing(id);
             // If login won the race, let the normal close path release input and privacy.
             if signal_authenticated(id).is_some() {
                 session.await;
@@ -789,7 +877,7 @@ pub(crate) async fn connect_relay_stream(
     });
     stream.send(&msg_out).await?;
     if matches!(stream, Stream::Tcp(_)) {
-        remember_relay_local_addr(stream.local_addr());
+        record_relay_local_addr(stream.local_addr());
     }
     Ok(stream)
 }
@@ -840,6 +928,7 @@ impl Server {
     }
 
     pub fn add_camera_connection(&mut self, conn: ConnInner) {
+        LiveConnMeta::mark_authed(conn.id());
         if camera::primary_camera_exists() {
             let primary_camera_name =
                 video_service::get_service_name(VideoSource::Camera, camera::PRIMARY_CAMERA_IDX);
@@ -856,6 +945,7 @@ impl Server {
         noperms: &Vec<&'static str>,
         display_idx: usize,
     ) {
+        LiveConnMeta::mark_authed(conn.id());
         let monitor_service_name =
             video_service::get_service_name(VideoSource::Monitor, display_idx);
         for s in self.services.values() {
@@ -873,6 +963,7 @@ impl Server {
     }
 
     pub fn remove_connection(&mut self, conn: &ConnInner) {
+        LiveConnMeta::mark_closing(conn.id());
         for s in self.services.values() {
             s.on_unsubscribe(conn.id());
         }
@@ -886,6 +977,7 @@ impl Server {
     }
 
     fn signal_stop_service(c: &mut ConnInner) {
+        LiveConnMeta::mark_closing(c.id());
         let mut misc = Misc::new();
         misc.set_stop_service(true);
         let mut msg = Message::new();
@@ -1578,12 +1670,18 @@ pub fn insert_pending_switch_sides_uuid_via_agent(id: &str, uuid: &uuid::Uuid) -
 
 #[cfg(target_os = "macos")]
 fn count_remote_video_sessions() -> usize {
-    AUTHED_CONNS
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|x| x.conn_type == AuthConnType::Remote)
-        .count()
+    let authed = AUTHED_CONNS.lock().unwrap();
+    let mut live = LIVE_CONN_META.lock().unwrap();
+    let mut count = 0;
+    for conn in authed.iter() {
+        if let Some(meta) = live.get_mut(&conn.conn_id) {
+            meta.ever_authed = true;
+        }
+        if conn.conn_type == AuthConnType::Remote {
+            count += 1;
+        }
+    }
+    count
 }
 
 #[cfg(target_os = "macos")]
@@ -2110,6 +2208,7 @@ pub mod native_host {
     use std::{
         collections::HashMap,
         os::unix::net::UnixStream as StdUnixStream,
+        path::Path,
         sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc, Mutex,
@@ -2123,6 +2222,56 @@ pub mod native_host {
     static LOCAL_CONFIG_MUTATED: AtomicBool = AtomicBool::new(false);
     static ROOT_SYNC_NOTIFY: Notify = Notify::const_new();
     static ROOT_IMPORT: Mutex<()> = Mutex::new(());
+    static TRAY_EXCLUDED_PIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    static CM_EXCLUDED_PIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+    fn is_sibling_tray(host: &Path, peer: &Path) -> bool {
+        host.parent()
+            .is_some_and(|dir| dir.ends_with("Contents/MacOS") && peer == dir.join("kapidesk-tray"))
+    }
+
+    fn tray_peer_pid(pid: i32) -> Option<i32> {
+        // The general IPC allowlist also accepts the host itself.
+        if pid <= 0 || pid == std::process::id() as i32 {
+            return None;
+        }
+        let peer = power::pid_executable_path(pid)?;
+        let host = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .ok()?;
+        is_sibling_tray(&host, &peer).then_some(pid)
+    }
+
+    fn update_tray_pids(pids: &mut Vec<i32>, candidate: Option<i32>) -> bool {
+        let alive = |pid: i32| {
+            (unsafe { libc::kill(pid, 0) }) == 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        };
+        let previous = pids.len();
+        pids.retain(|&pid| alive(pid));
+        if let Some(pid) = candidate.filter(|pid| !pids.contains(pid) && alive(*pid)) {
+            pids.push(pid);
+            return true;
+        }
+        previous != pids.len()
+    }
+
+    // ScreenCaptureKit replaces the entire PID list. On integration, CM register/drop
+    // can publish through refresh_capture_exclusions(None, Some(&pids)) as well.
+    pub(crate) fn refresh_capture_exclusions(peer: Option<i32>, cm_snapshot: Option<&[i32]>) {
+        let candidate = peer.and_then(tray_peer_pid);
+        let mut tray = TRAY_EXCLUDED_PIDS.lock().unwrap();
+        if !update_tray_pids(&mut tray, candidate) && cm_snapshot.is_none() {
+            return;
+        }
+        let mut cm = CM_EXCLUDED_PIDS.lock().unwrap();
+        if let Some(snapshot) = cm_snapshot {
+            cm.clear();
+            cm.extend_from_slice(snapshot);
+        }
+        let pids: Vec<_> = tray.iter().chain(cm.iter()).copied().collect();
+        scrap::quartz::set_best_effort_excluded_pids(&pids);
+    }
 
     // Serialize only the first edit against a late root snapshot. Once the
     // local side is authoritative no future pull can overwrite it.
@@ -2148,10 +2297,44 @@ pub mod native_host {
         }
     }
 
+    #[cfg(any(feature = "flutter", test))]
+    pub(crate) fn finish_host_disconnect(
+        conn_id: Option<i32>,
+        response: std::io::Result<XpcRpcResponse>,
+    ) -> ResultType<()> {
+        // A GUI can also host sessions locally even when the agent is reachable.
+        let local_count = if conn_id.is_none() {
+            disconnect_all_remote_sessions()
+        } else {
+            0
+        };
+        if matches!(response, Ok(XpcRpcResponse::Ack { ok: true, .. }))
+            || local_count > 0
+            || conn_id.is_some_and(disconnect_remote_session)
+        {
+            return Ok(());
+        }
+        let target = conn_id.map_or_else(|| "all sessions".into(), |id| format!("session {id}"));
+        match response {
+            Ok(XpcRpcResponse::Ack { message, .. }) => {
+                bail!("disconnect {target} failed: {message}")
+            }
+            Ok(_) => bail!("XPC disconnect {target} failed: unexpected reply"),
+            Err(_) if conn_id.is_none() && crate::common::is_server_running() => Ok(()),
+            Err(err) => bail!("XPC disconnect {target} failed: {err}"),
+        }
+    }
+
     pub fn shutdown() {
         stop_privacy();
         input_service::fix_key_down_timeout_at_exit();
         disconnect_all_remote_sessions();
+        {
+            let mut pids = TRAY_EXCLUDED_PIDS.lock().unwrap();
+            pids.clear();
+            CM_EXCLUDED_PIDS.lock().unwrap().clear();
+            scrap::quartz::set_best_effort_excluded_pids(&[]);
+        }
         crate::platform::macos::stop_macos_main_runloop();
     }
 
@@ -2196,6 +2379,7 @@ pub mod native_host {
             if !self.authorize(peer) {
                 return Err("unauthorized agent peer".into());
             }
+            refresh_capture_exclusions(Some(peer.pid), None);
             let agent_pid = std::process::id();
             let response = match req {
                 XpcRpcRequest::Ping => XpcRpcResponse::Pong { agent_pid },
@@ -2259,6 +2443,30 @@ pub mod native_host {
         }
     }
 
+    pub fn agent_xpc_required() -> bool {
+        if std::env::var_os("XPC_SERVICE_NAME").is_some() {
+            return true;
+        }
+        if std::env::var_os("KAPIDESK_ALLOW_NO_XPC").as_deref() == Some("1".as_ref()) {
+            return false;
+        }
+        std::env::var_os(ENV_AGENT_MACH_SERVICE).is_some()
+            || std::env::current_exe().is_ok_and(|exe| {
+                exe.starts_with("/Applications")
+                    && exe
+                        .parent()
+                        .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
+                    && exe.ancestors().nth(3).and_then(Path::extension) == Some("app".as_ref())
+            })
+    }
+
+    pub async fn wait_for_xpc_invalidation(xpc: Arc<XpcMachServer>) {
+        while xpc.is_alive() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            refresh_capture_exclusions(None, None);
+        }
+    }
+
     pub fn start_native_agent_xpc_server() -> ResultType<XpcMachServer> {
         control_plane::refresh_cached_stop_service();
         Ok(XpcMachServer::start_mach_service(
@@ -2286,8 +2494,8 @@ pub mod native_host {
         !service_overridden(ENV_AGENT_MACH_SERVICE) || service_overridden(ENV_DAEMON_MACH_SERVICE)
     }
 
-    pub async fn run_daemon_heartbeat_loop() {
-        if !contact_daemon() {
+    pub async fn run_daemon_heartbeat_loop(xpc: Option<Arc<XpcMachServer>>) {
+        if !contact_daemon() || xpc.is_none() {
             return;
         }
         let mut tick = tokio::time::interval(Duration::from_secs(15));
@@ -2296,6 +2504,9 @@ pub mod native_host {
         let console_uid = unsafe { libc::geteuid() };
         loop {
             tick.tick().await;
+            if xpc.as_ref().is_some_and(|server| !server.is_alive()) {
+                return;
+            }
             seq = seq.saturating_add(1);
             let req = XpcRpcRequest::AgentHeartbeat {
                 agent_pid: std::process::id(),
@@ -2305,12 +2516,23 @@ pub mod native_host {
                 active_sessions: LIVE_CONN_META.lock().unwrap().len(),
                 stop_service: control_plane::cached_stop_service(),
             };
+            let listener = xpc.clone();
             let result = tokio::task::spawn_blocking(move || {
-                kapidesk_xpc::send_rpc(&active_daemon_mach_service(), true, &req, 1500)
+                if listener.as_ref().is_some_and(|server| !server.is_alive()) {
+                    return None;
+                }
+                Some(kapidesk_xpc::send_rpc(
+                    &active_daemon_mach_service(),
+                    true,
+                    &req,
+                    1500,
+                ))
             })
             .await;
-            if !matches!(result, Ok(Ok(XpcRpcResponse::Ack { ok: true, .. }))) {
-                log::trace!("[native-host] daemon did not acknowledge heartbeat");
+            match result {
+                Ok(None) => return,
+                Ok(Some(Ok(XpcRpcResponse::Ack { ok: true, .. }))) => {}
+                _ => log::trace!("[native-host] daemon did not acknowledge heartbeat"),
             }
         }
     }
@@ -2835,10 +3057,132 @@ pub mod native_host {
         use super::*;
         use crate::server::{
             create_tcp_connection, host_session_tests, new_for_test, register_host_server,
-            ConnectionMeta,
+            ConnectionMeta, LiveConnection,
         };
         use hbb_common::{tcp::FramedStream, Stream};
         use kapidesk_xpc::{open_ipc_stream_endpoint, send_rpc_endpoint};
+
+        #[test]
+        fn tray_exclusions_deduplicate_and_prune_exited_pids() {
+            let host = Path::new("/Applications/KapiDesk.app/Contents/MacOS/kapidesk-server");
+            assert!(is_sibling_tray(host, &host.with_file_name("kapidesk-tray")));
+            assert!(!is_sibling_tray(host, host));
+            assert!(!is_sibling_tray(
+                host,
+                Path::new("/tmp/KapiDesk.app/Contents/MacOS/kapidesk-tray")
+            ));
+            assert_eq!(tray_peer_pid(0), None);
+            assert_eq!(tray_peer_pid(std::process::id() as i32), None);
+            let mut child = std::process::Command::new("/bin/cat")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id() as i32;
+            assert_eq!(tray_peer_pid(pid), None);
+            let mut pids = vec![];
+            assert!(update_tray_pids(&mut pids, Some(pid)));
+            assert!(!update_tray_pids(&mut pids, Some(pid)));
+            assert_eq!(pids, [pid]);
+            // wait closes the child's stdin and reaps it before checking ESRCH.
+            assert!(child.wait().unwrap().success());
+            assert!(update_tray_pids(&mut pids, None));
+            assert!(pids.is_empty());
+        }
+
+        #[tokio::test]
+        async fn invalid_mach_service_wakes_recovery_and_stops_heartbeats() {
+            let name = format!("work.kapi.kapidesk.invalid.{}", Uuid::new_v4());
+            let server = Arc::new(
+                XpcMachServer::start_mach_service(&name, Arc::new(NativeAgent::new())).unwrap(),
+            );
+            timeout(
+                Duration::from_secs(3),
+                wait_for_xpc_invalidation(server.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(!server.is_alive());
+            timeout(
+                Duration::from_secs(1),
+                run_daemon_heartbeat_loop(Some(server)),
+            )
+            .await
+            .unwrap();
+        }
+
+        #[test]
+        fn disconnect_replies_preserve_errors_and_reach_local_sessions() {
+            if host_session_tests::run_isolated(
+                "server::native_host::tests::disconnect_replies_preserve_errors_and_reach_local_sessions",
+            ) {
+                return;
+            }
+            let server = new_for_test();
+            register_host_server(&server);
+            let addr = "192.0.2.11:4321".parse().unwrap();
+            let rejected = || {
+                Ok(XpcRpcResponse::Ack {
+                    ok: false,
+                    message: "not found".into(),
+                })
+            };
+            let offline = || Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"));
+            let accepted = || {
+                Ok(XpcRpcResponse::Ack {
+                    ok: true,
+                    message: "disconnect requested for 0 sessions".into(),
+                })
+            };
+            crate::common::set_server_running(false);
+            for (id, response, expected) in [
+                (
+                    Some(42),
+                    rejected(),
+                    "disconnect session 42 failed: not found",
+                ),
+                (
+                    Some(42),
+                    offline(),
+                    "XPC disconnect session 42 failed: timeout",
+                ),
+                (
+                    None,
+                    rejected(),
+                    "disconnect all sessions failed: not found",
+                ),
+                (
+                    None,
+                    offline(),
+                    "XPC disconnect all sessions failed: timeout",
+                ),
+            ] {
+                assert_eq!(
+                    finish_host_disconnect(id, response)
+                        .unwrap_err()
+                        .to_string(),
+                    expected
+                );
+            }
+            for (all, response) in [
+                (false, rejected()),
+                (false, offline()),
+                (true, accepted()),
+                (true, rejected()),
+                (true, offline()),
+            ] {
+                let (mut live, _slot) = LiveConnection::register(&server, addr, "direct").unwrap();
+                finish_host_disconnect((!all).then_some(live.id), response).unwrap();
+                assert!(live.stop.try_recv().unwrap().1.misc().stop_service());
+            }
+            let (mut local, _slot) = LiveConnection::register(&server, addr, "direct").unwrap();
+            finish_host_disconnect(Some(local.id), accepted()).unwrap();
+            assert!(local.stop.try_recv().is_err());
+            drop((local, _slot));
+            crate::common::set_server_running(true);
+            finish_host_disconnect(None, offline()).unwrap();
+            assert!(finish_host_disconnect(None, rejected()).is_err());
+            assert!(finish_host_disconnect(Some(42), offline()).is_err());
+        }
 
         #[tokio::test]
         async fn anonymous_xpc_status_and_disconnect_live_handshakes() {
@@ -2865,9 +3209,10 @@ pub mod native_host {
                 ));
                 (task, FramedStream::from(peer, addr))
             };
-            crate::server::remember_relay_local_addr(addr);
+            crate::server::record_relay_local_addr(addr);
             let (first, mut a) = connect(false);
             a.next_timeout(2000).await.unwrap().unwrap();
+            crate::server::record_relay_local_addr(addr);
             let (second, mut b) = connect(true);
             b.next_timeout(2000).await.unwrap().unwrap();
             let listener = XpcMachServer::start_anonymous(Arc::new(NativeAgent::new())).unwrap();
@@ -2898,7 +3243,7 @@ pub mod native_host {
                 XpcRpcResponse::Ack { ok: false, .. }
             ));
             // A direct connection reusing the local address must not inherit the relay hint.
-            let (third, mut c) = connect(false);
+            let (third, mut c) = connect(true);
             c.next_timeout(2000).await.unwrap().unwrap();
             assert_eq!(list_active_session_snapshots()[1].transport, "direct");
             assert!(matches!(

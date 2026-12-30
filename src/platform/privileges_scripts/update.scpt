@@ -6,6 +6,7 @@ on run {user, cur_pid, source_path, expected_sha256}
   set tray_plist to "/Library/LaunchAgents/work.kapi.kapidesk.tray.plist"
   set tray_label to "work.kapi.kapidesk.tray"
   set daemon_plist to "/Library/LaunchDaemons/com.carriez.RustDesk_service.plist"
+  set app_name to "RustDesk"
   set app_bundle to "/Applications/RustDesk.app"
   set installed_info_q to quoted form of (app_bundle & "/Contents/Info.plist")
   set daemon_executable to app_bundle & "/Contents/MacOS/kapidesk-daemon"
@@ -26,7 +27,7 @@ on run {user, cur_pid, source_path, expected_sha256}
   set resolve_uid to "uid=$(id -u " & quoted form of user & ");"
   set unload_agent to "if [ -n \"$uid\" ]; then launchctl bootout gui/$uid/" & tray_label & " 2>/dev/null || true; launchctl bootout gui/$uid " & quoted form of agent_plist & " 2>/dev/null || launchctl bootout user/$uid " & quoted form of agent_plist & " 2>/dev/null || launchctl unload -w " & quoted form of agent_plist & " || true; else launchctl unload -w " & quoted form of agent_plist & " || true; fi;"
   set unload_service to "launchctl bootout " & daemon_target_q & " 2>/dev/null || launchctl unload -w " & daemon_plist_q & " || true;"
-  set kill_others to "pids=$( (pgrep -x 'RustDesk' || true; pgrep -x 'kapidesk-server' || true; pgrep -x 'kapidesk-agent' || true; pgrep -x 'kapidesk-tray' || true; pgrep -x 'kapidesk-daemon' || true) | grep -vx " & cur_pid & " | sort -u || true); if [ -n \"$pids\" ]; then echo \"$pids\" | xargs kill -9 || true; fi;"
+  set kill_others to "pids=$(/bin/ps -axo pid=,command= | /usr/bin/awk -v root=" & quoted form of (app_bundle & "/Contents/MacOS/") & " -v gui=" & quoted form of app_name & " -v skip=" & quoted form of cur_pid & " 'function is_exe(name, path) { path = root name; return $0 == path || index($0, path \" \") == 1 } $1 ~ /^[0-9]+$/ && $1 > 1 && $1 != skip { pid = $1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, \"\"); if (is_exe(gui) || is_exe(\"kapidesk-server\") || is_exe(\"kapidesk-agent\") || is_exe(\"kapidesk-tray\") || is_exe(\"kapidesk-daemon\") || is_exe(\"service\")) print pid }' || true); if [ -n \"$pids\" ]; then echo \"$pids\" | /usr/bin/xargs /bin/kill -9 || true; fi;"
 
   -- Update transaction:
   -- source -> root-owned verified_app -> .new -> installed app

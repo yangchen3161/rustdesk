@@ -433,6 +433,29 @@ fn bootout_and_bootstrap_user_agent(uid: u32, label: &str, plist_path: &str) {
     }
 }
 
+fn reload_loginwindow_agent(bundle: &Path) {
+    let launchctl = |args: &[&str]| {
+        Command::new("/bin/launchctl")
+            .args(args)
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let target = format!("user/0/{}", plists::AGENT_LABEL);
+    let plist = plists::AGENT_PLIST_PATH;
+    if !launchctl(&["bootout", &target]) {
+        launchctl(&["unload", "-S", "LoginWindow", plist]);
+    }
+    let legacy = bundle.join("Contents/MacOS/kapidesk-agent");
+    if let Some(pid) = power::find_user_proc_by_exact_path(0, &legacy) {
+        terminate_hung_loginwindow_agent(pid, &legacy);
+    }
+    if !launchctl(&["load", "-S", "LoginWindow", plist])
+        && !launchctl(&["bootstrap", "loginwindow", plist])
+    {
+        log::warn!("[migration] could not reload the LoginWindow LaunchAgent");
+    }
+}
+
 /// Automatically migrates legacy or older Phase 2 plists (e.g. when a user
 /// upgrades via in-app DMG self-updater that swaps `/Applications/KapiDesk.app`
 /// without rewriting launchd plists).
@@ -443,9 +466,8 @@ fn bootout_and_bootstrap_user_agent(uid: u32, label: &str, plist_path: &str) {
 /// - Respects `stop-service=Y` (updates on-disk plists without starting services).
 /// - Never triggers repeated daemon reloads (only reloads daemon on next reboot/update;
 ///   reloads user LaunchAgent once when `agent.plist` lacked required Phase 2 keys).
-/// Returns `true` ONLY when plists were successfully written and the active
-/// GUI user LaunchAgent was actually reloaded (so callers never clear watchdog
-/// liveness timers on ENOSPC/skipped migrations).
+/// Returns true when a GUI or LoginWindow agent reload was attempted. Skipped
+/// migrations (including ENOSPC) must preserve watchdog liveness timers.
 fn auto_migrate_legacy_plists_if_needed(bundle: &Path) -> bool {
     if unsafe { libc::geteuid() } != 0
         || disk_log::is_disk_shedding()
@@ -478,16 +500,20 @@ fn auto_migrate_legacy_plists_if_needed(bundle: &Path) -> bool {
         .map(|u| plists::remove_stale_user_agent_plist(&u.home_dir, u.uid))
         .unwrap_or(false);
 
-    if daemon_ok && agent_ok && tray_ok && !removed_stale_user_plist {
-        return false;
-    }
-
-    log::warn!(
-        "[migration] detected legacy/outdated launchd plists (daemon_ok={daemon_ok} agent_ok={agent_ok} tray_ok={tray_ok} stale_user_removed={removed_stale_user_plist}); migrating atomically"
-    );
-    if let Err(err) = plists::write_all_plists_for_bundle(bundle) {
-        log::error!("[migration] failed writing Phase 2 plists: {err:#}");
-        return false;
+    // The updater may already have replaced the plist while launchd still
+    // has the old LoginWindow job loaded.
+    let legacy_loginwindow = console.is_none()
+        && agent_ok
+        && resolve_loginwindow_agent_pid_and_exe(&mut None, bundle)
+            .is_some_and(|(_, exe)| exe.ends_with("kapidesk-agent"));
+    if !daemon_ok || !agent_ok || !tray_ok || removed_stale_user_plist {
+        log::warn!(
+            "[migration] detected legacy/outdated launchd plists (daemon_ok={daemon_ok} agent_ok={agent_ok} tray_ok={tray_ok} stale_user_removed={removed_stale_user_plist}); migrating atomically"
+        );
+        if let Err(err) = plists::write_all_plists_for_bundle(bundle) {
+            log::error!("[migration] failed writing Phase 2 plists: {err:#}");
+            return false;
+        }
     }
 
     let mut reloaded_agent = false;
@@ -509,6 +535,9 @@ fn auto_migrate_legacy_plists_if_needed(bundle: &Path) -> bool {
                 );
             }
         }
+    } else if (!agent_ok || legacy_loginwindow) && !is_stop_service_enabled_for_home("/var/root") {
+        reload_loginwindow_agent(bundle);
+        reloaded_agent = true;
     }
 
     if !daemon_ok {
@@ -542,6 +571,28 @@ fn resolve_agent_pid_fast(
     let found = power::find_user_proc_by_exact_path(uid, agent_exe);
     *cached_pid = found;
     found
+}
+
+fn resolve_bundle_host(
+    cached: &mut Option<u32>,
+    uid: u32,
+    bundle: &Path,
+) -> Option<(u32, PathBuf)> {
+    let dir = bundle.join("Contents/MacOS");
+    for name in ["kapidesk-server", "kapidesk-agent"] {
+        let exe = dir.join(name);
+        if let Some(pid) = resolve_agent_pid_fast(cached, uid, &exe) {
+            return Some((pid, exe));
+        }
+    }
+    None
+}
+
+fn resolve_loginwindow_agent_pid_and_exe(
+    cached: &mut Option<u32>,
+    bundle: &Path,
+) -> Option<(u32, PathBuf)> {
+    resolve_bundle_host(cached, 0, bundle)
 }
 
 fn spawn_headless_watchdog(
@@ -623,12 +674,29 @@ fn spawn_headless_watchdog(
                 // Pre-login LoginWindow mode: monitor `uid == 0` host liveness
                 // so a rebooted unattended Mac never stays silently hung at LoginWindow.
                 let Some(console) = active_gui else {
-                    tracked_gui_uid = None;
+                    if tracked_gui_uid.take().is_some() {
+                        last_plist_audit = None;
+                    }
                     cached_gui_agent_pid = None;
                     cached_gui_tray_pid = None;
                     gui_agent_first_seen = None;
 
-                    if let Some(lw_pid) = resolve_agent_pid_fast(&mut cached_lw_agent_pid, 0, &agent_exe) {
+                    let running = resolve_loginwindow_agent_pid_and_exe(&mut cached_lw_agent_pid, &bundle);
+                    if last_plist_audit.map_or(true, |ts| {
+                        now.saturating_duration_since(ts) >= WATCHDOG_DISK_RECHECK_INTERVAL
+                    }) {
+                        last_plist_audit = Some(now);
+                        if agent_exe.ends_with("kapidesk-server")
+                            && running.as_ref().map_or(true, |(_, exe)| exe.ends_with("kapidesk-agent"))
+                            && auto_migrate_legacy_plists_if_needed(&bundle)
+                        {
+                            cached_lw_agent_pid = None;
+                            lw_agent_first_seen = None;
+                            cached_lw_stop_service = None;
+                            continue;
+                        }
+                    }
+                    if let Some((lw_pid, running_exe)) = running {
                         let first_seen = match lw_agent_first_seen {
                             Some((p, ts)) if p == lw_pid => ts,
                             _ => {
@@ -680,7 +748,7 @@ fn spawn_headless_watchdog(
                                             loginwindow_hung_tracker.backoff_secs
                                         );
                                         heartbeats.clear(0, lw_pid);
-                                        terminate_hung_loginwindow_agent(lw_pid, &agent_exe);
+                                        terminate_hung_loginwindow_agent(lw_pid, &running_exe);
                                         cached_lw_agent_pid = None;
                                         lw_agent_first_seen = None;
                                         loginwindow_hung_tracker.record_action(now);
@@ -981,6 +1049,39 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn loginwindow_prefers_running_native_host_but_finds_legacy_during_upgrade() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let bundle =
+            std::env::temp_dir().join(format!("kapi-loginwindow-{}", uuid::Uuid::new_v4()));
+        let dir = bundle.join("Contents/MacOS");
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("kapidesk-agent");
+        let native = dir.join("kapidesk-server");
+        let exe = std::env::current_exe().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let pid = std::process::id();
+        let mut cached = Some(pid);
+        // Exercise the real inode and uid checks without bootstrapping a root job.
+        symlink(&exe, &legacy).unwrap();
+        fs::write(&native, b"installed but not running").unwrap();
+        assert_eq!(
+            resolve_bundle_host(&mut cached, uid, &bundle),
+            Some((pid, legacy))
+        );
+        fs::remove_file(&native).unwrap();
+        symlink(&exe, &native).unwrap();
+        assert_eq!(
+            resolve_bundle_host(&mut cached, uid, &bundle),
+            Some((pid, native.clone()))
+        );
+        let loginwindow = resolve_loginwindow_agent_pid_and_exe(&mut cached, &bundle);
+        assert_eq!(loginwindow, (uid == 0).then_some((pid, native)));
+        fs::remove_dir_all(bundle).unwrap();
+    }
 
     #[test]
     fn watchdog_switches_target_when_native_binary_arrives() {

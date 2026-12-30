@@ -1065,29 +1065,32 @@ pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result
         };
         #[cfg(target_os = "macos")]
         {
-            use kapidesk_xpc::{
-                active_agent_mach_service, send_rpc, XpcRpcRequest, XpcRpcResponse,
-            };
+            use kapidesk_xpc::{active_agent_mach_service, send_rpc, XpcRpcRequest};
             let request = match conn_id {
                 Some(conn_id) => XpcRpcRequest::DisconnectSession { conn_id },
                 None => XpcRpcRequest::DisconnectAllSessions,
             };
-            if matches!(
+            return crate::server::native_host::finish_host_disconnect(
+                conn_id,
                 send_rpc(&active_agent_mach_service(), false, &request, 1500),
-                Ok(XpcRpcResponse::Ack { ok: true, .. })
-            ) {
-                return Ok(());
-            }
+            );
         }
-        #[cfg(not(target_os = "ios"))]
-        if let Some(id) = conn_id {
-            crate::server::disconnect_remote_session(id);
-        } else {
-            crate::server::disconnect_all_remote_sessions();
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            if let Some(id) = conn_id {
+                if !crate::server::disconnect_remote_session(id) {
+                    hbb_common::bail!("session {id} not found");
+                }
+            } else {
+                crate::server::disconnect_all_remote_sessions();
+            }
+            return Ok(());
         }
         #[cfg(target_os = "ios")]
-        let _ = conn_id;
-        return Ok(());
+        {
+            let _ = conn_id;
+            return Ok(());
+        }
     }
     if is_kapi_privacy_guard_option(&key) {
         return set_kapi_privacy_guard_option(key, value);

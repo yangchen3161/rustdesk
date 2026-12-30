@@ -15,7 +15,7 @@
 //! 4. **Idle-exit respawn & stale descriptor cleanup**: While waiting for the worker
 //!    to claim a queued session, if the worker exits mid-teardown, `MediaSupervisor`
 //!    immediately respawns a fresh worker. Expired or unclaimed descriptors are purged.
-//! 5. Independent read and write pumps for TCP, KCP and WebRTC handoffs.
+//! 5. Independent read and write pumps for TCP, KCP, WebSocket and WebRTC handoffs.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -35,16 +35,18 @@ use hbb_common::{
     anyhow::{bail, Context},
     base64::{engine::general_purpose::STANDARD as BASE64, Engine as _},
     bytes_codec::BytesCodec,
-    config::{Config, Config2, CONNECT_TIMEOUT, RELAY_PORT},
+    config::{allow_insecure_tls_fallback, Config, Config2, CONNECT_TIMEOUT, RELAY_PORT},
     futures::{sink, stream, Sink, SinkExt, StreamExt},
     log, password_security,
     protobuf::Message as _,
     rendezvous_proto::{ControlPermissions, ControlledContext, RendezvousMessage, RequestRelay},
     socket_client,
-    tcp::new_listener,
+    tcp::{new_listener, FramedStream},
     timeout,
+    tls::{self, TlsType},
     tokio::{
         self,
+        io::{AsyncRead, AsyncWrite},
         net::{TcpListener, TcpStream},
         sync::{mpsc, Notify},
         task::JoinSet,
@@ -54,6 +56,11 @@ use hbb_common::{
     ResultType, Stream,
 };
 use kapidesk_xpc::{SessionHandoffDescriptor, WorkerConfigReload};
+use tokio_tungstenite::{
+    client_async_tls_with_config,
+    tungstenite::{Error as WsError, Message as WsMessage},
+    Connector, WebSocketStream,
+};
 use uuid::Uuid;
 
 pub const ENV_MEDIA_WORKER_BIN: &str = "KAPIDESK_MEDIA_WORKER_BIN";
@@ -772,8 +779,8 @@ async fn bridge_frames(
             }
         }
         Stream::WebSocket(ws) => {
-            // The WebSocket owns both TLS directions. Keep worker writes off
-            // its I/O loop and cancel the writer if the bridge is dropped.
+            // Compatibility for an already-open hbb_common socket. Relay dials
+            // split the socket before it becomes opaque and use the TCP arm.
             let (tx, mut rx) = mpsc::channel::<Bytes>(16);
             let mut writer = JoinSet::new();
             writer.spawn(async move {
@@ -880,6 +887,101 @@ pub async fn create_relay_connection(
     }
 }
 
+fn wrap_split_websocket_stream<S>(ws: WebSocketStream<S>, local_addr: SocketAddr) -> Stream
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut ws_sink, mut ws_rx) = ws.split();
+    let (peer, adapter) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(adapter);
+    let mut pumps = JoinSet::new();
+    pumps.spawn(async move {
+        let mut inbound = FramedWrite::new(write, BytesCodec::new());
+        while let Some(message) = ws_rx.next().await {
+            let message = message?;
+            match message {
+                WsMessage::Close(_) => break,
+                WsMessage::Binary(_) | WsMessage::Text(_) => {
+                    timeout(15_000, inbound.send(message.into_data())).await??;
+                }
+                _ => continue,
+            }
+        }
+        Ok::<_, hbb_common::anyhow::Error>(())
+    });
+    pumps.spawn(async move {
+        let mut outbound = FramedRead::new(read, BytesCodec::new());
+        while let Some(frame) = outbound.next().await {
+            timeout(15_000, ws_sink.send(WsMessage::Binary(frame?.freeze()))).await??;
+        }
+        Ok::<_, hbb_common::anyhow::Error>(())
+    });
+    tokio::spawn(async move {
+        // Dropping the JoinSet cancels the other half even if a video write
+        // is stalled. Both duplex halves must drop for the worker to see EOF.
+        if let Some(result) = pumps.join_next().await {
+            if !matches!(result, Ok(Ok(()))) {
+                log::trace!("[media-supervisor] WebSocket relay closed: {result:?}");
+            }
+        }
+    });
+    Stream::Tcp(FramedStream::from(peer, local_addr))
+}
+
+async fn connect_websocket_relay(endpoint: &str, request: RendezvousMessage) -> ResultType<Stream> {
+    let url = url::Url::parse(endpoint)?;
+    let host = url.host_str().context("missing WebSocket relay host")?;
+    let port = url
+        .port_or_known_default()
+        .context("missing WebSocket relay port")?;
+    let target = format!("{host}:{port}");
+    let proxy = Config::get_socks();
+    let cached = tls::get_cached_tls_type(endpoint);
+    let accept = tls::get_cached_tls_accept_invalid_cert(endpoint);
+    let mut mode = cached.unwrap_or(TlsType::Rustls);
+    let mut insecure = accept == Some(true);
+    if insecure {
+        mode = TlsType::Rustls;
+    }
+    loop {
+        let connector = match mode {
+            TlsType::Plain => Some(Connector::Plain),
+            // With the locked native-tls feature, None uses the system verifier.
+            TlsType::NativeTls => None,
+            TlsType::Rustls => Some(Connector::Rustls(Arc::new(
+                hbb_common::verifier::client_config(insecure)?,
+            ))),
+        };
+        let tcp = match proxy.as_ref() {
+            Some(proxy) => {
+                FramedStream::connect(target.as_str(), None, proxy, CONNECT_TIMEOUT).await?
+            }
+            None => FramedStream::new(target.as_str(), None, CONNECT_TIMEOUT).await?,
+        };
+        let local_addr = tcp.local_addr();
+        let socket = tcp.0.into_inner();
+        match client_async_tls_with_config(endpoint, socket, None, connector).await {
+            Ok((mut ws, _)) => {
+                tls::upsert_tls_cache(endpoint, mode, insecure);
+                ws.send(WsMessage::Binary(request.write_to_bytes()?.into()))
+                    .await?;
+                return Ok(wrap_split_websocket_stream(ws, local_addr));
+            }
+            Err(err @ (WsError::Tls(_) | WsError::Io(_))) => {
+                if cached.is_none() && matches!(mode, TlsType::Rustls) && !insecure {
+                    mode = TlsType::NativeTls;
+                } else if accept.is_none() && !insecure && allow_insecure_tls_fallback() {
+                    mode = TlsType::Rustls;
+                    insecure = true;
+                } else {
+                    return Err(err.into());
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
 pub async fn connect_relay_stream(
     relay_server: String,
     uuid: String,
@@ -887,11 +989,7 @@ pub async fn connect_relay_stream(
 ) -> ResultType<Stream> {
     let relay_server = crate::check_port(relay_server, RELAY_PORT);
     let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
-    let mut stream = socket_client::connect_tcp(
-        socket_client::ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
-        CONNECT_TIMEOUT,
-    )
-    .await?;
+    let target = socket_client::ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy);
     let mut msg_out = RendezvousMessage::new();
     let licence_key = crate::get_key(true).await;
     msg_out.set_request_relay(RequestRelay {
@@ -899,6 +997,15 @@ pub async fn connect_relay_stream(
         uuid,
         ..Default::default()
     });
+    let mut stream = if hbb_common::webrtc::is_webrtc_endpoint(&target) {
+        socket_client::connect_tcp(target, CONNECT_TIMEOUT).await?
+    } else {
+        let endpoint = check_ws(&target);
+        if is_ws_endpoint(&endpoint) {
+            return timeout(CONNECT_TIMEOUT, connect_websocket_relay(&endpoint, msg_out)).await?;
+        }
+        socket_client::connect_tcp_local(target, None, CONNECT_TIMEOUT).await?
+    };
     stream.send(&msg_out).await?;
     Ok(stream)
 }
@@ -920,6 +1027,76 @@ async fn create_relay_connection_(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn websocket_backpressure_does_not_delay_input_or_eof() {
+        use hbb_common::{tokio::net::TcpSocket, tokio_util::codec::Framed};
+
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let endpoint = format!("ws://{}/ws/relay", listener.local_addr().unwrap());
+        let (mut remote, mut relay) = timeout(5_000, async {
+            let accept = async {
+                let (tcp, _) = listener.accept().await.unwrap();
+                tokio_tungstenite::accept_async(tcp).await.unwrap()
+            };
+            let (remote, relay) = tokio::join!(
+                connect_relay_stream(endpoint, "pair-17".into(), true),
+                accept,
+            );
+            (remote.unwrap(), relay)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(remote, Stream::Tcp(_)));
+        let request = relay.next().await.unwrap().unwrap().into_data();
+        assert_eq!(
+            RendezvousMessage::parse_from_bytes(&request)
+                .unwrap()
+                .request_relay()
+                .uuid,
+            "pair-17"
+        );
+
+        let (local, worker) = tokio::io::duplex(8192);
+        let (mut video, mut input) = Framed::new(worker, BytesCodec::new()).split();
+        let bridge =
+            tokio::spawn(async move { bridge_frames(&mut remote, tokio::io::split(local)).await });
+        let mut sending = tokio::spawn(async move {
+            let frame = Bytes::from(vec![1; 1024 * 1024]);
+            for _ in 0..16 {
+                video.send(frame.clone()).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        // Peek without draining the small receive window, then prove the worker is blocked.
+        let mut first = [0];
+        assert_eq!(
+            timeout(2_000, relay.get_mut().peek(&mut first))
+                .await
+                .unwrap()
+                .unwrap(),
+            1
+        );
+        assert!(timeout(150, &mut sending).await.is_err());
+        relay
+            .send(WsMessage::Binary(Bytes::from_static(b"input")))
+            .await
+            .unwrap();
+        let frame = timeout(2_000, input.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&frame[..], b"input");
+        assert!(!sending.is_finished());
+        relay.close(None).await.unwrap();
+        assert!(timeout(2_000, input.next()).await.unwrap().is_none());
+        assert!(timeout(2_000, sending).await.unwrap().unwrap().is_err());
+        let _ = timeout(2_000, bridge).await.unwrap().unwrap();
+    }
 
     #[tokio::test]
     async fn worker_receives_input_while_remote_video_write_is_blocked() {

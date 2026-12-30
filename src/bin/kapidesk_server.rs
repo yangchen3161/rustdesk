@@ -5,9 +5,31 @@ fn main() {}
 use {
     hbb_common::{libc, log, tokio},
     kapidesk_headless::power,
+    kapidesk_xpc::XpcMachServer,
     librustdesk::{common, kapi_disk_log, native_host, platform::macos, RendezvousMediator},
-    std::{io, os::unix::process::CommandExt, process::Command, thread, time::Duration},
+    std::{
+        io,
+        os::unix::process::CommandExt,
+        process::Command,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        thread,
+        time::Duration,
+    },
 };
+
+#[cfg(target_os = "macos")]
+static RECOVERING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn exit_for_recovery() -> ! {
+    // Stopping AppKit may also let main return before this thread calls exit.
+    RECOVERING.store(true, Ordering::Release);
+    native_host::shutdown();
+    std::process::exit(1);
+}
 
 #[cfg(target_os = "macos")]
 fn main() -> io::Result<()> {
@@ -68,10 +90,13 @@ fn main() -> io::Result<()> {
         .spawn(|| {
             if let Err(err) = run_control_plane() {
                 log::error!("Native host control plane stopped: {err}");
-                native_host::shutdown();
+                exit_for_recovery();
             }
         })?;
     macos::run_macos_main_runloop();
+    if RECOVERING.load(Ordering::Acquire) {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -91,11 +116,27 @@ fn run_control_plane() -> io::Result<()> {
             terminate.recv().await;
             native_host::shutdown();
         });
-        let _xpc = native_host::start_native_agent_xpc_server()
-            .map_err(|err| {
-                log::warn!("Agent MachService unavailable: {err}");
-            })
-            .ok();
+        let xpc = if native_host::agent_xpc_required() {
+            let server = match native_host::start_native_agent_xpc_server() {
+                Ok(server) => Arc::new(server),
+                Err(err) => {
+                    log::error!("[native-host] XPC MachService startup failed: {err:#}");
+                    exit_for_recovery();
+                }
+            };
+            let watcher = Arc::clone(&server);
+            tokio::spawn(async move {
+                native_host::wait_for_xpc_invalidation(watcher).await;
+                log::error!(
+                    "[native-host] XPC MachService invalidated; exiting for launchd recovery"
+                );
+                exit_for_recovery();
+            });
+            Some(server)
+        } else {
+            log::info!("[native-host] manual run without launchd MachService");
+            None
+        };
         tokio::spawn(native_host::run_legacy_unix_ipc_loop());
         if unsafe { libc::geteuid() } == 0 {
             native_host::initialize_trusted_devices().await;
@@ -109,10 +150,16 @@ fn run_control_plane() -> io::Result<()> {
                 log::info!("Starting host before initial root sync completed");
             }
         }
+        #[cfg(feature = "hwcodec")]
+        tokio::task::spawn_blocking(|| {
+            if !kapi_disk_log::is_host_disk_critically_low() {
+                scrap::hwcodec::start_check_process();
+            }
+        });
         thread::Builder::new()
             .name("kapidesk-heartbeat".into())
-            .spawn(|| {
-                if let Err(err) = run_host() {
+            .spawn(move || {
+                if let Err(err) = run_host(xpc) {
                     log::error!("Native host runtime stopped: {err}");
                 }
                 native_host::shutdown();
@@ -123,7 +170,7 @@ fn run_control_plane() -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn run_host() -> io::Result<()> {
+fn run_host(xpc: Option<Arc<XpcMachServer>>) -> io::Result<()> {
     power::elevate_current_thread_qos();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -132,7 +179,7 @@ fn run_host() -> io::Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        tokio::spawn(native_host::run_daemon_heartbeat_loop());
+        tokio::spawn(native_host::run_daemon_heartbeat_loop(xpc));
         RendezvousMediator::start_all().await;
     });
     Ok(())
