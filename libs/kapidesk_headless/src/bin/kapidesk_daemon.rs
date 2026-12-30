@@ -6,7 +6,7 @@
 //! - Supports `--write-plists` (writes Phase 2 daemon, agent, and tray plists)
 //! - Runs fast-path 0-fork exact-inode watchdog + XPC `AgentHeartbeat` liveness
 //!   monitor across both logged-in `Aqua` sessions and pre-login `LoginWindow`,
-//!   restarting dead OR hung `kapidesk-agent` instances under exponential backoff
+//!   restarting dead or hung native hosts under exponential backoff
 //! - Registers privileged MachServices/XPC (`work.kapi.kapidesk.daemon`) + legacy
 //!   `_service` SyncConfig-only IPC with same-bundle executable verification
 
@@ -15,7 +15,7 @@ use std::{
     fs::OpenOptions,
     io::Read,
     os::unix::{fs::OpenOptionsExt, net::UnixStream as StdUnixStream},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -187,7 +187,10 @@ impl XpcServerHandler for DaemonXpcHandler {
                         peer.pid, agent_pid
                     ));
                 }
-                if !power::is_peer_same_bundle_executable(peer.pid, &["kapidesk-agent"]) {
+                if !power::is_peer_same_bundle_executable(
+                    peer.pid,
+                    &["kapidesk-server", "kapidesk-agent"],
+                ) {
                     return Err(format!(
                         "unauthorized heartbeat executable pid={}",
                         peer.pid
@@ -299,7 +302,7 @@ fn force_restart_user_launch_agent(uid: u32, label: &str, plist_path: &str) {
     }
 }
 
-/// Safely terminates a verified hung `uid == 0` LoginWindow `kapidesk-agent`
+/// Safely terminates a verified hung `uid == 0` LoginWindow host
 /// (re-checking exact executable inode right before each signal) so `launchd`
 /// `KeepAlive=true` immediately respawns a fresh LoginWindow agent.
 fn terminate_hung_loginwindow_agent(pid: u32, agent_exe: &Path) {
@@ -444,7 +447,10 @@ fn bootout_and_bootstrap_user_agent(uid: u32, label: &str, plist_path: &str) {
 /// GUI user LaunchAgent was actually reloaded (so callers never clear watchdog
 /// liveness timers on ENOSPC/skipped migrations).
 fn auto_migrate_legacy_plists_if_needed(bundle: &Path) -> bool {
-    if unsafe { libc::geteuid() } != 0 || disk_log::is_disk_shedding() {
+    if unsafe { libc::geteuid() } != 0
+        || disk_log::is_disk_shedding()
+        || !bundle.join("Contents/MacOS/kapidesk-server").is_file()
+    {
         return false;
     }
     let daemon_path = Path::new(plists::DAEMON_PLIST_PATH);
@@ -513,6 +519,16 @@ fn auto_migrate_legacy_plists_if_needed(bundle: &Path) -> bool {
     reloaded_agent
 }
 
+fn active_agent_executable(bundle: &Path) -> PathBuf {
+    let macos = bundle.join("Contents/MacOS");
+    let server = macos.join("kapidesk-server");
+    if server.is_file() {
+        server
+    } else {
+        macos.join("kapidesk-agent")
+    }
+}
+
 fn resolve_agent_pid_fast(
     cached_pid: &mut Option<u32>,
     uid: u32,
@@ -542,7 +558,6 @@ fn spawn_headless_watchdog(
             // XPC check-in or agent root-sync startup.
             auto_migrate_legacy_plists_if_needed(&bundle);
 
-            let agent_exe = bundle.join("Contents/MacOS/kapidesk-agent");
             let tray_exe = bundle.join("Contents/MacOS/kapidesk-tray");
 
             let mut agent_tracker = WatchdogTracker::new(15);
@@ -585,7 +600,7 @@ fn spawn_headless_watchdog(
                 }
 
                 // If the watchdog thread itself was starved/paused by an OS-wide
-                // stall (sleep > 30s for a 10s interval), give `kapidesk-agent`
+                // stall (sleep > 30s for a 10s interval), give the host
                 // a 30s grace window to emit a fresh heartbeat before judging it hung.
                 if now.saturating_duration_since(before_sleep) >= WATCHDOG_STALL_GUARD_SLEEP {
                     suppress_hung_until = Some(now + Duration::from_secs(30));
@@ -596,6 +611,7 @@ fn spawn_headless_watchdog(
 
                 let hung_check_allowed = suppress_hung_until.map_or(true, |until| now >= until);
 
+                let agent_exe = active_agent_executable(&bundle);
                 let console = power::console_user();
                 let active_gui = console.filter(|u| {
                     u.uid != 0
@@ -604,7 +620,7 @@ fn spawn_headless_watchdog(
                         && u.username != "loginwindow"
                 });
 
-                // Pre-login LoginWindow mode: monitor `uid == 0` kapidesk-agent liveness
+                // Pre-login LoginWindow mode: monitor `uid == 0` host liveness
                 // so a rebooted unattended Mac never stays silently hung at LoginWindow.
                 let Some(console) = active_gui else {
                     tracked_gui_uid = None;
@@ -658,7 +674,7 @@ fn spawn_headless_watchdog(
                                             continue;
                                         }
                                         log::warn!(
-                                            "[watchdog] LoginWindow kapidesk-agent pid={} unresponsive for {}s; restarting (next backoff {}s)",
+                                            "[watchdog] LoginWindow host pid={} unresponsive for {}s; restarting (next backoff {}s)",
                                             lw_pid,
                                             stale_secs,
                                             loginwindow_hung_tracker.backoff_secs
@@ -696,7 +712,7 @@ fn spawn_headless_watchdog(
                     tray_tracker = WatchdogTracker::new(20);
                 }
 
-                // Fast-path 0-scan exact-inode check for `kapidesk-agent` FIRST so
+                // Fast-path 0-scan exact-inode check for the active host FIRST so
                 // heartbeat lookup is strictly bound to `(console.uid, running_pid)`.
                 let agent_pid_opt =
                     resolve_agent_pid_fast(&mut cached_gui_agent_pid, console.uid, &agent_exe);
@@ -772,6 +788,17 @@ fn spawn_headless_watchdog(
                         if !targets_headless {
                             continue;
                         }
+                        // The old LaunchAgent can still be serving during ENOSPC or a
+                        // failed migration. Never boot it out just because the new
+                        // executable has already arrived in the bundle.
+                        if agent_pid_opt.is_none()
+                            && agent_exe.ends_with("kapidesk-server")
+                            && power::find_user_proc_by_exact_path(
+                                console.uid, &bundle.join("Contents/MacOS/kapidesk-agent"),
+                            ).is_some()
+                        {
+                            continue;
+                        }
                     }
                 }
 
@@ -787,7 +814,7 @@ fn spawn_headless_watchdog(
                             && agent_tracker.ready_for_action(now)
                         {
                             log::warn!(
-                                "[watchdog] gui/{}/{} loaded without kapidesk-agent; re-bootstrapping Phase 2 plist (next backoff {}s)",
+                                "[watchdog] gui/{}/{} loaded without host; re-bootstrapping plist (next backoff {}s)",
                                 console.uid,
                                 plists::AGENT_LABEL,
                                 agent_tracker.backoff_secs
@@ -835,7 +862,7 @@ fn spawn_headless_watchdog(
                                             continue;
                                         }
                                         log::warn!(
-                                            "[watchdog] kapidesk-agent pid={} uid={} unresponsive (no heartbeat advance for {}s); force-restarting via launchctl kickstart -k (next backoff {}s)",
+                                            "[watchdog] host pid={} uid={} unresponsive (no heartbeat advance for {}s); force-restarting via launchctl kickstart -k (next backoff {}s)",
                                             agent_pid,
                                             console.uid,
                                             stale_secs,
@@ -954,6 +981,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watchdog_switches_target_when_native_binary_arrives() {
+        let bundle = std::env::temp_dir().join(format!("kapi-watchdog-{}", uuid::Uuid::new_v4()));
+        let macos = bundle.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let legacy = macos.join("kapidesk-agent");
+        let server = macos.join("kapidesk-server");
+        std::fs::write(&legacy, b"").unwrap();
+        assert_eq!(active_agent_executable(&bundle), legacy);
+        std::fs::write(&server, b"").unwrap();
+        assert_eq!(active_agent_executable(&bundle), server);
+        let mut cached = Some(std::process::id());
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(resolve_agent_pid_fast(&mut cached, uid, &server), None);
+        std::fs::remove_dir_all(bundle).unwrap();
+    }
 
     #[test]
     fn liveness_allows_startup_grace_and_catches_never_beating_hung_agent() {

@@ -50,6 +50,7 @@ use uuid::Uuid;
 pub const ALLOWED_BUNDLE_EXECUTABLES: &[&str] = &[
     "RustDesk",
     "KapiDesk",
+    "kapidesk-server",
     "kapidesk-agent",
     "kapidesk-daemon",
     "kapidesk-tray",
@@ -258,10 +259,14 @@ impl XpcServerHandler for AgentXpcHandler {
                     online_state: config::get_online_state(),
                     key_confirmed: Config::get_key_confirmed(),
                     active_sessions: sup.active_sessions(),
+                    sessions: Vec::new(),
                     media_worker_pid: sup.media_worker_pid(),
                     app_name: "KapiDesk".to_owned(),
                     stop_service,
                 })))
+            }
+            XpcRpcRequest::DisconnectSession { .. } | XpcRpcRequest::DisconnectAllSessions => {
+                Err("Session controls require kapidesk-server".to_owned())
             }
             XpcRpcRequest::StopService => {
                 log::info!(
@@ -964,7 +969,7 @@ async fn handle_ipc_json(
 /// verifying `peer_cred().uid() == 0` AND same-bundle executable identity via
 /// `LOCAL_PEERPID` so private keys (`sk`) and password hashes can NEVER leak
 /// to an unprivileged listener.
-async fn connect_root_daemon_verified() -> Option<TokioUnixStream> {
+pub async fn connect_root_daemon_verified() -> Option<TokioUnixStream> {
     let daemon_svc = kapidesk_xpc::active_daemon_mach_service();
     if let Ok(Ok(std_s)) = tokio::task::spawn_blocking(move || {
         kapidesk_xpc::open_ipc_stream(&daemon_svc, true, 1500)
@@ -976,6 +981,11 @@ async fn connect_root_daemon_verified() -> Option<TokioUnixStream> {
         }
     }
 
+    if std::env::var(kapidesk_xpc::ENV_DAEMON_MACH_SERVICE)
+        .is_ok_and(|name| !name.trim().is_empty())
+    {
+        return None;
+    }
     let legacy_path = Config::ipc_path("_service");
     let stream = TokioUnixStream::connect(&legacy_path).await.ok()?;
     let peer_uid = stream.peer_cred().ok()?.uid();
@@ -1280,6 +1290,17 @@ fn write_pid_file_nofollow(dir_fd: &OwnedFd, pid_name: &str, pid: u32) -> std::i
 /// preservation (never unlinks a live server's socket), same-bundle peer exe
 /// check via `LOCAL_PEERPID`, and non-fatal ENOSPC backoff.
 pub async fn run_legacy_unix_ipc_loop(postfix: String, daemon_sync_only: bool) {
+    run_verified_unix_ipc_listener(postfix, daemon_sync_only, serve_ipc_stream).await;
+}
+
+pub async fn run_verified_unix_ipc_listener<F, Fut>(
+    postfix: String,
+    daemon_sync_only: bool,
+    serve_user: F,
+) where
+    F: Fn(TokioUnixStream) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     let mut backoff_secs: u64 = 2;
     let mut logged_failures: u32 = 0;
     loop {
@@ -1304,8 +1325,11 @@ pub async fn run_legacy_unix_ipc_loop(postfix: String, daemon_sync_only: bool) {
             let dir_fd = open_secure_ipc_dir_fd(&dir_owned, dir_mode)
                 .map_err(|err| format!("parent dir '{}' unavailable: {}", dir_owned.display(), err))?;
             // Never unlink a live rival listener's socket.
-            if StdUnixStream::connect(&path_owned).is_ok() {
-                return Ok(None);
+            match StdUnixStream::connect(&path_owned) {
+                Ok(_) => return Ok(None),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Some(dir_fd)),
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                Err(err) => return Err(format!("cannot verify existing IPC listener: {err}")),
             }
             if let Ok(c_sock) = CString::new(sock_name_owned.as_str()) {
                 let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_sock.as_ptr(), 0) };
@@ -1420,9 +1444,7 @@ pub async fn run_legacy_unix_ipc_loop(postfix: String, daemon_sync_only: bool) {
                                     serve_daemon_sync_only_ipc_stream(stream).await;
                                 });
                             } else {
-                                tokio::spawn(async move {
-                                    serve_ipc_stream(stream).await;
-                                });
+                                tokio::spawn(serve_user(stream));
                             }
                         }
                         Err(err) => {

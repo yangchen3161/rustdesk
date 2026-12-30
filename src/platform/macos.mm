@@ -3041,6 +3041,17 @@ extern "C" void MacElevateMediaWorkerPriority() {
     (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 }
 
+extern "C" void MacElevateNativeServerPriority() {
+    // launchd can set Nice even when the logged-in user cannot.
+    (void)setpriority(PRIO_PROCESS, 0, -10);
+    MacElevateMediaWorkerPriority();
+    struct rlimit files;
+    if (getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_cur < 4096) {
+        files.rlim_cur = files.rlim_max < 4096 ? files.rlim_max : 4096;
+        (void)setrlimit(RLIMIT_NOFILE, &files);
+    }
+}
+
 static std::atomic<bool> g_kapiMediaWorkerStopRequested{false};
 
 extern "C" void MacPrepareMainRunLoop() {

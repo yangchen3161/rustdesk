@@ -15,9 +15,7 @@
 //! 4. **Idle-exit respawn & stale descriptor cleanup**: While waiting for the worker
 //!    to claim a queued session, if the worker exits mid-teardown, `MediaSupervisor`
 //!    immediately respawns a fresh worker. Expired or unclaimed descriptors are purged.
-//! 5. **Full-duplex non-deadlocking bridge**: Splits `server_tcp` into independent
-//!    `FramedRead` and dedicated `FramedWrite` writer task so inbound & outbound
-//!    frames never deadlock each other.
+//! 5. Independent read and write pumps for TCP, KCP and WebRTC handoffs.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -38,7 +36,7 @@ use hbb_common::{
     base64::{engine::general_purpose::STANDARD as BASE64, Engine as _},
     bytes_codec::BytesCodec,
     config::{Config, Config2, CONNECT_TIMEOUT, RELAY_PORT},
-    futures::{SinkExt, StreamExt},
+    futures::{sink, stream, Sink, SinkExt, StreamExt},
     log, password_security,
     protobuf::Message as _,
     rendezvous_proto::{ControlPermissions, ControlledContext, RendezvousMessage, RequestRelay},
@@ -48,7 +46,8 @@ use hbb_common::{
     tokio::{
         self,
         net::{TcpListener, TcpStream},
-        sync::mpsc,
+        sync::{mpsc, Notify},
+        task::JoinSet,
     },
     tokio_util::codec::{FramedRead, FramedWrite},
     websocket::{check_ws, is_ws_endpoint},
@@ -93,7 +92,7 @@ struct PendingSession {
     desc: SessionHandoffDescriptor,
     client_fd: OwnedFd,
     expires_at: Instant,
-    claimed: Arc<AtomicBool>,
+    claimed: Arc<Notify>,
 }
 
 const SWITCH_SIDES_UUID_TTL: Duration = Duration::from_secs(10);
@@ -495,7 +494,7 @@ impl MediaSupervisor {
                 }
             }
             if let Some(item) = queue.pop_front() {
-                item.claimed.store(true, Ordering::Release);
+                item.claimed.notify_one();
                 drop(queue);
                 let fresh_desc = self.hydrate_handoff_descriptor(item.desc);
                 return Ok(WorkerPullOutcome::Session(fresh_desc, item.client_fd));
@@ -525,7 +524,7 @@ impl MediaSupervisor {
                     }
                 }
                 if let Some(item) = queue.pop_front() {
-                    item.claimed.store(true, Ordering::Release);
+                    item.claimed.notify_one();
                     drop(queue);
                     let fresh_desc = self.hydrate_handoff_descriptor(item.desc);
                     return Ok(WorkerPullOutcome::Session(fresh_desc, item.client_fd));
@@ -669,16 +668,9 @@ pub async fn create_tcp_connection(
     };
 
     let sup_spawn = supervisor.clone();
-    let spawn_res = tokio::task::spawn_blocking(move || sup_spawn.ensure_media_worker_running())
-        .await
-        .map_err(|e| hbb_common::anyhow::anyhow!("media worker spawn task failed: {e}"))
-        .and_then(|r| r);
-    if let Err(err) = spawn_res {
-        remote.close_webrtc();
-        return Err(err);
-    }
+    tokio::task::spawn_blocking(move || sup_spawn.ensure_media_worker_running()).await??;
 
-    let claimed = Arc::new(AtomicBool::new(false));
+    let claimed = Arc::new(Notify::new());
     const WORKER_HANDOFF_TIMEOUT: Duration = Duration::from_secs(30);
     let expires_at = Instant::now() + WORKER_HANDOFF_TIMEOUT;
     supervisor.enqueue_pending(PendingSession {
@@ -688,30 +680,31 @@ pub async fn create_tcp_connection(
         claimed: claimed.clone(),
     });
 
-    // Wait up to 30s for the worker to pull the session over XPC (tolerating
-    // cold page-ins under heavy APFS/swap contention). If the worker was mid
-    // idle-exit and terminated right as this session arrived, respawn it via
-    // `spawn_blocking` so we never block the heartbeat Tokio thread on fork/exec.
-    let deadline = tokio::time::Instant::now() + WORKER_HANDOFF_TIMEOUT;
-    while !claimed.load(Ordering::Acquire) {
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        if !supervisor.allow_self_pid_as_worker.load(Ordering::Acquire) {
-            let sup_check = supervisor.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if sup_check.media_worker_pid().is_none() {
-                    let _ = sup_check.ensure_media_worker_running();
+    // notify_one retains a permit if the XPC worker claimed before the
+    // waiter started. Only worker health checks need a periodic wakeup.
+    let watch_worker = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let worker = supervisor.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                if worker.media_worker_pid().is_none() {
+                    worker.ensure_media_worker_running()?;
                 }
+                Ok::<_, hbb_common::anyhow::Error>(())
             })
             .await;
+            if !matches!(result, Ok(Ok(()))) {
+                log::trace!("[media-supervisor] worker restart failed: {result:?}");
+            }
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-
-    if !claimed.load(Ordering::Acquire) {
+    };
+    let deadline = tokio::time::Instant::from_std(expires_at);
+    let claimed_in_time = tokio::select! {
+        result = tokio::time::timeout_at(deadline, claimed.notified()) => result.is_ok(),
+        _ = watch_worker, if !supervisor.allow_self_pid_as_worker.load(Ordering::Acquire) => false,
+    };
+    if !claimed_in_time {
         supervisor.cancel_pending(&session_id);
-        remote.close_webrtc();
         bail!(
             "media worker did not claim handoff session {} within {}s",
             session_id,
@@ -719,84 +712,103 @@ pub async fn create_tcp_connection(
         );
     }
 
-    // Full-duplex non-deadlocking bridge: split `server_tcp` into independent
-    // FramedRead and dedicated FramedWrite writer task so inbound and outbound
-    // traffic never block each other.
-    let (local_read_half, local_write_half) = server_tcp.into_split();
-    let mut local_read = FramedRead::new(local_read_half, BytesCodec::new());
-    let mut local_write = FramedWrite::new(local_write_half, BytesCodec::new());
-    let (to_local_tx, mut to_local_rx) = mpsc::channel::<Bytes>(64);
-
-    let writer_task = tokio::spawn(async move {
-        while let Some(frame) = to_local_rx.recv().await {
-            match timeout(15_000, local_write.send(frame)).await {
-                Ok(Ok(())) => {}
-                _ => break,
-            }
-        }
-    });
-
-    remote.set_send_timeout(15_000);
     let _guard = ActiveSessionGuard::enter(&supervisor.active_sessions);
-    log::info!(
-        "[media-supervisor] bridging session {} for peer {} (webrtc={})",
-        session_id,
-        peer_addr,
-        remote.is_webrtc()
-    );
-
-    enum BridgeStep {
-        FromRemote(bytes::BytesMut),
-        FromLocal(bytes::BytesMut),
-        Closed,
+    if let Err(err) = bridge_frames(&mut remote, server_tcp.into_split()).await {
+        log::trace!("[media-supervisor] session {session_id} closed: {err}");
     }
+    Ok(())
+}
 
-    loop {
-        let step = tokio::select! {
-            r = remote.next() => match r {
-                Some(Ok(frame)) => BridgeStep::FromRemote(frame),
-                Some(Err(err)) => {
-                    log::debug!("[media-supervisor] session {} remote closed: {}", session_id, err);
-                    BridgeStep::Closed
+async fn forward_frames(
+    source: impl stream::Stream<Item = std::io::Result<bytes::BytesMut>>,
+    target: impl Sink<Bytes, Error = impl Into<hbb_common::anyhow::Error>>,
+) -> ResultType<()> {
+    tokio::pin!(source, target);
+    while let Some(frame) = source.next().await {
+        timeout(15_000, target.send(frame?.freeze()))
+            .await?
+            .map_err(Into::into)?;
+    }
+    Ok(())
+}
+
+async fn bridge_frames(
+    remote: &mut Stream,
+    (read, write): (
+        impl tokio::io::AsyncRead + Unpin,
+        impl tokio::io::AsyncWrite + Unpin + Send + 'static,
+    ),
+) -> ResultType<()> {
+    let local_read = FramedRead::new(read, BytesCodec::new());
+    let local_write = FramedWrite::new(write, BytesCodec::new());
+    remote.set_send_timeout(15_000);
+    match remote {
+        Stream::Tcp(tcp) => {
+            // Split the existing Framed so buffered data and KCP framing survive.
+            let (tx, rx) = (&mut tcp.0).split();
+            let rx = rx.map(|frame| {
+                let mut data = frame?;
+                if let Some(key) = tcp.2.as_mut() {
+                    key.dec(&mut data)?;
                 }
-                None => BridgeStep::Closed,
-            },
-            l = local_read.next() => match l {
-                Some(Ok(frame)) => BridgeStep::FromLocal(frame),
-                Some(Err(err)) => {
-                    log::debug!("[media-supervisor] session {} worker closed: {}", session_id, err);
-                    BridgeStep::Closed
+                Ok(data)
+            });
+            tokio::select! {
+                result = forward_frames(rx, local_write) => result,
+                result = forward_frames(local_read, tx) => result,
+            }
+        }
+        Stream::WebRTC(rtc) => {
+            let tx = sink::unfold(rtc.clone(), |mut writer, frame| async move {
+                writer.send_bytes(frame).await?;
+                Ok::<_, hbb_common::anyhow::Error>(writer)
+            });
+            let rx = stream::unfold(rtc, |reader| async move {
+                reader.next().await.map(|frame| (frame, reader))
+            });
+            tokio::select! {
+                result = forward_frames(rx, local_write) => result,
+                result = forward_frames(local_read, tx) => result,
+            }
+        }
+        Stream::WebSocket(ws) => {
+            // The WebSocket owns both TLS directions. Keep worker writes off
+            // its I/O loop and cancel the writer if the bridge is dropped.
+            let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+            let mut writer = JoinSet::new();
+            writer.spawn(async move {
+                let mut local_write = local_write;
+                while let Some(frame) = rx.recv().await {
+                    timeout(15_000, local_write.send(frame)).await??;
                 }
-                None => BridgeStep::Closed,
-            },
-        };
-        match step {
-            BridgeStep::FromRemote(frame) => {
-                if to_local_tx.send(frame.freeze()).await.is_err() {
-                    break;
+                Ok::<_, hbb_common::anyhow::Error>(())
+            });
+            let mut local_read = local_read;
+            loop {
+                tokio::select! {
+                    Some(result) = writer.join_next() => return result?,
+                    // Backpressure must still allow the worker's outbound frames through.
+                    incoming = async {
+                        let slot = tx.reserve().await?;
+                        Ok::<_, hbb_common::anyhow::Error>((slot, ws.next().await))
+                    } => {
+                        let (slot, frame) = incoming?;
+                        let Some(frame) = frame else { break };
+                        slot.send(frame?.freeze());
+                    }
+                    outgoing = local_read.next() => {
+                        let Some(frame) = outgoing else { return Ok(()) };
+                        ws.send_bytes(frame?.freeze()).await?;
+                    }
                 }
             }
-            BridgeStep::FromLocal(frame) => {
-                if let Err(err) = remote.send_bytes(frame.freeze()).await {
-                    log::debug!(
-                        "[media-supervisor] session {} forward worker->remote ended: {}",
-                        session_id,
-                        err
-                    );
-                    break;
-                }
+            drop(tx);
+            if let Some(result) = timeout(15_000, writer.join_next()).await? {
+                result??;
             }
-            BridgeStep::Closed => break,
+            Ok(())
         }
     }
-
-    drop(local_read);
-    drop(to_local_tx);
-    writer_task.abort();
-    let _ = writer_task.await;
-    remote.close_webrtc();
-    log::info!("[media-supervisor] session {} closed cleanly", session_id);
-    Ok(())
 }
 
 async fn accept_connection_(
@@ -908,6 +920,36 @@ async fn create_relay_connection_(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn worker_receives_input_while_remote_video_write_is_blocked() {
+        use hbb_common::{tcp::FramedStream, tokio::io::duplex, tokio_util::codec::Framed};
+        let (local, worker) = duplex(8192);
+        let mut worker = Framed::new(worker, BytesCodec::new());
+        let (remote, peer) = duplex(16);
+        let mut remote = Stream::Tcp(FramedStream::from(remote, "127.0.0.1:0".parse().unwrap()));
+        let mut peer = Framed::new(peer, BytesCodec::new());
+        let bridge =
+            tokio::spawn(async move { bridge_frames(&mut remote, tokio::io::split(local)).await });
+        worker.send(Bytes::from(vec![1; 4096])).await.unwrap();
+        // Consume just one byte to prove the oversized write is in progress.
+        let mut first = [0];
+        timeout(
+            2_000,
+            tokio::io::AsyncReadExt::read_exact(peer.get_mut(), &mut first),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        peer.send(Bytes::from_static(b"input")).await.unwrap();
+        let input = timeout(2_000, worker.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&input[..], b"input");
+        bridge.abort();
+    }
 
     #[tokio::test]
     async fn preconnected_loopback_pair_transfers_data_with_listener_closed() {

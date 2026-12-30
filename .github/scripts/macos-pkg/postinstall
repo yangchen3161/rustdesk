@@ -190,6 +190,7 @@ if [ "${COMMAND_LINE_INSTALL:-0}" != "1" ] && [ -n "$CONSOLE_UID" ] && [ -d "$AP
     rest = substr($0, length(pfx) + 1)
     if (rest == "service" || index(rest, "service ") == 1) next
     if (rest == "kapidesk-daemon" || index(rest, "kapidesk-daemon ") == 1) next
+    if (rest == "kapidesk-server" || index(rest, "kapidesk-server ") == 1) next
     if (rest == "kapidesk-agent" || index(rest, "kapidesk-agent ") == 1) next
     if (rest == "kapidesk-tray" || index(rest, "kapidesk-tray ") == 1) next
     if (rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next
