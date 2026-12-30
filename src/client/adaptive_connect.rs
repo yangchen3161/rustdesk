@@ -7,6 +7,7 @@
 use base::config::keys;
 use hbb_common::{
     config::{Config, LocalConfig},
+    futures::FutureExt,
     rendezvous_proto::NatType,
     tokio::{
         self,
@@ -73,6 +74,17 @@ pub(crate) fn mobile_request_relay_attempt_timeout_ms(
         1 => 2_000u64.min(connect_timeout_ms),
         2 => 4_000u64.min(connect_timeout_ms),
         _ => connect_timeout_ms,
+    }
+}
+
+pub(crate) fn mobile_request_relay_native_wait_ms(
+    attempt_timeout_ms: u64,
+    can_failover_to_wss: bool,
+) -> u64 {
+    if can_failover_to_wss {
+        attempt_timeout_ms.min(WSS_FAILOVER_STAGGER_MS)
+    } else {
+        attempt_timeout_ms
     }
 }
 
@@ -208,7 +220,7 @@ pub(crate) fn relay_wss_eligible(
         .is_some()
 }
 
-fn terminal_handshake_error(err: &hbb_common::anyhow::Error) -> bool {
+pub(crate) fn terminal_handshake_error(err: &hbb_common::anyhow::Error) -> bool {
     is_typed_rendezvous_auth_error(err)
         || err.is::<super::PeerIdentityError>()
         || is_e2e_identity_error_msg(&format!("{err:#}"))
@@ -221,29 +233,28 @@ pub(crate) async fn secure_relay_with_wss_failover<T>(
     first_frame: oneshot::Receiver<()>,
     wss: impl Future<Output = ResultType<T>>,
 ) -> ResultType<T> {
-    tokio::pin!(native);
-    let early = tokio::select! {
+    // A keyless connection can drop the sender without reporting a SignedId.
+    let first_frame = first_frame.fuse();
+    tokio::pin!(native, first_frame, wss);
+    let result = tokio::select! {
         biased;
-        result = &mut native => Some(result),
-        Ok(()) = first_frame => Some(native.as_mut().await),
-        _ = tokio::time::sleep(Duration::from_millis(WSS_FAILOVER_STAGGER_MS)) => None,
+        result = &mut native => result,
+        Ok(()) = &mut first_frame => native.as_mut().await,
+        _ = tokio::time::sleep(Duration::from_millis(WSS_FAILOVER_STAGGER_MS)) => {
+            tokio::select! {
+                biased;
+                result = &mut native => result,
+                Ok(()) = &mut first_frame => native.as_mut().await,
+                result = &mut wss => return match result {
+                    Err(e) if !terminal_handshake_error(&e) => native.await,
+                    other => other,
+                },
+            }
+        }
     };
-    if let Some(result) = early {
-        return match result {
-            Err(e) if !terminal_handshake_error(&e) => wss.await,
-            other => other,
-        };
-    }
-    tokio::pin!(wss);
-    tokio::select! {
-        result = &mut native => match result {
-            Err(e) if !terminal_handshake_error(&e) => wss.await,
-            other => other,
-        },
-        result = &mut wss => match result {
-            Err(e) if !terminal_handshake_error(&e) => native.await,
-            other => other,
-        },
+    match result {
+        Err(e) if !terminal_handshake_error(&e) => wss.await,
+        other => other,
     }
 }
 
@@ -373,6 +384,26 @@ impl AdaptiveRouteCache {
                 break;
             }
         }
+    }
+
+    pub(crate) fn record_connect_outcome(
+        &mut self,
+        peer: &str,
+        network_fp: &str,
+        direct: bool,
+        direct_attempted: bool,
+        rtt_ms: Option<u32>,
+        now: u64,
+    ) -> bool {
+        if direct {
+            self.record_direct(peer, network_fp, rtt_ms, None, now);
+        } else if direct_attempted {
+            self.record_relay_only(peer, network_fp, rtt_ms, None, now);
+        } else {
+            // Reusing a relay tells us nothing about whether punching would fail again.
+            return false;
+        }
+        true
     }
 
     pub(crate) fn record_direct(
@@ -609,6 +640,7 @@ pub(crate) fn record_desktop_connect_outcome(
     direct: bool,
     relay_rtt_ms: Option<u32>,
     force_relay: bool,
+    direct_attempted: bool,
 ) {
     if force_relay || peer.trim().is_empty() {
         return;
@@ -621,12 +653,9 @@ pub(crate) fn record_desktop_connect_outcome(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let cache = guard.get_or_insert_with(AdaptiveRouteCache::load_desktop_from_local_config);
-    if direct {
-        cache.record_direct(peer, fp, None, None, now_epoch);
-    } else {
-        cache.record_relay_only(peer, fp, relay_rtt_ms, None, now_epoch);
+    if cache.record_connect_outcome(peer, fp, direct, direct_attempted, relay_rtt_ms, now_epoch) {
+        cache.save_desktop_to_local_config();
     }
-    cache.save_desktop_to_local_config();
 }
 
 /// Resolves an automatic 443 `wss://` fallback URL for a domain endpoint when
@@ -715,6 +744,20 @@ pub(crate) fn should_activate_turn_udp(
     policy_explicitly_requests_turn: bool,
 ) -> bool {
     has_turn_server && (weak_network_turn_armed || policy_explicitly_requests_turn)
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(crate) fn mobile_webrtc_offer(
+    skip_webrtc_direct: bool,
+    weak_network_turn_armed: bool,
+    has_turn_server: bool,
+) -> (bool, bool, bool) {
+    if skip_webrtc_direct {
+        let allow_turn = should_activate_turn_udp(has_turn_server, weak_network_turn_armed, false);
+        (allow_turn, true, allow_turn)
+    } else {
+        (true, false, weak_network_turn_armed)
+    }
 }
 
 #[inline]
@@ -1201,6 +1244,61 @@ mod adaptive_connect_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn signed_id_after_stagger_disarms_wss_during_backpressured_reply() {
+        let (tx, rx) = oneshot::channel();
+        let start = Instant::now();
+        let native = async move {
+            tokio::time::sleep(Duration::from_millis(1_300)).await;
+            tx.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(2_700)).await;
+            Ok("TCP")
+        };
+        let wss = async {
+            assert_eq!(start.elapsed(), Duration::from_millis(1_200));
+            tokio::time::sleep(Duration::from_millis(2_300)).await;
+            Ok("WSS")
+        };
+        assert_eq!(
+            secure_relay_with_wss_failover(native, rx, wss)
+                .await
+                .unwrap(),
+            "TCP"
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn keyless_request_relay_caps_only_native_attempts_with_a_wss_fallback() {
+        let attempt = mobile_request_relay_attempt_timeout_ms(1, 18_000);
+        assert_eq!(mobile_request_relay_native_wait_ms(attempt, true), 1_200);
+        assert_eq!(mobile_request_relay_native_wait_ms(attempt, false), 2_000);
+        assert_eq!(mobile_request_relay_native_wait_ms(800, true), 800);
+    }
+
+    #[test]
+    fn mobile_ws_keeps_full_ice_and_known_relay_recovers_only_with_armed_turn() {
+        let ws = plan_mobile_connect(false, None, 2500, 42, false, false);
+        assert_eq!(
+            mobile_webrtc_offer(ws.skip_direct_prep, false, true),
+            (true, false, false)
+        );
+        let fast = plan_mobile_connect(false, None, 2500, 42, false, true);
+        assert_eq!(fast.relay_delay_ms, 0);
+        assert_eq!(
+            mobile_webrtc_offer(fast.skip_direct_prep, false, true),
+            (false, true, false)
+        );
+        assert_eq!(
+            mobile_webrtc_offer(fast.skip_direct_prep, true, true),
+            (true, true, true)
+        );
+        assert_eq!(
+            mobile_webrtc_offer(fast.skip_direct_prep, true, false),
+            (false, true, false)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn blackholed_tcp_starts_wss_at_1200ms_and_eof_starts_it_immediately() {
         for eof in [false, true] {
             let (_tx, rx) = oneshot::channel();
@@ -1274,6 +1372,38 @@ mod adaptive_connect_tests {
                 assert!(!cold.skip_direct_prep);
                 assert_eq!(cold.relay_delay_ms, if mobile { 150 } else { 200 });
             }
+        }
+    }
+
+    #[test]
+    fn relay_reconnects_without_punching_do_not_renew_the_cooldown() {
+        for plan in [plan_mobile_connect, plan_desktop_connect] {
+            let mut cache = AdaptiveRouteCache::default();
+            let now = 1_750_000_000;
+            cache.record_connect_outcome("peer", "wifi", false, true, Some(25), now);
+            let original = cache.get("peer", "wifi", now).unwrap().clone();
+            let reconnect = now + 600;
+            let fast = plan(false, Some(&original), 2500, reconnect, true, false);
+            assert_eq!(fast.mode, AdaptiveConnectMode::KnownRelayFastPath);
+            assert!(!cache.record_connect_outcome(
+                "peer",
+                "wifi",
+                false,
+                !fast.skip_direct_prep,
+                Some(50),
+                reconnect,
+            ));
+            let record = cache.get("peer", "wifi", now + 900);
+            assert_eq!(record, Some(&original));
+            assert_eq!(original.probe_cooldown_until_secs, now + 900);
+            assert_eq!(
+                plan(false, record, 2500, now + 900, true, false).mode,
+                AdaptiveConnectMode::ColdRelayFirst
+            );
+            cache.record_connect_outcome("peer", "wifi", true, false, None, now + 1200);
+            let direct = cache.get("peer", "wifi", now + 1200).unwrap();
+            assert_eq!(direct.route, AdaptiveRoute::Direct);
+            assert_eq!(direct.consecutive_relay_only_probes, 0);
         }
     }
 

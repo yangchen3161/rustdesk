@@ -5,7 +5,7 @@ use crate::{audio_service, clipboard::CLIPBOARD_INTERVAL, ConnInner, CLIENT_SERV
 use crate::{
     client::{
         self, new_voice_call_request, Client, Data, Interface, MediaData, MediaSender,
-        QualityStatus, MILLI1, SEC30,
+        QualityStatus, VideoFrameQueue, MILLI1, SEC30,
     },
     common::{
         get_default_sound_input,
@@ -47,7 +47,6 @@ use base::{
     all(target_os = "macos", feature = "unix-file-copy-paste")
 ))]
 use clipboard::ContextSend;
-use crossbeam_queue::ArrayQueue;
 #[cfg(not(target_os = "ios"))]
 use hbb_common::tokio::sync::mpsc::error::TryRecvError;
 use hbb_common::{
@@ -528,7 +527,7 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
 
-        match Client::start(
+        match Client::start_with_frame(
             &self.handler.get_id(),
             key,
             token,
@@ -537,7 +536,11 @@ impl<T: InvokeUiSession> Remote<T> {
         )
         .await
         {
-            Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+            Ok((
+                (mut peer, direct, pk, kcp, stream_type),
+                (feedback, rendezvous_server),
+                mut prefetched,
+            )) => {
                 if !self
                     .handler
                     .connection_round_state
@@ -613,6 +616,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut keyless_relay_pending = cfg!(any(target_os = "android", target_os = "ios"))
                     && conn_type == ConnType::DEFAULT_CONN
                     && !is_secured
+                    && prefetched.is_none()
                     && stream_type == "Relay";
                 let keyless_relay_timeout = time::sleep(Duration::from_millis(
                     client::adaptive_connect::WSS_FAILOVER_STAGGER_MS,
@@ -677,7 +681,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         continue;
                     }
                     tokio::select! {
-                        res = peer.next() => {
+                        res = async {
+                            match prefetched.take() {
+                                Some(frame) => Some(Ok(frame)),
+                                None => peer.next().await,
+                            }
+                        } => {
                             if self.is_superseded_round() {
                                 break;
                             }
@@ -3866,7 +3875,7 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn new_video_thread(&mut self, display: usize) {
-        let video_queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
+        let video_queue = Arc::new(RwLock::new(VideoFrameQueue::new(client::VIDEO_QUEUE_SIZE)));
         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
         let decode_fps = Arc::new(RwLock::new(None));
         let frame_count = Arc::new(RwLock::new(0));
@@ -3874,6 +3883,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let decode_mode = Arc::new(RwLock::new(None));
         let decode_ms = Arc::new(RwLock::new(None));
         let video_thread = VideoThread {
+            keyframe_gen: 0,
             video_queue: video_queue.clone(),
             video_sender,
             decode_fps: decode_fps.clone(),
@@ -4139,7 +4149,8 @@ struct FpsControl {
 }
 
 struct VideoThread {
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_queue: Arc<RwLock<VideoFrameQueue>>,
+    keyframe_gen: u64,
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
     frame_count: Arc<RwLock<usize>>,
@@ -4153,28 +4164,33 @@ impl VideoThread {
     // A lost delta invalidates the entire chain. The decoder clears discard_queue
     // when it consumes the next keyframe. Share the refresh clock with FPS control.
     fn queue_frame(&mut self, vf: VideoFrame, key_frame: bool, now: Instant) -> bool {
-        let queue = self.video_queue.write().unwrap();
+        let mut queue = self.video_queue.write().unwrap();
         if key_frame {
+            self.keyframe_gen = self.keyframe_gen.wrapping_add(1);
             if !queue.is_empty() {
-                *self.discard_queue.write().unwrap() = true;
-                while queue.pop().is_some() {}
+                queue.clear();
             }
             if self
                 .video_sender
-                .send(MediaData::VideoFrame(Box::new(vf)))
+                .send(MediaData::VideoFrame(self.keyframe_gen, Box::new(vf)))
                 .is_err()
             {
                 log::trace!("Video decoder stopped before keyframe");
             }
             return false;
         }
-        if queue.force_push(vf).is_none() {
-            if self.video_sender.send(MediaData::VideoQueue).is_err() {
+        if queue.push(self.keyframe_gen, vf) {
+            if self
+                .video_sender
+                .send(MediaData::VideoQueue(self.keyframe_gen))
+                .is_err()
+            {
                 log::trace!("Video decoder stopped before queued frame");
             }
             return false;
         }
-        while queue.pop().is_some() {}
+        queue.clear();
+        self.keyframe_gen = self.keyframe_gen.wrapping_add(1);
         *self.discard_queue.write().unwrap() = true;
         let last = &mut self.fps_control.last_refresh_instant;
         if last.is_some_and(|t| now.saturating_duration_since(t) < VIDEO_OVERFLOW_REFRESH_COOLDOWN)
@@ -4189,8 +4205,7 @@ impl VideoThread {
 impl Drop for VideoThread {
     fn drop(&mut self) {
         *self.discard_queue.write().unwrap() = true;
-        let queue = self.video_queue.read().unwrap();
-        while queue.pop().is_some() {}
+        self.video_queue.write().unwrap().clear();
     }
 }
 
@@ -4202,7 +4217,8 @@ mod video_overflow_tests {
         let (video_sender, rx) = std::sync::mpsc::channel();
         (
             VideoThread {
-                video_queue: Arc::new(RwLock::new(ArrayQueue::new(2))),
+                keyframe_gen: 0,
+                video_queue: Arc::new(RwLock::new(VideoFrameQueue::new(2))),
                 video_sender,
                 discard_queue: Default::default(),
                 decode_fps: Default::default(),
@@ -4229,8 +4245,38 @@ mod video_overflow_tests {
         assert!(video.video_queue.read().unwrap().is_empty());
         assert!(matches!(
             rx.try_iter().last(),
-            Some(MediaData::VideoFrame(_))
+            Some(MediaData::VideoFrame(..))
         ));
+    }
+
+    #[test]
+    fn paused_decoder_cannot_consume_a_new_delta_before_its_keyframe() {
+        let (mut video, rx) = thread();
+        let now = Instant::now();
+        for (display, key) in [(1, true), (2, false), (3, true), (4, false)] {
+            video.queue_frame(
+                VideoFrame {
+                    display,
+                    ..Default::default()
+                },
+                key,
+                now,
+            );
+        }
+        let mut active_gen = 0;
+        let decoded: Vec<_> = rx
+            .try_iter()
+            .filter_map(|data| {
+                client::take_next_video_frame(
+                    data,
+                    &video.video_queue,
+                    &video.discard_queue,
+                    &mut active_gen,
+                )
+                .map(|vf| vf.display)
+            })
+            .collect();
+        assert_eq!(decoded, [1, 3, 4]);
     }
 
     #[test]
@@ -4257,13 +4303,14 @@ mod tests {
 
     #[test]
     fn dropping_video_thread_drains_queued_frames() {
-        let video_queue = Arc::new(RwLock::new(ArrayQueue::new(2)));
+        let video_queue = Arc::new(RwLock::new(VideoFrameQueue::new(2)));
         for _ in 0..2 {
-            video_queue.read().unwrap().push(VideoFrame::default()).unwrap();
+            assert!(video_queue.write().unwrap().push(0, VideoFrame::default()));
         }
         let (video_sender, _receiver) = std::sync::mpsc::channel();
         let discard_queue = Arc::new(RwLock::new(false));
         drop(VideoThread {
+            keyframe_gen: 0,
             video_queue: video_queue.clone(),
             video_sender,
             discard_queue: discard_queue.clone(),
@@ -4346,7 +4393,8 @@ mod tests {
         remote.video_threads.insert(
             0,
             VideoThread {
-                video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
+                keyframe_gen: 0,
+                video_queue: Arc::new(RwLock::new(VideoFrameQueue::new(client::VIDEO_QUEUE_SIZE))),
                 video_sender,
                 decode_fps: Arc::new(RwLock::new(Some(23))),
                 frame_count: Default::default(),

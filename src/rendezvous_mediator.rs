@@ -38,7 +38,7 @@ use crate::{
 };
 
 // Only kapidesk_headless declares the feature and needs this relative module path.
-#[allow(unexpected_cfgs, unused_attributes)]
+#[allow(unknown_lints, unexpected_cfgs, unused_attributes)]
 #[path = "."]
 mod relay_transport {
     #[cfg(not(feature = "headless"))]
@@ -469,6 +469,7 @@ impl RendezvousMediator {
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
         };
+        udp_relay::warm_probe_in_background(&rz.get_relay_server(String::new()), None);
 
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
         const MIN_REG_TIMEOUT: i64 = 3_000;
@@ -700,6 +701,7 @@ impl RendezvousMediator {
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
         };
+        udp_relay::warm_probe_in_background(&rz.get_relay_server(String::new()), None);
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
         let mut last_register_sent: Option<Instant> = None;
         let mut last_recv_msg = Instant::now();
@@ -851,60 +853,53 @@ impl RendezvousMediator {
         };
         let uuid_for_log = uuid.clone();
         let ipv4 = is_ipv4(&self.addr);
-        let mut meta = meta;
-        let stream_res = if udp_relay::cached_udp_relay_supported(&relay_server, None)
-            == Some(false)
-        {
-            // Preserve parallel TCP registration for known legacy relays and proxy/WS users.
+        let result = if udp_relay::use_kdur(&relay_server, None) {
+            let kdur = async {
+                let key = crate::get_key(true).await;
+                udp_relay::establish_host(&relay_server, &uuid, &key).await
+            };
+            // The TCP handshake sends the first frame. A successful dial alone
+            // cannot tell us which leg the controller will choose.
+            let tcp = async {
+                let stream =
+                    crate::connect_relay_stream(relay_server.clone(), uuid.clone(), ipv4).await?;
+                crate::create_tcp_connection(
+                    server.clone(),
+                    stream,
+                    peer_addr,
+                    secure,
+                    meta.clone(),
+                )
+                .await
+            };
+            match udp_relay::race_kdur(kdur, send_resp_fut, tcp, |_| false).await? {
+                udp_relay::RelayChoice::Kdur((stream, _kcp_guard)) => {
+                    // KDGO proves the controller dropped TCP. The provisional TCP
+                    // future has already been dropped before starting this session.
+                    let mut meta = meta;
+                    meta.is_kcp = true;
+                    crate::create_tcp_connection(server, stream, peer_addr, secure, meta).await
+                }
+                udp_relay::RelayChoice::Tcp(result) => result,
+            }
+        } else {
             let (_, result) = tokio::try_join!(send_resp_fut, async {
                 Ok::<_, anyhow::Error>(crate::connect_relay_stream(relay_server, uuid, ipv4).await)
             })?;
-            result.map(|stream| (stream, None))
-        } else {
-            let key = crate::get_key(true).await;
-            let paired =
-                udp_relay::pair_during(&relay_server, &uuid, &key, None, send_resp_fut).await?;
-            let kcp = match paired {
-                Some(session) => match session.establish(true).await {
-                    Ok(pair) => Some(pair),
-                    Err(e) => {
-                        log::trace!("KDUR accept failed, using TCP: {e}");
-                        None
-                    }
-                },
-                None => None,
-            };
-            if let Some((stream, guard)) = kcp {
-                meta.is_kcp = true;
-                Ok((stream, Some(guard)))
-            } else {
-                crate::connect_relay_stream(relay_server, uuid, ipv4)
-                    .await
-                    .map(|stream| (stream, None))
+            match result {
+                Ok(stream) => {
+                    crate::create_tcp_connection(server, stream, peer_addr, secure, meta).await
+                }
+                Err(e) => Err(e),
             }
         };
-        // The headless agent starts a media worker here. Adopt exactly one transport.
-        match stream_res {
-            Ok((stream, _kcp_guard)) => {
-                if let Err(err) =
-                    crate::create_tcp_connection(server, stream, peer_addr, secure, meta).await
-                {
-                    log::error!(
-                        "Failed to create relay connection for {} with uuid {}: {}",
-                        peer_addr,
-                        uuid_for_log,
-                        err
-                    );
-                }
-            }
-            Err(err) => {
-                log::error!(
-                    "Failed to create relay connection for {} with uuid {}: {}",
-                    peer_addr,
-                    uuid_for_log,
-                    err
-                );
-            }
+        if let Err(err) = result {
+            log::error!(
+                "Failed to create relay connection for {} with uuid {}: {}",
+                peer_addr,
+                uuid_for_log,
+                err
+            );
         }
         Ok(())
     }
@@ -1939,6 +1934,7 @@ mod tests {
 
     #[tokio::test]
     async fn manual_restart_interrupts_retry_wait() {
+        let _permit = super::udp_relay::tests::CACHE_TEST.acquire().await.unwrap();
         const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
         let waiting = wait_for_retry(
             (CONNECT_TIMEOUT / 1000) as _,

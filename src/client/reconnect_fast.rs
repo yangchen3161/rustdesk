@@ -705,6 +705,7 @@ pub(crate) mod mobile {
             direct: bool,
             rtt_ms: Option<u32>,
             force_relay: bool,
+            direct_attempted: bool,
         ) {
             let now = sleep_aware_now();
             enqueue(move |state| {
@@ -725,24 +726,16 @@ pub(crate) mod mobile {
                 if !force_relay && fp == self.fp {
                     if let Some(fp_key) = fp.to_key_string() {
                         let cache = guard.adaptive_cache_mut();
-                        if direct {
-                            cache.record_direct(
-                                &self.session.peer_id,
-                                &fp_key,
-                                rtt_ms,
-                                None,
-                                now_epoch,
-                            );
-                        } else {
-                            cache.record_relay_only(
-                                &self.session.peer_id,
-                                &fp_key,
-                                rtt_ms,
-                                None,
-                                now_epoch,
-                            );
+                        if cache.record_connect_outcome(
+                            &self.session.peer_id,
+                            &fp_key,
+                            direct,
+                            direct_attempted,
+                            rtt_ms,
+                            now_epoch,
+                        ) {
+                            cache.save_to_local_config();
                         }
-                        cache.save_to_local_config();
                         if direct {
                             guard.clear_turn_preferred(&self.session.peer_id, &fp_key);
                         }
