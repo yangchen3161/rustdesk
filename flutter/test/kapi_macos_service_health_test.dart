@@ -86,6 +86,13 @@ void main() {
       expect(extract('<key>Program</key><true/>'), isNull);
       expect(extract('<key>Program</key>'), isNull);
     });
+
+    test('uses the last root value and requires a closed dictionary', () {
+      const entries = '<dict><key>Program</key><string>/old</string>'
+          '<key>Program</key ><string >/new</string >';
+      expect(extractMacPlistExecutable('$entries</dict >'), '/new');
+      expect(extractMacPlistExecutable(entries), isNull);
+    });
   });
 
   group('inspectKapiMacDaemonState', () {
@@ -232,6 +239,55 @@ void main() {
       files[kMacLaunchAgentPlistPath] = plist('$bin/kapidesk-agent', agentMach,
           program: '$bin/kapidesk-server');
       expect(inspect(), KapiMacDaemonState.notInstalled);
+    });
+
+    test('EnvironmentVariables.Program cannot override the job argv[0]', () {
+      const xml = '<plist><dict><key>EnvironmentVariables</key><dict>'
+          '<key>Program</key><string>$bin/kapidesk-server</string></dict>'
+          '<key>ProgramArguments</key><array>'
+          '<string>$bin/kapidesk-agent</string></array>'
+          '<key>MachServices</key><dict><key>$agentMach</key><true/></dict>'
+          '</dict></plist>';
+      files[kMacLaunchAgentPlistPath] = xml;
+      expect(extractMacPlistExecutable(xml), '$bin/kapidesk-agent');
+      expect(inspect(), KapiMacDaemonState.legacyTarget);
+    });
+
+    test('LaunchEvents cannot enable or disable the job MachServices', () {
+      const enabled =
+          '<key>MachServices</key><dict><key>$agentMach</key><true/></dict>';
+      final disabled = enabled.replaceFirst('<true/>', '<false />');
+      KapiMacDaemonState check(String event, String job) {
+        files[kMacLaunchAgentPlistPath] = '<plist><dict>'
+            '<key>LaunchEvents</key><dict><key>example.event</key>'
+            '<dict>$event</dict></dict>'
+            '<key>Program</key><string>$bin/kapidesk-server</string>'
+            '$job</dict></plist>';
+        return inspect();
+      }
+
+      expect(check(disabled, enabled), KapiMacDaemonState.notInstalled);
+      expect(check(enabled, disabled), KapiMacDaemonState.legacyTarget);
+      expect(check(enabled, ''), KapiMacDaemonState.legacyTarget);
+      expect(check(enabled, enabled.replaceFirst('</dict>', '')),
+          KapiMacDaemonState.legacyTarget);
+    });
+
+    test('accepts plist tag whitespace, attributes and empty dictionaries', () {
+      for (final value in [
+        '<true />',
+        '<dict />',
+        '<dict xml:space="preserve"></dict >',
+      ]) {
+        files[kMacLaunchAgentPlistPath] = '<plist><dict xml:space="preserve">'
+            '<key xml:space="preserve">ProgramArguments</key >'
+            '<array xml:space="preserve">'
+            '<string >$bin/kapidesk-server</string ></array>'
+            '<key>MachServices</key><dict xml:space="preserve">'
+            '<key>other</key><dict /><key xml:space="preserve">$agentMach</key >'
+            '$value</dict ></dict ></plist>';
+        expect(inspect(), KapiMacDaemonState.notInstalled, reason: value);
+      }
     });
 
     test('old agent plist is legacy whether the agent was removed or retained',

@@ -43,17 +43,54 @@ String _decodeXmlEntities(String raw) {
   );
 }
 
+/// Visits direct keys in the root dictionary or the dictionary at [valueStart].
+/// Only a closed dictionary has usable entries.
+bool _visitPlistDict(
+  String xml,
+  void Function(String key, int offset) visit, {
+  int? valueStart,
+}) {
+  final dict = valueStart == null
+      ? RegExp(r'<dict\b[^>]*>').firstMatch(xml)
+      : RegExp(r'\s*<dict\b(?![^>]*/>)[^>]*>').matchAsPrefix(xml, valueStart);
+  if (dict == null) return false;
+  if (dict[0]!.endsWith('/>')) return true;
+
+  final tokens =
+      RegExp(r'<dict\b[^>]*>|</dict\s*>|<key\b[^>]*>([^<]*)</key\s*>');
+  var depth = 1;
+  for (final token in tokens.allMatches(xml, dict.end)) {
+    final key = token[1];
+    if (key != null) {
+      if (depth == 1) visit(_decodeXmlEntities(key).trim(), token.end);
+    } else if (token[0]!.startsWith('</')) {
+      if (--depth == 0) return true;
+    } else if (!token[0]!.endsWith('/>')) {
+      depth++;
+    }
+  }
+  return false;
+}
+
 /// Returns launchd's absolute `Program` path, using `ProgramArguments[0]`
 /// only when the `Program` key is absent.
 @visibleForTesting
 String? extractMacPlistExecutable(String plistXml) {
   final xml = _stripXmlComments(plistXml);
-  final program = RegExp(r'<key>\s*Program\s*</key>').firstMatch(xml);
-  final value = program != null
-      ? RegExp(r'\s*<string>([^<]*)</string>').matchAsPrefix(xml, program.end)
-      : RegExp(r'<key>\s*ProgramArguments\s*</key>\s*<array>\s*'
-              r'<string>([^<]*)</string>')
-          .firstMatch(xml);
+  int? program;
+  int? arguments;
+  final closed = _visitPlistDict(xml, (key, offset) {
+    if (key == 'Program') program = offset;
+    if (key == 'ProgramArguments') arguments = offset;
+  });
+  final start = program ?? arguments;
+  if (!closed || start == null) return null;
+
+  const stringValue = r'\s*<string\b[^>]*>([^<]*)</string\s*>';
+  final pattern = program != null
+      ? stringValue
+      : r'\s*<array\b(?![^>]*/>)[^>]*>' + stringValue;
+  final value = RegExp(pattern).matchAsPrefix(xml, start);
   if (value == null) return null;
   final path = _decodeXmlEntities(value[1]!).trim();
   return path.startsWith('/') ? path : null;
@@ -61,28 +98,20 @@ String? extractMacPlistExecutable(String plistXml) {
 
 bool _hasMachService(String body, String expected) {
   final xml = _stripXmlComments(body);
-  final services =
-      RegExp(r'<key>\s*MachServices\s*</key>\s*<dict\s*>').firstMatch(xml);
-  if (services == null) return false;
+  int? services;
+  final closed = _visitPlistDict(xml, (key, offset) {
+    if (key == 'MachServices') services = offset;
+  });
+  if (!closed || services == null) return false;
 
-  // Only direct children name services. Nested dictionaries hold options.
-  final tokens = RegExp(r'<dict\s*>|</dict\s*>|<key>([^<]*)</key>');
-  final enabledValue = RegExp(r'\s*(?:<true\s*/>|<dict\s*/?>)');
-  var depth = 1;
+  final enabledValue = RegExp(r'\s*(?:<true\b[^>]*/>|<dict\b[^>]*>)');
   var enabled = false;
-  for (final token in tokens.allMatches(xml, services.end)) {
-    final key = token[1];
-    if (key != null) {
-      if (depth == 1 && _decodeXmlEntities(key).trim() == expected) {
-        enabled = enabledValue.matchAsPrefix(xml, token.end) != null;
-      }
-    } else if (token[0]!.startsWith('</')) {
-      if (--depth == 0) return enabled;
-    } else {
-      depth++;
+  final servicesClosed = _visitPlistDict(xml, (key, offset) {
+    if (key == expected) {
+      enabled = enabledValue.matchAsPrefix(xml, offset) != null;
     }
-  }
-  return false;
+  }, valueStart: services);
+  return servicesClosed && enabled;
 }
 
 bool _defaultFileExists(String path) {
