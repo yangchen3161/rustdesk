@@ -868,7 +868,7 @@ launch_app() {
       AGENT_PID="$(printf '%s\n' "$INFO" | /usr/bin/awk '/^[[:space:]]*pid = / { print $3; exit }')"
       if printf '%s\n' "$INFO" | /usr/bin/grep -Eq '^[[:space:]]*state = running' \
          && [ -n "$AGENT_PID" ] \
-         && ( /usr/bin/grep -q 'kapidesk-agent' "$PLIST" 2>/dev/null \
+         && ( /usr/bin/grep -Eq 'kapidesk-(server|agent)' "$PLIST" 2>/dev/null \
               || ( [ -S "/tmp/RustDesk-${UID_NUM}/ipc" ] \
                    && [ -f "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
                    && [ ! -L "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
@@ -880,7 +880,7 @@ launch_app() {
     done
     /bin/sleep 0.5
   fi
-  GUI_PID="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$TARGET/Contents/MacOS/" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if (substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == "service" || index(rest, "service ") == 1 || rest == "kapidesk-daemon" || index(rest, "kapidesk-daemon ") == 1 || rest == "kapidesk-agent" || index(rest, "kapidesk-agent ") == 1 || rest == "kapidesk-tray" || index(rest, "kapidesk-tray ") == 1) next; if (rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next; print pid; exit}' || true)"
+  GUI_PID="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$TARGET/Contents/MacOS/" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if (substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == "service" || index(rest, "service ") == 1 || rest == "kapidesk-daemon" || index(rest, "kapidesk-daemon ") == 1 || rest == "kapidesk-server" || index(rest, "kapidesk-server ") == 1 || rest == "kapidesk-agent" || index(rest, "kapidesk-agent ") == 1 || rest == "kapidesk-tray" || index(rest, "kapidesk-tray ") == 1) next; if (rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next; print pid; exit}' || true)"
   if [ -n "$GUI_PID" ]; then
     /usr/bin/open -a "$TARGET" >/dev/null 2>&1 || true
   else
@@ -987,7 +987,7 @@ if [ -n "$AGENT_PLIST" ] || /bin/launchctl print "gui/${UID_NUM}/com.carriez.Rus
     AGENT_PID="$(printf '%s\n' "$INFO" | /usr/bin/awk '/^[[:space:]]*pid = / { print $3; exit }')"
     if printf '%s\n' "$INFO" | /usr/bin/grep -Eq '^[[:space:]]*state = running' \
        && [ -n "$AGENT_PID" ] \
-       && ( ( [ -n "$AGENT_PLIST" ] && /usr/bin/grep -q 'kapidesk-agent' "$AGENT_PLIST" 2>/dev/null ) \
+       && ( ( [ -n "$AGENT_PLIST" ] && /usr/bin/grep -Eq 'kapidesk-(server|agent)' "$AGENT_PLIST" 2>/dev/null ) \
             || ( [ -S "/tmp/RustDesk-${UID_NUM}/ipc" ] \
                  && [ -f "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
                  && [ ! -L "/tmp/RustDesk-${UID_NUM}/ipc.pid" ] \
@@ -1011,7 +1011,7 @@ if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ] && [ ! -L "$WORKDIR" ]; then
   /bin/rm -rf "$WORKDIR" >/dev/null 2>&1 || true
 fi
 
-GUI_PID="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$TARGET/Contents/MacOS/" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if (substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == "service" || index(rest, "service ") == 1 || rest == "kapidesk-daemon" || index(rest, "kapidesk-daemon ") == 1 || rest == "kapidesk-agent" || index(rest, "kapidesk-agent ") == 1 || rest == "kapidesk-tray" || index(rest, "kapidesk-tray ") == 1) next; if (rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next; print pid; exit}' || true)"
+GUI_PID="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx="$TARGET/Contents/MacOS/" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if (substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == "service" || index(rest, "service ") == 1 || rest == "kapidesk-daemon" || index(rest, "kapidesk-daemon ") == 1 || rest == "kapidesk-server" || index(rest, "kapidesk-server ") == 1 || rest == "kapidesk-agent" || index(rest, "kapidesk-agent ") == 1 || rest == "kapidesk-tray" || index(rest, "kapidesk-tray ") == 1) next; if (rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm|service|whiteboard|install|uninstall|silent-install|install-service|uninstall-service|update|remove|import-config|version|build-date|check-hwcodec-config|password|set-unlock-pin|get-id|set-id|config|option|assign|deploy)([[:space:]]|$)/) next; print pid; exit}' || true)"
 if [ -n "$GUI_PID" ]; then
   /usr/bin/open -a "$TARGET" >/dev/null 2>&1 || true
 else
@@ -1055,12 +1055,12 @@ on run argv
     "DAEMON_PLIST='/Library/LaunchDaemons/com.carriez.RustDesk_service.plist'; " & ¬
     "stop_bg_procs() { " & ¬
     "  PREFIX=\"$TARGET/Contents/MacOS/\"; " & ¬
-    "  PIDS=$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx=\"$PREFIX\" -v self=\"$$\" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, \"\"); if (pid == self || substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == \"service\" || index(rest, \"service \") == 1 || rest == \"kapidesk-daemon\" || index(rest, \"kapidesk-daemon \") == 1 || rest == \"kapidesk-agent\" || index(rest, \"kapidesk-agent \") == 1 || rest == \"kapidesk-tray\" || index(rest, \"kapidesk-tray \") == 1 || rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm)([[:space:]]|$)/) print pid}' || true); " & ¬
+    "  PIDS=$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx=\"$PREFIX\" -v self=\"$$\" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, \"\"); if (pid == self || substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == \"service\" || index(rest, \"service \") == 1 || rest == \"kapidesk-daemon\" || index(rest, \"kapidesk-daemon \") == 1 || rest == \"kapidesk-server\" || index(rest, \"kapidesk-server \") == 1 || rest == \"kapidesk-agent\" || index(rest, \"kapidesk-agent \") == 1 || rest == \"kapidesk-tray\" || index(rest, \"kapidesk-tray \") == 1 || rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm)([[:space:]]|$)/) print pid}' || true); " & ¬
     "  if [ -n \"$PIDS\" ]; then " & ¬
     "    /bin/kill -TERM $PIDS 2>/dev/null || true; " & ¬
     "    w=0; REM=\"$PIDS\"; " & ¬
     "    while [ \"$w\" -lt 20 ]; do " & ¬
-    "      REM=$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx=\"$PREFIX\" -v self=\"$$\" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, \"\"); if (pid == self || substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == \"service\" || index(rest, \"service \") == 1 || rest == \"kapidesk-daemon\" || index(rest, \"kapidesk-daemon \") == 1 || rest == \"kapidesk-agent\" || index(rest, \"kapidesk-agent \") == 1 || rest == \"kapidesk-tray\" || index(rest, \"kapidesk-tray \") == 1 || rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm)([[:space:]]|$)/) print pid}' || true); " & ¬
+    "      REM=$(/bin/ps -axo pid=,command= | /usr/bin/awk -v pfx=\"$PREFIX\" -v self=\"$$\" '{pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, \"\"); if (pid == self || substr($0, 1, length(pfx)) != pfx) next; rest = substr($0, length(pfx) + 1); if (rest == \"service\" || index(rest, \"service \") == 1 || rest == \"kapidesk-daemon\" || index(rest, \"kapidesk-daemon \") == 1 || rest == \"kapidesk-server\" || index(rest, \"kapidesk-server \") == 1 || rest == \"kapidesk-agent\" || index(rest, \"kapidesk-agent \") == 1 || rest == \"kapidesk-tray\" || index(rest, \"kapidesk-tray \") == 1 || rest ~ /(^|[[:space:]])--(server|media-worker|tray|cm)([[:space:]]|$)/) print pid}' || true); " & ¬
     "      if [ -z \"$REM\" ]; then break; fi; " & ¬
     "      /bin/sleep 0.1; w=$((w + 1)); " & ¬
     "    done; " & ¬

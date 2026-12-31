@@ -17,6 +17,7 @@ import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_assist_widgets.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_desktop_ui_config.dart';
+import 'package:flutter_hbb/desktop/kapidesk/kapi_local_host_sessions_panel.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_macos_service_health.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_peers_panel.dart';
 import 'package:flutter_hbb/desktop/kapidesk/kapi_sso_login.dart';
@@ -30,7 +31,6 @@ import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
-import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:window_manager/window_manager.dart';
@@ -2182,6 +2182,13 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
     );
   }
 
+  Future<List<KapiLocalHostSession>> _fetchLocalHostSessions() {
+    if (KapiAppUpdateController.instance.isInstalling) {
+      return Future.value(const <KapiLocalHostSession>[]);
+    }
+    return fetchKapiLocalHostSessionsForPolling();
+  }
+
   @override
   Widget build(BuildContext context) {
     final isIncomingOnly = bind.isIncomingOnly();
@@ -2267,6 +2274,11 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
                 passwordVisible: _showPassword,
                 isIncomingOnly: isIncomingOnly,
                 isOutgoingOnly: isOutgoingOnly,
+                fetchLocalHostSessions:
+                    isOutgoingOnly ? null : _fetchLocalHostSessions,
+                disconnectLocalHostSession: isOutgoingOnly
+                    ? null
+                    : defaultDisconnectKapiLocalHostSession,
                 disableSettings: disableSettings,
                 disableAccount: disableAccount,
                 isLoggedIn: isLoggedIn,
@@ -2370,16 +2382,9 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
             return KapiForceUpdateGate(
               key: _updateGateKey,
               controller: KapiAppUpdateController.instance,
-              onForceModalPresenting: isMacOS
-                  ? () {
-                      unawaited(windowManager
-                          .show()
-                          .then((_) => windowManager.focus())
-                          .then((_) =>
-                              RdPlatformChannel.instance.activateMainWindow())
-                          .catchError((_) {}));
-                    }
-                  : null,
+              // Never yank a hidden/background window onto the user's desktop
+              // when an update is detected; the modal appears when the user
+              // next opens the window.
               child: isIncomingOnly
                   ? buildHomeContent(null)
                   : KapiDesktopPeersPanel(
@@ -2409,6 +2414,11 @@ class KapiDesktopHomeContent extends StatefulWidget {
   final bool passwordVisible;
   final bool isIncomingOnly;
   final bool isOutgoingOnly;
+  final List<KapiLocalHostSession>? localHostSessions;
+  final Future<List<KapiLocalHostSession>> Function()? fetchLocalHostSessions;
+  final Future<void> Function(String target)? disconnectLocalHostSession;
+  final Duration localHostSessionsPollInterval;
+  final DateTime Function()? localHostSessionsNowProvider;
   final bool disableSettings;
   final bool disableAccount;
   final bool isLoggedIn;
@@ -2489,6 +2499,11 @@ class KapiDesktopHomeContent extends StatefulWidget {
     required this.passwordVisible,
     required this.isIncomingOnly,
     required this.isOutgoingOnly,
+    this.localHostSessions,
+    this.fetchLocalHostSessions,
+    this.disconnectLocalHostSession,
+    this.localHostSessionsPollInterval = const Duration(seconds: 2),
+    this.localHostSessionsNowProvider,
     required this.disableSettings,
     this.disableAccount = false,
     this.isLoggedIn = false,
@@ -2566,6 +2581,32 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
   bool _myDevicesExpanded = true;
   bool _sharedDevicesExpanded = true;
   bool _sessionsBannerExpanded = true;
+  bool _localHostSessionsExpanded = true;
+  final GlobalKey _localHostSessionsPanelKey = GlobalKey();
+  late final _localHostPoller = KapiLocalHostSessionsPoller(() {
+    if (mounted) setState(() {});
+  });
+
+  List<KapiLocalHostSession> get _effectiveLocalHostSessions => isOutgoingOnly
+      ? const []
+      : widget.localHostSessions ?? _localHostPoller.sessions;
+
+  void _syncLocalHostPolling() {
+    _localHostPoller.update(
+      !isOutgoingOnly && widget.localHostSessions == null
+          ? widget.fetchLocalHostSessions
+          : null,
+      widget.localHostSessionsPollInterval,
+    );
+  }
+
+  Future<void> _handleDisconnectLocalHostSession(String target) async {
+    try {
+      await widget.disconnectLocalHostSession?.call(target);
+    } finally {
+      if (mounted) await _localHostPoller.refresh();
+    }
+  }
 
   List<SettingsTabKey> get _embeddedSettingsTabs => <SettingsTabKey>[
         if (!widget.isOutgoingOnly) SettingsTabKey.safety,
@@ -2599,6 +2640,7 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
         : widget.initialSection;
     _activeSettingsTab = _coerceSettingsTab(widget.initialSettingsTab);
     _syncSelectedPeer();
+    _syncLocalHostPolling();
   }
 
   @override
@@ -2614,6 +2656,13 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
     }
     _activeSettingsTab = _coerceSettingsTab(_activeSettingsTab);
     _syncSelectedPeer();
+    _syncLocalHostPolling();
+  }
+
+  @override
+  void dispose() {
+    _localHostPoller.dispose();
+    super.dispose();
   }
 
   List<KapiPeerEntry> get _allSidebarDevices => <KapiPeerEntry>[
@@ -2944,6 +2993,10 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                         if (missingStrip.isNotEmpty)
                           _buildCompactPermissionsStrip(context, p),
                         _buildLocalHostCard(p),
+                        if (_effectiveLocalHostSessions.isNotEmpty) ...[
+                          const SizedBox(height: 10),
+                          _buildLocalHostSessionsPanel(showEmptyState: false),
+                        ],
                         const SizedBox(height: 10),
                         Row(
                           children: [
@@ -3219,7 +3272,9 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                               _hasLegacyOrBrokenDaemon ||
                               serviceStopped
                           ? _headerBadgeColor(p)
-                          : null,
+                          : _effectiveLocalHostSessions.isNotEmpty
+                              ? p.green
+                              : null,
                       onTap: () {
                         if (_activeSection != KapiDesktopNavSection.localHost) {
                           setState(() =>
@@ -3911,8 +3966,72 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
     );
   }
 
+  Widget _buildControlledCapsule(KapiDesktopPalette p, bool isZh) {
+    final count = _effectiveLocalHostSessions.length;
+    final label = isIncomingOnly
+        ? (isZh ? '$count 台连入' : '$count active')
+        : (isZh ? '正在被 $count 台设备连接' : '$count connected');
+    return InkWell(
+      key: const Key('kapi_home_controlled_capsule'),
+      borderRadius: BorderRadius.circular(999),
+      onTap: () {
+        setState(() {
+          if (!isIncomingOnly) {
+            _activeSection = KapiDesktopNavSection.localHost;
+          }
+          _localHostSessionsExpanded = true;
+        });
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          final ctx = _localHostSessionsPanelKey.currentContext;
+          if (ctx != null) {
+            Scrollable.ensureVisible(
+              ctx,
+              duration: const Duration(milliseconds: 200),
+              alignment: 0.1,
+            );
+          }
+        });
+      },
+      child: Container(
+        constraints: BoxConstraints(maxWidth: isIncomingOnly ? 100 : 170),
+        padding: EdgeInsets.symmetric(
+          horizontal: isIncomingOnly ? 6 : 10,
+          vertical: 4,
+        ),
+        decoration: BoxDecoration(
+          color: p.greenSoft,
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (!isIncomingOnly) ...[
+              Icon(Icons.devices_rounded, size: 14, color: p.green),
+              const SizedBox(width: 5),
+            ],
+            Flexible(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: isIncomingOnly ? 11 : 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildHeader(KapiDesktopPalette p) {
     final isZh = _isZhUi;
+    final hasControllers = _effectiveLocalHostSessions.isNotEmpty;
     final badgeColor = _headerBadgeColor(p);
     final badgeSoft = _headerBadgeSoftColor(p);
     final isSettings = _activeSection == KapiDesktopNavSection.settings &&
@@ -3959,20 +4078,59 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
                 ),
               ),
             ),
+            if (hasControllers) ...[
+              const SizedBox(width: 8),
+              _buildControlledCapsule(p, isZh),
+            ],
           ],
         ),
       );
     }
 
+    Widget headerRow({
+      required List<Widget> leading,
+      required List<Widget> status,
+    }) {
+      if (!hasControllers) return Row(children: [...leading, ...status]);
+      final indicators = Wrap(
+        alignment: WrapAlignment.end,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        runSpacing: 6,
+        children: status,
+      );
+      final row = Row(children: [...leading, indicators]);
+      if (isIncomingOnly) return row;
+
+      return LayoutBuilder(builder: (context, constraints) {
+        // Keep both status indicators together when the device and login
+        // controls would otherwise squeeze them out of the window.
+        final hasDeviceTag =
+            focused != null && (focused.isSelf || focused.sharedAbName != null);
+        final singleRowWidth = hasDeviceTag ? 660 : 580;
+        if (constraints.maxWidth >= singleRowWidth) {
+          return SizedBox(height: 45, child: row);
+        }
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(height: 40, child: Row(children: leading)),
+            Align(alignment: Alignment.centerRight, child: indicators),
+            const SizedBox(height: 8),
+          ],
+        );
+      });
+    }
+
     return Container(
-      height: 46,
+      height: hasControllers && !isIncomingOnly ? null : 46,
       padding: const EdgeInsets.symmetric(horizontal: 18),
       decoration: BoxDecoration(
         color: p.sidebarBg,
         border: Border(bottom: BorderSide(color: p.border)),
       ),
-      child: Row(
-        children: [
+      child: headerRow(
+        leading: [
           if (focused != null && !isIncomingOnly) ...[
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -4095,10 +4253,15 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
             ),
             const SizedBox(width: 8),
           ],
+        ],
+        status: [
+          if (hasControllers) _buildControlledCapsule(p, isZh),
           if (!isOutgoingOnly)
             ConstrainedBox(
               constraints: BoxConstraints(
-                maxWidth: isIncomingOnly ? 140 : 220,
+                maxWidth: isIncomingOnly
+                    ? (hasControllers ? 110 : 140)
+                    : (hasControllers ? 160 : 220),
               ),
               child: InkWell(
                 borderRadius: BorderRadius.circular(999),
@@ -4635,6 +4798,8 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
               _buildQuickConnectBar(p),
               const SizedBox(height: 12),
               _buildLocalHostCard(p),
+              const SizedBox(height: 12),
+              _buildLocalHostSessionsPanel(),
               if (isLoggedIn) ...[
                 const SizedBox(height: 12),
                 KapiEmployeeExternalAssistCard(
@@ -4728,6 +4893,26 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildLocalHostSessionsPanel({bool showEmptyState = true}) {
+    final sessions = _effectiveLocalHostSessions;
+    return KapiLocalHostSessionsPanel(
+      key: _localHostSessionsPanelKey,
+      sessions: sessions,
+      disconnectSession:
+          sessions.isEmpty || widget.disconnectLocalHostSession == null
+              ? null
+              : _handleDisconnectLocalHostSession,
+      nowProvider: widget.localHostSessionsNowProvider,
+      compact: isIncomingOnly,
+      showEmptyState: showEmptyState,
+      expanded: _localHostSessionsExpanded,
+      onToggleExpanded: () => setState(() {
+        _localHostSessionsExpanded = !_localHostSessionsExpanded;
+      }),
+      isZhOverride: _isZhUi,
     );
   }
 
@@ -6307,6 +6492,10 @@ class KapiDesktopHomeContentState extends State<KapiDesktopHomeContent> {
             ),
             const SizedBox(height: 12),
             _buildLocalHostCard(p),
+            if (_effectiveLocalHostSessions.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              _buildLocalHostSessionsPanel(showEmptyState: false),
+            ],
           ],
         ),
       ),

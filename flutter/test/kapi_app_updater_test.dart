@@ -2055,5 +2055,29 @@ void main() {
           findsOneWidget);
       expect(tester.takeException(), isNull);
     });
+
+    test(
+        'macOS self-updater scripts recognize kapidesk-server and home view never steals focus on updates',
+        () {
+      final updaterSource =
+          File('lib/common/kapi_app_updater.dart').readAsStringSync();
+      expect(
+        updaterSource.contains("grep -Eq 'kapidesk-(server|agent)'"),
+        isTrue,
+      );
+      expect(
+        updaterSource.contains('rest == "kapidesk-server"'),
+        isTrue,
+      );
+      expect(
+        updaterSource.contains('rest == \\"kapidesk-server\\"'),
+        isTrue,
+      );
+
+      final homeSource =
+          File('lib/desktop/kapidesk/kapi_desktop_home_view.dart')
+              .readAsStringSync();
+      expect(homeSource.contains('onForceModalPresenting'), isFalse);
+    });
   });
 }

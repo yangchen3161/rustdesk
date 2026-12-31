@@ -125,8 +125,18 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
 
     fn on_unsubscribe(&self, id: i32) {
         let mut lock = self.0.write().unwrap();
-        if let None = lock.subscribes.remove(&id) {
-            lock.new_subscribes.remove(&id);
+        if lock.subscribes.remove(&id).is_none() && lock.new_subscribes.remove(&id).is_none() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if !lock.has_subscribes() {
+            if let Some(display_idx) = lock
+                .name
+                .strip_prefix(VideoSource::Monitor.service_name_prefix())
+                .and_then(|idx| idx.parse().ok())
+            {
+                video_service::cancel_pending_monitor_capture(display_idx);
+            }
         }
     }
 
@@ -201,6 +211,17 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
     pub fn is_option_true(&self, opt: &str) -> bool {
         self.get_option(opt)
             .map_or(false, |v| v == SERVICE_OPTION_VALUE_TRUE)
+    }
+
+    #[inline]
+    pub(super) fn option_flags<const N: usize>(&self, names: [&str; N]) -> [bool; N] {
+        let service = self.0.read().unwrap();
+        names.map(|name| {
+            service
+                .options
+                .get(name)
+                .is_some_and(|v| v == SERVICE_OPTION_VALUE_TRUE)
+        })
     }
 
     #[inline]

@@ -5,6 +5,8 @@ set -euo pipefail
 app_path=$1
 identity=$2
 entitlements=$3
+bundle_id=$(plutil -extract CFBundleIdentifier raw -o - "$app_path/Contents/Info.plist" 2>/dev/null) || bundle_id=
+bundle_id=${bundle_id:-work.kapi.kapidesk}
 
 sign_args=(--force --options runtime --sign "$identity")
 if [[ "$identity" != "-" ]]; then
@@ -22,6 +24,12 @@ if [[ -d "$frameworks_path" ]]; then
   while IFS= read -r -d '' framework; do
     codesign "${sign_args[@]}" "$framework"
   done < <(find "$frameworks_path" -depth -type d -name '*.framework' -print0)
+fi
+
+server="$app_path/Contents/MacOS/kapidesk-server"
+if [[ -f "$server" && ! -L "$server" ]]; then
+  codesign "${sign_args[@]}" --identifier "$bundle_id" --generate-entitlement-der \
+    --entitlements "$entitlements" "$server"
 fi
 
 for helper_name in service kapidesk-daemon kapidesk-agent kapidesk-tray; do

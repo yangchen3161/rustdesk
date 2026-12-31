@@ -43,11 +43,29 @@ pub fn active_daemon_mach_service() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveSessionSnapshot {
+    pub conn_id: i32,
+    pub state: String,
+    pub controller_name: String,
+    pub controller_peer_id: String,
+    pub controller_platform: String,
+    pub actor_name: String,
+    pub peer_addr: String,
+    pub transport: String,
+    pub view_only: bool,
+    pub co_connect: bool,
+    pub privacy_active: bool,
+    pub connected_at_epoch_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentStatus {
     pub agent_pid: u32,
     pub online_state: i64,
     pub key_confirmed: bool,
     pub active_sessions: usize,
+    #[serde(default)]
+    pub sessions: Vec<ActiveSessionSnapshot>,
     pub media_worker_pid: Option<u32>,
     pub app_name: String,
     pub stop_service: bool,
@@ -103,6 +121,11 @@ pub struct WorkerConfigReload {
 #[serde(tag = "method", content = "params")]
 pub enum XpcRpcRequest {
     Status,
+    TrayPanelShown,
+    DisconnectSession {
+        conn_id: i32,
+    },
+    DisconnectAllSessions,
     StopService,
     WorkerHello {
         worker_pid: u32,
@@ -669,6 +692,52 @@ pub use macos_impl::*;
 #[cfg(not(target_os = "macos"))]
 pub use stub_impl::*;
 
+#[cfg(test)]
+mod serde_tests {
+    use super::*;
+
+    #[test]
+    fn tray_panel_shown_round_trips_without_parameters() {
+        let json = serde_json::to_string(&XpcRpcRequest::TrayPanelShown).unwrap();
+        assert_eq!(json, r#"{"method":"TrayPanelShown"}"#);
+        assert!(matches!(
+            serde_json::from_str(&json).unwrap(),
+            XpcRpcRequest::TrayPanelShown
+        ));
+    }
+
+    #[test]
+    fn agent_status_accepts_legacy_payload_and_round_trips_controllers() {
+        let mut status: AgentStatus = serde_json::from_str(
+            r#"{"agent_pid":10,"online_state":1,"key_confirmed":true,"active_sessions":2,
+        "media_worker_pid":null,"app_name":"KapiDesk","stop_service":false}"#,
+        )
+        .unwrap();
+        assert!(status.sessions.is_empty());
+        for conn_id in [7, 11] {
+            status.sessions.push(ActiveSessionSnapshot {
+                conn_id,
+                state: "controlling".into(),
+                controller_name: format!("设备 {conn_id}"),
+                controller_peer_id: conn_id.to_string(),
+                controller_platform: "iOS".into(),
+                actor_name: "Mi".into(),
+                peer_addr: "192.0.2.1:1234".into(),
+                transport: "udp_relay".into(),
+                view_only: false,
+                co_connect: conn_id == 11,
+                privacy_active: conn_id == 7,
+                connected_at_epoch_secs: 42,
+            });
+        }
+        let json = serde_json::to_vec(&status).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<AgentStatus>(&json).unwrap(),
+            status
+        );
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
@@ -714,13 +783,49 @@ mod tests {
                         online_state: 1,
                         key_confirmed: true,
                         active_sessions: 2,
+                        sessions: Vec::new(),
                         media_worker_pid: Some(4242),
                         app_name: "KapiDesk".to_owned(),
                         stop_service: false,
                     },
                 ))),
+                XpcRpcRequest::TrayPanelShown => Ok(XpcRpcReply::json_only(XpcRpcResponse::Ack {
+                    ok: true,
+                    message: "shown".into(),
+                })),
+                XpcRpcRequest::DisconnectSession { conn_id } => {
+                    Ok(XpcRpcReply::json_only(XpcRpcResponse::Ack {
+                        ok: true,
+                        message: conn_id.to_string(),
+                    }))
+                }
+                XpcRpcRequest::DisconnectAllSessions => {
+                    Ok(XpcRpcReply::json_only(XpcRpcResponse::Ack {
+                        ok: true,
+                        message: "all".into(),
+                    }))
+                }
                 _ => Err("unsupported".to_owned()),
             }
+        }
+    }
+
+    #[test]
+    fn anonymous_xpc_acknowledges_panel_and_disconnect_requests() {
+        let server = XpcMachServer::start_anonymous(Arc::new(EchoHandler {
+            streams: Mutex::new(Vec::new()),
+        }))
+        .unwrap();
+        let endpoint = server.copy_endpoint().unwrap();
+        for (request, expected) in [
+            (XpcRpcRequest::TrayPanelShown, "shown"),
+            (XpcRpcRequest::DisconnectSession { conn_id: 42 }, "42"),
+            (XpcRpcRequest::DisconnectAllSessions, "all"),
+        ] {
+            assert!(matches!(
+                send_rpc_endpoint(&endpoint, &request, 2000).unwrap(),
+                XpcRpcResponse::Ack { ok: true, message } if message == expected
+            ));
         }
     }
 

@@ -2,7 +2,7 @@
 //!
 //! Renders and writes all three split-architecture plists atomically:
 //! - `/Library/LaunchDaemons/com.carriez.RustDesk_service.plist` (`kapidesk-daemon` + MachService `work.kapi.kapidesk.daemon`)
-//! - `/Library/LaunchAgents/com.carriez.RustDesk_server.plist` (`kapidesk-agent` + MachService `work.kapi.kapidesk.agent`)
+//! - `/Library/LaunchAgents/com.carriez.RustDesk_server.plist` (`kapidesk-server` + MachService `work.kapi.kapidesk.agent`)
 //! - `/Library/LaunchAgents/work.kapi.kapidesk.tray.plist` (`kapidesk-tray` lightweight isolated helper)
 
 use hbb_common::{anyhow::bail, ResultType};
@@ -117,7 +117,7 @@ pub fn render_daemon_plist(app_bundle: &Path, bundle_id: &str) -> String {
 
 pub fn render_agent_plist(app_bundle: &Path, bundle_id: &str) -> String {
     let macos_dir = app_bundle.join("Contents/MacOS");
-    let exe = macos_dir.join("kapidesk-agent");
+    let exe = macos_dir.join("kapidesk-server");
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -146,13 +146,14 @@ pub fn render_agent_plist(app_bundle: &Path, bundle_id: &str) -> String {
         <key>ProgramArguments</key>
         <array>
             <string>{exe}</string>
+            <string>--server</string>
         </array>
         <key>WorkingDirectory</key>
         <string>{wd}/</string>
         <key>ProcessType</key>
         <string>Interactive</string>
         <key>Nice</key>
-        <integer>-5</integer>
+        <integer>-10</integer>
         <key>LegacyTimers</key>
         <true/>
         <key>LowPriorityIO</key>
@@ -277,24 +278,22 @@ pub fn is_phase2_daemon_plist(content: &str, bundle: &Path) -> bool {
         && content.contains("<key>ExitTimeOut</key>")
 }
 
-/// Returns `true` if the on-disk agent plist already targets the Phase 2
-/// headless `kapidesk-agent` executable (even if it predates newer scheduling
-/// keys such as `LegacyTimers` / `ExitTimeOut`). Used by the watchdog to
-/// distinguish older Phase 2 plists from legacy monolithic `RustDesk --server`
-/// plists when migration is skipped under low-disk shedding.
+/// During disk shedding either helper can still be the loaded LaunchAgent.
 pub fn is_agent_plist_targeting_headless(content: &str, bundle: &Path) -> bool {
-    let expected_exe = bundle.join("Contents/MacOS/kapidesk-agent");
-    let expected_str = format!("<string>{}</string>", expected_exe.display());
-    content.contains(&expected_str)
-        && content.contains(kapidesk_xpc::MACH_SERVICE_AGENT)
-        && !content.contains("--server")
+    ["kapidesk-server", "kapidesk-agent"].iter().any(|name| {
+        let exe = bundle.join("Contents/MacOS").join(name);
+        content.contains(&format!("<string>{}</string>", exe.display()))
+    })
 }
 
-/// Validates whether a LaunchAgent plist already uses the latest Phase 2
-/// `kapidesk-agent` executable, `work.kapi.kapidesk.agent` MachService,
-/// and anti-throttling scheduling keys (`LegacyTimers`, `ExitTimeOut`).
 pub fn is_phase2_agent_plist(content: &str, bundle: &Path) -> bool {
-    is_agent_plist_targeting_headless(content, bundle)
+    let exe = bundle.join("Contents/MacOS/kapidesk-server");
+    content.contains(&format!("<string>{}</string>", exe.display()))
+        && content.contains("<key>MachServices</key>")
+        && content.contains(&format!("<key>{}</key>", kapidesk_xpc::MACH_SERVICE_AGENT))
+        && content
+            .split_once("<key>Nice</key>")
+            .is_some_and(|(_, value)| value.trim_start().starts_with("<integer>-10</integer>"))
         && content.contains("<key>LegacyTimers</key>")
         && content.contains("<key>ExitTimeOut</key>")
 }
@@ -434,15 +433,16 @@ mod tests {
         assert!(daemon.contains("<key>ExitTimeOut</key>\n        <integer>5</integer>"));
         assert!(is_phase2_daemon_plist(&daemon, &app));
 
-        assert!(agent.contains("kapidesk-agent"));
+        assert!(agent.contains("/Contents/MacOS/kapidesk-server</string>"));
         assert!(agent.contains("work.kapi.kapidesk.agent"));
         assert!(agent.contains("<string>LoginWindow</string>"));
         assert!(agent.contains("<string>Aqua</string>"));
-        assert!(agent.contains("<key>Nice</key>\n        <integer>-5</integer>"));
+        assert!(agent.contains("<key>Nice</key>\n        <integer>-10</integer>"));
         assert!(agent.contains("<key>LegacyTimers</key>\n        <true/>"));
         assert!(agent.contains("<key>LowPriorityIO</key>\n        <false/>"));
         assert!(agent.contains("<key>ExitTimeOut</key>\n        <integer>5</integer>"));
-        assert!(!agent.contains("--server"));
+        assert!(agent.contains("<string>--server</string>"));
+        assert!(is_agent_plist_targeting_headless(&agent, &app));
         assert!(is_phase2_agent_plist(&agent, &app));
 
         assert!(tray.contains("kapidesk-tray"));
@@ -453,11 +453,23 @@ mod tests {
 
         // Older Phase 2 plists missing LegacyTimers/ExitTimeOut must trigger one-time migration.
         let older_phase2_agent = "<string>/Applications/KapiDesk.app/Contents/MacOS/kapidesk-agent</string><key>work.kapi.kapidesk.agent</key>";
+        assert!(is_agent_plist_targeting_headless(older_phase2_agent, &app));
         assert!(!is_phase2_agent_plist(older_phase2_agent, &app));
+        for stale in [
+            agent.replace("kapidesk-server", "kapidesk-agent"),
+            agent.replace("-10", "-5"),
+            agent.replace("<key>MachServices</key>", ""),
+            agent.replace("<key>LegacyTimers</key>", ""),
+            agent.replace("<key>ExitTimeOut</key>", ""),
+        ] {
+            assert!(is_agent_plist_targeting_headless(&stale, &app));
+            assert!(!is_phase2_agent_plist(&stale, &app));
+        }
         let older_phase2_daemon = "<string>/Applications/KapiDesk.app/Contents/MacOS/kapidesk-daemon</string><key>work.kapi.kapidesk.daemon</key>";
         assert!(!is_phase2_daemon_plist(older_phase2_daemon, &app));
 
         let legacy_agent = "<string>/Applications/KapiDesk.app/Contents/MacOS/RustDesk</string><string>--server</string>";
+        assert!(!is_agent_plist_targeting_headless(legacy_agent, &app));
         assert!(!is_phase2_agent_plist(legacy_agent, &app));
         let legacy_daemon = "<string>/Applications/KapiDesk.app/Contents/MacOS/service</string>";
         assert!(!is_phase2_daemon_plist(legacy_daemon, &app));

@@ -1,6 +1,10 @@
-use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::{
+    ptr,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+};
 
 use block::{Block, ConcreteBlock};
 use hbb_common::libc::c_void;
@@ -12,6 +16,15 @@ use super::frame::Frame;
 
 extern "C" {
     fn ScrapSckIsSupported() -> bool;
+    fn ScrapSckHasStrictExcludedWindows() -> bool;
+    fn ScrapSckCancelPendingCreatesForDisplay(display_id: u32);
+    fn ScrapSckCreateCancelGenerationForDisplay(display_id: u32) -> u64;
+    fn ScrapCGDisplayCopyBGRA(
+        display_id: u32,
+        width: usize,
+        height: usize,
+        pixels: *mut u8,
+    ) -> bool;
     fn ScrapSckCapturerCreate(
         display_id: u32,
         width: u32,
@@ -20,6 +33,7 @@ extern "C" {
         frame_cb: extern "C" fn(*mut c_void, IOSurfaceRef),
         stop_cb: extern "C" fn(*mut c_void),
         user_data: *mut c_void,
+        expected_cancel_gen: u64,
     ) -> *mut c_void;
     fn ScrapSckCapturerDestroy(handle: *mut c_void);
     fn ScrapSckSetExcludedWindowIDs(window_ids: *const u32, count: u32) -> bool;
@@ -29,6 +43,18 @@ extern "C" {
 static ACTIVE_CG_CAPTURERS: AtomicUsize = AtomicUsize::new(0);
 static CG_UPGRADE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static CG_FALLBACK_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
+static CG_EXCLUSION_GATE: Mutex<()> = Mutex::new(());
+
+pub fn cancel_pending_sck_creates_for_display(display_id: u32) {
+    unsafe { ScrapSckCancelPendingCreatesForDisplay(display_id) }
+}
+
+fn check_create_generation(display_id: u32, expected: u64) -> Result<(), CGError> {
+    if unsafe { ScrapSckCreateCancelGenerationForDisplay(display_id) } != expected {
+        return Err(CGError::InvalidConnection);
+    }
+    Ok(())
+}
 
 pub fn is_sck_supported() -> bool {
     unsafe { ScrapSckIsSupported() }
@@ -59,6 +85,7 @@ pub fn set_excluded_window_ids(window_ids: &[u32]) -> bool {
     }
     // Fail closed if any active capturer is using legacy CGDisplayStream (which cannot exclude
     // overlay windows), so callers fall back cleanly to Gamma blackout.
+    let _gate = CG_EXCLUSION_GATE.lock().unwrap();
     if has_active_cg_capturers() {
         return false;
     }
@@ -100,6 +127,36 @@ extern "C" fn sck_stop_trampoline(user_data: *mut c_void) {
     ctx.stopped.store(true, Ordering::Release);
 }
 
+struct CgCapture(u64);
+
+impl CgCapture {
+    fn begin(display_id: u32, generation: u64) -> Result<Self, CGError> {
+        // Serialize registration with the check + publication of non-empty exclusions.
+        // Never call into the main queue while holding either Rust mutex.
+        let capture = {
+            let _gate = CG_EXCLUSION_GATE.lock().unwrap();
+            check_create_generation(display_id, generation)?;
+            if unsafe { ScrapSckHasStrictExcludedWindows() } {
+                return Err(CGError::InvalidOperation);
+            }
+            let upgrade = CG_UPGRADE_GENERATION.load(Ordering::Acquire);
+            ACTIVE_CG_CAPTURERS.fetch_add(1, Ordering::AcqRel);
+            Self(upgrade)
+        };
+        let hook = *CG_FALLBACK_HOOK.lock().unwrap();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(capture)
+    }
+}
+
+impl Drop for CgCapture {
+    fn drop(&mut self) {
+        ACTIVE_CG_CAPTURERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 enum CapturerBackend {
     Sck {
         handle: *mut c_void,
@@ -109,8 +166,9 @@ enum CapturerBackend {
         stream: CGDisplayStreamRef,
         queue: DispatchQueue,
         cg_stopped: Arc<Mutex<bool>>,
-        created_upgrade_gen: u64,
+        capture: CgCapture,
     },
+    Image(CgCapture),
 }
 
 unsafe impl Send for CapturerBackend {}
@@ -138,6 +196,7 @@ impl Capturer {
 
         // Prefer ScreenCaptureKit (SCStream) on macOS 12.3+ for BGRA capture so privacy
         // wallpaper windows can be natively excluded via SCContentFilter(excludingWindows:).
+        let generation = unsafe { ScrapSckCreateCancelGenerationForDisplay(display.id()) };
         if matches!(format, PixelFormat::Argb8888) && is_sck_supported() {
             let h = handler_arc.clone();
             let ctx = Box::into_raw(Box::new(SckCallbackContext {
@@ -153,30 +212,37 @@ impl Capturer {
                     sck_frame_trampoline,
                     sck_stop_trampoline,
                     ctx as *mut c_void,
+                    generation,
                 )
             };
             if !handle.is_null() {
-                return Ok(Capturer {
+                let capturer = Capturer {
                     backend: CapturerBackend::Sck { handle, ctx },
                     width,
                     height,
                     format,
                     display,
                     stopped,
-                });
+                };
+                // A cancellation after native publication still drops the handle before its context.
+                check_create_generation(display.id(), generation)?;
+                return Ok(capturer);
             }
             unsafe {
                 drop(Box::from_raw(ctx));
             }
+            check_create_generation(display.id(), generation)?;
         }
 
         // Fallback: legacy CGDisplayStream (macOS < 12.3 or prelogin/SCStream failure).
+        let capture = CgCapture::begin(display.id(), generation)?;
+        let stopped = Arc::new(AtomicBool::new(false));
         let cg_stopped = Arc::new(Mutex::new(false));
         let cloned_cg_stopped = cg_stopped.clone();
         let cloned_stopped = stopped.clone();
         let h = handler_arc.clone();
         let block_handler: FrameAvailableHandler =
-            ConcreteBlock::new(move |status, _, surface, _| {
+            ConcreteBlock::new(move |status, _, surface: IOSurfaceRef, _| {
                 use self::CGDisplayStreamFrameStatus::*;
                 if status == Stopped {
                     if let Ok(mut lock) = cloned_cg_stopped.lock() {
@@ -185,7 +251,12 @@ impl Capturer {
                     cloned_stopped.store(true, Ordering::Release);
                     return;
                 }
-                if status == FrameComplete {
+                if status == FrameComplete
+                    && !surface.is_null()
+                    && unsafe {
+                        IOSurfaceGetWidth(surface) == width && IOSurfaceGetHeight(surface) == height
+                    }
+                {
                     h(unsafe { Frame::new(surface) });
                 }
             })
@@ -213,24 +284,18 @@ impl Capturer {
             stream
         };
 
-        // Register legacy CGDisplayStream fallback and synchronously downgrade any active
-        // privacy wallpaper to Gamma blackout BEFORE starting capture so zero wallpaper frames
-        // can leak to remote viewers.
-        let created_upgrade_gen = CG_UPGRADE_GENERATION.load(Ordering::Acquire);
-        ACTIVE_CG_CAPTURERS.fetch_add(1, Ordering::AcqRel);
-        if let Ok(guard) = CG_FALLBACK_HOOK.lock() {
-            if let Some(hook) = *guard {
-                hook();
-            }
-        }
-
-        match unsafe { CGDisplayStreamStart(stream) } {
+        let status = if stream.is_null() {
+            CGError::CannotComplete
+        } else {
+            unsafe { CGDisplayStreamStart(stream) }
+        };
+        match status {
             CGError::Success => Ok(Capturer {
                 backend: CapturerBackend::Cg {
                     stream,
                     queue,
                     cg_stopped,
-                    created_upgrade_gen,
+                    capture,
                 },
                 width,
                 height,
@@ -239,16 +304,48 @@ impl Capturer {
                 stopped,
             }),
             x => {
-                ACTIVE_CG_CAPTURERS.fetch_sub(1, Ordering::AcqRel);
                 unsafe {
                     if !stream.is_null() {
                         CFRelease(stream);
                     }
                     dispatch_release(queue);
                 }
-                Err(x)
+                if format != PixelFormat::Argb8888 {
+                    return Err(x);
+                }
+                let capturer = Capturer {
+                    backend: CapturerBackend::Image(capture),
+                    width,
+                    height,
+                    format,
+                    display,
+                    stopped: Arc::new(AtomicBool::new(false)),
+                };
+                // Fail creation promptly if polling is also unavailable (e.g. no permission).
+                handler_arc(capturer.poll_image()?.ok_or(x)?);
+                Ok(capturer)
             }
         }
+    }
+
+    pub(crate) fn poll_image(&self) -> Result<Option<Frame>, CGError> {
+        if !matches!(self.backend, CapturerBackend::Image(_)) {
+            return Ok(None);
+        }
+        let stride = self.width.checked_mul(4).ok_or(CGError::RangeCheck)?;
+        let size = stride.checked_mul(self.height).ok_or(CGError::RangeCheck)?;
+        let mut bgra = vec![0; size];
+        if !unsafe {
+            ScrapCGDisplayCopyBGRA(
+                self.display.id(),
+                self.width,
+                self.height,
+                bgra.as_mut_ptr(),
+            )
+        } {
+            return Err(CGError::CannotComplete);
+        }
+        Ok(Some(Frame::from_bgra(bgra, stride)))
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -256,10 +353,9 @@ impl Capturer {
             return true;
         }
         match &self.backend {
-            CapturerBackend::Cg {
-                created_upgrade_gen,
-                ..
-            } => CG_UPGRADE_GENERATION.load(Ordering::Acquire) != *created_upgrade_gen,
+            CapturerBackend::Cg { capture, .. } | CapturerBackend::Image(capture) => {
+                CG_UPGRADE_GENERATION.load(Ordering::Acquire) != capture.0
+            }
             CapturerBackend::Sck { .. } => false,
         }
     }
@@ -307,8 +403,49 @@ impl Drop for Capturer {
                     CFRelease(*stream);
                     dispatch_release(*queue);
                 }
-                ACTIVE_CG_CAPTURERS.fetch_sub(1, Ordering::AcqRel);
             }
+            CapturerBackend::Image(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn obsolete_generation_rejected_at_native_entry_and_rust_publication() {
+        let id = u32::MAX - 1;
+        let generation = unsafe { ScrapSckCreateCancelGenerationForDisplay(id) };
+        cancel_pending_sck_creates_for_display(id);
+        let handle = unsafe {
+            ScrapSckCapturerCreate(
+                id,
+                16,
+                16,
+                false,
+                sck_frame_trampoline,
+                sck_stop_trampoline,
+                ptr::null_mut(),
+                generation,
+            )
+        };
+        assert!(handle.is_null());
+        assert!(matches!(
+            check_create_generation(id, generation),
+            Err(CGError::InvalidConnection)
+        ));
+    }
+
+    #[test]
+    fn cancelled_display_cannot_fall_back_to_cg_or_cancel_another_display() {
+        let generation = |id| unsafe { ScrapSckCreateCancelGenerationForDisplay(id) };
+        let (first, second) = (generation(101), generation(102));
+        cancel_pending_sck_creates_for_display(101);
+        assert!(matches!(
+            CgCapture::begin(101, first),
+            Err(CGError::InvalidConnection)
+        ));
+        assert_eq!(generation(102), second);
     }
 }

@@ -932,16 +932,18 @@ def build_deb_from_folder(version, binary_folder, want_drm=False):
 
 
 def build_flutter_dmg(version, features):
+    release = Path(os.environ.get('CARGO_TARGET_DIR', 'target')).resolve() / 'release'
     if not skip_cargo:
-        # set minimum osx build target, now is 10.14, which is the same as the flutter xcode project
+        # Build the native host separately so GUI features cannot be unified into it.
         system2(
-            f'MACOSX_DEPLOYMENT_TARGET=10.14 cargo build --locked --features {features} --release')
-        # Phase 2 pure-headless daemon, agent, and isolated menu-bar tray binaries
+            'MACOSX_DEPLOYMENT_TARGET=12.3 cargo build --locked --release --bin kapidesk-server '
+            '--no-default-features --features use_dasp,hwcodec,screencapturekit,unix-file-copy-paste')
         system2(
             'MACOSX_DEPLOYMENT_TARGET=12.3 cargo build --locked --release --bins -p kapidesk_headless -p kapidesk_tray')
-    # copy dylib
-    system2(
-        "cp target/release/liblibrustdesk.dylib target/release/librustdesk.dylib")
+        # Leave the GUI dylib, with the Flutter project's deployment target, last.
+        system2(
+            f'MACOSX_DEPLOYMENT_TARGET=10.14 cargo build --locked --features {features} --lib --release')
+    shutil.copy2(release / 'liblibrustdesk.dylib', release / 'librustdesk.dylib')
     os.chdir('flutter')
     # cargo builds a single-arch dylib for the host; restrict Xcode to the same arch
     # so the universal-by-default ARCHS_STANDARD doesn't try to link a missing slice.
@@ -950,14 +952,12 @@ def build_flutter_dmg(version, features):
     system2(
         f'FLUTTER_XCODE_ARCHS={mac_arch} FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES flutter build macos --release')
     macos_dir = './build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS/'
-    for bin_name in ('kapidesk-daemon', 'kapidesk-agent', 'kapidesk-tray'):
-        src = f'../target/release/{bin_name}'
-        if os.path.exists(src):
-            system2(f'cp -f {src} {macos_dir}')
-    if os.path.exists('../target/release/kapidesk-daemon'):
-        system2(f'cp -f ../target/release/kapidesk-daemon {macos_dir}service')
-    else:
-        system2(f'cp -rf ../target/release/service {macos_dir}')
+    for bin_name in ('kapidesk-server', 'kapidesk-daemon', 'kapidesk-tray', 'kapidesk-agent'):
+        src = release / bin_name
+        if bin_name == 'kapidesk-agent' and not src.is_file():
+            continue
+        shutil.copy2(src, macos_dir)
+    shutil.copy2(release / 'kapidesk-daemon', Path(macos_dir) / 'service')
     '''
     system2(
         "create-dmg --volname \"RustDesk Installer\" --window-pos 200 120 --window-size 800 400 --icon-size 100 --app-drop-link 600 185 --icon RustDesk.app 200 190 --hide-extension RustDesk.app rustdesk.dmg ./build/macos/Build/Products/Release/RustDesk.app")

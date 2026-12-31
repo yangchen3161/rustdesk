@@ -166,7 +166,7 @@ pub(crate) fn available_disk_bytes(path: &Path) -> Option<u64> {
 
 /// Returns `true` when the filesystem backing KapiDesk's config or log directory
 /// has dropped below `LOW_DISK_SHED_BYTES` (100 MiB).
-pub(crate) fn is_host_disk_critically_low() -> bool {
+pub fn is_host_disk_critically_low() -> bool {
     if let Some(free) = available_disk_bytes(&Config::file()) {
         if free < LOW_DISK_SHED_BYTES {
             return true;
@@ -293,14 +293,41 @@ impl LogWriter for BoundedDiskLogWriter {
     }
 }
 
-fn open_active_log_file(log_dir: &Path, active_path: &Path) -> io::Result<(File, u64)> {
+struct ActiveLogFile {
+    file: File,
+    size: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn is_open_log_inode_stale(active_path: &Path, open_dev: u64, open_ino: u64) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(active_path) {
+        Ok(meta) => (meta.dev(), meta.ino()) != (open_dev, open_ino),
+        Err(err) => err.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+fn open_active_log_file(log_dir: &Path, active_path: &Path) -> io::Result<ActiveLogFile> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
     fs::create_dir_all(log_dir)?;
     let file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(active_path)?;
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    Ok((file, len))
+    let meta = file.metadata()?;
+    Ok(ActiveLogFile {
+        file,
+        size: meta.len(),
+        #[cfg(unix)]
+        dev: meta.dev(),
+        #[cfg(unix)]
+        ino: meta.ino(),
+    })
 }
 
 fn rotate_active_log_file(log_dir: &Path, active_path: &Path, stem: &str) {
@@ -322,7 +349,9 @@ fn run_writer_loop(
 ) {
     let active_file_name = format!("{file_stem}_rCURRENT.log");
     let active_path = log_dir.join(&active_file_name);
-    let mut active_file: Option<(File, u64)> = None;
+    let mut active_file: Option<ActiveLogFile> = None;
+    #[cfg(unix)]
+    let mut last_inode_check: Option<Instant> = None;
     let mut last_probe: Option<Instant> = None;
     let mut last_trim: Option<Instant> = None;
     let mut low_disk_mode = false;
@@ -356,11 +385,21 @@ fn run_writer_loop(
             }
         }
 
-        let line = match rx.recv_timeout(DISK_PROBE_INTERVAL) {
+        let received = rx.recv_timeout(DISK_PROBE_INTERVAL);
+        #[cfg(unix)]
+        if let Some(open) = &active_file {
+            if last_inode_check.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) {
+                last_inode_check = Some(Instant::now());
+                if is_open_log_inode_stale(&active_path, open.dev, open.ino) {
+                    active_file = None;
+                }
+            }
+        }
+        let line = match received {
             Ok(line) => line,
             Err(RecvTimeoutError::Timeout) => {
-                if let Some((ref mut f, _)) = active_file {
-                    if let Err(err) = f.flush() {
+                if let Some(open) = active_file.as_mut() {
+                    if let Err(err) = open.file.flush() {
                         if is_disk_shed_io_error(&err) {
                             shedding.store(true, Ordering::Relaxed);
                             active_file = None;
@@ -380,8 +419,8 @@ fn run_writer_loop(
 
         if active_file.is_none() {
             match open_active_log_file(&log_dir, &active_path) {
-                Ok(pair) => {
-                    active_file = Some(pair);
+                Ok(open) => {
+                    active_file = Some(open);
                     let (keep, max_bytes) = if low_disk_mode {
                         (LOW_DISK_KEEP_FILES, LOW_DISK_MAX_TOTAL_BYTES)
                     } else {
@@ -403,7 +442,9 @@ fn run_writer_loop(
         let disk_dropped = dropped_disk.swap(0, Ordering::Relaxed);
 
         let write_result: io::Result<()> = (|| {
-            let (ref mut file, ref mut size) = active_file.as_mut().unwrap();
+            let Some(ActiveLogFile { file, size, .. }) = active_file.as_mut() else {
+                return Err(io::Error::other("active log not open"));
+            };
             if full_dropped > 0 || disk_dropped > 0 {
                 let notice = format!(
                     "[kapi-disk-log] resumed after shedding (dropped_disk={disk_dropped}, dropped_full={full_dropped})\n"
@@ -427,7 +468,7 @@ fn run_writer_loop(
 
         let needs_rotate = active_file
             .as_ref()
-            .is_some_and(|(_, size)| *size >= ROTATE_FILE_BYTES);
+            .is_some_and(|open| open.size >= ROTATE_FILE_BYTES);
         if needs_rotate {
             active_file = None;
             rotate_active_log_file(&log_dir, &active_path, &file_stem);
@@ -477,6 +518,66 @@ pub fn init_bounded_disk_log(log_name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn open_inode_detects_unlink_and_external_rotation() {
+        let dir = std::env::temp_dir().join(format!("kapi-inode-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("server.log");
+        let open = open_active_log_file(&dir, &path).unwrap();
+        assert!(!is_open_log_inode_stale(&path, open.dev, open.ino));
+        fs::remove_file(&path).unwrap();
+        assert!(is_open_log_inode_stale(&path, open.dev, open.ino));
+        let open = open_active_log_file(&dir, &path).unwrap();
+        fs::rename(&path, dir.join("previous.log")).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        assert!(is_open_log_inode_stale(&path, open.dev, open.ino));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_reopens_current_log_after_external_removal() {
+        for rotate in [false, true] {
+            let dir = std::env::temp_dir().join(format!("kapi-writer-{}", uuid::Uuid::new_v4()));
+            let path = dir.join("server_rCURRENT.log");
+            let (tx, rx) = mpsc::sync_channel(0);
+            let log_dir = dir.clone();
+            let worker = std::thread::spawn(move || {
+                run_writer_loop(
+                    log_dir,
+                    "server".into(),
+                    rx,
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                );
+            });
+            tx.send(b"first".to_vec()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while fs::read(&path).ok().as_deref() != Some(b"first") {
+                assert!(
+                    Instant::now() < deadline,
+                    "writer failed to emit first line"
+                );
+                std::thread::yield_now();
+            }
+            if rotate {
+                fs::rename(&path, dir.join("previous.log")).unwrap();
+                fs::write(&path, b"").unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            tx.send(b"second".to_vec()).unwrap();
+            drop(tx);
+            worker.join().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"second");
+            if rotate {
+                assert_eq!(fs::read(dir.join("previous.log")).unwrap(), b"first");
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     #[test]
     fn hysteresis_sheds_below_100mib_and_recovers_above_200mib() {

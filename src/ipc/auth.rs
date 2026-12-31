@@ -90,15 +90,16 @@ fn macos_service_ipc_allows_gui_and_service_binaries(
         return false;
     }
 
-    // On installed macOS builds, Phase 1 uses `service` + `<AppName>` and Phase 2 splits
-    // into `kapidesk-daemon`, `kapidesk-agent`, `kapidesk-tray`, and `<AppName>` within
-    // the exact same signed `.app/Contents/MacOS/` directory.
+    // During upgrades the installed GUI and the native host can use different app names.
     let gui_exe_name = std::ffi::OsString::from(crate::get_app_name());
     let gui_exe = gui_exe_name.as_os_str();
     let allowed_exe = [
         Some(gui_exe),
+        Some(std::ffi::OsStr::new("RustDesk")),
+        Some(std::ffi::OsStr::new("KapiDesk")),
         Some(std::ffi::OsStr::new("service")),
         Some(std::ffi::OsStr::new("kapidesk-daemon")),
+        Some(std::ffi::OsStr::new("kapidesk-server")),
         Some(std::ffi::OsStr::new("kapidesk-agent")),
         Some(std::ffi::OsStr::new("kapidesk-tray")),
     ];
@@ -655,7 +656,11 @@ pub(crate) fn authorize_user_server_process(
         return false;
     };
     let macos_dir = crate::platform::macos::active_installed_app_bundle().join("Contents/MacOS");
-    for candidate in [crate::get_app_name(), "kapidesk-agent".to_owned()] {
+    for candidate in [
+        crate::get_app_name(),
+        "kapidesk-server".to_owned(),
+        "kapidesk-agent".to_owned(),
+    ] {
         if let Ok(expected_path) = fs::canonicalize(macos_dir.join(candidate)) {
             if paths_refer_to_same_file(&peer_exe, &expected_path) {
                 return true;
@@ -918,6 +923,33 @@ impl ConnectionTmpl<parity_tokio_ipc::Connection> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_native_server_ipc_requires_sibling_bundle_binaries() {
+        use super::macos_service_ipc_allows_gui_and_service_binaries as allows;
+        use std::path::Path;
+
+        let dir = Path::new("/Applications/KapiDesk.app/Contents/MacOS");
+        let server = dir.join("kapidesk-server");
+        let other = Path::new("/Applications/Other.app/Contents/MacOS/kapidesk-server");
+        for name in [
+            "RustDesk",
+            "KapiDesk",
+            "kapidesk-daemon",
+            "service",
+            "kapidesk-tray",
+        ] {
+            let sibling = dir.join(name);
+            for postfix in ["", crate::POSTFIX_SERVICE] {
+                assert!(allows(&server, &sibling, postfix));
+                assert!(allows(&sibling, &server, postfix));
+                assert!(!allows(other, &sibling, postfix));
+            }
+        }
+        assert!(!allows(&server, &dir.join("unrelated"), ""));
+        assert!(!allows(&server, &dir.join("RustDesk"), "_other"));
+    }
+
     #[test]
     fn service_client_requires_a_root_server() {
         assert!(super::verify_service_uid(Some(0)).is_ok());

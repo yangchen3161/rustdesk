@@ -6,25 +6,25 @@
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use base::config::keys;
 use hbb_common::{
-    config::{self, LocalConfig},
-    get_version_number,
+    config::{Config, LocalConfig},
+    futures::FutureExt,
+    rendezvous_proto::NatType,
     tokio::{
+        self,
         sync::oneshot,
-        task::JoinHandle,
         time::{Duration, Instant},
     },
     webrtc::WebRTCStream,
     websocket::is_ws_endpoint,
-};
-#[cfg(any(target_os = "android", target_os = "ios"))]
-use hbb_common::{
-    config::Config,
-    tokio::sync::Mutex as TokioMutex,
     ResultType,
 };
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use hbb_common::tokio::sync::Mutex as TokioMutex;
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use std::collections::HashMap;
 use std::{
-    collections::HashMap,
+    future::Future,
     net::IpAddr,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -41,10 +41,7 @@ pub(crate) const RELAY_ONLY_PROBE_COOLDOWN_MAX_SECS: u64 = 60 * 60;
 pub(crate) const COLD_RELAY_FIRST_MS: u64 = 150;
 pub(crate) const DESKTOP_COLD_RELAY_FIRST_MS: u64 = 200;
 pub(crate) const FAST_DIRECT_WINDOW_MS: u64 = 1_200;
-pub(crate) const P2P_RTT_QUALITY_MARGIN_MS: u32 = 15;
-pub(crate) const BG_P2P_PROBE_STABILIZE_DELAY: Duration = Duration::from_secs(1);
-pub(crate) const BG_P2P_PROBE_TIMEOUT_MS: u64 = 4_500;
-pub(crate) const MOBILE_TCP_BEFORE_WSS_TIMEOUT_MS: u64 = 3_500;
+pub(crate) const WSS_FAILOVER_STAGGER_MS: u64 = 1_200;
 
 pub(crate) const TURN_ACTIVATION_HIGH_RTT_MS: u32 = 250;
 pub(crate) const TURN_ACTIVATION_CONSECUTIVE_SAMPLES: u8 = 3;
@@ -80,6 +77,17 @@ pub(crate) fn mobile_request_relay_attempt_timeout_ms(
     }
 }
 
+pub(crate) fn mobile_request_relay_native_wait_ms(
+    attempt_timeout_ms: u64,
+    can_failover_to_wss: bool,
+) -> u64 {
+    if can_failover_to_wss {
+        attempt_timeout_ms.min(WSS_FAILOVER_STAGGER_MS)
+    } else {
+        attempt_timeout_ms
+    }
+}
+
 /// Bounds a mobile direct TCP/UDP/IPv6/WebRTC punch attempt to the adaptive window
 /// (`150ms` in `ColdRelayFirst`, `1200ms` in `KnownDirect`) whenever a relay server is
 /// available, so a silently-dropped peer IP never stalls 4.5s before falling back.
@@ -93,48 +101,6 @@ pub(crate) fn mobile_direct_attempt_timeout_ms(
         return computed_timeout_ms;
     }
     computed_timeout_ms.min(adaptive_window_ms)
-}
-
-/// Resolves `(peer_id, key, token)` for a mobile background direct-P2P probe using the
-/// exact same foreign-server semantics as `Client::_start` / `LoginConfigHandler::initialize`:
-/// - Strips `@other-server` suffix (and any `/r` or `\r` relay tag)
-/// - Uses the foreign server's key (empty for disabled `@public` / `*.rustdesk.com` targets)
-/// - ALWAYS clears the home-server `token` when targeting a foreign server so home tokens
-///   never leak to foreign rendezvous servers.
-pub(crate) fn resolve_probe_peer_credentials(
-    peer: &str,
-    key: &str,
-    token: &str,
-    other_server: Option<&(String, String, String)>,
-) -> (String, String, String) {
-    if let Some((real_id, _server, other_key)) = other_server {
-        return (real_id.clone(), other_key.clone(), String::new());
-    }
-    if let Some((raw_id, rest)) = peer.split_once('@') {
-        let mut server_key = rest.split('?');
-        let server = server_key.next().unwrap_or_default();
-        let args = server_key.next().unwrap_or_default();
-        let resolved_key = if server.eq_ignore_ascii_case("public") || crate::is_public(server) {
-            String::new()
-        } else {
-            let mut args_map: HashMap<String, &str> = HashMap::new();
-            for arg in args.split('&') {
-                if let Some(kv) = arg.find('=') {
-                    let k = arg[0..kv].to_lowercase();
-                    let v = &arg[kv + 1..];
-                    args_map.insert(k, v);
-                }
-            }
-            args_map.remove("key").unwrap_or_default().to_owned()
-        };
-        let clean_id = if raw_id.ends_with(r"\r") || raw_id.ends_with(r"/r") {
-            &raw_id[0..raw_id.len() - 2]
-        } else {
-            raw_id
-        };
-        return (clean_id.to_owned(), resolved_key, String::new());
-    }
-    (peer.to_owned(), key.to_owned(), token.to_owned())
 }
 
 /// Whether native rendezvous `KeyExchange` (`secure_tcp` / `secure_tcp_required`) should run
@@ -187,7 +153,7 @@ pub(crate) fn is_rendezvous_auth_error_msg(msg: &str) -> bool {
 /// originating from `rendezvous_key_exchange` or `secure_tcp`. Using a typed error in
 /// `race_transports_prefer_webrtc` ensures untyped peer/transport errors (such as
 /// `PunchHoleResponse.other_failure` containing `"handshake failed"`) never cancel a
-/// healthy sibling leg or held relay.
+/// healthy sibling leg.
 #[derive(Debug)]
 pub(crate) struct RendezvousAuthError(pub(crate) String);
 
@@ -220,6 +186,7 @@ pub(crate) fn should_failover_to_wss_on_key_exchange_error(
 
 /// Whether an E2E `secure_connection` error is an identity/MITM authentication error
 /// rather than a transport drop/timeout on `hbbr:21117`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_e2e_identity_error_msg(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     [
@@ -235,16 +202,13 @@ pub(crate) fn is_e2e_identity_error_msg(msg: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// Whether a mobile native TCP `Relay` (`hbbr:21117`) connection that failed during
-/// `secure_connection` (e.g. middlebox accepted TCP SYN and then dropped/reset frames)
-/// should perform a single bounded failover to `/ws/relay` over 443 WSS.
-pub(crate) fn should_failover_relay_data_to_wss(
+/// Only a native relay connection can race the alternative WSS endpoint.
+pub(crate) fn relay_wss_eligible(
     stream_type: &str,
     relay_server: &str,
     allow_websocket_opt: &str,
     already_use_ws: bool,
     is_proxy: bool,
-    err_msg: &str,
 ) -> bool {
     stream_type == "Relay"
         && wss_443_fallback_url(
@@ -255,7 +219,45 @@ pub(crate) fn should_failover_relay_data_to_wss(
             is_proxy,
         )
         .is_some()
-        && !is_e2e_identity_error_msg(err_msg)
+}
+
+pub(crate) fn terminal_handshake_error(err: &hbb_common::anyhow::Error) -> bool {
+    is_typed_rendezvous_auth_error(err)
+        || err
+            .chain()
+            .any(|cause| cause.is::<super::PeerIdentityError>())
+}
+
+/// The stagger is a deadline to start a second attempt, never a deadline to
+/// discard a live TCP connection. A received frame disarms the stagger.
+pub(crate) async fn secure_relay_with_wss_failover<T>(
+    native: impl Future<Output = ResultType<T>>,
+    first_frame: oneshot::Receiver<()>,
+    wss: impl Future<Output = ResultType<T>>,
+) -> ResultType<T> {
+    // A keyless connection can drop the sender without reporting a SignedId.
+    let first_frame = first_frame.fuse();
+    tokio::pin!(native, first_frame, wss);
+    let result = tokio::select! {
+        biased;
+        result = &mut native => result,
+        Ok(()) = &mut first_frame => native.as_mut().await,
+        _ = tokio::time::sleep(Duration::from_millis(WSS_FAILOVER_STAGGER_MS)) => {
+            tokio::select! {
+                biased;
+                result = &mut native => result,
+                Ok(()) = &mut first_frame => native.as_mut().await,
+                result = &mut wss => return match result {
+                    Err(e) if !terminal_handshake_error(&e) => native.await,
+                    other => other,
+                },
+            }
+        }
+    };
+    match result {
+        Err(e) if !terminal_handshake_error(&e) => wss.await,
+        other => other,
+    }
 }
 
 /// Whether a mobile rendezvous attempt that connected over native TCP should fail over once
@@ -276,10 +278,7 @@ pub(crate) enum AdaptiveRoute {
     RelayOnly,
 }
 
-/// Capped exponential backoff for consecutive failed direct P2P probes on the same
-/// `(peer, network)`: 15m -> 30m -> 60m (capped), avoiding 6-hour over-locking after
-/// a single transient failure while still limiting background probes on persistently
-/// relay-only firewalls.
+/// Back off direct retries for consecutive relay outcomes on this network.
 #[inline]
 pub(crate) fn relay_only_probe_cooldown_secs(consecutive_failures: u8) -> u64 {
     let shift = consecutive_failures.saturating_sub(1).min(2) as u32;
@@ -389,6 +388,26 @@ impl AdaptiveRouteCache {
         }
     }
 
+    pub(crate) fn record_connect_outcome(
+        &mut self,
+        peer: &str,
+        network_fp: &str,
+        direct: bool,
+        direct_attempted: bool,
+        rtt_ms: Option<u32>,
+        now: u64,
+    ) -> bool {
+        if direct {
+            self.record_direct(peer, network_fp, rtt_ms, None, now);
+        } else if direct_attempted {
+            self.record_relay_only(peer, network_fp, rtt_ms, None, now);
+        } else {
+            // Reusing a relay tells us nothing about whether punching would fail again.
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn record_direct(
         &mut self,
         peer: &str,
@@ -467,124 +486,82 @@ pub(crate) struct AdaptiveConnectPlan {
     pub mode: AdaptiveConnectMode,
     pub skip_direct_prep: bool,
     pub relay_delay_ms: u64,
-    pub should_schedule_bg_p2p_probe: bool,
 }
 
-/// Computes the mobile adaptive connection plan for a connection attempt.
-///
-/// Guardrails:
-/// - Explicit `force_relay` ALWAYS takes `ForcedRelay` with `should_schedule_bg_p2p_probe = false`
-///   and never overwrites auto route memory.
-/// - Known `RelayOnly` on the current verified network skips all direct prep (0ms fast relay).
-/// - Known `Direct` on the current verified network gives P2P a bounded 1200ms race window.
-/// - Cold / unknown network (or after network switch) uses 150ms Relay-first and schedules
-///   a Phase 1 background P2P probe if the verified network lands on relay.
+fn effective_symmetric_nat(use_ws: bool, is_proxy: bool, nat_type: i32) -> bool {
+    // test_nat_only writes a synthetic SYMMETRIC value when STUN is bypassed.
+    !use_ws && !is_proxy && nat_type == NatType::SYMMETRIC as i32
+}
+
+pub(crate) fn symmetric_nat() -> bool {
+    effective_symmetric_nat(
+        hbb_common::config::use_ws(),
+        Config::is_proxy(),
+        Config::get_nat_type(),
+    )
+}
+
 pub(crate) fn plan_mobile_connect(
     force_relay: bool,
     record: Option<&AdaptiveRouteRecord>,
     base_delay_ms: u64,
     now_epoch_secs: u64,
     has_verified_network: bool,
+    is_symmetric_nat: bool,
 ) -> AdaptiveConnectPlan {
-    if force_relay {
-        return AdaptiveConnectPlan {
-            mode: AdaptiveConnectMode::ForcedRelay,
-            skip_direct_prep: true,
-            relay_delay_ms: 0,
-            should_schedule_bg_p2p_probe: false,
-        };
-    }
-
-    if has_verified_network {
-        if let Some(rec) = record.filter(|r| r.is_fresh(now_epoch_secs)) {
-            return match rec.route {
-                AdaptiveRoute::RelayOnly => AdaptiveConnectPlan {
-                    mode: AdaptiveConnectMode::KnownRelayFastPath,
-                    skip_direct_prep: true,
-                    relay_delay_ms: 0,
-                    should_schedule_bg_p2p_probe: !rec.is_probe_in_cooldown(now_epoch_secs),
-                },
-                AdaptiveRoute::Direct => AdaptiveConnectPlan {
-                    mode: AdaptiveConnectMode::KnownDirect,
-                    skip_direct_prep: false,
-                    relay_delay_ms: base_delay_ms.min(FAST_DIRECT_WINDOW_MS),
-                    // If KnownDirect misses its 1200ms window and falls back to relay,
-                    // allow Phase 1 probe to verify whether direct is still viable or
-                    // should transition to RelayOnly + cooldown.
-                    should_schedule_bg_p2p_probe: true,
-                },
-            };
-        }
-    }
-
-    AdaptiveConnectPlan {
-        mode: AdaptiveConnectMode::ColdRelayFirst,
-        skip_direct_prep: false,
-        relay_delay_ms: base_delay_ms.min(COLD_RELAY_FIRST_MS),
-        should_schedule_bg_p2p_probe: has_verified_network,
-    }
+    plan_connect(
+        force_relay,
+        record.filter(|_| has_verified_network),
+        base_delay_ms,
+        now_epoch_secs,
+        is_symmetric_nat,
+        COLD_RELAY_FIRST_MS,
+    )
 }
 
-/// Computes the desktop adaptive connection plan for a connection attempt.
-///
-/// Guardrails:
-/// - Explicit `force_relay` ALWAYS takes `ForcedRelay`.
-/// - Known `RelayOnly` on the current local network skips all direct prep (0ms fast relay)
-///   while inside the exponential cooldown (15m -> 30m -> 60m); once cooldown expires, falls
-///   back to a single 200ms `ColdRelayFirst` attempt so direct P2P self-heals if the network
-///   policy changes without stalling the user.
-/// - Known `Direct` gives P2P a bounded 1200ms race window.
-/// - Cold / unknown network (or after Wi-Fi/VPN/hotspot switch) uses 200ms `ColdRelayFirst`
-///   with parallel relay Happy Eyeballs so LAN P2P (<20ms) still wins outright while
-///   firewalled networks settle on relay in ~250ms instead of hanging 4.5s.
 pub(crate) fn plan_desktop_connect(
     force_relay: bool,
     record: Option<&AdaptiveRouteRecord>,
     base_delay_ms: u64,
     now_epoch_secs: u64,
     has_verified_network: bool,
+    is_symmetric_nat: bool,
 ) -> AdaptiveConnectPlan {
-    if force_relay {
-        return AdaptiveConnectPlan {
-            mode: AdaptiveConnectMode::ForcedRelay,
-            skip_direct_prep: true,
-            relay_delay_ms: 0,
-            should_schedule_bg_p2p_probe: false,
-        };
-    }
+    plan_connect(
+        force_relay,
+        record.filter(|_| has_verified_network),
+        base_delay_ms,
+        now_epoch_secs,
+        is_symmetric_nat,
+        DESKTOP_COLD_RELAY_FIRST_MS,
+    )
+}
 
-    if has_verified_network {
-        if let Some(rec) = record.filter(|r| r.is_fresh(now_epoch_secs)) {
-            return match rec.route {
-                AdaptiveRoute::RelayOnly if rec.is_probe_in_cooldown(now_epoch_secs) => {
-                    AdaptiveConnectPlan {
-                        mode: AdaptiveConnectMode::KnownRelayFastPath,
-                        skip_direct_prep: true,
-                        relay_delay_ms: 0,
-                        should_schedule_bg_p2p_probe: false,
-                    }
-                }
-                AdaptiveRoute::RelayOnly => AdaptiveConnectPlan {
-                    mode: AdaptiveConnectMode::ColdRelayFirst,
-                    skip_direct_prep: false,
-                    relay_delay_ms: base_delay_ms.min(DESKTOP_COLD_RELAY_FIRST_MS),
-                    should_schedule_bg_p2p_probe: false,
-                },
-                AdaptiveRoute::Direct => AdaptiveConnectPlan {
-                    mode: AdaptiveConnectMode::KnownDirect,
-                    skip_direct_prep: false,
-                    relay_delay_ms: base_delay_ms.min(FAST_DIRECT_WINDOW_MS),
-                    should_schedule_bg_p2p_probe: false,
-                },
-            };
-        }
-    }
-
+fn plan_connect(
+    force_relay: bool,
+    record: Option<&AdaptiveRouteRecord>,
+    base_delay_ms: u64,
+    now: u64,
+    is_symmetric_nat: bool,
+    cold_delay_ms: u64,
+) -> AdaptiveConnectPlan {
+    let record = record.filter(|r| r.is_fresh(now));
+    let (mode, delay) = if force_relay {
+        (AdaptiveConnectMode::ForcedRelay, 0)
+    } else if is_symmetric_nat
+        || record
+            .is_some_and(|r| r.route == AdaptiveRoute::RelayOnly && r.is_probe_in_cooldown(now))
+    {
+        (AdaptiveConnectMode::KnownRelayFastPath, 0)
+    } else if record.is_some_and(|r| r.route == AdaptiveRoute::Direct) {
+        (AdaptiveConnectMode::KnownDirect, FAST_DIRECT_WINDOW_MS)
+    } else {
+        (AdaptiveConnectMode::ColdRelayFirst, cold_delay_ms)
+    };
     AdaptiveConnectPlan {
-        mode: AdaptiveConnectMode::ColdRelayFirst,
-        skip_direct_prep: false,
-        relay_delay_ms: base_delay_ms.min(DESKTOP_COLD_RELAY_FIRST_MS),
-        should_schedule_bg_p2p_probe: false,
+        mode,
+        skip_direct_prep: delay == 0,
+        relay_delay_ms: base_delay_ms.min(delay),
     }
 }
 
@@ -657,7 +634,14 @@ pub(crate) fn prepare_desktop_connect_plan(
     let record = fp
         .as_deref()
         .and_then(|key| cache.get(peer, key, now_epoch));
-    let plan = plan_desktop_connect(force_relay, record, base_delay_ms, now_epoch, fp.is_some());
+    let plan = plan_desktop_connect(
+        force_relay,
+        record,
+        base_delay_ms,
+        now_epoch,
+        fp.is_some(),
+        symmetric_nat(),
+    );
     (plan, fp)
 }
 
@@ -667,6 +651,7 @@ pub(crate) fn record_desktop_connect_outcome(
     direct: bool,
     relay_rtt_ms: Option<u32>,
     force_relay: bool,
+    direct_attempted: bool,
 ) {
     if force_relay || peer.trim().is_empty() {
         return;
@@ -679,104 +664,8 @@ pub(crate) fn record_desktop_connect_outcome(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let cache = guard.get_or_insert_with(AdaptiveRouteCache::load_desktop_from_local_config);
-    if direct {
-        cache.record_direct(peer, fp, None, None, now_epoch);
-    } else {
-        cache.record_relay_only(peer, fp, relay_rtt_ms, None, now_epoch);
-    }
-    cache.save_desktop_to_local_config();
-}
-
-/// Phase 1 RTT quality gate (strictly apples-to-apples):
-/// Only qualify P2P if direct succeeded AND a live `TestDelay` relay RTT sample exists AND
-/// `p2p_rtt_ms <= relay_rtt_ms + 15ms`. Fails closed when no live relay RTT sample exists.
-pub(crate) fn passes_p2p_rtt_quality_gate(
-    p2p_rtt_ms: u32,
-    relay_rtt_ms: Option<u32>,
-) -> bool {
-    if p2p_rtt_ms == 0 {
-        return false;
-    }
-    match relay_rtt_ms.filter(|&rtt| rtt > 0) {
-        Some(relay_rtt) => p2p_rtt_ms <= relay_rtt.saturating_add(P2P_RTT_QUALITY_MARGIN_MS),
-        None => false,
-    }
-}
-
-/// Tracks per-round authentication evidence so mobile silent P2P upgrade only runs when the
-/// current round is *proven* to have authenticated silently via saved password on a host
-/// that will not re-prompt click approval or 2FA.
-///
-/// Hosts >= 1.2.0 in `ApproveMode::Click` (or `ApproveMode::Both` without a valid password)
-/// always send `LoginResponse::Error(LOGIN_MSG_NO_PASSWORD_ACCESS)` prior to click approval;
-/// any `LoginResponse::Error`, interactive UI login/2FA, or legacy host version (< 1.2.0)
-/// fails closed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RoundAuthProof {
-    pub auto_password_sent: bool,
-    pub had_login_error_or_prompt: bool,
-    pub had_interactive_auth: bool,
-    pub peer_info_received: bool,
-    pub peer_version_checked_ok: bool,
-}
-
-impl RoundAuthProof {
-    pub(crate) fn mark_auto_password_sent(&mut self, sent: bool) {
-        if sent {
-            self.auto_password_sent = true;
-        }
-    }
-
-    pub(crate) fn mark_login_error(&mut self) {
-        self.had_login_error_or_prompt = true;
-    }
-
-    pub(crate) fn mark_interactive_auth(&mut self) {
-        self.had_interactive_auth = true;
-    }
-
-    pub(crate) fn mark_peer_info(&mut self, peer_version: &str) {
-        self.peer_info_received = true;
-        self.peer_version_checked_ok =
-            get_version_number(peer_version) >= get_version_number("1.2.0");
-    }
-
-    pub(crate) fn is_silent_upgrade_eligible(&self) -> bool {
-        self.auto_password_sent
-            && !self.had_login_error_or_prompt
-            && !self.had_interactive_auth
-            && self.peer_info_received
-            && self.peer_version_checked_ok
-    }
-}
-
-/// Guardrail check shared by Phase 1 probe start and Phase 2 upgrade emission.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BackgroundProbeGuard {
-    pub is_default_conn: bool,
-    pub force_relay: bool,
-    pub auto_login_eligible: bool,
-    pub has_active_file_jobs: bool,
-    pub has_active_voice_call: bool,
-    pub plan_allows_probe: bool,
-    pub connected_direct: bool,
-    pub has_verified_network: bool,
-}
-
-impl BackgroundProbeGuard {
-    pub(crate) fn can_probe(self) -> bool {
-        self.is_default_conn
-            && !self.force_relay
-            && self.auto_login_eligible
-            && !self.has_active_file_jobs
-            && !self.has_active_voice_call
-            && self.plan_allows_probe
-            && !self.connected_direct
-            && self.has_verified_network
-    }
-
-    pub(crate) fn can_upgrade(self, network_unchanged: bool) -> bool {
-        self.can_probe() && network_unchanged
+    if cache.record_connect_outcome(peer, fp, direct, direct_attempted, relay_rtt_ms, now_epoch) {
+        cache.save_desktop_to_local_config();
     }
 }
 
@@ -868,6 +757,20 @@ pub(crate) fn should_activate_turn_udp(
     has_turn_server && (weak_network_turn_armed || policy_explicitly_requests_turn)
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(crate) fn mobile_webrtc_offer(
+    skip_webrtc_direct: bool,
+    weak_network_turn_armed: bool,
+    has_turn_server: bool,
+) -> (bool, bool, bool) {
+    if skip_webrtc_direct {
+        let allow_turn = should_activate_turn_udp(has_turn_server, weak_network_turn_armed, false);
+        (allow_turn, true, allow_turn)
+    } else {
+        (true, false, weak_network_turn_armed)
+    }
+}
+
 #[inline]
 pub(crate) fn is_turn_ice_entry(entry: &str) -> bool {
     let trimmed = entry.trim();
@@ -885,7 +788,7 @@ pub(crate) fn contains_turn_ice_server(raw: &str) -> bool {
 }
 
 /// Strips `turn:` / `turns:` entries from a configured `OPTION_ICE_SERVERS` value so healthy
-/// mobile connects and Phase 1 direct probes do not allocate TURN relay ports. Falls back to
+/// mobile connects do not allocate TURN relay ports. Falls back to
 /// `DOMESTIC_ICE_SERVERS` if the original list contained only TURN entries.
 pub(crate) fn strip_turn_ice_servers(raw: &str) -> String {
     let kept: Vec<&str> = raw
@@ -956,7 +859,7 @@ pub(crate) fn should_restore_ice_servers_on_drop(
 }
 
 /// Whether mobile WebRTC creation should be skipped because `allow_turn == false` (healthy
-/// network or Phase 1 direct probe) yet `OPTION_ICE_SERVERS` STILL contains a TURN server
+/// network) yet `OPTION_ICE_SERVERS` STILL contains a TURN server
 /// after writing the STUN-only filter (e.g. managed `OVERWRITE_SETTINGS` precedence).
 #[inline]
 pub(crate) fn should_skip_webrtc_due_to_locked_turn(
@@ -1078,7 +981,7 @@ pub(crate) fn set_mobile_option_serialized(key: String, value: String) {
 ///   unchanged pre-filter `active_full_ice` value (unrelated settings edit), keep the
 ///   temporary STUN-only value in `Config` while `WebRTCStream::new` runs and preserve
 ///   `active_full_ice`/`write_gen` so `guard.drop` restores TURN without leaking TURN
-///   into a healthy-network probe.
+///   into a healthy-network connection.
 /// - Otherwise (explicit ICE edit, including TURN removal), write the caller's ICE
 ///   servers directly, bump `write_gen`, and clear `active_full_ice` and backup.
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -1163,11 +1066,11 @@ impl Drop for MobileIceServersRestoreGuard {
 }
 
 /// Creates a `WebRTCStream` on mobile while strictly preventing TURN relay port allocation
-/// on healthy networks and Phase 1 direct P2P probes (`allow_turn == false`).
+/// on healthy networks (`allow_turn == false`).
 ///
 /// Serialized under `MOBILE_ICE_CONFIG_LOCK` + synchronous `MOBILE_ICE_OPTION_WRITE_LOCK`
 /// with a crash-safe backup, read-through `active_full_ice`, and RAII restore guard so
-/// concurrent connects/probes, mobile UI settings reads/writes, and Android heartbeat sync
+/// concurrent connects, mobile UI settings reads/writes, and Android heartbeat sync
 /// never race or drop TURN, concurrent explicit user edits are preserved on drop, and
 /// managed `OVERWRITE_SETTINGS` TURN locks cleanly return `Ok(None)` when
 /// `allow_turn == false` instead of silently allocating TURN ports on healthy Wi-Fi.
@@ -1217,7 +1120,7 @@ pub(crate) async fn create_mobile_webrtc_stream(
     };
     if should_skip_webrtc_due_to_locked_turn(allow_turn, &effective) {
         hbb_common::log::debug!(
-            "Skipping WebRTC offerer on healthy/probe path because managed ICE servers lock TURN"
+            "Skipping WebRTC offerer on direct path because managed ICE servers lock TURN"
         );
         return Ok(None);
     }
@@ -1238,7 +1141,6 @@ pub struct ConnectStageTelemetry {
     pub mode: &'static str,
     pub transport: &'static str,
     pub direct: bool,
-    pub should_schedule_bg_p2p_probe: bool,
     pub network_fp: Option<String>,
     pub connect_relay_rtt_ms: Option<u32>,
     pub relay_server: Option<String>,
@@ -1265,57 +1167,27 @@ impl ConnectStageTelemetry {
     }
 }
 
-/// Result returned from a Phase 1 background direct-only P2P probe.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BackgroundProbeOutcome {
-    pub peer: String,
-    pub network_fp: String,
-    pub direct_rtt_ms: Option<u32>,
-    pub relay_rtt_ms: Option<u32>,
-    pub transport: &'static str,
-    pub qualified_for_upgrade: bool,
-    pub round: u32,
-}
-
-/// Per-session mobile adaptive state owned by `Remote<T>` in `src/client/io_loop.rs`.
-/// Automatically aborts any in-flight background probe on drop.
 #[derive(Default)]
 pub(crate) struct MobileAdaptiveSessionState {
     pub(crate) telemetry: Option<ConnectStageTelemetry>,
     pub(crate) auth_start: Option<Instant>,
     pub(crate) peer_info_at: Option<Instant>,
     pub(crate) first_frame_at: Option<Instant>,
-    pub(crate) latest_relay_rtt_ms: Option<u32>,
     pub(crate) relay_health: RelayHealthMonitor,
-    pub(crate) auth_proof: RoundAuthProof,
-    pub(crate) probe_context: Option<BackgroundProbeContext>,
-    pub(crate) probe_started: bool,
-    pub(crate) probe_handle: Option<JoinHandle<()>>,
-    pub(crate) probe_rx: Option<oneshot::Receiver<BackgroundProbeOutcome>>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct BackgroundProbeContext {
-    pub(crate) cache_peer: String,
-    pub(crate) peer: String,
-    pub(crate) key: String,
-    pub(crate) token: String,
-    pub(crate) other_server: Option<(String, String, String)>,
-    pub(crate) rendezvous_server: String,
-    pub(crate) network_fp: String,
-    pub(crate) round: u32,
+    pub(crate) auto_login_sent: bool,
+    pub(crate) interactive_login: bool,
 }
 
 impl MobileAdaptiveSessionState {
-    /// Returns ONLY a real live `TestDelay` RTT sample from the active relay session
-    /// (never falls back to connect/handshake timers) so the RTT quality gate is strictly
-    /// apples-to-apples against the probe's `TestDelay` wire RTT.
-    pub(crate) fn effective_relay_rtt_ms(&self) -> Option<u32> {
-        self.latest_relay_rtt_ms.filter(|&rtt| rtt > 0)
+    // Silent network handover must never re-prompt for approval, a password, or 2FA.
+    pub(crate) fn can_handover(&self, peer_version: &str) -> bool {
+        self.auto_login_sent
+            && !self.interactive_login
+            && hbb_common::get_version_number(peer_version)
+                >= hbb_common::get_version_number("1.2.0")
     }
 
-    pub(crate) fn on_peer_info(&mut self, peer_version: &str) -> Option<u64> {
-        self.auth_proof.mark_peer_info(peer_version);
+    pub(crate) fn on_peer_info(&mut self) -> Option<u64> {
         let auth_start = self.auth_start.take()?;
         let auth_ms = auth_start.elapsed().as_millis() as u64;
         self.peer_info_at = Some(Instant::now());
@@ -1350,93 +1222,297 @@ impl MobileAdaptiveSessionState {
         }
         None
     }
-
-    pub(crate) fn ready_to_start_probe(&self) -> bool {
-        self.ready_to_start_probe_at(Instant::now())
-    }
-
-    pub(crate) fn ready_to_start_probe_at(&self, now: Instant) -> bool {
-        !self.probe_started
-            && self.probe_context.is_some()
-            && self.auth_proof.is_silent_upgrade_eligible()
-            && self.effective_relay_rtt_ms().is_some()
-            && self
-                .first_frame_at
-                .is_some_and(|t| now.saturating_duration_since(t) >= BG_P2P_PROBE_STABILIZE_DELAY)
-    }
-
-    pub(crate) fn cancel_probe(&mut self) {
-        if let Some(handle) = self.probe_handle.take() {
-            handle.abort();
-        }
-        self.probe_rx = None;
-    }
-}
-
-impl Drop for MobileAdaptiveSessionState {
-    fn drop(&mut self) {
-        self.cancel_probe();
-    }
 }
 
 #[cfg(test)]
-mod desktop_adaptive_tests {
+mod adaptive_connect_tests {
     use super::*;
+    use crate::{
+        client::{tcp_relay_decides, PeerIdentityError},
+        udp_relay::{race_kdur, RelayChoice},
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_tcp_identity_keeps_its_full_budget_and_early_activity_cancels_wss() {
+        for first_ms in [100, 4_000] {
+            let (tx, rx) = oneshot::channel();
+            let start = Instant::now();
+            let native = async move {
+                tokio::time::sleep(Duration::from_millis(first_ms)).await;
+                let _ = tx.send(());
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                Ok("TCP")
+            };
+            let wss = async {
+                assert_eq!(first_ms, 4_000, "early SignedId must disarm failover");
+                tokio::time::sleep(Duration::from_secs(12)).await;
+                Ok("WSS")
+            };
+            assert_eq!(
+                secure_relay_with_wss_failover(native, rx, wss)
+                    .await
+                    .unwrap(),
+                "TCP"
+            );
+            assert!(start.elapsed() >= Duration::from_secs(4));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn signed_id_after_stagger_disarms_wss_during_backpressured_reply() {
+        let (tx, rx) = oneshot::channel();
+        let start = Instant::now();
+        let native = async move {
+            tokio::time::sleep(Duration::from_millis(1_300)).await;
+            tx.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(2_700)).await;
+            Ok("TCP")
+        };
+        let wss = async {
+            assert_eq!(start.elapsed(), Duration::from_millis(1_200));
+            tokio::time::sleep(Duration::from_millis(2_300)).await;
+            Ok("WSS")
+        };
+        assert_eq!(
+            secure_relay_with_wss_failover(native, rx, wss)
+                .await
+                .unwrap(),
+            "TCP"
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(4));
+    }
 
     #[test]
-    fn desktop_connect_plan_transitions_across_cold_direct_relay_cooldown_and_network_switch() {
+    fn keyless_request_relay_caps_only_native_attempts_with_a_wss_fallback() {
+        let attempt = mobile_request_relay_attempt_timeout_ms(1, 18_000);
+        assert_eq!(mobile_request_relay_native_wait_ms(attempt, true), 1_200);
+        assert_eq!(mobile_request_relay_native_wait_ms(attempt, false), 2_000);
+        assert_eq!(mobile_request_relay_native_wait_ms(800, true), 800);
+    }
+
+    #[test]
+    fn mobile_ws_keeps_full_ice_and_known_relay_recovers_only_with_armed_turn() {
+        let symmetric = NatType::SYMMETRIC as i32;
+        let ws_nat = effective_symmetric_nat(true, false, symmetric);
+        let measured = effective_symmetric_nat(false, false, symmetric);
+        assert!(!ws_nat);
+        assert!(!effective_symmetric_nat(false, true, symmetric));
+        assert!(measured);
         let mut cache = AdaptiveRouteCache::default();
-        let t0 = 1_750_000_000u64;
-        let base = 2_500u64;
-        let office_fp = "desktop:v4:10.10.20.30";
-        let home_fp = "desktop:v4:192.168.1.50";
-
-        // Cold network -> 200ms ColdRelayFirst.
-        let cold = plan_desktop_connect(false, cache.get("peer1", office_fp, t0), base, t0, true);
-        assert_eq!(cold.mode, AdaptiveConnectMode::ColdRelayFirst);
-        assert!(!cold.skip_direct_prep);
-        assert_eq!(cold.relay_delay_ms, DESKTOP_COLD_RELAY_FIRST_MS);
-
-        // Landing on relay records RelayOnly -> 0ms KnownRelayFastPath during 15m cooldown.
-        cache.record_relay_only("peer1", office_fp, Some(25), None, t0);
-        let fast = plan_desktop_connect(
-            false,
-            cache.get("peer1", office_fp, t0 + 60),
-            base,
-            t0 + 60,
-            true,
+        cache.record_relay_only("peer", "wifi", None, None, 42);
+        for plan in [plan_mobile_connect, plan_desktop_connect] {
+            let ws = plan(false, None, 2500, 42, true, ws_nat);
+            assert_eq!(ws.mode, AdaptiveConnectMode::ColdRelayFirst);
+            assert!(!ws.skip_direct_prep);
+            assert_eq!(
+                mobile_webrtc_offer(ws.skip_direct_prep, false, true),
+                (true, false, false)
+            );
+            assert_eq!(
+                mobile_webrtc_offer(ws.skip_direct_prep, true, true),
+                (true, false, true)
+            );
+            let cached = plan(false, cache.get("peer", "wifi", 42), 2500, 42, true, ws_nat);
+            assert_eq!(cached.mode, AdaptiveConnectMode::KnownRelayFastPath);
+            assert!(cached.skip_direct_prep);
+            let fast = plan(false, None, 2500, 42, true, measured);
+            assert_eq!(fast.mode, AdaptiveConnectMode::KnownRelayFastPath);
+            assert_eq!(fast.relay_delay_ms, 0);
+            assert!(fast.skip_direct_prep);
+        }
+        let fast = plan_mobile_connect(false, None, 2500, 42, false, measured);
+        assert_eq!(
+            mobile_webrtc_offer(fast.skip_direct_prep, false, true),
+            (false, true, false)
         );
-        assert_eq!(fast.mode, AdaptiveConnectMode::KnownRelayFastPath);
-        assert!(fast.skip_direct_prep);
-        assert_eq!(fast.relay_delay_ms, 0);
-
-        // After 15m cooldown expires -> single 200ms ColdRelayFirst re-probe.
-        let reprobe = plan_desktop_connect(
-            false,
-            cache.get("peer1", office_fp, t0 + RELAY_ONLY_PROBE_COOLDOWN_SECS + 1),
-            base,
-            t0 + RELAY_ONLY_PROBE_COOLDOWN_SECS + 1,
-            true,
+        assert_eq!(
+            mobile_webrtc_offer(fast.skip_direct_prep, true, true),
+            (true, true, true)
         );
-        assert_eq!(reprobe.mode, AdaptiveConnectMode::ColdRelayFirst);
-        assert!(!reprobe.skip_direct_prep);
-        assert_eq!(reprobe.relay_delay_ms, DESKTOP_COLD_RELAY_FIRST_MS);
+        assert_eq!(
+            mobile_webrtc_offer(fast.skip_direct_prep, true, false),
+            (false, true, false)
+        );
+    }
 
-        // Switching to a different network immediately escapes RelayOnly without waiting cooldown.
-        let switched = plan_desktop_connect(false, cache.get("peer1", home_fp, t0 + 60), base, t0 + 60, true);
-        assert_eq!(switched.mode, AdaptiveConnectMode::ColdRelayFirst);
+    #[tokio::test(start_paused = true)]
+    async fn blackholed_tcp_starts_wss_at_1200ms_and_eof_starts_it_immediately() {
+        for eof in [false, true] {
+            let (_tx, rx) = oneshot::channel();
+            let start = Instant::now();
+            let native = async {
+                if !eof {
+                    std::future::pending::<()>().await;
+                }
+                Err(hbb_common::anyhow::anyhow!("Reset by the peer"))
+            };
+            let result = secure_relay_with_wss_failover(native, rx, async { Ok("WSS") }).await;
+            assert_eq!(result.unwrap(), "WSS");
+            assert_eq!(
+                start.elapsed(),
+                Duration::from_millis(if eof { 0 } else { 1_200 })
+            );
+        }
+    }
 
-        // Direct win promotes to KnownDirect (1200ms window).
-        cache.record_direct("peer1", home_fp, Some(12), None, t0 + 60);
-        let direct = plan_desktop_connect(false, cache.get("peer1", home_fp, t0 + 120), base, t0 + 120, true);
-        assert_eq!(direct.mode, AdaptiveConnectMode::KnownDirect);
-        assert!(!direct.skip_direct_prep);
-        assert_eq!(direct.relay_delay_ms, FAST_DIRECT_WINDOW_MS);
+    #[tokio::test(start_paused = true)]
+    async fn identity_error_on_either_relay_aborts_the_race() {
+        for (tcp_ms, wss_ms) in [(10, 60_000), (1_500, 60_000), (60_000, 10)] {
+            let (_tx, rx) = oneshot::channel();
+            let start = Instant::now();
+            let fail = |ms| async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                Err::<(), _>(hbb_common::anyhow::Error::new(PeerIdentityError(
+                    "Peer signature mismatch (possible MITM)",
+                )))
+            };
+            let wss = async {
+                assert!(
+                    tcp_ms > 1_200,
+                    "must not start WSS after an identity failure"
+                );
+                fail(wss_ms).await
+            };
+            let err = secure_relay_with_wss_failover(fail(tcp_ms), rx, wss)
+                .await
+                .unwrap_err();
+            assert!(is_e2e_identity_error_msg(&err.to_string()));
+            assert!(start.elapsed() < Duration::from_secs(2));
+        }
+    }
 
-        // Explicit force_relay always takes ForcedRelay.
-        let forced = plan_desktop_connect(true, cache.get("peer1", home_fp, t0 + 120), base, t0 + 120, true);
-        assert_eq!(forced.mode, AdaptiveConnectMode::ForcedRelay);
-        assert!(forced.skip_direct_prep);
-        assert_eq!(forced.relay_delay_ms, 0);
+    #[tokio::test(start_paused = true)]
+    async fn only_typed_auth_errors_cancel_the_other_relay() {
+        use hbb_common::anyhow::{anyhow, Error};
+
+        for kdur in [true, false] {
+            for (error, terminal) in [
+                (anyhow!("handshake failed"), false),
+                (
+                    anyhow!("WebSocket TLS handshake failed: peer reset").context("relay"),
+                    false,
+                ),
+                (
+                    Error::new(PeerIdentityError("bad signature")).context("relay"),
+                    true,
+                ),
+                (
+                    wrap_rendezvous_auth_error(anyhow!("bad signature")).context("relay"),
+                    true,
+                ),
+            ] {
+                let start = Instant::now();
+                let surviving = async {
+                    tokio::time::sleep(Duration::from_millis(1_400)).await;
+                    Ok("working")
+                };
+                let failed = async { Err(error) };
+                let result = if kdur {
+                    race_kdur(start, surviving, failed, tcp_relay_decides)
+                        .await
+                        .map(|choice| match choice {
+                            RelayChoice::Kdur(stream) => stream,
+                            RelayChoice::Tcp(_) => panic!("failed TCP won"),
+                        })
+                } else {
+                    let (_tx, rx) = oneshot::channel();
+                    secure_relay_with_wss_failover(surviving, rx, failed).await
+                };
+                if terminal {
+                    assert!(terminal_handshake_error(&result.unwrap_err()));
+                    assert_eq!(
+                        start.elapsed(),
+                        Duration::from_millis(if kdur { 200 } else { 1_200 })
+                    );
+                } else {
+                    assert_eq!(result.unwrap(), "working");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn relay_cooldown_is_network_scoped_and_expires_on_both_platforms() {
+        let mut cache = AdaptiveRouteCache::default();
+        let now = 1_750_000_000;
+        cache.record_relay_only("peer", "office", Some(25), None, now);
+        let until = now + RELAY_ONLY_PROBE_COOLDOWN_SECS;
+        for mobile in [false, true] {
+            let plan = |fp, at| {
+                let record = cache.get("peer", fp, at);
+                if mobile {
+                    plan_mobile_connect(false, record, 2500, at, true, false)
+                } else {
+                    plan_desktop_connect(false, record, 2500, at, true, false)
+                }
+            };
+            assert_eq!(
+                plan("office", until - 1),
+                AdaptiveConnectPlan {
+                    mode: AdaptiveConnectMode::KnownRelayFastPath,
+                    skip_direct_prep: true,
+                    relay_delay_ms: 0,
+                }
+            );
+            for cold in [plan("home", now), plan("office", until)] {
+                assert_eq!(cold.mode, AdaptiveConnectMode::ColdRelayFirst);
+                assert!(!cold.skip_direct_prep);
+                assert_eq!(cold.relay_delay_ms, if mobile { 150 } else { 200 });
+            }
+        }
+    }
+
+    #[test]
+    fn relay_reconnects_without_punching_do_not_renew_the_cooldown() {
+        for plan in [plan_mobile_connect, plan_desktop_connect] {
+            let mut cache = AdaptiveRouteCache::default();
+            let now = 1_750_000_000;
+            cache.record_connect_outcome("peer", "wifi", false, true, Some(25), now);
+            let original = cache.get("peer", "wifi", now).unwrap().clone();
+            let reconnect = now + 600;
+            let fast = plan(false, Some(&original), 2500, reconnect, true, false);
+            assert_eq!(fast.mode, AdaptiveConnectMode::KnownRelayFastPath);
+            assert!(!cache.record_connect_outcome(
+                "peer",
+                "wifi",
+                false,
+                !fast.skip_direct_prep,
+                Some(50),
+                reconnect,
+            ));
+            let record = cache.get("peer", "wifi", now + 900);
+            assert_eq!(record, Some(&original));
+            assert_eq!(original.probe_cooldown_until_secs, now + 900);
+            assert_eq!(
+                plan(false, record, 2500, now + 900, true, false).mode,
+                AdaptiveConnectMode::ColdRelayFirst
+            );
+            cache.record_connect_outcome("peer", "wifi", true, false, None, now + 1200);
+            let direct = cache.get("peer", "wifi", now + 1200).unwrap();
+            assert_eq!(direct.route, AdaptiveRoute::Direct);
+            assert_eq!(direct.consecutive_relay_only_probes, 0);
+        }
+    }
+
+    #[test]
+    fn symmetric_nat_bypasses_direct_even_without_a_route_or_with_a_direct_hit() {
+        let mut cache = AdaptiveRouteCache::default();
+        cache.record_direct("peer", "home", Some(12), None, 42);
+        let direct = cache.get("peer", "home", 42);
+        for plan in [plan_mobile_connect, plan_desktop_connect] {
+            let known = plan(false, direct, 2500, 42, true, false);
+            assert_eq!(known.mode, AdaptiveConnectMode::KnownDirect);
+            assert_eq!(known.relay_delay_ms, FAST_DIRECT_WINDOW_MS);
+            for record in [None, direct] {
+                let fast = plan(false, record, 2500, 42, record.is_some(), true);
+                assert_eq!(fast.mode, AdaptiveConnectMode::KnownRelayFastPath);
+                assert!(fast.skip_direct_prep);
+                assert_eq!(fast.relay_delay_ms, 0);
+            }
+            let forced = plan(true, direct, 2500, 42, true, true);
+            assert_eq!(forced.mode, AdaptiveConnectMode::ForcedRelay);
+            assert!(forced.skip_direct_prep);
+            assert_eq!(forced.relay_delay_ms, 0);
+        }
     }
 }
