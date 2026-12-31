@@ -31,7 +31,6 @@ import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
-import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:window_manager/window_manager.dart';
@@ -2383,16 +2382,9 @@ class _KapiDesktopHomeViewState extends State<KapiDesktopHomeView>
             return KapiForceUpdateGate(
               key: _updateGateKey,
               controller: KapiAppUpdateController.instance,
-              onForceModalPresenting: isMacOS
-                  ? () {
-                      unawaited(windowManager
-                          .show()
-                          .then((_) => windowManager.focus())
-                          .then((_) =>
-                              RdPlatformChannel.instance.activateMainWindow())
-                          .catchError((_) {}));
-                    }
-                  : null,
+              // Never yank a hidden/background window onto the user's desktop
+              // when an update is detected; the modal appears when the user
+              // next opens the window.
               child: isIncomingOnly
                   ? buildHomeContent(null)
                   : KapiDesktopPeersPanel(

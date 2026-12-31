@@ -33,8 +33,13 @@ class AppDelegate: FlutterAppDelegate {
         "--deploy",
     ]
 
+    static func isHeadlessSmokeProcess() -> Bool {
+        return ProcessInfo.processInfo.environment["KAPIDESK_SMOKE_HEADLESS"] == "1"
+    }
+
     static func isBackgroundHelperProcess() -> Bool {
-        return CommandLine.arguments.dropFirst().contains { backgroundHelperFlags.contains($0) }
+        return isHeadlessSmokeProcess()
+            || CommandLine.arguments.dropFirst().contains { backgroundHelperFlags.contains($0) }
     }
 
     static func activateCurrentApplication() {
