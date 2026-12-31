@@ -10,6 +10,8 @@ const String kMacLaunchAgentPlistPath =
 const String kMacLaunchDaemonPlistPath =
     '/Library/LaunchDaemons/com.carriez.RustDesk_service.plist';
 const String kMacLaunchAgentLabel = 'com.carriez.RustDesk_server';
+const String kMacAgentMachService = 'work.kapi.kapidesk.agent';
+const String kMacDaemonMachService = 'work.kapi.kapidesk.daemon';
 
 enum KapiMacDaemonState {
   healthy,
@@ -22,32 +24,94 @@ enum KapiMacDaemonState {
       this == KapiMacDaemonState.brokenOrTrashedTarget;
 }
 
-String _decodeXmlEntities(String raw) => raw
-    .replaceAll('&amp;', '&')
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&quot;', '"')
-    .replaceAll('&apos;', "'");
+String _stripXmlComments(String xml) =>
+    xml.replaceAll(RegExp(r'<!--.*?-->', dotAll: true), '');
 
-/// Extracts the absolute executable path from an XML launchd plist
-/// (`ProgramArguments[0]`, falling back to `Program`).
+String _decodeXmlEntities(String raw) {
+  const named = {'amp': '&', 'lt': '<', 'gt': '>', 'quot': '"', 'apos': "'"};
+  return raw.replaceAllMapped(
+    RegExp(r'&(amp|lt|gt|quot|apos|#(\d+)|#x([0-9a-fA-F]+));'),
+    (match) {
+      final text = named[match[1]];
+      if (text != null) return text;
+      final code = int.tryParse(match[2] ?? match[3]!,
+          radix: match[2] == null ? 16 : 10);
+      return code != null && code >= 0 && code <= 0x10ffff
+          ? String.fromCharCode(code)
+          : match[0]!;
+    },
+  );
+}
+
+/// Visits direct keys in the root dictionary or the dictionary at [valueStart].
+/// Only a closed dictionary has usable entries.
+bool _visitPlistDict(
+  String xml,
+  void Function(String key, int offset) visit, {
+  int? valueStart,
+}) {
+  final dict = valueStart == null
+      ? RegExp(r'<dict\b[^>]*>').firstMatch(xml)
+      : RegExp(r'\s*<dict\b(?![^>]*/>)[^>]*>').matchAsPrefix(xml, valueStart);
+  if (dict == null) return false;
+  if (dict[0]!.endsWith('/>')) return true;
+
+  final tokens =
+      RegExp(r'<dict\b[^>]*>|</dict\s*>|<key\b[^>]*>([^<]*)</key\s*>');
+  var depth = 1;
+  for (final token in tokens.allMatches(xml, dict.end)) {
+    final key = token[1];
+    if (key != null) {
+      if (depth == 1) visit(_decodeXmlEntities(key).trim(), token.end);
+    } else if (token[0]!.startsWith('</')) {
+      if (--depth == 0) return true;
+    } else if (!token[0]!.endsWith('/>')) {
+      depth++;
+    }
+  }
+  return false;
+}
+
+/// Returns launchd's absolute `Program` path, using `ProgramArguments[0]`
+/// only when the `Program` key is absent.
 @visibleForTesting
 String? extractMacPlistExecutable(String plistXml) {
-  final progArgsMatch = RegExp(
-    r'<key>\s*ProgramArguments\s*</key>[\s\S]*?<array>[\s\S]*?<string>([\s\S]*?)</string>',
-  ).firstMatch(plistXml);
-  if (progArgsMatch != null) {
-    final decoded = _decodeXmlEntities(progArgsMatch.group(1) ?? '').trim();
-    if (decoded.startsWith('/')) return decoded;
-  }
-  final progMatch = RegExp(
-    r'<key>\s*Program\s*</key>\s*<string>([\s\S]*?)</string>',
-  ).firstMatch(plistXml);
-  if (progMatch != null) {
-    final decoded = _decodeXmlEntities(progMatch.group(1) ?? '').trim();
-    if (decoded.startsWith('/')) return decoded;
-  }
-  return null;
+  final xml = _stripXmlComments(plistXml);
+  int? program;
+  int? arguments;
+  final closed = _visitPlistDict(xml, (key, offset) {
+    if (key == 'Program') program = offset;
+    if (key == 'ProgramArguments') arguments = offset;
+  });
+  final start = program ?? arguments;
+  if (!closed || start == null) return null;
+
+  const stringValue = r'\s*<string\b[^>]*>([^<]*)</string\s*>';
+  final pattern = program != null
+      ? stringValue
+      : r'\s*<array\b(?![^>]*/>)[^>]*>' + stringValue;
+  final value = RegExp(pattern).matchAsPrefix(xml, start);
+  if (value == null) return null;
+  final path = _decodeXmlEntities(value[1]!).trim();
+  return path.startsWith('/') ? path : null;
+}
+
+bool _hasMachService(String body, String expected) {
+  final xml = _stripXmlComments(body);
+  int? services;
+  final closed = _visitPlistDict(xml, (key, offset) {
+    if (key == 'MachServices') services = offset;
+  });
+  if (!closed || services == null) return false;
+
+  final enabledValue = RegExp(r'\s*(?:<true\b[^>]*/>|<dict\b[^>]*>)');
+  var enabled = false;
+  final servicesClosed = _visitPlistDict(xml, (key, offset) {
+    if (key == expected) {
+      enabled = enabledValue.matchAsPrefix(xml, offset) != null;
+    }
+  }, valueStart: services);
+  return servicesClosed && enabled;
 }
 
 bool _defaultFileExists(String path) {
@@ -80,7 +144,16 @@ KapiMacDaemonState inspectKapiMacDaemonState({
   final plists = [kMacLaunchAgentPlistPath, kMacLaunchDaemonPlistPath];
   var sawExistingPlist = false;
   var sawLegacy = false;
-  final normalizedBundle = (currentAppBundlePath ?? '').trim();
+  final normalizedBundle =
+      (currentAppBundlePath ?? '').trim().replaceFirst(RegExp(r'/+$'), '');
+  final binDir = '$normalizedBundle/Contents/MacOS';
+  final hasDaemonBin =
+      normalizedBundle.isNotEmpty && fileExists('$binDir/kapidesk-daemon');
+  final isNativeServerBundle =
+      hasDaemonBin && fileExists('$binDir/kapidesk-server');
+  final isPhase2AgentBundle = !isNativeServerBundle &&
+      hasDaemonBin &&
+      fileExists('$binDir/kapidesk-agent');
 
   for (final plistPath in plists) {
     if (!fileExists(plistPath)) continue;
@@ -95,25 +168,35 @@ KapiMacDaemonState inspectKapiMacDaemonState({
       sawLegacy = true;
       continue;
     }
-    if (exePath.contains('/.Trash/') || !fileExists(exePath)) {
+    if (exePath.contains('/.Trash/')) {
+      return KapiMacDaemonState.brokenOrTrashedTarget;
+    }
+    // A native server upgrade can remove old binaries before launchd migrates.
+    final isDaemonPlist = plistPath == kMacLaunchDaemonPlistPath;
+    if (isNativeServerBundle &&
+        (isDaemonPlist
+            ? exePath == '$binDir/service'
+            : exePath == '$binDir/kapidesk-agent' ||
+                exePath == '$binDir/RustDesk')) {
+      sawLegacy = true;
+      continue;
+    }
+    if (!fileExists(exePath)) {
       return KapiMacDaemonState.brokenOrTrashedTarget;
     }
     if (normalizedBundle.isEmpty || !exePath.startsWith('$normalizedBundle/')) {
       sawLegacy = true;
       continue;
     }
-    final isPhase2Bundle =
-        fileExists('$normalizedBundle/Contents/MacOS/kapidesk-agent') &&
-            fileExists('$normalizedBundle/Contents/MacOS/kapidesk-daemon');
-    if (isPhase2Bundle) {
-      final isDaemonPlist = plistPath == kMacLaunchDaemonPlistPath;
-      final expectedSuffix = isDaemonPlist
-          ? '/Contents/MacOS/kapidesk-daemon'
-          : '/Contents/MacOS/kapidesk-agent';
-      final expectedMach = isDaemonPlist
-          ? 'work.kapi.kapidesk.daemon'
-          : 'work.kapi.kapidesk.agent';
-      if (!exePath.endsWith(expectedSuffix) || !body.contains(expectedMach)) {
+    if (isNativeServerBundle || isPhase2AgentBundle) {
+      final expectedPath = isDaemonPlist
+          ? '$binDir/kapidesk-daemon'
+          : isNativeServerBundle
+              ? '$binDir/kapidesk-server'
+              : '$binDir/kapidesk-agent';
+      final expectedMach =
+          isDaemonPlist ? kMacDaemonMachService : kMacAgentMachService;
+      if (exePath != expectedPath || !_hasMachService(body, expectedMach)) {
         sawLegacy = true;
       }
     }
