@@ -62,7 +62,7 @@ use std::{
     path::PathBuf,
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
 };
@@ -201,11 +201,9 @@ lazy_static::lazy_static! {
     static ref WAKELOCK_KEEP_AWAKE_OPTION: Arc::<Mutex<Option<bool>>> = Default::default();
 }
 
-#[cfg(feature = "flutter")]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const SWITCH_SIDES_UUID_TTL: Duration = Duration::from_secs(10);
 
-#[cfg(feature = "flutter")]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 lazy_static::lazy_static! {
     static ref SWITCH_SIDES_UUID: Arc::<Mutex<HashMap<String, (Instant, uuid::Uuid)>>> = Default::default();
@@ -350,12 +348,16 @@ const MAX_PENDING_VIDEO_FRAMES_PER_DISPLAY: usize = 4;
 
 #[derive(Default)]
 struct VideoQueueState {
-    pending: VecDeque<(Instant, Arc<Message>)>,
+    pending: VecDeque<(Instant, Arc<Message>, u64)>,
     awaiting_keyframe: HashSet<usize>,
+    // Keep the legacy control Sender payload intact. PeerInfo stamps follow its FIFO.
+    #[cfg(any(target_os = "macos", test))]
+    peer_info_seqs: VecDeque<u64>,
 }
 
 #[derive(Default)]
 struct OutboundVideoQueue {
+    geometry_seq: AtomicU64,
     state: Mutex<VideoQueueState>,
     ready: Notify,
 }
@@ -390,7 +392,7 @@ impl OutboundVideoQueue {
 fn video_display(msg: &Message) -> Option<usize> {
     match msg.union.as_ref()? {
         message::Union::VideoFrame(frame) => Some(frame.display as usize),
-        _ => None, // SwitchDisplay is an ordered barrier, never a candidate for eviction.
+        _ => None, // SwitchDisplay is a barrier, separate from the frame budget.
     }
 }
 
@@ -405,19 +407,38 @@ fn is_video_keyframe(msg: &Message) -> bool {
 }
 
 impl VideoOutboundSender {
+    fn next_geometry_seq(&self) -> u64 {
+        self.queue.geometry_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     #[cfg(any(target_os = "macos", test))]
-    fn flush_stale_frames(&self) {
+    fn send_peer_info(&self, tx: &Sender, msg: Arc<Message>) {
+        // Serialize stamps and the non-blocking send across cloned subscribers.
         let mut state = self.queue.state.lock().unwrap();
-        let VideoQueueState {
-            pending,
-            awaiting_keyframe,
-        } = &mut *state;
-        pending.retain(|(_, msg)| {
-            if let Some(display) = video_display(msg) {
-                awaiting_keyframe.insert(display);
-                return false;
-            }
-            true
+        let seq = self.next_geometry_seq();
+        if tx.send((Instant::now(), msg)).is_ok() {
+            state.peer_info_seqs.push_back(seq);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn take_peer_info_seq(&self) -> u64 {
+        self.queue
+            .state
+            .lock()
+            .unwrap()
+            .peer_info_seqs
+            .pop_front()
+            .unwrap_or_default()
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn flush_stale_frames(&self, changed: &[usize], peer_info_seq: u64) {
+        let mut state = self.queue.state.lock().unwrap();
+        state.awaiting_keyframe.extend(changed.iter().copied());
+        state.pending.retain(|(_, msg, seq)| match video_display(msg) {
+            Some(display) => !changed.contains(&display),
+            None => *seq == 0 || *seq >= peer_info_seq,
         });
     }
 
@@ -426,9 +447,11 @@ impl VideoOutboundSender {
         let mut state = self.queue.state.lock().unwrap();
         if let Some(display) = video_display(&msg) {
             if is_video_keyframe(&msg) {
-                state.pending.retain(|(_, old)| {
-                    video_display(old) != Some(display) || is_video_keyframe(old)
-                });
+                // The newest IDR supersedes the entire queued chain, including earlier IDRs.
+                // Only drops of the current submission may release a frame controller wait.
+                state
+                    .pending
+                    .retain(|(_, old, _)| video_display(old) != Some(display));
                 state.awaiting_keyframe.remove(&display);
             } else if state.awaiting_keyframe.contains(&display) {
                 drop(state);
@@ -442,7 +465,7 @@ impl VideoOutboundSender {
             } else if state
                 .pending
                 .iter()
-                .filter(|(_, queued)| video_display(queued) == Some(display))
+                .filter(|(_, queued, _)| video_display(queued) == Some(display))
                 .count()
                 >= MAX_PENDING_VIDEO_FRAMES_PER_DISPLAY
             {
@@ -457,7 +480,12 @@ impl VideoOutboundSender {
                 return VideoEnqueue::DroppedOverflow;
             }
         }
-        state.pending.push_back((now, msg));
+        let seq = if matches!(&msg.misc().union, Some(misc::Union::SwitchDisplay(_))) {
+            self.next_geometry_seq()
+        } else {
+            0
+        };
+        state.pending.push_back((now, msg, seq));
         drop(state);
         self.queue.ready.notify_one();
         VideoEnqueue::Queued
@@ -471,7 +499,7 @@ impl VideoOutboundReceiver {
         }
     }
 
-    fn try_recv(&mut self) -> Option<(Instant, Arc<Message>)> {
+    fn try_recv(&mut self) -> Option<(Instant, Arc<Message>, u64)> {
         self.0.state.lock().unwrap().pending.pop_front()
     }
 }
@@ -514,69 +542,172 @@ struct Session {
 struct StartCmIpcPara {
     rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
     tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
-    #[cfg(target_os = "macos")]
-    fs_tx: Option<mpsc::Sender<ipc::FS>>,
 }
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+type CmIpcSlot = Arc<Mutex<Option<StartCmIpcPara>>>;
 
 #[cfg(target_os = "macos")]
 mod unattended_fs {
     use super::*;
     use ipc::FS;
 
-    impl StartCmIpcPara {
-        pub(super) async fn send_fs(&mut self, command: FS) {
-            // One ordered worker per file connection. Bound queued blocks when the
-            // peer can send faster than the host disk can write.
-            let sender = self.fs_tx.get_or_insert_with(|| {
-                let (tx, rx) = mpsc::channel(8);
-                tokio::spawn(run(rx, self.tx_from_cm.clone()));
-                tx
-            });
-            if sender.send(command).await.is_err() {
-                log::trace!("Local file transfer worker closed");
+    type Replies = mpsc::UnboundedSender<ipc::Data>;
+    type CancelledWrites = Arc<Mutex<HashSet<i32>>>;
+
+    pub(super) struct Worker {
+        sender: mpsc::Sender<FS>,
+        replies: Replies,
+        cancelled_writes: CancelledWrites,
+    }
+
+    impl Worker {
+        pub(super) fn start(replies: Replies) -> Self {
+            let (sender, rx) = mpsc::channel(8);
+            let cancelled_writes = CancelledWrites::default();
+            tokio::spawn(run(rx, replies.clone(), cancelled_writes.clone()));
+            Self {
+                sender,
+                replies,
+                cancelled_writes,
+            }
+        }
+
+        pub(super) fn send_fs(&self, command: FS) {
+            use mpsc::error::TrySendError;
+            if let FS::CancelWrite { id } = command {
+                // The queue entry is only a wakeup. A full queue must not lose cancellation.
+                let mut cancelled = self.cancelled_writes.lock().unwrap();
+                cancelled.insert(id);
+                let _ = self.sender.try_send(command);
+                return;
+            }
+            if let Err(err) = self.sender.try_send(command) {
+                let (command, reason) = match err {
+                    TrySendError::Full(cmd) => (cmd, "File transfer queue is full"),
+                    TrySendError::Closed(cmd) => (cmd, "File transfer worker closed"),
+                };
+                let (id, file_num) = job_number(&command);
+                // A dropped block must never be committed as a successful truncated file.
+                if matches!(
+                    command,
+                    FS::WriteBlock { .. } | FS::WriteDone { .. } | FS::WriteError { .. }
+                ) {
+                    self.cancelled_writes.lock().unwrap().insert(id);
+                }
+                send_reply(&self.replies, fs::new_error(id, reason, file_num));
             }
         }
     }
 
-    async fn run(mut rx: mpsc::Receiver<FS>, replies: mpsc::UnboundedSender<ipc::Data>) {
-        let mut writes = Vec::new();
-        while let Some(command) = rx.recv().await {
-            if replies.is_closed() {
-                break;
+    fn job_number(command: &FS) -> (i32, i32) {
+        match command {
+            FS::NewWrite { id, file_num, .. }
+            | FS::WriteBlock { id, file_num, .. }
+            | FS::WriteDone { id, file_num }
+            | FS::WriteError { id, file_num, .. }
+            | FS::CheckDigest { id, file_num, .. }
+            | FS::RemoveFile { id, file_num, .. }
+            | FS::ReadFile { id, file_num, .. }
+            | FS::SendConfirmForRead { id, file_num, .. }
+            | FS::WriteOffset { id, file_num, .. } => (*id, *file_num),
+            FS::CreateDir { id, .. }
+            | FS::RemoveDir { id, .. }
+            | FS::Rename { id, .. }
+            | FS::CancelRead { id, .. }
+            | FS::ReadAllFiles { id, .. }
+            | FS::CancelWrite { id } => (*id, 0),
+            FS::SendConfirm(bytes) => FileTransferSendConfirmRequest::parse_from_bytes(bytes)
+                .map(|req| (req.id, req.file_num))
+                .unwrap_or((0, -1)),
+            FS::ReadDir { .. } | FS::ReadEmptyDirs { .. } => (0, -1),
+        }
+    }
+
+    fn send_reply(replies: &Replies, reply: Message) -> bool {
+        match reply.write_to_bytes() {
+            Ok(bytes) => replies.send(ipc::Data::RawMessage(bytes)).is_ok(),
+            Err(err) => {
+                log::trace!("Cannot serialize file transfer response: {err}");
+                false
             }
-            let (id, file_num) = match &command {
-                FS::NewWrite { id, file_num, .. }
-                | FS::WriteBlock { id, file_num, .. }
-                | FS::WriteDone { id, file_num }
-                | FS::WriteError { id, file_num, .. }
-                | FS::CheckDigest { id, file_num, .. }
-                | FS::RemoveFile { id, file_num, .. } => (*id, *file_num),
-                FS::CreateDir { id, .. }
-                | FS::RemoveDir { id, .. }
-                | FS::Rename { id, .. }
-                | FS::CancelWrite { id } => (*id, 0),
-                FS::ReadDir { .. } | FS::ReadEmptyDirs { .. } | FS::SendConfirm(_) => (0, -1),
-                // Connection owns outgoing reads on macOS, including cancellation.
-                FS::ReadFile { .. }
-                | FS::ReadAllFiles { .. }
-                | FS::CancelRead { .. }
-                | FS::SendConfirmForRead { .. }
-                | FS::WriteOffset { .. } => continue,
+        }
+    }
+
+    async fn cleanup_cancelled(
+        writes: &mut Vec<fs::TransferJob>,
+        cancelled_writes: &CancelledWrites,
+        rx: &mpsc::Receiver<FS>,
+    ) {
+        let jobs: Vec<_> = {
+            let mut cancelled = cancelled_writes.lock().unwrap();
+            if cancelled.is_empty() {
+                return;
+            }
+            // Keep cancellations visible to earlier commands still queued for this job.
+            let jobs = cancelled
+                .iter()
+                .filter_map(|&id| fs::remove_job(id, writes))
+                .collect();
+            if rx.is_empty() {
+                cancelled.clear();
+            }
+            jobs
+        };
+        if !jobs.is_empty() {
+            if let Err(err) = tokio::task::spawn_blocking(move || {
+                for job in jobs {
+                    job.remove_download_file();
+                }
+            })
+            .await
+            {
+                log::trace!("File transfer cancellation failed: {err}");
+            }
+        }
+    }
+
+    async fn run(mut rx: mpsc::Receiver<FS>, replies: Replies, cancelled_writes: CancelledWrites) {
+        let mut writes = Vec::new();
+        loop {
+            let command = tokio::select! {
+                biased;
+                _ = replies.closed() => break,
+                command = rx.recv() => match command {
+                    Some(command) => command,
+                    None => break,
+                },
             };
-            let reply = match execute(command, &mut writes).await {
-                Ok(Some(msg)) => msg,
-                Ok(None) => continue,
-                Err(err) => fs::new_error(id, err, file_num),
-            };
-            match reply.write_to_bytes() {
-                Ok(bytes) => {
-                    if replies.send(ipc::Data::RawMessage(bytes)).is_err() {
+            let (id, file_num) = job_number(&command);
+            let cancelled = matches!(
+                command,
+                FS::NewWrite { .. }
+                    | FS::WriteBlock { .. }
+                    | FS::WriteDone { .. }
+                    | FS::WriteError { .. }
+                    | FS::CheckDigest { .. }
+                    | FS::SendConfirm(_)
+            ) && cancelled_writes.lock().unwrap().contains(&id);
+            if !cancelled {
+                let reply = match execute(command, &mut writes).await {
+                    Ok(msg) => msg,
+                    Err(err) => Some(fs::new_error(id, err, file_num)),
+                };
+                if let Some(reply) = reply {
+                    if !send_reply(&replies, reply) {
                         break;
                     }
                 }
-                Err(err) => log::trace!("Cannot serialize file transfer response: {err}"),
+            }
+            cleanup_cancelled(&mut writes, &cancelled_writes, &rx).await;
+        }
+        // Only explicit cancellations discard partial downloads. Other jobs remain resumable.
+        while let Ok(command) = rx.try_recv() {
+            if let FS::CancelWrite { id } = command {
+                cancelled_writes.lock().unwrap().insert(id);
             }
         }
+        cleanup_cancelled(&mut writes, &cancelled_writes, &rx).await;
     }
 
     async fn blocking<T: Send + 'static>(
@@ -777,6 +908,84 @@ mod unattended_fs {
         msg.set_file_response(response);
         Ok(Some(msg))
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn full_worker_queue_replies_immediately_and_remembers_cancellation() {
+            let (sender, _blocked) = mpsc::channel(8);
+            let (replies, mut rx) = mpsc::unbounded_channel();
+            let worker = Worker {
+                sender,
+                replies,
+                cancelled_writes: Default::default(),
+            };
+            for id in 0..8 {
+                worker.send_fs(FS::WriteDone { id, file_num: 1 });
+            }
+            worker.send_fs(FS::WriteBlock {
+                id: 17,
+                file_num: 4,
+                data: Bytes::from_static(b"blocked"),
+                compressed: false,
+            });
+            let ipc::Data::RawMessage(bytes) = rx.try_recv().unwrap() else {
+                panic!("missing overflow error");
+            };
+            let reply = Message::parse_from_bytes(&bytes).unwrap();
+            let error = reply.file_response().error();
+            assert_eq!((error.id, error.file_num), (17, 4));
+            assert_eq!(error.error, "File transfer queue is full");
+            worker.send_fs(FS::CancelWrite { id: 7 });
+            assert!(worker.cancelled_writes.lock().unwrap().contains(&7));
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn disconnect_still_cleans_a_cancel_queued_behind_a_write() {
+            let dir =
+                std::env::temp_dir().join(format!("kapidesk-cancel-{}", uuid::Uuid::new_v4()));
+            let (replies, mut rx) = mpsc::unbounded_channel();
+            let worker = Worker::start(replies);
+            let block = || FS::WriteBlock {
+                id: 23,
+                file_num: 0,
+                data: Bytes::from_static(b"block"),
+                compressed: false,
+            };
+            worker.send_fs(FS::NewWrite {
+                id: 23,
+                path: fs::get_string(&dir),
+                file_num: 0,
+                files: vec![("file".into(), 1)],
+                total_size: 10,
+                conn_id: 42,
+                overwrite_detection: false,
+            });
+            worker.send_fs(block());
+            worker.send_fs(FS::ReadDir {
+                dir: fs::get_string(&dir),
+                include_hidden: true,
+            });
+            time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(dir.join("file.download").is_file() && dir.join("file.digest").is_file());
+            // The current-thread worker cannot consume the queued cancellation before this drop.
+            worker.send_fs(block());
+            worker.send_fs(FS::CancelWrite { id: 23 });
+            drop(rx);
+            time::timeout(Duration::from_secs(3), worker.sender.closed())
+                .await
+                .unwrap();
+            assert!(!dir.join("file.download").exists() && !dir.join("file.digest").exists());
+            assert!(!dir.join("file").exists());
+            std::fs::remove_dir(dir).unwrap();
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -797,19 +1006,34 @@ fn still_owns_initial_epoch(conn_id: i32, epoch: u64) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn auto_unlock_connection_live(conn_id: i32, tx: &Sender, tasks: &tokio::sync::Semaphore) -> bool {
-    !tasks.is_closed() && !tx.is_closed() && raii::AuthedConnID::is_conn_live_remote(conn_id)
+fn auto_unlock_connection_live(
+    conn_id: i32,
+    tx: &Sender,
+    tasks: &tokio::sync::Semaphore,
+    disconnected: &AtomicBool,
+) -> bool {
+    !disconnected.load(Ordering::Acquire)
+        && !tasks.is_closed()
+        && !tx.is_closed()
+        && raii::AuthedConnID::is_conn_live_remote(conn_id)
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn submitted_unlock_requires_relock(conn_id: i32, transferred: bool) -> bool {
-    // Close may already have consumed the latch with lock-on-exit disabled.
-    !transferred && !raii::AuthedConnID::is_conn_live_remote(conn_id)
+fn submitted_unlock_requires_relock(
+    conn_id: i32,
+    transferred: bool,
+    disconnected: &AtomicBool,
+) -> bool {
+    // Close can be waiting on the native execution lock while the authenticated entry is still live.
+    !transferred
+        && (disconnected.load(Ordering::Acquire)
+            || !raii::AuthedConnID::is_conn_live_remote(conn_id))
 }
 
 #[cfg(target_os = "macos")]
 struct PendingAutoUnlock {
     conn_id: i32,
+    disconnected: Arc<AtomicBool>,
     initial_epoch: u64,
     already_auto_unlocked: bool,
     session_key: SessionKey,
@@ -887,7 +1111,7 @@ impl PendingAutoUnlock {
                             id, actor, scope, None, true,
                         )
                         .is_some());
-                if submitted_unlock_requires_relock(id, transferred)
+                if submitted_unlock_requires_relock(id, transferred, &self.disconnected)
                     && Connection::macos_close_privacy_serialized(
                         id,
                         &self.session_key,
@@ -1027,6 +1251,8 @@ pub struct Connection<'a> {
     pending_auto_unlock: Option<PendingAutoUnlock>,
     #[cfg(target_os = "macos")]
     auto_unlock_tasks: Arc<tokio::sync::Semaphore>,
+    #[cfg(target_os = "macos")]
+    disconnected: Arc<AtomicBool>,
     show_remote_cursor: bool,
     // by peer
     ip: String,
@@ -1070,7 +1296,11 @@ pub struct Connection<'a> {
     closed: bool,
     sent_final_message: bool,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    start_cm_ipc_para: Option<StartCmIpcPara>,
+    start_cm_ipc_para: CmIpcSlot,
+    #[cfg(target_os = "macos")]
+    cm_login_queued: bool,
+    #[cfg(target_os = "macos")]
+    unattended_fs: Option<unattended_fs::Worker>,
     auto_disconnect_timer: Option<(Instant, u64)>,
     authed_conn_id: Option<self::raii::AuthedConnID>,
     file_remove_log_control: FileRemoveLogControl,
@@ -1148,6 +1378,13 @@ impl Subscriber for ConnInner {
             },
             _ => false,
         };
+        #[cfg(any(target_os = "macos", test))]
+        if matches!(&msg.union, Some(message::Union::PeerInfo(_))) {
+            if let (Some(queue), Some(tx)) = (&self.video_queue, &self.tx) {
+                queue.send_peer_info(tx, msg);
+                return;
+            }
+        }
         let tx = if tx_by_video {
             if let Some(queue) = &self.video_queue {
                 queue.push(self.id, msg);
@@ -1160,6 +1397,15 @@ impl Subscriber for ConnInner {
         tx.map(|tx| {
             allow_err!(tx.send((Instant::now(), msg)));
         });
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn desktop_access_preset(mode: &str) -> Option<bool> {
+    match mode {
+        "full" => Some(true),
+        "view" => Some(false),
+        _ => None,
     }
 }
 
@@ -1326,6 +1572,8 @@ impl Connection<'_> {
             pending_auto_unlock: None,
             #[cfg(target_os = "macos")]
             auto_unlock_tasks: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(target_os = "macos")]
+            disconnected: Arc::new(AtomicBool::new(false)),
             show_remote_cursor: false,
             follow_remote_cursor: false,
             follow_remote_window: false,
@@ -1361,12 +1609,14 @@ impl Connection<'_> {
             closed: false,
             sent_final_message: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            start_cm_ipc_para: Some(StartCmIpcPara {
+            start_cm_ipc_para: Arc::new(Mutex::new(Some(StartCmIpcPara {
                 rx_to_cm,
                 tx_from_cm,
-                #[cfg(target_os = "macos")]
-                fs_tx: None,
-            }),
+            }))),
+            #[cfg(target_os = "macos")]
+            cm_login_queued: false,
+            #[cfg(target_os = "macos")]
+            unattended_fs: None,
             auto_disconnect_timer: None,
             authed_conn_id: None,
             file_remove_log_control: FileRemoveLogControl::new(id),
@@ -1896,15 +2146,6 @@ impl Connection<'_> {
                                 log::error!("Failed to start portable service from cm: {:?}", e);
                             }
                         }
-                        #[cfg(feature = "flutter")]
-                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        ipc::Data::SwitchSidesBack => {
-                            let mut misc = Misc::new();
-                            misc.set_switch_back(SwitchBack::default());
-                            let mut msg = Message::new();
-                            msg.set_misc(misc);
-                            conn.send(msg).await;
-                        }
                         ipc::Data::VoiceCallResponse(accepted) => {
                             conn.handle_voice_call(accepted).await;
                         }
@@ -2064,8 +2305,8 @@ impl Connection<'_> {
                             break 'connection;
                         }
                     }
-                    // A PeerInfo in the control drain can invalidate the entire queued resolution.
-                    let Some((instant, value)) = rx_video.try_recv() else { continue };
+                    // PeerInfo in the control drain can invalidate queued frames and switches.
+                    let Some((instant, value, _seq)) = rx_video.try_recv() else { continue };
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched_for_source(
@@ -2079,7 +2320,7 @@ impl Connection<'_> {
                     }
                     #[cfg(target_os = "macos")]
                     if let Some(misc::Union::SwitchDisplay(sd)) = &value.misc().union {
-                        conn.retina.on_switch_display(sd);
+                        conn.retina.on_switch_display(sd, _seq);
                     }
                 },
             }
@@ -2099,6 +2340,8 @@ impl Connection<'_> {
             raii::AuthedConnID::check_remove_session(conn.inner.id(), conn.session_key());
         }
 
+        #[cfg(target_os = "macos")]
+        conn.disconnected.store(true, Ordering::Release);
         conn.post_conn_audit(json!({
             "action": "close",
         }));
@@ -2370,9 +2613,11 @@ impl Connection<'_> {
             let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
             loop {
                 tokio::select! {
-                    Some(ipc::Data::KapiRemoteDisconnect) = rx_from_authed.recv() => {
-                        bail!("KapiDesk remote disconnect");
-                    }
+                    Some(data) = rx_from_authed.recv() => match data {
+                        ipc::Data::KapiRemoteDisconnect => bail!("KapiDesk remote disconnect"),
+                        ipc::Data::Close => bail!("Close requested"),
+                        _ => {}
+                    },
                     Some(data) = rx_from_cm.recv() => {
                         match data {
                             ipc::Data::Close => {
@@ -2479,12 +2724,16 @@ impl Connection<'_> {
         }
         if let Some(message::Union::PeerInfo(_pi)) = &msg.union {
             #[cfg(target_os = "macos")]
-            if self.retina.displays != _pi.displays {
-                self.retina.set_displays(&_pi.displays);
-                if let Some(queue) = &self.inner.video_queue {
-                    queue.flush_stale_frames();
+            {
+                let queue = self.inner.video_queue.as_ref();
+                let seq = queue.map_or(0, VideoOutboundSender::take_peer_info_seq);
+                let changed = self.retina.set_displays_with_seq(&_pi.displays, seq);
+                if let Some(queue) = queue {
+                    queue.flush_stale_frames(&changed, seq);
                 }
-                self.force_refresh_video_display(None);
+                for idx in changed {
+                    self.force_refresh_video_display(Some(idx));
+                }
             }
             #[cfg(not(target_os = "macos"))]
             self.force_refresh_video_display(None);
@@ -3998,7 +4247,7 @@ impl Connection<'_> {
             }
             let dir = if is_allowed_dir { &dir } else { "" };
             if !wait_session_id_confirm {
-                self.read_dir(dir, show_hidden).await;
+                self.read_dir(dir, show_hidden);
             } else {
                 self.delayed_read_dir = Some((dir.to_owned(), show_hidden));
             }
@@ -4360,6 +4609,7 @@ impl Connection<'_> {
                     crate::kapi_privacy_guard::begin_epoch_auto_unlock(initial_epoch);
                     self.pending_auto_unlock = Some(PendingAutoUnlock {
                         conn_id,
+                        disconnected: self.disconnected.clone(),
                         initial_epoch,
                         already_auto_unlocked,
                         session_key: self.session_key(),
@@ -4437,8 +4687,10 @@ impl Connection<'_> {
             return;
         };
         let conn_id = self.inner.id();
+        let disconnected = self.disconnected.clone();
         tokio::task::spawn_blocking(move || {
-            let live = || auto_unlock_connection_live(conn_id, &tx, permit.semaphore());
+            let live =
+                || auto_unlock_connection_live(conn_id, &tx, permit.semaphore(), &disconnected);
             let epoch = pending.as_ref().map(|p| p.initial_epoch);
             let failure = pending.and_then(|p| p.run(live));
             let current =
@@ -5132,7 +5384,7 @@ impl Connection<'_> {
 
     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
         #[cfg(target_os = "macos")]
-        if self.start_cm_ipc_para.is_some() {
+        if self.start_cm_ipc_para.lock().unwrap().is_some() {
             // Only the click-only and empty/wrong-password branches await host approval.
             // A successful login can also be unauthorized while waiting for the peer's TOTP.
             let interactive_approval_required =
@@ -5145,12 +5397,23 @@ impl Connection<'_> {
                 return;
             }
             self.try_start_cm_ipc();
+            if self.cm_login_queued {
+                return;
+            }
         }
+        self.queue_cm_login(peer_id, name, authorized);
+    }
+
+    fn queue_cm_login(&mut self, peer_id: String, name: String, authorized: bool) {
         if authorized && self.cm_login_sent_authorized {
             return;
         }
         if authorized {
             self.cm_login_sent_authorized = true;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.cm_login_queued = true;
         }
         let vo = self.kapi_join_mode.is_view_only();
         self.send_to_cm(ipc::Data::Login {
@@ -5180,7 +5443,7 @@ impl Connection<'_> {
     fn send_to_cm(&mut self, data: ipc::Data) {
         // Keep both IPC endpoints alive, without accumulating messages for an absent UI.
         #[cfg(target_os = "macos")]
-        if self.start_cm_ipc_para.is_some() {
+        if !self.cm_login_queued {
             return;
         }
         self.tx_to_cm.send(data).ok();
@@ -5198,9 +5461,9 @@ impl Connection<'_> {
 
     #[cfg(target_os = "macos")]
     fn ensure_macos_cm_ipc_for_interactive_ui(&mut self) {
-        if self.start_cm_ipc_para.is_some() {
-            self.try_start_cm_ipc();
-            self.try_start_cm(
+        self.try_start_cm_ipc();
+        if !self.cm_login_queued {
+            self.queue_cm_login(
                 self.lr.my_id.clone(),
                 self.kapi_cm_peer_name(),
                 self.authorized,
@@ -5209,10 +5472,18 @@ impl Connection<'_> {
     }
 
     #[inline]
-    async fn send_fs(&mut self, data: ipc::FS) {
+    fn send_fs(&mut self, data: ipc::FS) {
         #[cfg(target_os = "macos")]
-        if let Some(pending) = self.start_cm_ipc_para.as_mut() {
-            return pending.send_fs(data).await;
+        {
+            if self.unattended_fs.is_none() {
+                if let Some(pending) = self.start_cm_ipc_para.lock().unwrap().as_ref() {
+                    self.unattended_fs =
+                        Some(unattended_fs::Worker::start(pending.tx_from_cm.clone()));
+                }
+            }
+            if let Some(worker) = &self.unattended_fs {
+                return worker.send_fs(data);
+            }
         }
         self.send_to_cm(ipc::Data::FS(data));
     }
@@ -5515,15 +5786,9 @@ impl Connection<'_> {
 
     #[inline]
     pub fn is_permission_enabled_locally(enable_prefix_option: &str) -> bool {
-        #[cfg(feature = "flutter")]
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        {
-            let access_mode = Config::get_option("access-mode");
-            if access_mode == "full" {
-                return true;
-            } else if access_mode == "view" {
-                return false;
-            }
+        if let Some(enabled) = desktop_access_preset(&Config::get_option("access-mode")) {
+            return enabled;
         }
         config::option2bool(
             enable_prefix_option,
@@ -5701,12 +5966,21 @@ impl Connection<'_> {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn try_start_cm_ipc(&mut self) {
-        if let Some(p) = self.start_cm_ipc_para.take() {
+        let pending = self.start_cm_ipc_para.lock().unwrap().take();
+        if let Some(p) = pending {
+            let slot = self.start_cm_ipc_para.clone();
             tokio::spawn(async move {
                 #[cfg(windows)]
                 let tx_from_cm_clone = p.tx_from_cm.clone();
-                if let Err(err) = start_ipc(p.rx_to_cm, p.tx_from_cm).await {
-                    log::warn!("ipc to connection manager exit: {}", err);
+                let connection = connect_cm().await;
+                if let Err(err) = start_ipc(p, slot, connection, Duration::from_millis(1200)).await
+                {
+                    hbb_common::throttled_log!(
+                        Duration::from_secs(60),
+                        warn,
+                        "ipc to connection manager exit: {}",
+                        err
+                    );
                     // https://github.com/rustdesk/rustdesk-server-pro/discussions/382#discussioncomment-10525725, cm may start failed
                     #[cfg(windows)]
                     if !crate::platform::is_prelogin()
@@ -6079,7 +6353,6 @@ impl Connection<'_> {
                 }
             }
         } else if let Some(message::Union::SwitchSidesResponse(_s)) = msg.union {
-            #[cfg(feature = "flutter")]
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Some(lr) = _s.lr.clone().take() {
                 SWITCH_SIDES_UUID
@@ -6593,10 +6866,10 @@ impl Connection<'_> {
                         }
                         match fa.union {
                             Some(file_action::Union::ReadEmptyDirs(rd)) => {
-                                self.read_empty_dirs(&rd.path, rd.include_hidden).await;
+                                self.read_empty_dirs(&rd.path, rd.include_hidden);
                             }
                             Some(file_action::Union::ReadDir(rd)) => {
-                                self.read_dir(&rd.path, rd.include_hidden).await;
+                                self.read_dir(&rd.path, rd.include_hidden);
                             }
                             Some(file_action::Union::AllFiles(f)) => {
                                 #[cfg(target_os = "android")]
@@ -6606,8 +6879,7 @@ impl Connection<'_> {
                                         id: f.id,
                                         include_hidden: f.include_hidden,
                                         conn_id: self.inner.id(),
-                                    })
-                                    .await;
+                                    });
                                     return true;
                                 }
                                 if crate::common::need_fs_cm_send_files() {
@@ -6616,8 +6888,7 @@ impl Connection<'_> {
                                         id: f.id,
                                         include_hidden: f.include_hidden,
                                         conn_id: self.inner.id(),
-                                    })
-                                    .await;
+                                    });
                                 } else {
                                     match fs::get_recursive_files(&f.path, f.include_hidden) {
                                         Err(err) => {
@@ -6662,8 +6933,7 @@ impl Connection<'_> {
                                                 include_hidden: s.include_hidden,
                                                 conn_id: self.inner.id(),
                                                 overwrite_detection: od,
-                                            })
-                                            .await;
+                                            });
                                         } else {
                                             // Handle file reading in Connection on non-Windows
                                             let data_source =
@@ -6731,8 +7001,7 @@ impl Connection<'_> {
                                     overwrite_detection: od,
                                     total_size: r.total_size,
                                     conn_id: self.inner.id(),
-                                })
-                                .await;
+                                });
                                 self.post_file_audit(
                                     FileAuditType::RemoteReceive,
                                     &r.path,
@@ -6746,8 +7015,7 @@ impl Connection<'_> {
                                     path: d.path.clone(),
                                     id: d.id,
                                     recursive: d.recursive,
-                                })
-                                .await;
+                                });
                                 self.file_remove_log_control.on_remove_dir(d);
                             }
                             Some(file_action::Union::RemoveFile(f)) => {
@@ -6755,16 +7023,14 @@ impl Connection<'_> {
                                     path: f.path.clone(),
                                     id: f.id,
                                     file_num: f.file_num,
-                                })
-                                .await;
+                                });
                                 self.file_remove_log_control.on_remove_file(f);
                             }
                             Some(file_action::Union::Create(c)) => {
                                 self.send_fs(ipc::FS::CreateDir {
                                     path: c.path.clone(),
                                     id: c.id,
-                                })
-                                .await;
+                                });
                                 self.send_to_cm(ipc::Data::FileTransferLog((
                                     "create_dir".to_string(),
                                     serde_json::to_string(&FileActionLog {
@@ -6777,13 +7043,12 @@ impl Connection<'_> {
                                 )));
                             }
                             Some(file_action::Union::Cancel(c)) => {
-                                self.send_fs(ipc::FS::CancelWrite { id: c.id }).await;
+                                self.send_fs(ipc::FS::CancelWrite { id: c.id });
                                 let _ = self.cm_read_job_ids.remove(&c.id);
                                 self.send_fs(ipc::FS::CancelRead {
                                     id: c.id,
                                     conn_id: self.inner.id(),
-                                })
-                                .await;
+                                });
                                 if let Some(job) = fs::remove_job(c.id, &mut self.read_jobs) {
                                     self.send_to_cm(ipc::Data::FileTransferLog((
                                         "transfer".to_string(),
@@ -6802,11 +7067,10 @@ impl Connection<'_> {
                                         skip: r.skip(),
                                         offset_blk: r.offset_blk(),
                                         conn_id: self.inner.id(),
-                                    })
-                                    .await;
+                                    });
                                 } else {
                                     if let Ok(sc) = r.write_to_bytes() {
-                                        self.send_fs(ipc::FS::SendConfirm(sc)).await;
+                                        self.send_fs(ipc::FS::SendConfirm(sc));
                                     }
                                 }
                             }
@@ -6815,8 +7079,7 @@ impl Connection<'_> {
                                     id: r.id,
                                     path: r.path.clone(),
                                     new_name: r.new_name.clone(),
-                                })
-                                .await;
+                                });
                                 self.send_to_cm(ipc::Data::FileTransferLog((
                                     "rename".to_string(),
                                     serde_json::to_string(&FileRenameLog {
@@ -6838,15 +7101,13 @@ impl Connection<'_> {
                             file_num: block.file_num,
                             data: block.data,
                             compressed: block.compressed,
-                        })
-                        .await;
+                        });
                     }
                     Some(file_response::Union::Done(d)) => {
                         self.send_fs(ipc::FS::WriteDone {
                             id: d.id,
                             file_num: d.file_num,
-                        })
-                        .await;
+                        });
                     }
                     Some(file_response::Union::Digest(d)) => {
                         self.send_fs(ipc::FS::CheckDigest {
@@ -6857,15 +7118,13 @@ impl Connection<'_> {
                             is_upload: true,
                             is_resume: d.is_resume,
                         })
-                        .await
                     }
                     Some(file_response::Union::Error(e)) => {
                         self.send_fs(ipc::FS::WriteError {
                             id: e.id,
                             file_num: e.file_num,
                             err: e.error,
-                        })
-                        .await;
+                        });
                     }
                     _ => {}
                 },
@@ -6967,7 +7226,6 @@ impl Connection<'_> {
                                 .map(|a| allow_err!(a.send(MediaData::AudioFormat(format))));
                         }
                     }
-                    #[cfg(feature = "flutter")]
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     Some(misc::Union::SwitchSidesRequest(s)) => {
                         if self.kapi_join_mode.is_view_only() || !self.peer_keyboard_enabled() {
@@ -7037,7 +7295,7 @@ impl Connection<'_> {
                             }
                             if self.file_transfer.is_some() {
                                 if let Some((dir, show_hidden)) = self.delayed_read_dir.take() {
-                                    self.read_dir(&dir, show_hidden).await;
+                                    self.read_dir(&dir, show_hidden);
                                 }
                             } else if self.view_camera {
                                 self.try_sub_camera_displays();
@@ -8563,6 +8821,8 @@ impl Connection<'_> {
     }
 
     async fn on_close(&mut self, reason: &str, lock: bool) {
+        #[cfg(target_os = "macos")]
+        self.disconnected.store(true, Ordering::Release);
         if self.closed {
             return;
         }
@@ -9027,22 +9287,20 @@ impl Connection<'_> {
         }
     }
 
-    async fn read_empty_dirs(&mut self, dir: &str, include_hidden: bool) {
+    fn read_empty_dirs(&mut self, dir: &str, include_hidden: bool) {
         let dir = dir.to_string();
         self.send_fs(ipc::FS::ReadEmptyDirs {
             dir,
             include_hidden,
-        })
-        .await;
+        });
     }
 
-    async fn read_dir(&mut self, dir: &str, include_hidden: bool) {
+    fn read_dir(&mut self, dir: &str, include_hidden: bool) {
         let dir = dir.to_string();
         self.send_fs(ipc::FS::ReadDir {
             dir,
             include_hidden,
-        })
-        .await;
+        });
     }
 
     /// Create a new read job and start processing it (Connection-side).
@@ -9131,12 +9389,22 @@ impl Connection<'_> {
             match &msg.union {
                 Some(message::Union::LoginResponse(res)) if self.is_remote() => {
                     if let Some(login_response::Union::PeerInfo(pi)) = &res.union {
-                        self.retina.set_displays(&pi.displays);
+                        let queue = self.inner.video_queue.as_ref();
+                        let seq = queue.map_or(0, VideoOutboundSender::next_geometry_seq);
+                        let changed = self.retina.set_displays_with_seq(&pi.displays, seq);
+                        if let Some(queue) = queue {
+                            queue.flush_stale_frames(&changed, seq);
+                        }
                     }
                 }
                 Some(message::Union::Misc(m)) => {
                     if let Some(misc::Union::SwitchDisplay(sd)) = &m.union {
-                        self.retina.on_switch_display(sd);
+                        let seq = self
+                            .inner
+                            .video_queue
+                            .as_ref()
+                            .map_or(0, VideoOutboundSender::next_geometry_seq);
+                        self.retina.on_switch_display(sd, seq);
                     }
                 }
                 _ => {}
@@ -9852,7 +10120,6 @@ impl Connection<'_> {
     }
 }
 
-#[cfg(feature = "flutter")]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn insert_switch_sides_uuid(id: String, uuid: uuid::Uuid) {
     SWITCH_SIDES_UUID
@@ -9861,7 +10128,6 @@ pub fn insert_switch_sides_uuid(id: String, uuid: uuid::Uuid) {
         .insert(id, (tokio::time::Instant::now(), uuid));
 }
 
-#[cfg(feature = "flutter")]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn insert_pending_switch_sides_uuid(id: String, uuid: uuid::Uuid) -> bool {
     let mut uuids = PENDING_SWITCH_SIDES_UUID.lock().unwrap();
@@ -9873,7 +10139,6 @@ pub fn insert_pending_switch_sides_uuid(id: String, uuid: uuid::Uuid) -> bool {
     true
 }
 
-#[cfg(feature = "flutter")]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn has_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
     let mut uuids = PENDING_SWITCH_SIDES_UUID.lock().unwrap();
@@ -9884,7 +10149,6 @@ pub fn has_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
         == Some(true)
 }
 
-#[cfg(feature = "flutter")]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn claim_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
     let mut uuids = PENDING_SWITCH_SIDES_UUID.lock().unwrap();
@@ -9993,25 +10257,51 @@ impl Drop for CmPidExclusionGuard {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-// IPC bootstrap summary:
-// - Start CM when missing, then bridge bidirectional messages between this task and CM IPC.
-async fn start_ipc(
-    mut rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
-    tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
-) -> ResultType<()> {
-    use hbb_common::anyhow::anyhow;
+async fn next_cm_message<T>(stream: &mut ipc::ConnectionTmpl<T>) -> ResultType<Option<ipc::Data>>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    #[cfg(feature = "flutter")]
+    match stream.next().await? {
+        Some(ipc::Data::SwitchSidesBack) => {}
+        other => return Ok(other),
+    }
+    #[cfg(not(feature = "flutter"))]
+    {
+        // ipc::Data omits the GUI's SwitchSidesBack variant in native desktop builds.
+        // Decode only that missing tag on the CM link, preserving the usual data path.
+        #[derive(serde_derive::Deserialize)]
+        #[serde(tag = "t", content = "c")]
+        enum DesktopAction {
+            SwitchSidesBack,
+        }
+        let raw = stream.next_raw().await?;
+        if let Ok(data) = serde_json::from_slice(&raw) {
+            return Ok(Some(data));
+        }
+        if serde_json::from_slice::<DesktopAction>(&raw).is_err() {
+            return Ok(None);
+        }
+    }
+    let mut misc = Misc::new();
+    misc.set_switch_back(SwitchBack::default());
+    let mut msg = Message::new();
+    msg.set_misc(misc);
+    Ok(Some(ipc::Data::RawMessage(msg.write_to_bytes()?)))
+}
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn connect_cm() -> ResultType<(ipc::ConnectionTmpl<ipc::ConnClient>, bool)> {
     loop {
         if !crate::platform::is_prelogin() {
             break;
         }
         sleep(1.).await;
     }
-    let mut stream = None;
-    if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
-        stream = Some(s);
+    if let Ok(stream) = crate::ipc::connect(1000, "_cm").await {
+        return Ok((stream, false));
     }
-    if stream.is_none() {
+    {
         let args = vec!["--cm"];
         let run_done;
         if crate::platform::is_root() {
@@ -10049,22 +10339,68 @@ async fn start_ipc(
         }
         for _ in 0..20 {
             sleep(0.3).await;
-            if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
-                stream = Some(s);
-                break;
+            if let Ok(stream) = crate::ipc::connect(1000, "_cm").await {
+                return Ok((stream, true));
             }
         }
     }
-    if stream.is_none() {
-        bail!("Failed to connect to connection manager");
-    }
+    bail!("Failed to connect to connection manager");
+}
 
-    let mut stream = stream.ok_or(anyhow!("none stream"))?;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Clone, Copy)]
+enum CmUiBoot {
+    Ready,
+    AwaitingLogin,
+    AwaitingPid(Instant),
+    Mounting(Instant),
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl CmUiBoot {
+    async fn wait(self) {
+        match self {
+            Self::AwaitingPid(deadline) | Self::Mounting(deadline) => {
+                time::sleep_until(deadline).await
+            }
+            _ => std::future::pending().await,
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn start_ipc<T>(
+    params: StartCmIpcPara,
+    slot: CmIpcSlot,
+    connection: ResultType<(ipc::ConnectionTmpl<T>, bool)>,
+    mount_grace: Duration,
+) -> ResultType<()>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut stream, cold) = match connection {
+        Ok(connected) => connected,
+        Err(err) => {
+            // No messages have been consumed. Keep the original registration and UI events in order.
+            *slot.lock().unwrap() = Some(params);
+            return Err(err);
+        }
+    };
+    let StartCmIpcPara {
+        mut rx_to_cm,
+        tx_from_cm,
+    } = params;
+    let mut boot = if cold {
+        CmUiBoot::AwaitingLogin
+    } else {
+        CmUiBoot::Ready
+    };
+    let mut buffered_ui = VecDeque::new();
     #[cfg(target_os = "macos")]
     let mut cm_pid_guard = CmPidExclusionGuard::new();
     loop {
         tokio::select! {
-            res = stream.next() => {
+            res = next_cm_message(&mut stream) => {
                 match res {
                     Err(err) => {
                         return Err(err.into());
@@ -10076,7 +10412,14 @@ async fn start_ipc(
                                 let data = ipc::Data::ClickTime(ct);
                                 stream.send(&data).await?;
                             }
+                            ipc::Data::Close | ipc::Data::Disconnected => {
+                                tx_from_cm.send(data)?;
+                                return Ok(());
+                            }
                             ipc::Data::CmPid(_pid) => {
+                                if matches!(boot, CmUiBoot::AwaitingPid(_)) {
+                                    boot = CmUiBoot::Mounting(Instant::now() + mount_grace);
+                                }
                                 #[cfg(target_os = "macos")]
                                 {
                                     cm_pid_guard.register(_pid);
@@ -10108,21 +10451,32 @@ async fn start_ipc(
                 }
             }
             res = rx_to_cm.recv() => {
-                match res {
-                    Some(data) => {
-                        if let Data::FS(ipc::FS::WriteBlock{id,
-                            file_num,
-                            data,
-                            compressed}) = data {
-                                stream.send(&Data::FS(ipc::FS::WriteBlock{id, file_num, data: Bytes::new(), compressed})).await?;
-                                stream.send_raw(data).await?;
-                        } else {
-                            stream.send(&data).await?;
-                        }
+                let Some(data) = res else { bail!("expected") };
+                match data {
+                    Data::Close | Data::Disconnected => {
+                        stream.send(&data).await?;
+                        return Ok(());
                     }
-                    None => {
-                        bail!("expected");
+                    Data::Login { .. } if matches!(boot, CmUiBoot::AwaitingLogin) => {
+                        stream.send(&data).await?;
+                        // Only macOS sends CmPid. Older managers still get a bounded startup window.
+                        boot = CmUiBoot::AwaitingPid(Instant::now() + Duration::from_secs(2).max(mount_grace));
                     }
+                    Data::ChatMessage { .. } | Data::VoiceCallIncoming | Data::StartVoiceCall
+                        | Data::CloseVoiceCall(_) if !matches!(boot, CmUiBoot::Ready) => {
+                        buffered_ui.push_back(data);
+                    }
+                    Data::FS(ipc::FS::WriteBlock { id, file_num, data, compressed }) => {
+                        stream.send(&Data::FS(ipc::FS::WriteBlock{id, file_num, data: Bytes::new(), compressed})).await?;
+                        stream.send_raw(data).await?;
+                    }
+                    _ => stream.send(&data).await?,
+                }
+            }
+            _ = boot.wait() => {
+                boot = CmUiBoot::Ready;
+                while let Some(event) = buffered_ui.pop_front() {
+                    stream.send(&event).await?;
                 }
             }
         }
@@ -10362,6 +10716,8 @@ impl Default for PortableState {
 
 impl Drop for Connection<'_> {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.disconnected.store(true, Ordering::Release);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.release_pressed_modifiers();
 
@@ -10406,15 +10762,19 @@ fn mobile_capture_limit(mobile_only: bool, quality: scrap::codec::Quality) -> Op
 
 #[cfg(target_os = "macos")]
 fn sync_macos_mobile_capture_scale() {
-    let mobile_only = {
+    let (mobile_only, remote_ids) = {
         let conns = AUTHED_CONNS.lock().unwrap();
-        let platforms = conns
+        let remotes = conns
             .iter()
-            .filter(|c| c.conn_type == AuthConnType::Remote && !c.sender.is_closed())
-            .map(|c| c.controller_platform.as_str());
-        only_mobile_viewers(platforms)
+            .filter(|c| c.conn_type == AuthConnType::Remote && !c.sender.is_closed());
+        let mobile_only =
+            only_mobile_viewers(remotes.clone().map(|c| c.controller_platform.as_str()));
+        (mobile_only, remotes.map(|c| c.conn_id).collect::<Vec<_>>())
     };
-    let quality = video_service::VIDEO_QOS.lock().unwrap().latest_quality();
+    let quality = video_service::VIDEO_QOS
+        .lock()
+        .unwrap()
+        .latest_quality_for_users(&remote_ids);
     scrap::quartz::set_mobile_max_long_edge(mobile_capture_limit(mobile_only, quality));
 }
 
@@ -10423,12 +10783,20 @@ fn sync_macos_mobile_capture_scale() {
 struct Retina {
     displays: Vec<DisplayInfo>,
     logical_sizes: Vec<(i32, i32)>,
+    last_peer_info_seq: u64,
 }
 
 #[cfg(target_os = "macos")]
 impl Retina {
     #[inline]
-    fn set_displays(&mut self, displays: &[DisplayInfo]) {
+    fn set_displays_with_seq(&mut self, displays: &[DisplayInfo], seq: u64) -> Vec<usize> {
+        let changed: Vec<_> = (0..self.displays.len().max(displays.len()))
+            .filter(|&idx| self.displays.get(idx) != displays.get(idx))
+            .collect();
+        self.last_peer_info_seq = self.last_peer_info_seq.max(seq);
+        if changed.is_empty() {
+            return changed;
+        }
         self.displays = displays.to_vec();
         // Rounding each capture axis to an even number makes width/scale insufficient
         // to recover the logical height. Snapshot the actual bounds off the input path.
@@ -10443,6 +10811,7 @@ impl Retina {
                     .unwrap_or_default()
             })
             .collect();
+        changed
     }
 
     fn logical_size(&self, current: usize, d: &DisplayInfo) -> (i32, i32) {
@@ -10458,7 +10827,10 @@ impl Retina {
             })
     }
 
-    fn on_switch_display(&mut self, sd: &SwitchDisplay) {
+    fn on_switch_display(&mut self, sd: &SwitchDisplay, seq: u64) {
+        if seq < self.last_peer_info_seq {
+            return;
+        }
         let idx = sd.display as usize;
         let Some(display) = self.displays.get(idx) else {
             return;
@@ -10476,7 +10848,7 @@ impl Retina {
     fn map_position(&self, current: usize, x: i32, y: i32, to_video: bool) -> Option<(i32, i32)> {
         let d = self.displays.get(current)?;
         let s = d.scale;
-        if !(s > 0.0 && (s - 1.0).abs() > 1e-6) {
+        if !(s > 0.0) {
             return None;
         }
         let logical = self.logical_size(current, d);
@@ -11410,21 +11782,18 @@ mod test {
     async fn unattended_file_login_reads_directory_without_starting_cm() {
         let (_tx, rx_to_cm) = mpsc::unbounded_channel();
         let (tx_from_cm, mut rx) = mpsc::unbounded_channel();
-        let mut start_cm_ipc_para = Some(StartCmIpcPara {
+        let start_cm_ipc_para = Some(StartCmIpcPara {
             rx_to_cm,
             tx_from_cm,
-            fs_tx: None,
         });
         assert!(!should_spawn_macos_cm_ipc(true, false, false));
         let dir = env!("CARGO_MANIFEST_DIR").to_owned();
-        start_cm_ipc_para
-            .as_mut()
-            .unwrap()
-            .send_fs(ipc::FS::ReadDir {
-                dir: dir.clone(),
-                include_hidden: false,
-            })
-            .await;
+        let worker =
+            unattended_fs::Worker::start(start_cm_ipc_para.as_ref().unwrap().tx_from_cm.clone());
+        worker.send_fs(ipc::FS::ReadDir {
+            dir: dir.clone(),
+            include_hidden: false,
+        });
         let message = file_reply(&mut rx).await;
         let listing = message.file_response().dir();
         assert_eq!(listing.path, dir);
@@ -11438,13 +11807,8 @@ mod test {
     async fn unattended_writes_keep_digest_block_done_and_cancel_in_order() {
         use ipc::FS;
         let dir = std::env::temp_dir().join(format!("kapidesk-fs-{}", uuid::Uuid::new_v4()));
-        let (_tx, rx_to_cm) = mpsc::unbounded_channel();
         let (tx_from_cm, mut rx) = mpsc::unbounded_channel();
-        let mut pending = StartCmIpcPara {
-            rx_to_cm,
-            tx_from_cm,
-            fs_tx: None,
-        };
+        let pending = unattended_fs::Worker::start(tx_from_cm);
         let new_write = |id, name: &str| FS::NewWrite {
             id,
             path: fs::get_string(&dir),
@@ -11478,17 +11842,16 @@ mod test {
                 is_resume: false,
             },
         ] {
-            pending.send_fs(command).await;
+            pending.send_fs(command);
         }
         assert_eq!(file_reply(&mut rx).await.file_response().done().id, 3);
         let confirm = file_reply(&mut rx).await;
         let request = confirm.file_action().send_confirm();
         assert_eq!(request.id, 2);
         pending
-            .send_fs(FS::SendConfirm(request.write_to_bytes().unwrap()))
-            .await;
-        pending.send_fs(block(2)).await;
-        pending.send_fs(FS::WriteDone { id: 2, file_num: 0 }).await;
+            .send_fs(FS::SendConfirm(request.write_to_bytes().unwrap()));
+        pending.send_fs(block(2));
+        pending.send_fs(FS::WriteDone { id: 2, file_num: 0 });
         assert_eq!(file_reply(&mut rx).await.file_response().done().id, 2);
         assert_eq!(std::fs::read(dir.join("saved")).unwrap(), b"test");
         assert!(!dir.join("cancelled.download").exists());
@@ -11519,7 +11882,7 @@ mod test {
                 },
             ),
         ] {
-            pending.send_fs(command).await;
+            pending.send_fs(command);
             assert_eq!(file_reply(&mut rx).await.file_response().done().id, id);
         }
         assert!(!dir.exists());
@@ -11540,6 +11903,45 @@ mod test {
         assert_eq!(limit(&["android"], Custom(BR_BEST)), Some(1600));
         assert_eq!(limit(&["ios"], Custom(1.6)), Some(1600));
         assert_eq!(limit(&["ios"], Custom(BR_BEST - 0.1)), Some(1600));
+    }
+
+    #[test]
+    fn camera_quality_does_not_override_mobile_desktop_best() {
+        let mut qos = crate::server::video_qos::VideoQoS::default();
+        qos.on_connection_open(71);
+        qos.on_connection_open(72);
+        qos.user_image_quality(71, ImageQuality::Best.value());
+        qos.user_image_quality(72, 75 << 8);
+        assert_eq!(
+            mobile_capture_limit(true, qos.latest_quality_for_users(&[71])),
+            None
+        );
+        assert_eq!(
+            mobile_capture_limit(true, qos.latest_quality_for_users(&[72])),
+            Some(1600)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unit_scale_clamps_inclusive_mouse_and_cursor_edges() {
+        let retina = Retina {
+            displays: vec![DisplayInfo {
+                width: 1512,
+                height: 982,
+                scale: 1.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for to_video in [false, true] {
+            assert_eq!(
+                retina.map_position(0, 1512, 491, to_video),
+                Some((1511, 491))
+            );
+            assert_eq!(retina.map_position(0, 756, 982, to_video), Some((756, 981)));
+            assert_eq!(retina.map_position(0, 756, 491, to_video), Some((756, 491)));
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -11568,6 +11970,7 @@ mod test {
                         ..Default::default()
                     }],
                     logical_sizes: vec![(w, h)],
+                    ..Default::default()
                 };
                 for i in 0..cw.max(ch) {
                     let (vx, vy) = (x + i.min(cw - 1), y + i.min(ch - 1));
@@ -11624,6 +12027,7 @@ mod test {
         let mut retina = Retina {
             displays: vec![DisplayInfo::default()],
             logical_sizes: vec![(2560, 1440)],
+            ..Default::default()
         };
         for (x, y) in [(0, 0), (1920, 120)] {
             let mut sd = SwitchDisplay {
@@ -11633,7 +12037,7 @@ mod test {
                 height: 900,
                 ..Default::default()
             };
-            retina.on_switch_display(&sd);
+            retina.on_switch_display(&sd, 1);
             assert_eq!(retina.displays[0].scale, 0.625);
             for ((vx, vy), (lx, ly)) in [
                 ((1600, 450), (2559, 720)),
@@ -11647,7 +12051,7 @@ mod test {
             }
             assert_eq!(retina.map_position(0, x + 1601, y, false), None);
             (sd.width, sd.height) = (5120, 2880);
-            retina.on_switch_display(&sd);
+            retina.on_switch_display(&sd, 1);
             assert_eq!(retina.displays[0].scale, 2.);
             assert_eq!(
                 retina.map_position(0, x + 2560, y + 1440, false),
@@ -11691,41 +12095,89 @@ mod test {
     }
 
     #[test]
-    fn queued_idrs_survive_new_keyframes_in_order_across_display_switches() {
+    fn idr_bursts_keep_only_the_newest_per_display_without_delivery_acks() {
         let (tx, mut rx) = OutboundVideoQueue::channel();
-        let first = queued_frame(5, true);
-        let second = queued_frame(5, true);
+        let other = queued_frame(4, true);
+        let newest = queued_frame(712, true);
         let switch = Arc::new(misc_msg(|m| m.set_switch_display(Default::default())));
-        for m in [
-            first.clone(),
-            queued_frame(5, false),
-            switch.clone(),
-            second.clone(),
-        ] {
-            assert_eq!(tx.push(73, m), VideoEnqueue::Queued);
-        }
-        for expected in [first, switch, second] {
+        video_service::assert_no_monitor_ack(712, || {
+            tx.push(73, queued_frame(712, true));
+            tx.push(73, queued_frame(712, false));
+            tx.push(73, other.clone());
+            tx.push(73, switch.clone());
+            for _ in 0..MAX_PENDING_VIDEO_FRAMES_PER_DISPLAY + 2 {
+                assert_eq!(tx.push(73, queued_frame(712, true)), VideoEnqueue::Queued);
+            }
+            tx.push(73, newest.clone());
+        });
+        for expected in [other, switch, newest] {
             assert!(Arc::ptr_eq(&expected, &rx.try_recv().unwrap().1));
         }
         assert!(rx.try_recv().is_none());
     }
 
-    #[tokio::test]
-    async fn display_update_discards_stale_video_but_preserves_switch_barriers() {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn peer_info_flushes_only_changed_displays_and_older_switches() {
+        let (ctrl, mut control) = mpsc::unbounded_channel();
         let (tx, mut rx) = OutboundVideoQueue::channel();
-        let switch = Arc::new(misc_msg(|m| m.set_switch_display(Default::default())));
-        tx.push(74, queued_frame(6, true));
-        tx.push(74, switch.clone());
-        tx.push(74, queued_frame(6, false));
-        rx.ready().await;
-        tx.flush_stale_frames();
-        assert!(Arc::ptr_eq(&switch, &rx.try_recv().unwrap().1));
+        let mut conn = ConnInner::with_video_queue(74, Some(ctrl), tx.clone());
+        let display = |width, height| DisplayInfo {
+            width,
+            height,
+            scale: width as f64 / 2560.,
+            ..Default::default()
+        };
+        let mut retina = Retina::default();
+        let unchanged = display(2560, 1440);
+        retina.set_displays_with_seq(&[display(1600, 900), unchanged.clone()], 0);
+        let old = SwitchDisplay {
+            width: 1600,
+            height: 900,
+            ..Default::default()
+        };
+        let next = SwitchDisplay {
+            width: 2560,
+            height: 1440,
+            ..Default::default()
+        };
+        let other = queued_frame(1, true);
+        conn.send(queued_frame(0, true));
+        conn.send(other.clone());
+        conn.send(Arc::new(misc_msg(|m| m.set_switch_display(old.clone()))));
+        conn.send(Arc::new(msg(|m| {
+            m.set_peer_info(PeerInfo {
+                displays: vec![display(5120, 2880), unchanged.clone()],
+                ..Default::default()
+            })
+        })));
+        conn.send(Arc::new(misc_msg(|m| m.set_switch_display(next.clone()))));
+        let (_, info) = control.try_recv().unwrap();
+        let seq = tx.take_peer_info_seq();
+        let changed = retina.set_displays_with_seq(&info.peer_info().displays, seq);
+        assert_eq!(changed, [0]);
+        tx.flush_stale_frames(&changed, seq);
+        // An older registration must not make the superseded switch valid again.
+        retina.set_displays_with_seq(&info.peer_info().displays, 0);
+        retina.on_switch_display(&old, seq - 1);
+        assert_eq!(retina.displays[0].width, 5120);
+        assert!(Arc::ptr_eq(&other, &rx.try_recv().unwrap().1));
+        let (_, switch, switch_seq) = rx.try_recv().unwrap();
+        assert_eq!(switch.misc().switch_display(), &next);
+        assert!(switch_seq > seq);
+        retina.on_switch_display(&next, switch_seq);
+        assert_eq!(retina.displays[0].width, 2560);
         assert!(rx.try_recv().is_none());
         assert_eq!(
-            tx.push(74, queued_frame(6, false)),
+            tx.push(74, queued_frame(0, false)),
             VideoEnqueue::DroppedWaitingKeyframe
         );
-        assert_eq!(tx.push(74, queued_frame(6, true)), VideoEnqueue::Queued);
+        assert_eq!(tx.push(74, queued_frame(1, false)), VideoEnqueue::Queued);
+        assert_eq!(tx.push(74, queued_frame(0, true)), VideoEnqueue::Queued);
+        assert_eq!(
+            retina.set_displays_with_seq(&[unchanged], switch_seq + 1),
+            [1]
+        );
     }
 
     #[test]
@@ -12073,7 +12525,190 @@ mod test {
         assert_eq!(unauthorized_count(), 0);
     }
 
-    #[cfg(feature = "flutter")]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn queued_cm_login_and_chat() -> (
+        StartCmIpcPara,
+        mpsc::UnboundedSender<Data>,
+        mpsc::UnboundedReceiver<Data>,
+    ) {
+        let (tx, rx_to_cm) = mpsc::unbounded_channel();
+        let (tx_from_cm, rx) = mpsc::unbounded_channel();
+        tx.send(Data::Login {
+            id: 83,
+            is_file_transfer: false,
+            is_view_camera: false,
+            is_terminal: false,
+            peer_id: "peer".into(),
+            name: "name".into(),
+            avatar: String::new(),
+            authorized: true,
+            port_forward: String::new(),
+            keyboard: true,
+            clipboard: true,
+            audio: true,
+            file: true,
+            file_transfer_enabled: true,
+            restart: false,
+            recording: false,
+            block_input: false,
+            privacy_mode: false,
+            from_switch: false,
+        })
+        .unwrap();
+        tx.send(Data::ChatMessage {
+            text: "first".into(),
+        })
+        .unwrap();
+        (
+            StartCmIpcPara {
+                rx_to_cm,
+                tx_from_cm,
+            },
+            tx,
+            rx,
+        )
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test(start_paused = true)]
+    async fn failed_cm_launch_restores_login_and_chat_for_an_immediate_warm_retry() {
+        let (params, tx, _rx) = queued_cm_login_and_chat();
+        let slot = CmIpcSlot::default();
+        let failed = Err(hbb_common::anyhow::anyhow!("CM not listening"));
+        let grace = Duration::from_millis(20);
+        assert!(
+            start_ipc::<tokio::io::DuplexStream>(params, slot.clone(), failed, grace)
+                .await
+                .is_err()
+        );
+        let params = slot.lock().unwrap().take().unwrap();
+        tx.send(Data::VoiceCallIncoming).unwrap();
+        let (host, cm) = tokio::io::duplex(4096);
+        let mut cm = ipc::ConnectionTmpl::new(cm);
+        let now = Instant::now();
+        let task = tokio::spawn(start_ipc(
+            params,
+            slot,
+            Ok((ipc::ConnectionTmpl::new(host), false)),
+            grace,
+        ));
+        assert!(matches!(
+            cm.next().await.unwrap(),
+            Some(Data::Login {
+                authorized: true,
+                ..
+            })
+        ));
+        assert!(
+            matches!(cm.next().await.unwrap(), Some(Data::ChatMessage { text }) if text == "first")
+        );
+        assert!(matches!(
+            cm.next().await.unwrap(),
+            Some(Data::VoiceCallIncoming)
+        ));
+        assert_eq!(Instant::now(), now);
+        tx.send(Data::Close).unwrap();
+        assert!(matches!(cm.next().await.unwrap(), Some(Data::Close)));
+        task.await.unwrap().unwrap();
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test(start_paused = true)]
+    async fn cold_cm_pumps_ipc_and_releases_chat_and_voice_in_order_after_mount() {
+        let (params, tx, mut rx) = queued_cm_login_and_chat();
+        let (host, cm) = tokio::io::duplex(4096);
+        let mut cm = ipc::ConnectionTmpl::new(cm);
+        let grace = Duration::from_millis(20);
+        let task = tokio::spawn(start_ipc(
+            params,
+            CmIpcSlot::default(),
+            Ok((ipc::ConnectionTmpl::new(host), true)),
+            grace,
+        ));
+        tx.send(Data::VoiceCallIncoming).unwrap();
+        tx.send(Data::ChatMessage {
+            text: "second".into(),
+        })
+        .unwrap();
+        assert!(matches!(cm.next().await.unwrap(), Some(Data::Login { .. })));
+        assert!(time::timeout(grace * 2, cm.next()).await.is_err());
+        cm.send(&Data::ClickTime(0)).await.unwrap();
+        assert!(matches!(cm.next().await.unwrap(), Some(Data::ClickTime(_))));
+        cm.send(&Data::CmPid(0)).await.unwrap();
+        assert!(time::timeout(grace / 2, cm.next()).await.is_err());
+        let first = time::timeout(grace, cm.next()).await.unwrap().unwrap();
+        assert!(matches!(first, Some(Data::ChatMessage { text }) if text == "first"));
+        assert!(matches!(
+            cm.next().await.unwrap(),
+            Some(Data::VoiceCallIncoming)
+        ));
+        assert!(
+            matches!(cm.next().await.unwrap(), Some(Data::ChatMessage { text }) if text == "second")
+        );
+        cm.send(&Data::Close).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Data::Close)));
+        task.await.unwrap().unwrap();
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test(start_paused = true)]
+    async fn cold_cm_has_a_pid_timeout_and_discards_buffered_ui_on_disconnect() {
+        for cancel in [true, false] {
+            let (params, tx, _rx) = queued_cm_login_and_chat();
+            let (host, cm) = tokio::io::duplex(4096);
+            let mut cm = ipc::ConnectionTmpl::new(cm);
+            let task = tokio::spawn(start_ipc(
+                params,
+                CmIpcSlot::default(),
+                Ok((ipc::ConnectionTmpl::new(host), true)),
+                Duration::from_millis(20),
+            ));
+            assert!(matches!(cm.next().await.unwrap(), Some(Data::Login { .. })));
+            if !cancel {
+                assert!(time::timeout(Duration::from_millis(1900), cm.next())
+                    .await
+                    .is_err());
+                let fallback = time::timeout(Duration::from_millis(150), cm.next())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(fallback, Some(Data::ChatMessage { .. })));
+            }
+            tx.send(Data::Disconnected).unwrap();
+            assert!(matches!(cm.next().await.unwrap(), Some(Data::Disconnected)));
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn desktop_access_presets_override_individual_permissions() {
+        assert_eq!(desktop_access_preset("full"), Some(true));
+        assert_eq!(desktop_access_preset("view"), Some(false));
+        assert_eq!(desktop_access_preset("custom"), None);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn desktop_cm_switch_back_reaches_the_peer() {
+        let (host, cm) = tokio::io::duplex(256);
+        let mut stream = ipc::ConnectionTmpl::new(host);
+        let mut cm = ipc::ConnectionTmpl::new(cm);
+        cm.send_raw(Bytes::from_static(br#"{"t":"SwitchSidesBack"}"#))
+            .await
+            .unwrap();
+        let Some(ipc::Data::RawMessage(bytes)) = next_cm_message(&mut stream).await.unwrap() else {
+            panic!("missing switch-back message");
+        };
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert!(matches!(msg.misc().union, Some(misc::Union::SwitchBack(_))));
+        cm.send(&ipc::Data::Close).await.unwrap();
+        assert!(matches!(
+            next_cm_message(&mut stream).await.unwrap(),
+            Some(ipc::Data::Close)
+        ));
+    }
+
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn test_pending_switch_sides_uuid_is_claimed_once() {
@@ -13014,29 +13649,64 @@ mod test {
         let id = 93009;
         let _remote = register_test_controller(id, crate::kapi_takeover::JoinMode::Takeover);
         guard::mark_session_auto_unlocked(id);
-        assert!(!submitted_unlock_requires_relock(id, false));
+        let disconnected = AtomicBool::new(false);
+        assert!(!submitted_unlock_requires_relock(id, false, &disconnected));
         assert!(!guard::should_lock_on_close(
             true, false, false, false, true, true, true, false
         ));
+        disconnected.store(true, Ordering::Release);
+        assert!(raii::AuthedConnID::is_conn_live_remote(id));
+        assert!(submitted_unlock_requires_relock(id, false, &disconnected));
+        assert!(!submitted_unlock_requires_relock(id, true, &disconnected));
         AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != id);
         guard::clear_session_auto_unlocked(id);
-        assert!(submitted_unlock_requires_relock(id, false));
-        assert!(!submitted_unlock_requires_relock(id, true));
+        assert!(submitted_unlock_requires_relock(
+            id,
+            false,
+            &AtomicBool::new(false)
+        ));
     }
 
     #[test]
     fn auto_unlock_output_requires_a_live_remote_and_open_control_channel() {
         let _takeover = TEST_TAKEOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tasks = tokio::sync::Semaphore::new(1);
+        let disconnected = AtomicBool::new(false);
         let (tx, rx) = mpsc::unbounded_channel();
-        assert!(!auto_unlock_connection_live(93004, &tx, &tasks));
+        assert!(!auto_unlock_connection_live(
+            93004,
+            &tx,
+            &tasks,
+            &disconnected
+        ));
         let _remote = register_test_controller(93004, crate::kapi_takeover::JoinMode::Takeover);
-        assert!(auto_unlock_connection_live(93004, &tx, &tasks));
+        assert!(auto_unlock_connection_live(
+            93004,
+            &tx,
+            &tasks,
+            &disconnected
+        ));
+        assert!(!auto_unlock_connection_live(
+            93004,
+            &tx,
+            &tasks,
+            &AtomicBool::new(true)
+        ));
         drop(rx);
-        assert!(!auto_unlock_connection_live(93004, &tx, &tasks));
+        assert!(!auto_unlock_connection_live(
+            93004,
+            &tx,
+            &tasks,
+            &disconnected
+        ));
         let (tx, _rx) = mpsc::unbounded_channel();
         tasks.close();
-        assert!(!auto_unlock_connection_live(93004, &tx, &tasks));
+        assert!(!auto_unlock_connection_live(
+            93004,
+            &tx,
+            &tasks,
+            &disconnected
+        ));
         AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != 93004);
     }
 

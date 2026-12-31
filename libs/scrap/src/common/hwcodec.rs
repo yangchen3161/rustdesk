@@ -646,11 +646,11 @@ impl HwCodecConfig {
         }
         #[cfg(target_os = "macos")]
         {
-            if let Some(config) = CONFIG.lock().unwrap().clone() {
-                return config;
+            let config = CONFIG.lock().unwrap().clone().unwrap_or_default();
+            if config.ram_encode.is_empty() {
+                start_check_process();
             }
-            start_check_process();
-            HwCodecConfig::default()
+            config
         }
         #[cfg(windows)]
         {
@@ -887,25 +887,47 @@ fn load_or_probe_macos_hwcodec() -> bool {
         let disk = hbb_common::config::common_load::<HwCodecConfig2>("_hwcodec");
         serde_json::from_str(&disk.config).ok().filter(usable)
     });
-    if let Some(config) = cached {
+    let encoder_ready = if let Some(config) = cached {
         *CONFIG.lock().unwrap() = Some(config);
         *CONFIG_SET_BY_IPC.lock().unwrap() = true;
+        true
     } else {
-        let config = probe_hwcodec_for_signature(signature);
-        if config.ram_encode.is_empty() {
-            // A transient failure must not populate the in-memory or disk cache.
-            return false;
-        }
-        match serde_json::to_string(&config) {
-            Ok(config) => HwCodecConfig::set(config),
-            Err(err) => {
-                log::error!("Failed to serialize hwcodec config: {err}");
-                return false;
-            }
+        publish_macos_probe(probe_hwcodec_for_signature(signature))
+    };
+    crate::codec::Encoder::update(crate::codec::EncodingUpdate::Check);
+    encoder_ready
+}
+
+#[cfg(target_os = "macos")]
+fn publish_macos_probe(mut config: HwCodecConfig) -> bool {
+    if config.ram_decode.is_empty() {
+        if let Some(previous) = CONFIG
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|c| c.signature == config.signature)
+        {
+            config.ram_decode.clone_from(&previous.ram_decode);
         }
     }
-    crate::codec::Encoder::update(crate::codec::EncodingUpdate::Check);
-    true
+    if config.ram_encode.is_empty() {
+        // Keep usable decoders live during encoder retry, without caching a failed probe on disk.
+        if !config.ram_decode.is_empty() {
+            *CONFIG.lock().unwrap() = Some(config);
+            *CONFIG_SET_BY_IPC.lock().unwrap() = true;
+        }
+        return false;
+    }
+    match serde_json::to_string(&config) {
+        Ok(config) => {
+            HwCodecConfig::set(config);
+            true
+        }
+        Err(err) => {
+            log::error!("Failed to serialize hwcodec config: {err}");
+            false
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1008,6 +1030,36 @@ mod warmup_tests {
 mod macos_probe_tests {
     use super::*;
 
+    static CONFIG_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn decoder_only_probe_publishes_immediately_and_keeps_encoder_retryable() {
+        let _guard = CONFIG_TEST.lock().unwrap();
+        let saved = CONFIG.lock().unwrap().take();
+        let saved_set = HwCodecConfig::already_set();
+        let start = Instant::now();
+        let state = MacProbeState::new();
+        assert!(state.try_begin(start));
+        state.finish(
+            publish_macos_probe(HwCodecConfig {
+                signature: 67,
+                ram_decode: vec![CodecInfo::default()],
+                ..Default::default()
+            }),
+            start,
+        );
+        assert_eq!(HwCodecConfig::get_set_value().unwrap().ram_decode.len(), 1);
+        assert!(!state.try_begin(start + Duration::from_secs(9)));
+        assert!(state.try_begin(start + Duration::from_secs(10)));
+        assert!(!publish_macos_probe(HwCodecConfig {
+            signature: 67,
+            ..Default::default()
+        }));
+        assert_eq!(HwCodecConfig::get_set_value().unwrap().ram_decode.len(), 1);
+        *CONFIG.lock().unwrap() = saved;
+        *CONFIG_SET_BY_IPC.lock().unwrap() = saved_set;
+    }
+
     #[test]
     fn transient_failure_retries_after_cooldown_and_success_stays_ready() {
         let state = MacProbeState::new();
@@ -1023,6 +1075,7 @@ mod macos_probe_tests {
 
     #[test]
     fn get_does_not_wait_for_a_pending_probe_and_sees_its_result() {
+        let _guard = CONFIG_TEST.lock().unwrap();
         let saved = CONFIG.lock().unwrap().take();
         assert!(MACOS_PROBE.try_begin(Instant::now()));
         let (tx, rx) = std::sync::mpsc::channel();

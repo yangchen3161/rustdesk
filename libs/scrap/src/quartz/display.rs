@@ -37,8 +37,20 @@ pub fn compute_adaptive_capture_dimensions(
         if logical_long <= limit && logical_w % 2 == 0 && logical_h % 2 == 0 {
             return (logical_w, logical_h, 1.0);
         }
-        // DisplayInfo carries one width-derived scale for both axes. Search even
-        // 4:2:0 sizes near the limit, preferring the larger size on equal error.
+        // DisplayInfo reconstructs both logical dimensions with the width-derived scale.
+        // A reduced ratio has at least one odd component, so its multiplier must be even.
+        if logical_w > 0 && logical_h > 0 {
+            let (mut g, mut r) = (logical_w, logical_h);
+            while r != 0 {
+                (g, r) = (r, g % r);
+            }
+            let (rw, rh) = (logical_w / g, logical_h / g);
+            let k = (limit / rw.max(rh)) & !1;
+            if k > 0 {
+                return (k * rw, k * rh, (k * rw) as f64 / logical_w as f64);
+            }
+        }
+        // With no even multiple, prefer the sharpest band that round-trips.
         let candidate = |pairs: usize| {
             let scaled = |n| {
                 ((n as f64 * pairs as f64 / logical_long as f64).round() as usize).clamp(1, pairs)
@@ -48,7 +60,11 @@ pub fn compute_adaptive_capture_dimensions(
         };
         (w, h) = candidate(limit / 2);
         let mut best_error = f64::INFINITY;
-        for pairs in ((limit.saturating_mul(9) / 20).max(1)..=limit / 2).rev() {
+        let near_limit = (limit.saturating_mul(9) / 20).max(1);
+        for pairs in (1..=limit / 2).rev() {
+            if pairs < near_limit && best_error.is_finite() {
+                break;
+            }
             let (cw, ch) = candidate(pairs);
             let scale = cw as f64 / logical_w as f64;
             let original_h = ch as f64 / scale;
@@ -176,6 +192,23 @@ mod tests {
         }
         assert_eq!(dimensions(2048, 1, 1., false, Some(1601)).0, 1600);
         assert_eq!(dimensions(2048, 1, 1., false, Some(2)).1, 2);
+    }
+
+    #[test]
+    fn exact_even_aspect_ratio_can_require_a_smaller_long_edge() {
+        for (w, h, expected) in [
+            (3440, 1728, (1290, 648)),
+            (2704, 1756, (1352, 878)),
+            (2560, 1600, (1600, 1000)),
+            (3024, 1964, (1512, 982)),
+            (5120, 2880, (1600, 900)),
+            (3456, 2234, (1448, 936)),
+        ] {
+            let (cw, ch, scale) = dimensions(w, h, 1., false, Some(1600));
+            assert_eq!((cw, ch), expected);
+            assert_eq!((ch as f64 / scale).round() as usize, h);
+            assert_eq!((cw as f64 / scale).round() as usize, w);
+        }
     }
 
     #[test]

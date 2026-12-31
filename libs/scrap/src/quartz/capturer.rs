@@ -33,6 +33,7 @@ extern "C" {
         frame_cb: extern "C" fn(*mut c_void, IOSurfaceRef),
         stop_cb: extern "C" fn(*mut c_void),
         user_data: *mut c_void,
+        expected_cancel_gen: u64,
     ) -> *mut c_void;
     fn ScrapSckCapturerDestroy(handle: *mut c_void);
     fn ScrapSckSetExcludedWindowIDs(window_ids: *const u32, count: u32) -> bool;
@@ -46,6 +47,13 @@ static CG_EXCLUSION_GATE: Mutex<()> = Mutex::new(());
 
 pub fn cancel_pending_sck_creates_for_display(display_id: u32) {
     unsafe { ScrapSckCancelPendingCreatesForDisplay(display_id) }
+}
+
+fn check_create_generation(display_id: u32, expected: u64) -> Result<(), CGError> {
+    if unsafe { ScrapSckCreateCancelGenerationForDisplay(display_id) } != expected {
+        return Err(CGError::InvalidConnection);
+    }
+    Ok(())
 }
 
 pub fn is_sck_supported() -> bool {
@@ -127,9 +135,7 @@ impl CgCapture {
         // Never call into the main queue while holding either Rust mutex.
         let capture = {
             let _gate = CG_EXCLUSION_GATE.lock().unwrap();
-            if unsafe { ScrapSckCreateCancelGenerationForDisplay(display_id) } != generation {
-                return Err(CGError::InvalidConnection);
-            }
+            check_create_generation(display_id, generation)?;
             if unsafe { ScrapSckHasStrictExcludedWindows() } {
                 return Err(CGError::InvalidOperation);
             }
@@ -206,24 +212,26 @@ impl Capturer {
                     sck_frame_trampoline,
                     sck_stop_trampoline,
                     ctx as *mut c_void,
+                    generation,
                 )
             };
             if !handle.is_null() {
-                return Ok(Capturer {
+                let capturer = Capturer {
                     backend: CapturerBackend::Sck { handle, ctx },
                     width,
                     height,
                     format,
                     display,
                     stopped,
-                });
+                };
+                // A cancellation after native publication still drops the handle before its context.
+                check_create_generation(display.id(), generation)?;
+                return Ok(capturer);
             }
             unsafe {
                 drop(Box::from_raw(ctx));
             }
-            if unsafe { ScrapSckCreateCancelGenerationForDisplay(display.id()) } != generation {
-                return Err(CGError::InvalidConnection);
-            }
+            check_create_generation(display.id(), generation)?;
         }
 
         // Fallback: legacy CGDisplayStream (macOS < 12.3 or prelogin/SCStream failure).
@@ -404,6 +412,30 @@ impl Drop for Capturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obsolete_generation_rejected_at_native_entry_and_rust_publication() {
+        let id = u32::MAX - 1;
+        let generation = unsafe { ScrapSckCreateCancelGenerationForDisplay(id) };
+        cancel_pending_sck_creates_for_display(id);
+        let handle = unsafe {
+            ScrapSckCapturerCreate(
+                id,
+                16,
+                16,
+                false,
+                sck_frame_trampoline,
+                sck_stop_trampoline,
+                ptr::null_mut(),
+                generation,
+            )
+        };
+        assert!(handle.is_null());
+        assert!(matches!(
+            check_create_generation(id, generation),
+            Err(CGError::InvalidConnection)
+        ));
+    }
 
     #[test]
     fn cancelled_display_cannot_fall_back_to_cg_or_cancel_another_display() {

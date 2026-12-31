@@ -718,6 +718,15 @@ impl VideoQoS {
             .clamp(MIN_FPS, MAX_FPS)
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn latest_quality_for_users(&self, user_ids: &[i32]) -> Quality {
+        user_ids
+            .iter()
+            .filter_map(|id| self.users.get(id)?.quality)
+            .max_by_key(|(at, _)| *at)
+            .map_or(Quality::Balanced, |(_, quality)| quality)
+    }
+
     // Get latest quality settings from all users
     pub fn latest_quality(&self) -> Quality {
         self.users

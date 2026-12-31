@@ -140,12 +140,15 @@ lazy_static::lazy_static! {
     //   Because web client does not send the display index in message `VideoReceived`.
     // 2. The client is closing.
     static ref DISPLAY_CONN_IDS: Arc<Mutex<HashMap<DisplayKey, HashSet<i32>>>> = Default::default();
-    #[cfg(target_os = "macos")]
-    static ref MONITOR_DISPLAY_IDS: Mutex<HashMap<usize, u32>> = Default::default();
     pub static ref VIDEO_QOS: Arc<Mutex<VideoQoS>> = Default::default();
     pub static ref IS_UAC_RUNNING: Arc<Mutex<bool>> = Default::default();
     pub static ref IS_FOREGROUND_WINDOW_ELEVATED: Arc<Mutex<bool>> = Default::default();
     static ref SCREENSHOTS: Mutex<HashMap<(VideoSource, usize), Screenshot>> = Default::default();
+}
+
+#[cfg(target_os = "macos")]
+lazy_static::lazy_static! {
+    static ref MONITOR_DISPLAY_IDS: Mutex<HashMap<usize, u32>> = Default::default();
 }
 
 struct Screenshot {
@@ -961,6 +964,7 @@ fn run(vs: VideoService) -> ResultType<()> {
 
     let start = time::Instant::now();
     let mut refresh_limiter = RefreshRateLimiter::new(start);
+    let mut last_fresh_frame_at = start;
     let mut last_check_displays = time::Instant::now();
     #[cfg(windows)]
     let mut try_gdi = 1;
@@ -1016,7 +1020,15 @@ fn run(vs: VideoService) -> ResultType<()> {
             let input_texture = encoder.input_texture();
             #[cfg(not(feature = "vram"))]
             let input_texture = false;
-            let can_recover = can_recover_keyframe_without_switch(input_texture, !yuv.is_empty());
+            let can_recover = can_recover_keyframe_without_switch(
+                input_texture,
+                !yuv.is_empty(),
+                if cfg!(target_os = "macos") && vs.source.is_monitor() {
+                    now.saturating_duration_since(last_fresh_frame_at)
+                } else {
+                    Duration::ZERO
+                },
+            );
             if structural || requested || (keyframe && !can_recover) {
                 // A screenshot needs a real raw frame. Leave the request pending on
                 // idle desktops until a frame arrives or a full refresh is allowed.
@@ -1048,19 +1060,19 @@ fn run(vs: VideoService) -> ResultType<()> {
                 && can_recover
                 && refresh_limiter.allow_keyframe(now, encoder.supports_in_place_keyframe())
             {
-                match request_encoder_keyframe(&mut encoder, &encoder_cfg, quality, use_i444) {
-                    Ok(()) => {
-                        sp.set_option_bool(OPTION_FORCE_KEYFRAME, false);
-                        encoder_warmed_up = false;
-                        first_frame = true;
-                        repeat_encode_counter = 0;
-                    }
-                    Err(err) => {
-                        // Retain the working encoder and let a full switch retry after cooldown.
-                        sp.set_option_bool(OPTION_REFRESH, true);
-                        log::trace!("Deferred encoder recovery: {err}");
-                    }
-                }
+                keyframe_or_switch(
+                    request_encoder_keyframe(&mut encoder, &encoder_cfg, quality, use_i444),
+                    || {
+                        if vs.source.is_monitor() {
+                            try_broadcast_display_changed(&sp, display_idx, &c, true)?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                sp.set_option_bool(OPTION_FORCE_KEYFRAME, false);
+                encoder_warmed_up = false;
+                first_frame = true;
+                repeat_encode_counter = 0;
             }
         }
         if codec_format != Encoder::negotiated_codec() {
@@ -1113,6 +1125,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
+                    last_fresh_frame_at = Instant::now();
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
@@ -1616,8 +1629,27 @@ fn refresh_allowed(unfed: bool, warmed_up: bool, latency_free: bool) -> bool {
     !warming_up
 }
 
-fn can_recover_keyframe_without_switch(input_texture: bool, has_cached_yuv: bool) -> bool {
-    !input_texture && has_cached_yuv
+const STALE_CAPTURE_RECOVERY_THRESHOLD: Duration = Duration::from_secs(2);
+
+fn can_recover_keyframe_without_switch(
+    input_texture: bool,
+    has_cached_yuv: bool,
+    frame_age: Duration,
+) -> bool {
+    !input_texture && has_cached_yuv && frame_age < STALE_CAPTURE_RECOVERY_THRESHOLD
+}
+
+fn keyframe_or_switch(
+    result: ResultType<()>,
+    notify_display_change: impl FnOnce() -> ResultType<()>,
+) -> ResultType<()> {
+    if let Err(err) = result {
+        // A single-session device may only allocate again after run drops its old encoder.
+        log::trace!("Switching after keyframe request failed: {err}");
+        notify_display_change()?;
+        bail!("SWITCH");
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1921,10 +1953,22 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 }
 
 #[cfg(test)]
+pub(super) fn assert_no_monitor_ack(display: usize, enqueue: impl FnOnce()) {
+    register_frame_notifier(VideoSource::Monitor, display);
+    enqueue();
+    let (_tx, rx) = FRAME_FETCHED_NOTIFIERS
+        .lock()
+        .unwrap()
+        .remove(&(VideoSource::Monitor, display))
+        .unwrap();
+    assert!(rx.try_lock().unwrap().is_empty());
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         build_mac_capture_failure_message, can_recover_keyframe_without_switch,
-        classify_mac_capture_failure, message, notify_video_frame_fetched, refresh_allowed,
+        classify_mac_capture_failure, keyframe_or_switch, message, notify_video_frame_fetched, refresh_allowed,
         register_frame_notifier, request_keyframe, MacCaptureFailureKind,
         MacCaptureFailureNotifier, RefreshRateLimiter, VideoFrameController, VideoSource,
         FRAME_FETCHED_NOTIFIERS, MAC_ERR_TITLE_CAPTURE_FAILED, MAC_ERR_TITLE_SCREEN_RECORDING,
@@ -1982,7 +2026,11 @@ mod tests {
     fn stalled_unfed_capture_can_switch_after_cooldown() {
         let start = Instant::now();
         let mut limiter = RefreshRateLimiter::new(start);
-        assert!(!can_recover_keyframe_without_switch(false, false));
+        assert!(!can_recover_keyframe_without_switch(
+            false,
+            false,
+            Duration::ZERO
+        ));
         assert!(
             refresh_allowed(true, false, false)
                 && limiter.allow_switch(start + Duration::from_secs(2), false)
@@ -1990,10 +2038,55 @@ mod tests {
     }
 
     #[test]
+    fn stalled_productive_capture_requires_a_rate_limited_switch() {
+        let start = Instant::now();
+        let mut limiter = RefreshRateLimiter::new(start);
+        assert!(refresh_allowed(false, true, false));
+        let age = Duration::from_secs(2);
+        assert!(can_recover_keyframe_without_switch(
+            false,
+            true,
+            age - Duration::from_millis(1)
+        ));
+        let cached_recovery = can_recover_keyframe_without_switch(false, true, age);
+        assert!(!cached_recovery);
+        assert!(limiter.allow_switch(start + age, cached_recovery));
+        assert!(!limiter.allow_switch(start + age + Duration::from_secs(1), false));
+    }
+
+    #[test]
+    fn failed_encoder_replacement_switches_immediately_even_during_cooldown() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(2);
+        let mut limiter = RefreshRateLimiter::new(start);
+        assert!(limiter.allow_keyframe(now, false));
+        assert!(!limiter.allow_switch(now, false));
+        let mut notified = false;
+        let result = keyframe_or_switch(Err(hbb_common::anyhow::anyhow!("encoder busy")), || {
+            notified = true;
+            Ok(())
+        });
+        assert!(notified);
+        assert_eq!(result.unwrap_err().to_string(), "SWITCH");
+    }
+
+    #[test]
     fn texture_encoders_need_a_fresh_capture_on_static_desktops() {
-        assert!(!can_recover_keyframe_without_switch(true, false));
-        assert!(!can_recover_keyframe_without_switch(true, true));
-        assert!(can_recover_keyframe_without_switch(false, true));
+        assert!(!can_recover_keyframe_without_switch(
+            true,
+            false,
+            Duration::ZERO
+        ));
+        assert!(!can_recover_keyframe_without_switch(
+            true,
+            true,
+            Duration::ZERO
+        ));
+        assert!(can_recover_keyframe_without_switch(
+            false,
+            true,
+            Duration::ZERO
+        ));
     }
 
     #[test]

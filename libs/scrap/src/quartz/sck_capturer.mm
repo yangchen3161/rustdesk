@@ -616,9 +616,12 @@ extern "C" void *ScrapSckCapturerCreate(uint32_t display_id,
                                         bool show_cursor,
                                         ScrapSckFrameCallback frame_cb,
                                         ScrapSckStopCallback stop_cb,
-                                        void *user_data) {
-    const SckCreateGeneration createGen{
-        display_id, ScrapSckCreateCancelGenerationForDisplay(display_id)};
+                                        void *user_data,
+                                        uint64_t expected_cancel_gen) {
+    const SckCreateGeneration createGen{display_id, expected_cancel_gen};
+    if (CreateCancelledForDisplay(createGen)) {
+        return nullptr;
+    }
     const auto &sck = GetSckSymbols();
     if (!sck.supported || width == 0 || height == 0 || frame_cb == nullptr) {
         return nullptr;
