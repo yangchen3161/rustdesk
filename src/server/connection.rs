@@ -195,7 +195,7 @@ lazy_static::lazy_static! {
     static ref SESSIONS: Arc::<Mutex<HashMap<SessionKey, Session>>> = Default::default();
     static ref ALIVE_CONNS: Arc::<Mutex<Vec<i32>>> = Default::default();
     static ref CONNECTING_CONNS: Mutex<HashMap<i32, ConnectingConn>> = Default::default();
-    pub static ref AUTHED_CONNS: Arc::<Mutex<Vec<AuthedConn>>> = Default::default();
+    pub static ref AUTHED_CONNS: Arc::<Mutex<AuthedConnections>> = Default::default();
     pub static ref CONTROL_PERMISSIONS_ARRAY: Arc::<Mutex<Vec<(i32, ControlPermissions)>>> = Default::default();
     static ref WAKELOCK_SENDER: Arc::<Mutex<std::sync::mpsc::Sender<(usize, usize)>>> = Arc::new(Mutex::new(start_wakelock_thread()));
     static ref WAKELOCK_KEEP_AWAKE_OPTION: Arc::<Mutex<Option<bool>>> = Default::default();
@@ -411,6 +411,17 @@ impl VideoOutboundSender {
         self.queue.geometry_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    #[cfg(target_os = "macos")]
+    fn stamp_direct_geometry(&self, msg: &Message) -> u64 {
+        match &msg.union {
+            Some(message::Union::LoginResponse(res)) if res.has_peer_info() => {
+                self.next_geometry_seq()
+            }
+            Some(message::Union::Misc(m)) if m.has_switch_display() => self.next_geometry_seq(),
+            _ => 0,
+        }
+    }
+
     #[cfg(any(target_os = "macos", test))]
     fn send_peer_info(&self, tx: &Sender, msg: Arc<Message>) {
         // Serialize stamps and the non-blocking send across cloned subscribers.
@@ -561,6 +572,7 @@ struct CmIpcState {
     login_update_pending: bool,
     retry_ui: VecDeque<ipc::Data>,
     active: bool,
+    connected: bool,
     closed: bool,
 }
 
@@ -577,6 +589,7 @@ impl CmIpcState {
             login_update_pending: false,
             retry_ui: VecDeque::new(),
             active: false,
+            connected: false,
             closed: false,
         }
     }
@@ -594,7 +607,7 @@ impl CmIpcState {
     // A live update queued during connect may already be in the initial snapshot.
     // Never replay an older registration over the latest authorization.
     fn login_to_send(&mut self, initial: bool) -> Option<ipc::Data> {
-        if !initial && !self.login_update_pending {
+        if self.closed || (!initial && !self.login_update_pending) {
             return None;
         }
         self.login_update_pending = false;
@@ -633,12 +646,18 @@ impl Drop for StartCmIpcPara {
     fn drop(&mut self) {
         let mut state = self.slot.lock().unwrap();
         state.active = false;
+        state.connected = false;
         if !state.closed {
             state.rx_to_cm = self.rx_to_cm.take();
             self.buffered_ui.append(&mut state.retry_ui);
             state.retry_ui = std::mem::take(&mut self.buffered_ui);
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn should_use_unattended_fs(worker_started: bool, state: &CmIpcState) -> bool {
+    worker_started || !(state.active && state.connected && !state.closed)
 }
 
 #[cfg(target_os = "macos")]
@@ -653,21 +672,26 @@ mod unattended_fs {
     #[derive(Default)]
     struct QueueState {
         pending: VecDeque<FS>,
+        active_writes: HashSet<i32>,
         closed: bool,
     }
 
     impl QueueState {
-        // A queued NewWrite means the failed job has not reached the worker yet.
-        fn purge_write(&mut self, id: i32) -> bool {
-            let mut removed_new_write = false;
-            self.pending.retain(|command| {
-                if write_job_id(command) != Some(id) {
-                    return true;
-                }
-                removed_new_write |= matches!(command, FS::NewWrite { .. });
-                false
-            });
-            removed_new_write
+        fn purge_write(&mut self, id: i32) {
+            self.pending.retain(|cmd| write_job_id(cmd) != Some(id));
+        }
+
+        fn ensure_cancel_write(&mut self, id: i32) {
+            // A purged replacement may share its ID with a still-active partial download.
+            self.purge_write(id);
+            if self.active_writes.contains(&id)
+                && !self
+                    .pending
+                    .iter()
+                    .any(|cmd| matches!(cmd, FS::CancelWrite { id: active } if *active == id))
+            {
+                self.pending.push_back(FS::CancelWrite { id });
+            }
         }
     }
 
@@ -703,7 +727,7 @@ mod unattended_fs {
             }
             if let FS::CancelWrite { id } = command {
                 // Keep the cancellation ahead of retries, even when all data slots are full.
-                state.purge_write(id);
+                state.ensure_cancel_write(id);
             } else if state
                 .pending
                 .iter()
@@ -712,9 +736,7 @@ mod unattended_fs {
                 >= MAX_QUEUED_FS_COMMANDS
             {
                 if let Some(id) = write_job_id(&command) {
-                    if !state.purge_write(id) {
-                        state.pending.push_back(FS::CancelWrite { id });
-                    }
+                    state.ensure_cancel_write(id);
                 }
                 drop(state);
                 let (id, file_num) = job_number(&command);
@@ -724,8 +746,9 @@ mod unattended_fs {
                 );
                 self.queue.1.notify_one();
                 return;
+            } else {
+                state.pending.push_back(command);
             }
-            state.pending.push_back(command);
             drop(state);
             self.queue.1.notify_one();
         }
@@ -790,6 +813,19 @@ mod unattended_fs {
                     return None;
                 }
                 if let Some(command) = state.pending.pop_front() {
+                    // Claim or retire the ID at dequeue. The sole worker removes a terminal
+                    // job synchronously before its first await, and cannot start a retry yet.
+                    match &command {
+                        FS::NewWrite { id, .. } => {
+                            state.active_writes.insert(*id);
+                        }
+                        FS::WriteDone { id, .. }
+                        | FS::WriteError { id, .. }
+                        | FS::CancelWrite { id } => {
+                            state.active_writes.remove(id);
+                        }
+                        _ => {}
+                    }
                     return Some(command);
                 }
             }
@@ -816,9 +852,20 @@ mod unattended_fs {
                 },
             };
             let (id, file_num) = job_number(&command);
+            let starting_write = matches!(command, FS::NewWrite { .. });
             let reply = match execute(command, &mut writes).await {
                 Ok(msg) => msg,
-                Err(err) => Some(fs::new_error(id, err, file_num)),
+                Err(err) => {
+                    if starting_write {
+                        let mut state = queue.0.lock().unwrap();
+                        state.active_writes.remove(&id);
+                        // A cancellation queued during failed setup no longer has a job.
+                        state.pending.retain(
+                            |cmd| !matches!(cmd, FS::CancelWrite { id: pending } if *pending == id),
+                        );
+                    }
+                    Some(fs::new_error(id, err, file_num))
+                }
             };
             if let Some(reply) = reply {
                 if !send_reply(&replies, reply) {
@@ -830,6 +877,7 @@ mod unattended_fs {
         let pending = {
             let mut state = queue.0.lock().unwrap();
             state.closed = true;
+            state.active_writes.clear();
             std::mem::take(&mut state.pending)
         };
         for command in pending {
@@ -1050,6 +1098,7 @@ mod unattended_fs {
                 queue: Queue::default(),
                 replies,
             };
+            worker.queue.0.lock().unwrap().active_writes.extend([7, 17]);
             for id in 0..8 {
                 worker.send_fs(FS::WriteDone { id, file_num: 1 });
             }
@@ -1077,6 +1126,54 @@ mod unattended_fs {
                 .iter()
                 .any(|cmd| matches!(cmd, FS::CancelWrite { id: 17 })));
             assert!(rx.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn overflow_queues_only_one_cancel_per_active_write() {
+            let (replies, _rx) = mpsc::unbounded_channel();
+            let worker = Worker {
+                queue: Queue::default(),
+                replies,
+            };
+            worker.send_fs(FS::NewWrite {
+                id: 7,
+                path: String::new(),
+                file_num: 0,
+                files: vec![],
+                total_size: 1,
+                conn_id: 42,
+                overwrite_detection: false,
+            });
+            // The worker has taken the job but has not finished installing it yet.
+            assert!(matches!(
+                next_command(&worker.queue).await,
+                Some(FS::NewWrite { id: 7, .. })
+            ));
+            for id in 0..MAX_QUEUED_FS_COMMANDS as i32 {
+                worker.send_fs(FS::CancelRead { id, conn_id: 42 });
+            }
+            for id in [7, 99] {
+                for _ in 0..50 {
+                    worker.send_fs(FS::WriteBlock {
+                        id,
+                        file_num: 0,
+                        data: Bytes::from_static(b"x"),
+                        compressed: false,
+                    });
+                }
+                worker.send_fs(FS::CancelWrite { id });
+            }
+            let state = worker.queue.0.lock().unwrap();
+            let cancellations: Vec<_> = state
+                .pending
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    FS::CancelWrite { id } => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(cancellations, [7]);
+            assert_eq!(state.pending.len(), MAX_QUEUED_FS_COMMANDS + 1);
         }
 
         #[tokio::test]
@@ -1151,6 +1248,14 @@ fn mark_disconnected(disconnected: &AtomicBool) {
     disconnected.store(true, Ordering::Release);
 }
 
+// Privacy ownership may move to another connection while the native unlock is in flight.
+#[cfg(target_os = "macos")]
+static AUTO_UNLOCK_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+
+// The same shield may be visited again by a successor's or the original session's cleanup.
+#[cfg(target_os = "macos")]
+static UNCONFIRMED_RELOCK_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 // Always take this before the native auto-unlock execution lock. The native helper
 // releases that lock between submitting the password and deciding whether to relock.
 #[cfg(any(target_os = "macos", test))]
@@ -1183,11 +1288,26 @@ fn submitted_unlock_requires_relock(
             || !raii::AuthedConnID::is_conn_live_remote(conn_id))
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn finalize_relock_shield(locked_confirmed: bool, release: impl FnOnce()) -> bool {
+    if locked_confirmed {
+        release();
+    }
+    !locked_confirmed
+}
+
+fn other_live_privacy_owner(conn_id: i32) -> bool {
+    privacy_mode::get_privacy_mode_conn_id().is_some_and(|id| {
+        id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID
+            && id != conn_id
+            && (!cfg!(target_os = "macos") || raii::AuthedConnID::is_conn_live_remote(id))
+    })
+}
+
 #[cfg(target_os = "macos")]
 struct PendingAutoUnlock {
     conn_id: i32,
     disconnected: Arc<AtomicBool>,
-    auto_unlock_lifecycle_lock: Arc<Mutex<()>>,
     initial_epoch: u64,
     already_auto_unlocked: bool,
     session_key: SessionKey,
@@ -1217,7 +1337,7 @@ impl PendingAutoUnlock {
         use crate::kapi_privacy_guard::{self as guard, AutoUnlockOutcome::*};
         let id = self.conn_id;
         let epoch = self.initial_epoch;
-        let _lifecycle_guard = lock_auto_unlock_lifecycle(&self.auto_unlock_lifecycle_lock);
+        let _lifecycle_guard = lock_auto_unlock_lifecycle(&AUTO_UNLOCK_LIFECYCLE_LOCK);
         if !live() || !still_owns_initial_epoch(id, epoch) {
             return None;
         }
@@ -1406,10 +1526,8 @@ pub struct Connection<'a> {
     pending_auto_unlock: Option<PendingAutoUnlock>,
     #[cfg(target_os = "macos")]
     auto_unlock_tasks: Arc<tokio::sync::Semaphore>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     disconnected: Arc<AtomicBool>,
-    #[cfg(target_os = "macos")]
-    auto_unlock_lifecycle_lock: Arc<Mutex<()>>,
     show_remote_cursor: bool,
     // by peer
     ip: String,
@@ -1729,10 +1847,8 @@ impl Connection<'_> {
             pending_auto_unlock: None,
             #[cfg(target_os = "macos")]
             auto_unlock_tasks: Arc::new(tokio::sync::Semaphore::new(1)),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", test))]
             disconnected: Arc::new(AtomicBool::new(false)),
-            #[cfg(target_os = "macos")]
-            auto_unlock_lifecycle_lock: Default::default(),
             show_remote_cursor: false,
             follow_remote_cursor: false,
             follow_remote_window: false,
@@ -2569,9 +2685,9 @@ impl Connection<'_> {
                         let guard_active = conn.authorized
                             && (conn.kapi_privacy_guard_active
                                 || crate::kapi_privacy_guard::is_privacy_guard_enabled());
-                        let lifecycle = conn.auto_unlock_lifecycle_lock.clone();
                         let need_fallback_lock = tokio::task::spawn_blocking(move || {
-                            let _lifecycle_guard = lock_auto_unlock_lifecycle(&lifecycle);
+                            let _lifecycle_guard =
+                                lock_auto_unlock_lifecycle(&AUTO_UNLOCK_LIFECYCLE_LOCK);
                             Self::macos_close_privacy_serialized(
                                 id,
                                 &sk,
@@ -2639,9 +2755,9 @@ impl Connection<'_> {
                     let actor_id = conn.kapi_actor_user_id.clone();
                     let actor_scope = conn.kapi_ticket_scope.clone();
                     let authorized = conn.authorized;
-                    let lifecycle = conn.auto_unlock_lifecycle_lock.clone();
                     let need_fallback_lock = tokio::task::spawn_blocking(move || {
-                        let _lifecycle_guard = lock_auto_unlock_lifecycle(&lifecycle);
+                        let _lifecycle_guard =
+                            lock_auto_unlock_lifecycle(&AUTO_UNLOCK_LIFECYCLE_LOCK);
                         Self::macos_close_privacy_serialized(
                             id,
                             &sk,
@@ -2896,6 +3012,20 @@ impl Connection<'_> {
             }
             _ => {}
         }
+        #[cfg(target_os = "macos")]
+        let peer_info_seq = if msg.has_peer_info() {
+            let seq = self
+                .inner
+                .video_queue
+                .as_ref()
+                .map_or(0, VideoOutboundSender::take_peer_info_seq);
+            if !self.retina.prepare_peer_info(&mut msg, seq) {
+                return true;
+            }
+            seq
+        } else {
+            0
+        };
         if let Err(err) = self.stream.send(&*msg).await {
             self.on_close(&err.to_string(), false).await;
             return false;
@@ -2903,11 +3033,11 @@ impl Connection<'_> {
         if let Some(message::Union::PeerInfo(_pi)) = &msg.union {
             #[cfg(target_os = "macos")]
             {
-                let queue = self.inner.video_queue.as_ref();
-                let seq = queue.map_or(0, VideoOutboundSender::take_peer_info_seq);
-                let changed = self.retina.set_displays_with_seq(&_pi.displays, seq);
-                if let Some(queue) = queue {
-                    queue.flush_stale_frames(&changed, seq);
+                let changed = self
+                    .retina
+                    .set_displays_with_seq(&_pi.displays, peer_info_seq);
+                if let Some(queue) = &self.inner.video_queue {
+                    queue.flush_stale_frames(&changed, peer_info_seq);
                 }
                 for idx in changed {
                     self.force_refresh_video_display(Some(idx));
@@ -3690,6 +3820,8 @@ impl Connection<'_> {
                     auth_conn_type,
                     self.session_key(),
                     self.tx_from_authed.clone(),
+                    #[cfg(any(target_os = "macos", test))]
+                    self.disconnected.clone(),
                     self.lr.clone(),
                     self.kapi_join_mode,
                     Some(actor_id.clone()),
@@ -3878,6 +4010,8 @@ impl Connection<'_> {
                     auth_conn_type,
                     self.session_key(),
                     self.tx_from_authed.clone(),
+                    #[cfg(any(target_os = "macos", test))]
+                    self.disconnected.clone(),
                     self.lr.clone(),
                     self.kapi_join_mode,
                     self.kapi_actor_user_id.clone(),
@@ -4032,6 +4166,8 @@ impl Connection<'_> {
                     auth_conn_type,
                     self.session_key(),
                     self.tx_from_authed.clone(),
+                    #[cfg(any(target_os = "macos", test))]
+                    self.disconnected.clone(),
                     self.lr.clone(),
                     self.kapi_join_mode,
                     self.kapi_actor_user_id.clone(),
@@ -4788,7 +4924,6 @@ impl Connection<'_> {
                     self.pending_auto_unlock = Some(PendingAutoUnlock {
                         conn_id,
                         disconnected: self.disconnected.clone(),
-                        auto_unlock_lifecycle_lock: self.auto_unlock_lifecycle_lock.clone(),
                         initial_epoch,
                         already_auto_unlocked,
                         session_key: self.session_key(),
@@ -5626,7 +5761,13 @@ impl Connection<'_> {
     fn send_to_cm(&mut self, data: ipc::Data) {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if matches!(data, ipc::Data::Close | ipc::Data::Disconnected) {
-            self.start_cm_ipc_para.lock().unwrap().closed = true;
+            // Publish the terminal message and the closed flag together to the IPC pump.
+            let mut state = self.start_cm_ipc_para.lock().unwrap();
+            state.closed = true;
+            if state.active {
+                self.tx_to_cm.send(data).ok();
+            }
+            return;
         }
         // Keep both IPC endpoints alive, without accumulating messages for an absent UI.
         #[cfg(target_os = "macos")]
@@ -5662,9 +5803,13 @@ impl Connection<'_> {
     fn send_fs(&mut self, data: ipc::FS) {
         #[cfg(target_os = "macos")]
         {
-            if self.unattended_fs.is_none() && !self.cm_ui_requested {
-                let replies = self.start_cm_ipc_para.lock().unwrap().tx_from_cm.clone();
-                self.unattended_fs = Some(unattended_fs::Worker::start(replies));
+            if self.unattended_fs.is_none() {
+                let state = self.start_cm_ipc_para.lock().unwrap();
+                if should_use_unattended_fs(false, &state) {
+                    let replies = state.tx_from_cm.clone();
+                    drop(state);
+                    self.unattended_fs = Some(unattended_fs::Worker::start(replies));
+                }
             }
             if let Some(worker) = &self.unattended_fs {
                 return worker.send_fs(data);
@@ -6158,7 +6303,7 @@ impl Connection<'_> {
                 #[cfg(windows)]
                 let tx_from_cm_clone = p.tx_from_cm.clone();
                 let mount_grace = Duration::from_millis(1200);
-                let connection = connect_cm(&CM_READY_BARRIER, mount_grace).await;
+                let connection = connect_cm(&CM_READY_BARRIER).await;
                 if let Err(err) = start_ipc(p, connection, mount_grace, &CM_READY_BARRIER).await {
                     hbb_common::throttled_log!(
                         Duration::from_secs(60),
@@ -8851,17 +8996,20 @@ impl Connection<'_> {
     ) -> bool {
         crate::kapi_privacy_guard::run_serialized_with_auto_unlock(|| {
             let cur_epoch = crate::kapi_privacy_guard::current_privacy_mode_epoch();
-            let other_owns_now = || -> bool {
-                privacy_mode::get_privacy_mode_conn_id().map_or(false, |id| {
-                    id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID && id != conn_id
-                })
-            };
             let was_auto_unlocked = auto_unlocked_hint
                 || crate::kapi_privacy_guard::is_session_auto_unlocked(conn_id)
                 || (cur_epoch != 0
-                    && !other_owns_now()
+                    && !other_live_privacy_owner(conn_id)
                     && (crate::kapi_privacy_guard::is_epoch_auto_unlocked(cur_epoch)
                         || crate::kapi_privacy_guard::epoch_has_submitted_auto_unlock(cur_epoch)));
+            let propagate_to_live_owner = || {
+                other_live_privacy_owner(conn_id)
+                    && privacy_mode::propagate_auto_unlocked_to_other_privacy_owner(
+                        conn_id,
+                        was_auto_unlocked,
+                    )
+                    && other_live_privacy_owner(conn_id)
+            };
             let handoff_to_newer = || -> bool {
                 let owns_now = privacy_mode::get_privacy_mode_conn_id() == Some(conn_id);
                 if owns_now {
@@ -8929,11 +9077,14 @@ impl Connection<'_> {
             if handoff_to_newer() {
                 return false;
             }
-            if privacy_mode::propagate_auto_unlocked_to_other_privacy_owner(
-                conn_id,
-                was_auto_unlocked,
-            ) {
+            if propagate_to_live_owner() {
                 return false;
+            }
+            if cur_epoch != 0 && UNCONFIRMED_RELOCK_EPOCH.load(Ordering::Acquire) == cur_epoch {
+                if !crate::kapi_privacy_guard::is_screen_locked_fast() {
+                    return true;
+                }
+                UNCONFIRMED_RELOCK_EPOCH.store(0, Ordering::Release);
             }
             let lock_for_privacy = crate::kapi_privacy_guard::is_privacy_lock_on_exit_enabled();
             if !lock_required && (!lock_for_privacy || (!guard_active && !was_auto_unlocked)) {
@@ -8951,10 +9102,7 @@ impl Connection<'_> {
                     if handoff_to_newer() {
                         return false;
                     }
-                    if privacy_mode::propagate_auto_unlocked_to_other_privacy_owner(
-                        conn_id,
-                        was_auto_unlocked,
-                    ) {
+                    if propagate_to_live_owner() {
                         return false;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -8975,33 +9123,29 @@ impl Connection<'_> {
                     if handoff_to_newer() {
                         return false;
                     }
-                    if privacy_mode::propagate_auto_unlocked_to_other_privacy_owner(
-                        conn_id,
-                        was_auto_unlocked,
-                    ) {
+                    if propagate_to_live_owner() {
                         return false;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                if !locked_confirmed {
-                    log::error!(
-                        "#{} Screen lock still unconfirmed after native + CGSession fallback",
-                        conn_id
-                    );
                 }
             }
             if handoff_to_newer() {
                 return false;
             }
-            if privacy_mode::propagate_auto_unlocked_to_other_privacy_owner(
-                conn_id,
-                was_auto_unlocked,
-            ) {
+            if propagate_to_live_owner() {
                 return false;
             }
-            crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
-            privacy_mode::macos::turn_off_before_lock(conn_id);
-            !locked_confirmed
+            if !locked_confirmed {
+                UNCONFIRMED_RELOCK_EPOCH.store(cur_epoch, Ordering::Release);
+                log::error!(
+                    "#{} Screen lock unconfirmed after native and CGSession attempts. Keeping privacy shield latched",
+                    conn_id
+                );
+            }
+            finalize_relock_shield(locked_confirmed, || {
+                crate::kapi_privacy_guard::clear_session_auto_unlocked(conn_id);
+                privacy_mode::macos::turn_off_before_lock(conn_id);
+            })
         })
     }
 
@@ -9114,9 +9258,7 @@ impl Connection<'_> {
                 handed_off = true;
             }
         }
-        let other_owns_privacy = privacy_mode::get_privacy_mode_conn_id().map_or(false, |id| {
-            id != privacy_mode::INVALID_PRIVACY_MODE_CONN_ID && id != self.inner.id()
-        });
+        let other_owns_privacy = other_live_privacy_owner(self.inner.id());
         let privacy_lock_on_exit = crate::kapi_privacy_guard::is_privacy_lock_on_exit_enabled();
         let has_live_takeover_successor = raii::AuthedConnID::has_kapi_takeover_successor(
             self.inner.id(),
@@ -9149,9 +9291,8 @@ impl Connection<'_> {
                 let actor_id = self.kapi_actor_user_id.clone();
                 let actor_scope = self.kapi_ticket_scope.clone();
                 let guard_active = effective_guard_active;
-                let lifecycle = self.auto_unlock_lifecycle_lock.clone();
                 let need_fallback_lock = tokio::task::spawn_blocking(move || {
-                    let _lifecycle_guard = lock_auto_unlock_lifecycle(&lifecycle);
+                    let _lifecycle_guard = lock_auto_unlock_lifecycle(&AUTO_UNLOCK_LIFECYCLE_LOCK);
                     Self::macos_close_privacy_serialized(
                         conn_id,
                         &session_key,
@@ -9198,9 +9339,9 @@ impl Connection<'_> {
                         let actor_scope = self.kapi_ticket_scope.clone();
                         let guard_active = self.authorized && effective_guard_active;
                         let auto_unlocked_auth = self.authorized && auto_unlocked;
-                        let lifecycle = self.auto_unlock_lifecycle_lock.clone();
                         let need_fallback_lock = tokio::task::spawn_blocking(move || {
-                            let _lifecycle_guard = lock_auto_unlock_lifecycle(&lifecycle);
+                            let _lifecycle_guard =
+                                lock_auto_unlock_lifecycle(&AUTO_UNLOCK_LIFECYCLE_LOCK);
                             Self::macos_close_privacy_serialized(
                                 conn_id,
                                 &session_key,
@@ -9573,28 +9714,32 @@ impl Connection<'_> {
 
     #[inline]
     async fn send(&mut self, msg: Message) {
+        // A newer switch may queue while this direct login or MessageQuery write is blocked.
+        #[cfg(target_os = "macos")]
+        let pre_send_seq = self
+            .inner
+            .video_queue
+            .as_ref()
+            .map_or(0, |queue| queue.stamp_direct_geometry(&msg));
         let result = self.stream.send(&msg).await;
-        // Login, MessageQuery and explicit display switches can bypass the video queue.
         #[cfg(target_os = "macos")]
         if result.is_ok() {
             match &msg.union {
                 Some(message::Union::LoginResponse(res)) if self.is_remote() => {
                     if let Some(login_response::Union::PeerInfo(pi)) = &res.union {
-                        let queue = self.inner.video_queue.as_ref();
-                        let seq = queue.map_or(0, VideoOutboundSender::next_geometry_seq);
-                        let changed = self.retina.set_displays_with_seq(&pi.displays, seq);
-                        if let Some(queue) = queue {
-                            queue.flush_stale_frames(&changed, seq);
+                        let changed = self
+                            .retina
+                            .set_displays_with_seq(&pi.displays, pre_send_seq);
+                        if let Some(queue) = &self.inner.video_queue {
+                            queue.flush_stale_frames(&changed, pre_send_seq);
                         }
                     }
                 }
                 Some(message::Union::Misc(m)) => {
                     if let Some(misc::Union::SwitchDisplay(sd)) = &m.union {
-                        let queue = self.inner.video_queue.as_ref();
-                        let seq = queue.map_or(0, VideoOutboundSender::next_geometry_seq);
-                        self.retina.on_switch_display(sd, seq);
-                        if let Some(queue) = queue {
-                            queue.drop_older_switch_display(sd.display as usize, seq);
+                        self.retina.on_switch_display(sd, pre_send_seq);
+                        if let Some(queue) = &self.inner.video_queue {
+                            queue.drop_older_switch_display(sd.display as usize, pre_send_seq);
                         }
                     }
                 }
@@ -10484,8 +10629,10 @@ where
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn connect_cm(
     barrier: &Mutex<CmReadyBarrier>,
-    mount_grace: Duration,
-) -> ResultType<(ipc::ConnectionTmpl<ipc::ConnClient>, bool)> {
+) -> ResultType<(
+    ipc::ConnectionTmpl<ipc::ConnClient>,
+    Option<ColdSpawnGuard<'_>>,
+)> {
     loop {
         if !crate::platform::is_prelogin() {
             break;
@@ -10493,18 +10640,15 @@ async fn connect_cm(
         sleep(1.).await;
     }
     if let Ok(stream) = crate::ipc::connect(1000, "_cm").await {
-        return Ok((stream, false));
+        return Ok((stream, None));
     }
+    let spawn = ColdSpawnGuard::new(barrier);
     {
         let args = vec!["--cm"];
         let run_done;
         if crate::platform::is_root() {
             let mut res = Ok(None);
             for _ in 0..10 {
-                barrier
-                    .lock()
-                    .unwrap()
-                    .on_cold_spawn(Instant::now(), mount_grace);
                 #[cfg(not(any(target_os = "linux")))]
                 {
                     log::debug!("Start cm");
@@ -10530,10 +10674,6 @@ async fn connect_cm(
         }
         if !run_done {
             log::debug!("Start cm");
-            barrier
-                .lock()
-                .unwrap()
-                .on_cold_spawn(Instant::now(), mount_grace);
             super::CHILD_PROCESS
                 .lock()
                 .unwrap()
@@ -10542,7 +10682,7 @@ async fn connect_cm(
         for _ in 0..20 {
             sleep(0.3).await;
             if let Ok(stream) = crate::ipc::connect(1000, "_cm").await {
-                return Ok((stream, true));
+                return Ok((stream, Some(spawn)));
             }
         }
     }
@@ -10554,6 +10694,7 @@ async fn connect_cm(
 enum CmUiBoot {
     #[default]
     Ready,
+    Spawning,
     AwaitingPid(Instant),
     Mounting(Instant),
 }
@@ -10562,6 +10703,7 @@ enum CmUiBoot {
 impl CmUiBoot {
     async fn wait(self) {
         match self {
+            Self::Spawning => std::future::pending().await,
             Self::AwaitingPid(deadline) | Self::Mounting(deadline) => {
                 time::sleep_until(deadline).await
             }
@@ -10574,6 +10716,7 @@ impl CmUiBoot {
 #[derive(Default)]
 struct CmReadyBarrier {
     boot: CmUiBoot,
+    active_spawners: usize,
     known_pid: Option<u32>,
     changed: Arc<Notify>,
 }
@@ -10581,6 +10724,25 @@ struct CmReadyBarrier {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 lazy_static::lazy_static! {
     static ref CM_READY_BARRIER: Mutex<CmReadyBarrier> = Default::default();
+}
+
+// Keep Spawning visible until the socket is registered, including across connect_cm's return.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+struct ColdSpawnGuard<'a>(&'a Mutex<CmReadyBarrier>);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl<'a> ColdSpawnGuard<'a> {
+    fn new(barrier: &'a Mutex<CmReadyBarrier>) -> Self {
+        barrier.lock().unwrap().on_cold_spawn();
+        Self(barrier)
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl Drop for ColdSpawnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().on_cold_spawn_finished();
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -10594,45 +10756,68 @@ impl CmReadyBarrier {
         }
     }
 
-    fn on_cold_spawn(&mut self, now: Instant, grace: Duration) {
-        self.known_pid = None;
-        self.boot = CmUiBoot::AwaitingPid(now + Duration::from_secs(2).max(grace));
-        self.changed.notify_waiters();
+    fn on_cold_spawn(&mut self) {
+        self.active_spawners += 1;
+        if self.known_pid.is_none() || matches!(self.current_state(Instant::now()), CmUiBoot::Ready)
+        {
+            self.known_pid = None;
+            self.boot = CmUiBoot::Spawning;
+            self.changed.notify_waiters();
+        }
+    }
+
+    fn on_cold_spawn_finished(&mut self) {
+        self.active_spawners = self.active_spawners.saturating_sub(1);
+        if self.active_spawners == 0 && matches!(self.boot, CmUiBoot::Spawning) {
+            self.boot = CmUiBoot::Ready;
+            self.changed.notify_waiters();
+        }
+    }
+
+    fn on_connected(&mut self, cold: bool, now: Instant, grace: Duration) {
+        // The first socket can belong to a sibling that found the new CM already listening.
+        if matches!(self.boot, CmUiBoot::Spawning)
+            || (cold
+                && self.known_pid.is_none()
+                && matches!(self.current_state(now), CmUiBoot::Ready))
+        {
+            self.boot = CmUiBoot::AwaitingPid(now + Duration::from_secs(2).max(grace));
+            self.changed.notify_waiters();
+        }
     }
 
     fn on_cm_pid(&mut self, pid: u32, now: Instant, grace: Duration) {
-        if self.known_pid == Some(pid) || matches!(self.current_state(now), CmUiBoot::Ready) {
+        if self.known_pid == Some(pid) {
             return;
         }
         self.known_pid = Some(pid);
-        self.boot = CmUiBoot::Mounting(now + grace);
-        self.changed.notify_waiters();
+        if matches!(
+            self.current_state(now),
+            CmUiBoot::Spawning | CmUiBoot::AwaitingPid(_)
+        ) {
+            self.boot = CmUiBoot::Mounting(now + grace);
+            self.changed.notify_waiters();
+        }
     }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn start_ipc<T>(
     mut params: StartCmIpcPara,
-    connection: ResultType<(ipc::ConnectionTmpl<T>, bool)>,
+    connection: ResultType<(ipc::ConnectionTmpl<T>, Option<ColdSpawnGuard<'_>>)>,
     mount_grace: Duration,
     barrier: &Mutex<CmReadyBarrier>,
 ) -> ResultType<()>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let (mut stream, cold) = connection?;
+    let (mut stream, spawn) = connection?;
     let changed = {
         let mut shared = barrier.lock().unwrap();
-        let now = Instant::now();
-        // Another connection may already have received the PID while we were connecting.
-        if cold
-            && shared.known_pid.is_none()
-            && matches!(shared.current_state(now), CmUiBoot::Ready)
-        {
-            shared.on_cold_spawn(now, mount_grace);
-        }
+        shared.on_connected(spawn.is_some(), Instant::now(), mount_grace);
         shared.changed.clone()
     };
+    drop(spawn);
     let StartCmIpcPara {
         slot,
         rx_to_cm,
@@ -10640,13 +10825,29 @@ where
         buffered_ui,
     } = &mut params;
     let rx_to_cm = rx_to_cm.as_mut().context("missing CM receiver")?;
-    let initial_login = slot.lock().unwrap().login_to_send(true);
+    let initial_login = {
+        let mut state = slot.lock().unwrap();
+        if state.closed {
+            return Ok(());
+        }
+        state.connected = true;
+        state.login_to_send(true)
+    };
     if let Some(login) = initial_login {
         stream.send(&login).await?;
     }
     #[cfg(target_os = "macos")]
     let mut cm_pid_guard = CmPidExclusionGuard::new();
     loop {
+        if slot.lock().unwrap().closed {
+            while let Ok(data) = rx_to_cm.try_recv() {
+                if matches!(data, Data::Close | Data::Disconnected) {
+                    stream.send(&data).await?;
+                    break;
+                }
+            }
+            return Ok(());
+        }
         // Register before sampling the shared deadline. A sibling's CmPid may shorten
         // the fallback timeout or extend it past our original deadline.
         let notified = changed.notified();
@@ -10706,16 +10907,6 @@ where
                     _ => {}
                 }
             }
-            _ = &mut notified, if !buffered_ui.is_empty() => {}
-            _ = boot.wait(), if !buffered_ui.is_empty() => {
-                if matches!(barrier.lock().unwrap().current_state(Instant::now()), CmUiBoot::Ready) {
-                    if let Some(event) = buffered_ui.front() {
-                        // Keep ownership through the write so an early EOF can retry this event.
-                        stream.send(event).await?;
-                        buffered_ui.pop_front();
-                    }
-                }
-            }
             res = rx_to_cm.recv() => {
                 let Some(data) = res else {
                     slot.lock().unwrap().closed = true;
@@ -10742,6 +10933,19 @@ where
                         stream.send_raw(data).await?;
                     }
                     _ => stream.send(&data).await?,
+                }
+            }
+            _ = &mut notified, if !buffered_ui.is_empty() => {}
+            _ = boot.wait(), if !buffered_ui.is_empty() => {
+                if matches!(barrier.lock().unwrap().current_state(Instant::now()), CmUiBoot::Ready) {
+                    if let Some(event) = buffered_ui.front() {
+                        if slot.lock().unwrap().closed {
+                            return Ok(());
+                        }
+                        // Keep ownership through the write so an early EOF can retry this event.
+                        stream.send(event).await?;
+                        buffered_ui.pop_front();
+                    }
                 }
             }
         }
@@ -11054,19 +11258,52 @@ struct Retina {
 
 #[cfg(target_os = "macos")]
 impl Retina {
+    // None means every display is current. Only allocate when a direct reply overtook the queue.
+    fn reconcile_peer_info(&self, displays: &[DisplayInfo], seq: u64) -> Option<Vec<DisplayInfo>> {
+        if seq < self.last_peer_info_seq {
+            return Some(self.displays.clone());
+        }
+        let mut patched = None;
+        for (idx, current) in self.displays.iter().enumerate() {
+            if seq < self.min_geometry_seq(idx) {
+                let result = patched.get_or_insert_with(|| displays.to_vec());
+                if idx >= result.len() {
+                    // A stale removal must not shift a newer display to another index.
+                    result.extend_from_slice(&self.displays[result.len()..=idx]);
+                } else {
+                    result[idx] = current.clone();
+                }
+            }
+        }
+        patched
+    }
+
+    fn prepare_peer_info(&self, msg: &mut Arc<Message>, seq: u64) -> bool {
+        if let Some(displays) = self.reconcile_peer_info(&msg.peer_info().displays, seq) {
+            if displays == self.displays {
+                return false;
+            }
+            Arc::make_mut(msg).mut_peer_info().displays = displays;
+        }
+        true
+    }
+
     #[inline]
     fn set_displays_with_seq(&mut self, displays: &[DisplayInfo], seq: u64) -> Vec<usize> {
-        let changed: Vec<_> = (0..self.displays.len().max(displays.len()))
-            .filter(|&idx| self.displays.get(idx) != displays.get(idx))
+        let reconciled = self.reconcile_peer_info(displays, seq);
+        let next = reconciled.as_deref().unwrap_or(displays);
+        let changed: Vec<_> = (0..self.displays.len().max(next.len()))
+            .filter(|&idx| self.displays.get(idx) != next.get(idx))
             .collect();
         self.last_peer_info_seq = self.last_peer_info_seq.max(seq);
         if changed.is_empty() {
             return changed;
         }
-        self.displays = displays.to_vec();
+        self.displays = reconciled.unwrap_or_else(|| displays.to_vec());
         // Rounding each capture axis to an even number makes width/scale insufficient
         // to recover the logical height. Snapshot the actual bounds off the input path.
-        self.logical_sizes = displays
+        self.logical_sizes = self
+            .displays
             .iter()
             .map(|d| {
                 d.name
@@ -11227,8 +11464,42 @@ pub fn notify_privacy_mode_exited_locally(
     }
 }
 
+// Privacy handoffs also iterate this registry from privacy_mode under the privacy
+// lock. Filter there too, without removing the row before its RAII cleanup.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub struct AuthedConnections(Vec<AuthedConn>);
+
+#[cfg(any(target_os = "macos", test))]
+impl AuthedConnections {
+    pub fn iter(
+        &self,
+    ) -> std::iter::Filter<std::slice::Iter<'_, AuthedConn>, fn(&&AuthedConn) -> bool> {
+        self.0.iter().filter(|c| {
+            c.conn_type != AuthConnType::Remote || !c.disconnected.load(Ordering::Acquire)
+        })
+    }
+
+    pub(crate) fn push(&mut self, conn: AuthedConn) {
+        self.0.push(conn);
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&AuthedConn) -> bool) {
+        self.0.retain(keep);
+    }
+
+    fn len(&self) -> usize {
+        self.iter().count()
+    }
+}
+
+#[cfg(not(any(target_os = "macos", test)))]
+pub type AuthedConnections = Vec<AuthedConn>;
+
 pub struct AuthedConn {
     pub conn_id: i32,
+    #[cfg(any(target_os = "macos", test))]
+    disconnected: Arc<AtomicBool>,
     pub conn_type: AuthConnType,
     pub session_key: SessionKey,
     pub sender: mpsc::UnboundedSender<Data>,
@@ -11475,6 +11746,10 @@ mod raii {
 
     impl AuthedConnID {
         pub(super) fn is_newer_session_remote(c: &AuthedConn, id: i32, key: &SessionKey) -> bool {
+            #[cfg(any(target_os = "macos", test))]
+            if c.disconnected.load(Ordering::Acquire) {
+                return false;
+            }
             c.conn_id > id && c.conn_type == AuthConnType::Remote && &c.session_key == key
         }
 
@@ -11626,6 +11901,7 @@ mod raii {
             conn_type: AuthConnType,
             session_key: SessionKey,
             sender: mpsc::UnboundedSender<Data>,
+            #[cfg(any(target_os = "macos", test))] disconnected: Arc<AtomicBool>,
             lr: LoginRequest,
             kapi_join_mode: crate::kapi_takeover::JoinMode,
             kapi_actor_user_id: Option<String>,
@@ -11654,6 +11930,8 @@ mod raii {
                 conn_type,
                 session_key,
                 sender,
+                #[cfg(any(target_os = "macos", test))]
+                disconnected,
                 printer,
                 kapi_actor_user_id,
                 kapi_actor_username,
@@ -11693,6 +11971,7 @@ mod raii {
             conn_type: AuthConnType,
             session_key: SessionKey,
             sender: mpsc::UnboundedSender<Data>,
+            #[cfg(any(target_os = "macos", test))] disconnected: Arc<AtomicBool>,
             lr: LoginRequest,
             kapi_join_mode: crate::kapi_takeover::JoinMode,
             kapi_actor_user_id: Option<String>,
@@ -11705,6 +11984,8 @@ mod raii {
                 conn_type,
                 session_key,
                 sender,
+                #[cfg(any(target_os = "macos", test))]
+                disconnected,
                 lr,
                 kapi_join_mode,
                 kapi_actor_user_id,
@@ -12133,6 +12414,47 @@ mod test {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn overflow_of_a_replacement_cancels_the_active_partial_write() {
+        use ipc::FS;
+        let dir = std::env::temp_dir().join(format!("kapidesk-partial-{}", uuid::Uuid::new_v4()));
+        let (replies, mut rx) = mpsc::unbounded_channel();
+        let worker = unattended_fs::Worker::start(replies);
+        let [start, block, done] = write_commands(&dir, "old", b"partial");
+        worker.send_fs(start);
+        worker.send_fs(block);
+        worker.send_fs(FS::ReadDir {
+            dir: fs::get_string(&dir),
+            include_hidden: true,
+        });
+        assert!(file_reply(&mut rx).await.file_response().has_dir());
+        assert!(dir.join("old.download").is_file());
+
+        for id in 0..7 {
+            worker.send_fs(FS::CancelRead { id, conn_id: 44 });
+        }
+        let [replacement, _, _] = write_commands(&dir, "new", b"replacement");
+        worker.send_fs(replacement);
+        worker.send_fs(FS::CheckDigest {
+            id: 7,
+            file_num: 0,
+            file_size: 11,
+            last_modified: 1,
+            is_upload: true,
+            is_resume: false,
+        });
+        worker.send_fs(done);
+        for expected in ["File transfer queue is full", "Missing write job"] {
+            let reply = file_reply(&mut rx).await;
+            let error = reply.file_response().error();
+            assert_eq!((error.id, error.error.as_str()), (7, expected));
+        }
+        assert!(!dir.join("old").exists() && !dir.join("old.download").exists());
+        assert!(!dir.join("old.digest").exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn unattended_digest_overflow_purges_queued_new_write_before_retry() {
         use ipc::FS;
         let dir = std::env::temp_dir().join(format!("kapidesk-overflow-{}", uuid::Uuid::new_v4()));
@@ -12547,6 +12869,110 @@ mod test {
             retina.set_displays_with_seq(&[unchanged], switch_seq + 1),
             [1]
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn switch_queued_during_direct_write_survives_completion() {
+        let (tx, mut rx) = OutboundVideoQueue::channel();
+        let mut retina = Retina::default();
+        retina.set_displays_with_seq(
+            &[DisplayInfo {
+                width: 2560,
+                height: 1440,
+                scale: 1.0,
+                ..Default::default()
+            }],
+            0,
+        );
+        let direct = SwitchDisplay {
+            width: 1600,
+            height: 900,
+            ..Default::default()
+        };
+        let newer = SwitchDisplay {
+            width: 5120,
+            height: 2880,
+            ..Default::default()
+        };
+        let seq = tx.stamp_direct_geometry(&misc_msg(|m| m.set_switch_display(direct.clone())));
+        assert_eq!(seq, 1);
+        // The video service enqueues a switch before the direct socket write completes.
+        tx.push(
+            74,
+            Arc::new(misc_msg(|m| m.set_switch_display(newer.clone()))),
+        );
+        retina.on_switch_display(&direct, seq);
+        tx.drop_older_switch_display(0, seq);
+        let (_, queued, queued_seq) = rx.try_recv().unwrap();
+        assert_eq!(queued_seq, 2);
+        assert_eq!(queued.misc().switch_display(), &newer);
+        assert!(!retina.is_stale_switch_display(0, queued_seq));
+        retina.on_switch_display(&newer, queued_seq);
+        assert_eq!(
+            (retina.displays[0].width, retina.displays[0].height),
+            (5120, 2880)
+        );
+        let mut login = LoginResponse::new();
+        login.set_peer_info(PeerInfo::new());
+        assert_eq!(
+            tx.stamp_direct_geometry(&msg(|m| m.set_login_response(login))),
+            3
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn overtaken_peer_info_preserves_newer_geometry_on_wire_and_in_retina() {
+        let display = |width, height| DisplayInfo {
+            width,
+            height,
+            scale: width as f64 / 2560.,
+            ..Default::default()
+        };
+        for mixed in [false, true] {
+            let (tx, _rx) = OutboundVideoQueue::channel();
+            let (control, mut receiver) = mpsc::unbounded_channel();
+            let mut retina = Retina::default();
+            let mut old = vec![display(1600, 900)];
+            if mixed {
+                old.push(display(2560, 1440));
+            }
+            retina.set_displays_with_seq(&old, tx.next_geometry_seq());
+            if mixed {
+                old[1] = display(1280, 720);
+            }
+            let original = Arc::new(msg(|m| {
+                m.set_peer_info(PeerInfo {
+                    displays: old.clone(),
+                    ..Default::default()
+                })
+            }));
+            tx.send_peer_info(&control, original.clone());
+            let direct = SwitchDisplay {
+                width: 5120,
+                height: 2880,
+                ..Default::default()
+            };
+            retina.on_switch_display(&direct, tx.next_geometry_seq());
+            let (_, mut wire) = receiver.try_recv().unwrap();
+            let seq = tx.take_peer_info_seq();
+            assert_eq!(seq, 2);
+            assert_eq!(retina.prepare_peer_info(&mut wire, seq), mixed);
+            if mixed {
+                assert_eq!(
+                    wire.peer_info().displays,
+                    [display(5120, 2880), display(1280, 720)]
+                );
+                assert_eq!(original.peer_info().displays, old);
+                assert_eq!(
+                    retina.set_displays_with_seq(&wire.peer_info().displays, seq),
+                    [1]
+                );
+            }
+            assert!(retina.set_displays_with_seq(&old, seq).is_empty());
+            assert_eq!(retina.displays[0], display(5120, 2880));
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -12993,15 +13419,183 @@ mod test {
         let (host, cm) = tokio::io::duplex(4096);
         let barrier = barrier.clone();
         let task = tokio::spawn(async move {
+            let spawn = cold.then(|| ColdSpawnGuard::new(&barrier));
             start_ipc(
                 params,
-                Ok((ipc::ConnectionTmpl::new(host), cold)),
+                Ok((ipc::ConnectionTmpl::new(host), spawn)),
                 grace,
                 &barrier,
             )
             .await
         });
         (ipc::ConnectionTmpl::new(cm), task)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn failed_interactive_cm_launch_still_serves_file_transfers() {
+        let (slot, tx, mut rx) = cm_slot(false);
+        let barrier = Arc::default();
+        let grace = Duration::from_millis(20);
+        let params = StartCmIpcPara::take(&slot).unwrap();
+        let failed = Err(hbb_common::anyhow::anyhow!("CM not listening"));
+        assert!(
+            start_ipc::<tokio::io::DuplexStream>(params, failed, grace, &barrier)
+                .await
+                .is_err()
+        );
+
+        let replies = {
+            let mut state = slot.lock().unwrap();
+            let mut login = cm_login(true);
+            if let Data::Login {
+                is_file_transfer, ..
+            } = &mut login
+            {
+                *is_file_transfer = true;
+            }
+            state.queue_login(&tx, login);
+            assert!(should_use_unattended_fs(false, &state));
+            state.tx_from_cm.clone()
+        };
+        let worker = unattended_fs::Worker::start(replies);
+        let dir = env!("CARGO_MANIFEST_DIR").to_owned();
+        worker.send_fs(ipc::FS::ReadDir {
+            dir: dir.clone(),
+            include_hidden: false,
+        });
+        let reply = file_reply(&mut rx).await;
+        let listing = reply.file_response().dir();
+        assert_eq!(listing.path, dir);
+        assert!(listing
+            .entries
+            .iter()
+            .any(|entry| entry.name == "Cargo.toml"));
+
+        let (mut cm, task) = cm_socket(&slot, false, grace, &barrier);
+        assert!(matches!(
+            cm.next().await.unwrap(),
+            Some(Data::Login {
+                is_file_transfer: true,
+                ..
+            })
+        ));
+        assert!(!should_use_unattended_fs(false, &slot.lock().unwrap()));
+        assert!(should_use_unattended_fs(true, &slot.lock().unwrap()));
+        drop(cm);
+        assert!(task.await.unwrap().is_err());
+        assert!(should_use_unattended_fs(false, &slot.lock().unwrap()));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test(start_paused = true)]
+    async fn closed_cm_slot_never_sends_saved_login_or_ui() {
+        let (slot, _tx, _rx) = cm_slot(true);
+        slot.lock()
+            .unwrap()
+            .retry_ui
+            .push_back(Data::VoiceCallIncoming);
+        let params = StartCmIpcPara::take(&slot).unwrap();
+        slot.lock().unwrap().closed = true;
+        let (host, peer) = tokio::io::duplex(4096);
+        start_ipc(
+            params,
+            Ok((ipc::ConnectionTmpl::new(host), None)),
+            Duration::from_millis(20),
+            &Mutex::default(),
+        )
+        .await
+        .unwrap();
+        assert!(ipc::ConnectionTmpl::new(peer).next().await.is_err());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test(start_paused = true)]
+    async fn cm_close_wins_over_a_simultaneously_ready_mount_deadline() {
+        use hbb_common::futures::FutureExt;
+        for publish_closed in [false, true] {
+            let (slot, tx, _rx) = cm_slot(true);
+            let barrier = Mutex::default();
+            let grace = Duration::from_millis(20);
+            let (host, peer) = tokio::io::duplex(4096);
+            let mut cm = ipc::ConnectionTmpl::new(peer);
+            let spawn = ColdSpawnGuard::new(&barrier);
+            let mut pump = Box::pin(start_ipc(
+                StartCmIpcPara::take(&slot).unwrap(),
+                Ok((ipc::ConnectionTmpl::new(host), Some(spawn))),
+                grace,
+                &barrier,
+            ));
+            tx.send(Data::VoiceCallIncoming).unwrap();
+            tx.send(Data::ChatMessage {
+                text: "queued".into(),
+            })
+            .unwrap();
+            assert!(pump.as_mut().now_or_never().is_none());
+            assert!(matches!(cm.next().await.unwrap(), Some(Data::Login { .. })));
+            barrier.lock().unwrap().on_cm_pid(42, Instant::now(), grace);
+            assert!(pump.as_mut().now_or_never().is_none());
+
+            // Do not poll the pump until both the timer and the terminal message are ready.
+            time::advance(grace).await;
+            if publish_closed {
+                slot.lock().unwrap().closed = true;
+            }
+            tx.send(Data::Close).unwrap();
+            pump.await.unwrap();
+            assert!(matches!(cm.next().await.unwrap(), Some(Data::Close)));
+            assert!(cm.next().await.is_err());
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test(start_paused = true)]
+    async fn slow_cm_spawn_starts_the_pid_timeout_at_the_first_sibling_socket() {
+        let barrier = Arc::default();
+        let spawn = ColdSpawnGuard::new(&barrier);
+        time::advance(Duration::from_millis(2500)).await;
+        assert!(matches!(
+            barrier.lock().unwrap().current_state(Instant::now()),
+            CmUiBoot::Spawning
+        ));
+
+        let (slot, tx, _rx) = cm_slot(true);
+        let grace = Duration::from_millis(40);
+        let connected_at = Instant::now();
+        let (mut cm, task) = cm_socket(&slot, false, grace, &barrier);
+        tx.send(Data::ChatMessage {
+            text: "wait for mount".into(),
+        })
+        .unwrap();
+        assert!(matches!(cm.next().await.unwrap(), Some(Data::Login { .. })));
+        assert!(
+            matches!(barrier.lock().unwrap().current_state(Instant::now()),
+            CmUiBoot::AwaitingPid(deadline) if deadline == connected_at + Duration::from_secs(2))
+        );
+        drop(spawn);
+        assert!(time::timeout(grace, cm.next()).await.is_err());
+        let pid_at = Instant::now();
+        barrier.lock().unwrap().on_cm_pid(42, pid_at, grace);
+        assert!(time::timeout(grace / 2, cm.next()).await.is_err());
+        let event = time::timeout(grace, cm.next()).await.unwrap().unwrap();
+        assert!(matches!(event, Some(Data::ChatMessage { text }) if text == "wait for mount"));
+        assert!(Instant::now() >= pid_at + grace);
+        tx.send(Data::Close).unwrap();
+        task.await.unwrap().unwrap();
+
+        let failed = Mutex::default();
+        let first = ColdSpawnGuard::new(&failed);
+        let second = ColdSpawnGuard::new(&failed);
+        drop(first);
+        assert!(matches!(
+            failed.lock().unwrap().current_state(Instant::now()),
+            CmUiBoot::Spawning
+        ));
+        drop(second);
+        assert!(matches!(
+            failed.lock().unwrap().current_state(Instant::now()),
+            CmUiBoot::Ready
+        ));
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -13781,6 +14375,7 @@ mod test {
             conn_type,
             session_key,
             sender: mpsc::unbounded_channel().0,
+            disconnected: Default::default(),
             printer: false,
             kapi_actor_user_id: None,
             kapi_actor_username: String::new(),
@@ -13829,6 +14424,7 @@ mod test {
                         session_id: conn_id as u64,
                     },
                     sender: tx,
+                    disconnected: Default::default(),
                     printer: false,
                     kapi_actor_user_id: actor.map(|s| s.to_owned()),
                     kapi_actor_username: actor.unwrap_or("").to_owned(),
@@ -14113,6 +14709,7 @@ mod test {
             AuthConnType::Remote,
             key,
             tx,
+            Default::default(),
             login,
             mode,
             None,
@@ -14287,6 +14884,100 @@ mod test {
     }
 
     #[test]
+    fn disconnecting_successor_cannot_inherit_a_pending_relock() {
+        use crate::kapi_privacy_guard as guard;
+        let _takeover = TEST_TAKEOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b) = (93011, 93012);
+        let lifecycle = Mutex::new(());
+        let key = SessionKey {
+            peer_id: "peer".into(),
+            name: "controller".into(),
+            session_id: 11,
+        };
+        let register = |id| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let disconnected = Arc::new(AtomicBool::new(false));
+            let conn = raii::AuthedConnID::build_conn(
+                id,
+                AuthConnType::Remote,
+                key.clone(),
+                tx,
+                disconnected.clone(),
+                LoginRequest::new(),
+                crate::kapi_takeover::JoinMode::Takeover,
+                Some("actor".into()),
+                String::new(),
+                String::new(),
+                Some("owner".into()),
+            );
+            AUTHED_CONNS.lock().unwrap().push(conn);
+            (disconnected, rx)
+        };
+        let (closing_a, _a_rx) = register(a);
+        let (closing_b, _b_rx) = register(b);
+        let (started, closing) = std_mpsc::channel();
+        let relocked = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let worker = lock_auto_unlock_lifecycle(&lifecycle);
+            guard::mark_session_auto_unlocked(a);
+            mark_disconnected(&closing_a);
+            assert_eq!(
+                raii::AuthedConnID::transfer_auto_unlocked_to_latest_session_remote(a, &key, true),
+                Some(b)
+            );
+            assert!(guard::is_session_auto_unlocked(b));
+            scope.spawn(|| {
+                mark_disconnected(&closing_b);
+                started.send(lifecycle.try_lock().is_err()).unwrap();
+                let _cleanup = lock_auto_unlock_lifecycle(&lifecycle);
+                assert!(
+                    relocked.load(Ordering::Acquire),
+                    "B lifted the shield before A relocked"
+                );
+            });
+            assert!(closing.recv().unwrap());
+            assert!(!raii::AuthedConnID::is_conn_live_remote(b));
+            let transferred =
+                raii::AuthedConnID::transfer_auto_unlocked_to_latest_session_remote(a, &key, true)
+                    .or_else(|| {
+                        raii::AuthedConnID::transfer_auto_unlocked_to_kapi_takeover_successor(
+                            a,
+                            Some("actor"),
+                            Some("owner"),
+                            Some(b),
+                            true,
+                        )
+                    })
+                    .is_some();
+            assert!(!transferred);
+            assert!(!privacy_mode::transfer_auto_unlocked_to_any_other_live_remote(a, true));
+            assert!(submitted_unlock_requires_relock(a, transferred, &closing_a));
+            relocked.store(true, Ordering::Release);
+            drop(worker);
+        });
+        AUTHED_CONNS
+            .lock()
+            .unwrap()
+            .retain(|c| ![a, b].contains(&c.conn_id));
+        guard::clear_session_auto_unlocked(b);
+    }
+
+    #[test]
+    fn unconfirmed_relock_keeps_both_auto_unlock_latch_and_privacy_shield() {
+        for confirmed in [false, true] {
+            let (mut latched, mut shielded) = (true, true);
+            let needs_fallback = finalize_relock_shield(confirmed, || {
+                latched = false;
+                shielded = false;
+            });
+            assert_eq!(
+                (latched, shielded, needs_fallback),
+                (!confirmed, !confirmed, !confirmed)
+            );
+        }
+    }
+
+    #[test]
     fn auto_unlock_output_requires_a_live_remote_and_open_control_channel() {
         let _takeover = TEST_TAKEOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tasks = tokio::sync::Semaphore::new(1);
@@ -14344,6 +15035,7 @@ mod test {
                         session_id: conn_id as u64,
                     },
                     sender: tx,
+                    disconnected: Default::default(),
                     printer: false,
                     kapi_actor_user_id: actor.map(|s| s.to_owned()),
                     kapi_actor_username: actor.unwrap_or("").to_owned(),
