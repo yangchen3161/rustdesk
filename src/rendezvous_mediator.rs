@@ -37,6 +37,18 @@ use crate::{
     server::{check_zombie, new as new_server, ConnectionMeta, ServerPtr},
 };
 
+// Only kapidesk_headless declares the feature and needs this relative module path.
+#[allow(unknown_lints, unexpected_cfgs, unused_attributes)]
+#[path = "."]
+mod relay_transport {
+    #[cfg(not(feature = "headless"))]
+    pub(super) use crate::udp_relay;
+    #[cfg(feature = "headless")]
+    #[path = "udp_relay.rs"]
+    pub(super) mod udp_relay;
+}
+use relay_transport::udp_relay;
+
 type Message = RendezvousMessage;
 
 fn connection_meta(
@@ -308,6 +320,7 @@ pub struct RendezvousMediator {
 
 impl RendezvousMediator {
     pub fn restart() {
+        udp_relay::clear_probe_cache();
         SHOULD_EXIT.store(true, Ordering::SeqCst);
         MANUAL_RESTARTED.store(true, Ordering::SeqCst);
         MANUAL_RESTART_NOTIFY.notify_waiters();
@@ -456,6 +469,7 @@ impl RendezvousMediator {
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
         };
+        udp_relay::warm_probe_in_background(&rz.get_relay_server(String::new()), None);
 
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
         const MIN_REG_TIMEOUT: i64 = 3_000;
@@ -687,6 +701,7 @@ impl RendezvousMediator {
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
         };
+        udp_relay::warm_probe_in_background(&rz.get_relay_server(String::new()), None);
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
         let mut last_register_sent: Option<Instant> = None;
         let mut last_recv_msg = Instant::now();
@@ -799,12 +814,10 @@ impl RendezvousMediator {
             secure,
         );
 
-        // Dial hbbr and register the relay uuid in parallel with sending
-        // RelayResponse to hbbs so the host is already parked on hbbr when the
-        // controller connects, cutting a full host-side RTT on every relay leg.
         let host = self.host.clone();
         let uuid_for_resp = uuid.clone();
         let relay_server_for_resp = relay_server.clone();
+        let race_start = tokio::time::Instant::now();
         let send_resp_fut = async move {
             let mut socket = connect_tcp(&*host, CONNECT_TIMEOUT).await?;
             // A relay response carrying an answer carries this machine's ICE candidates with it, so
@@ -840,36 +853,46 @@ impl RendezvousMediator {
             Ok::<(), hbb_common::anyhow::Error>(())
         };
         let uuid_for_log = uuid.clone();
-        let dial_relay_fut = crate::connect_relay_stream(
-            relay_server,
-            uuid,
-            is_ipv4(&self.addr),
-        );
-        let (_, stream_res) = tokio::try_join!(
-            send_resp_fut,
-            async { Ok::<_, hbb_common::anyhow::Error>(dial_relay_fut.await) }
-        )?;
-        match stream_res {
-            Ok(stream) => {
-                if let Err(err) =
-                    crate::create_tcp_connection(server, stream, peer_addr, secure, meta).await
-                {
-                    log::error!(
-                        "Failed to create relay connection for {} with uuid {}: {}",
-                        peer_addr,
-                        uuid_for_log,
-                        err
-                    );
-                }
+        let ipv4 = is_ipv4(&self.addr);
+        let transport = if udp_relay::use_kdur(&relay_server, None) {
+            let (paired_tx, paired_rx) = tokio::sync::oneshot::channel();
+            let kdur = async {
+                let key = crate::get_key(true).await;
+                udp_relay::prepare_host(&relay_server, &uuid, &key, paired_tx).await
+            };
+            let tcp = crate::connect_relay_stream(relay_server.clone(), uuid.clone(), ipv4);
+            match udp_relay::race_host(race_start, initiate, send_resp_fut, kdur, paired_rx, tcp)
+                .await?
+            {
+                // The transport race has dropped TCP before KDAC can reach the client.
+                udp_relay::RelayChoice::Kdur(host) => host
+                    .acknowledge_host()
+                    .await
+                    .map(|(stream, guard)| (stream, Some(guard))),
+                udp_relay::RelayChoice::Tcp(stream) => Ok((stream, None)),
             }
-            Err(err) => {
-                log::error!(
-                    "Failed to create relay connection for {} with uuid {}: {}",
-                    peer_addr,
-                    uuid_for_log,
-                    err
-                );
+        } else {
+            let (_, result) = tokio::try_join!(send_resp_fut, async {
+                Ok::<_, anyhow::Error>(crate::connect_relay_stream(relay_server, uuid, ipv4).await)
+            })?;
+            result.map(|stream| (stream, None))
+        };
+        // A headless handoff is irreversible. Only the winning transport may enqueue it.
+        let result = match transport {
+            Ok((stream, _kcp_guard)) => {
+                let mut meta = meta;
+                meta.is_kcp = _kcp_guard.is_some();
+                crate::create_tcp_connection(server, stream, peer_addr, secure, meta).await
             }
+            Err(e) => Err(e),
+        };
+        if let Err(err) = result {
+            log::error!(
+                "Failed to create relay connection for {} with uuid {}: {}",
+                peer_addr,
+                uuid_for_log,
+                err
+            );
         }
         Ok(())
     }
@@ -1904,6 +1927,7 @@ mod tests {
 
     #[tokio::test]
     async fn manual_restart_interrupts_retry_wait() {
+        let _permit = super::udp_relay::tests::CACHE_TEST.acquire().await.unwrap();
         const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
         let waiting = wait_for_retry(
             (CONNECT_TIMEOUT / 1000) as _,
