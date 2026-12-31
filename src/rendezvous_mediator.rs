@@ -817,6 +817,7 @@ impl RendezvousMediator {
         let host = self.host.clone();
         let uuid_for_resp = uuid.clone();
         let relay_server_for_resp = relay_server.clone();
+        let race_start = tokio::time::Instant::now();
         let send_resp_fut = async move {
             let mut socket = connect_tcp(&*host, CONNECT_TIMEOUT).await?;
             // A relay response carrying an answer carries this machine's ICE candidates with it, so
@@ -853,45 +854,35 @@ impl RendezvousMediator {
         };
         let uuid_for_log = uuid.clone();
         let ipv4 = is_ipv4(&self.addr);
-        let result = if udp_relay::use_kdur(&relay_server, None) {
+        let transport = if udp_relay::use_kdur(&relay_server, None) {
+            let (paired_tx, paired_rx) = tokio::sync::oneshot::channel();
             let kdur = async {
                 let key = crate::get_key(true).await;
-                udp_relay::establish_host(&relay_server, &uuid, &key).await
+                udp_relay::prepare_host(&relay_server, &uuid, &key, paired_tx).await
             };
-            // The TCP handshake sends the first frame. A successful dial alone
-            // cannot tell us which leg the controller will choose.
-            let tcp = async {
-                let stream =
-                    crate::connect_relay_stream(relay_server.clone(), uuid.clone(), ipv4).await?;
-                crate::create_tcp_connection(
-                    server.clone(),
-                    stream,
-                    peer_addr,
-                    secure,
-                    meta.clone(),
-                )
-                .await
-            };
-            match udp_relay::race_kdur(kdur, send_resp_fut, tcp, |_| false).await? {
-                udp_relay::RelayChoice::Kdur((stream, _kcp_guard)) => {
-                    // KDGO proves the controller dropped TCP. The provisional TCP
-                    // future has already been dropped before starting this session.
-                    let mut meta = meta;
-                    meta.is_kcp = true;
-                    crate::create_tcp_connection(server, stream, peer_addr, secure, meta).await
-                }
-                udp_relay::RelayChoice::Tcp(result) => result,
+            let tcp = crate::connect_relay_stream(relay_server.clone(), uuid.clone(), ipv4);
+            match udp_relay::race_host(race_start, send_resp_fut, kdur, paired_rx, tcp).await? {
+                // The transport race has dropped TCP before KDAC can reach the client.
+                udp_relay::RelayChoice::Kdur(host) => host
+                    .acknowledge_host()
+                    .await
+                    .map(|(stream, guard)| (stream, Some(guard))),
+                udp_relay::RelayChoice::Tcp(stream) => Ok((stream, None)),
             }
         } else {
             let (_, result) = tokio::try_join!(send_resp_fut, async {
                 Ok::<_, anyhow::Error>(crate::connect_relay_stream(relay_server, uuid, ipv4).await)
             })?;
-            match result {
-                Ok(stream) => {
-                    crate::create_tcp_connection(server, stream, peer_addr, secure, meta).await
-                }
-                Err(e) => Err(e),
+            result.map(|stream| (stream, None))
+        };
+        // A headless handoff is irreversible. Only the winning transport may enqueue it.
+        let result = match transport {
+            Ok((stream, _kcp_guard)) => {
+                let mut meta = meta;
+                meta.is_kcp = _kcp_guard.is_some();
+                crate::create_tcp_connection(server, stream, peer_addr, secure, meta).await
             }
+            Err(e) => Err(e),
         };
         if let Err(err) = result {
             log::error!(

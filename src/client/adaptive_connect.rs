@@ -486,8 +486,17 @@ pub(crate) struct AdaptiveConnectPlan {
     pub relay_delay_ms: u64,
 }
 
+fn effective_symmetric_nat(use_ws: bool, is_proxy: bool, nat_type: i32) -> bool {
+    // test_nat_only writes a synthetic SYMMETRIC value when STUN is bypassed.
+    !use_ws && !is_proxy && nat_type == NatType::SYMMETRIC as i32
+}
+
 pub(crate) fn symmetric_nat() -> bool {
-    Config::get_nat_type() == NatType::SYMMETRIC as i32
+    effective_symmetric_nat(
+        hbb_common::config::use_ws(),
+        Config::is_proxy(),
+        Config::get_nat_type(),
+    )
 }
 
 pub(crate) fn plan_mobile_connect(
@@ -1277,13 +1286,35 @@ mod adaptive_connect_tests {
 
     #[test]
     fn mobile_ws_keeps_full_ice_and_known_relay_recovers_only_with_armed_turn() {
-        let ws = plan_mobile_connect(false, None, 2500, 42, false, false);
-        assert_eq!(
-            mobile_webrtc_offer(ws.skip_direct_prep, false, true),
-            (true, false, false)
-        );
-        let fast = plan_mobile_connect(false, None, 2500, 42, false, true);
-        assert_eq!(fast.relay_delay_ms, 0);
+        let symmetric = NatType::SYMMETRIC as i32;
+        let ws_nat = effective_symmetric_nat(true, false, symmetric);
+        let measured = effective_symmetric_nat(false, false, symmetric);
+        assert!(!ws_nat);
+        assert!(!effective_symmetric_nat(false, true, symmetric));
+        assert!(measured);
+        let mut cache = AdaptiveRouteCache::default();
+        cache.record_relay_only("peer", "wifi", None, None, 42);
+        for plan in [plan_mobile_connect, plan_desktop_connect] {
+            let ws = plan(false, None, 2500, 42, true, ws_nat);
+            assert_eq!(ws.mode, AdaptiveConnectMode::ColdRelayFirst);
+            assert!(!ws.skip_direct_prep);
+            assert_eq!(
+                mobile_webrtc_offer(ws.skip_direct_prep, false, true),
+                (true, false, false)
+            );
+            assert_eq!(
+                mobile_webrtc_offer(ws.skip_direct_prep, true, true),
+                (true, false, true)
+            );
+            let cached = plan(false, cache.get("peer", "wifi", 42), 2500, 42, true, ws_nat);
+            assert_eq!(cached.mode, AdaptiveConnectMode::KnownRelayFastPath);
+            assert!(cached.skip_direct_prep);
+            let fast = plan(false, None, 2500, 42, true, measured);
+            assert_eq!(fast.mode, AdaptiveConnectMode::KnownRelayFastPath);
+            assert_eq!(fast.relay_delay_ms, 0);
+            assert!(fast.skip_direct_prep);
+        }
+        let fast = plan_mobile_connect(false, None, 2500, 42, false, measured);
         assert_eq!(
             mobile_webrtc_offer(fast.skip_direct_prep, false, true),
             (false, true, false)

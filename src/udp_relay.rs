@@ -41,8 +41,11 @@ pub type KcpStreamHandle = crate::kcp_stream::KcpStream;
 pub const KDUR_TCP_STAGGER_MS: u64 = 200;
 const KDUR_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const KCP_TIMEOUT: Duration = Duration::from_millis(CONNECT_TIMEOUT);
+const KCP_PAIR_GRACE: Duration = Duration::from_millis(1_500);
 const KCP_READY_HOST: &[u8; 4] = b"KDOK";
 const KCP_COMMIT_CLIENT: &[u8; 4] = b"KDGO";
+const KCP_ACK_HOST: &[u8; 4] = b"KDAC";
+const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 const PROBE_TTL: Duration = Duration::from_secs(300);
 const MAX_PROBES: usize = 64;
@@ -195,8 +198,27 @@ async fn bind(addr: SocketAddr) -> io::Result<UdpSocket> {
     .await
 }
 
-async fn ping(target: &str) -> ResultType<SocketAddr> {
-    let mut addrs = lookup_host(target).await?;
+async fn send_ping(addr: SocketAddr, packet: &[u8; IN_HEADER]) -> io::Result<UdpSocket> {
+    let socket = bind(addr).await?;
+    socket.send_to(packet, addr).await?;
+    Ok(socket)
+}
+
+// Only silence after a sent datagram is negative evidence. A DNS, bind,
+// send or receive failure leaves the cache cold.
+async fn wait_for_pong(
+    receive: impl Future<Output = ResultType<SocketAddr>>,
+) -> ResultType<Option<SocketAddr>> {
+    match time::timeout(PROBE_TIMEOUT, receive).await {
+        Ok(result) => result.map(Some),
+        Err(_) => Ok(None),
+    }
+}
+
+async fn ping<I: Iterator<Item = SocketAddr>>(
+    lookup: impl Future<Output = io::Result<I>>,
+) -> ResultType<Option<SocketAddr>> {
+    let mut addrs = time::timeout(DNS_TIMEOUT, lookup).await??;
     let addr = addrs
         .next()
         .ok_or_else(|| anyhow!("No UDP relay address"))?;
@@ -206,12 +228,19 @@ async fn ping(target: &str) -> ResultType<SocketAddr> {
     let nonce = u64::from_be_bytes(random_bytes()?);
     let ping = header(PING, nonce);
     let pong = header(PONG, nonce);
-    let attempt = |addr, retry| async move {
-        if retry {
-            time::sleep(Duration::from_millis(100)).await;
-        }
-        let socket = bind(addr).await?;
-        socket.send_to(&ping, addr).await?;
+    let (socket, first) = match send_ping(addr, &ping).await {
+        Ok(socket) => (socket, addr),
+        Err(_) if retry_addr != addr => (send_ping(retry_addr, &ping).await?, retry_addr),
+        Err(e) => return Err(e.into()),
+    };
+    let attempt = |addr, sent: Option<UdpSocket>| async move {
+        let socket = match sent {
+            Some(socket) => socket,
+            None => {
+                time::sleep(Duration::from_millis(100)).await;
+                send_ping(addr, &ping).await?
+            }
+        };
         let mut buf = [0; IN_HEADER + 1];
         loop {
             let (len, from) = socket.recv_from(&mut buf).await?;
@@ -220,12 +249,15 @@ async fn ping(target: &str) -> ResultType<SocketAddr> {
             }
         }
     };
-    let (working, _) = select_ok([
-        Box::pin(attempt(addr, false)),
-        Box::pin(attempt(retry_addr, true)),
-    ])
-    .await?;
-    Ok(working)
+    wait_for_pong(async {
+        let (working, _) = select_ok([
+            Box::pin(attempt(first, Some(socket))),
+            Box::pin(attempt(retry_addr, None)),
+        ])
+        .await?;
+        Ok(working)
+    })
+    .await
 }
 
 #[cfg(any(not(feature = "headless"), test))]
@@ -253,15 +285,16 @@ impl Probe {
         })
     }
 
-    async fn run(self, ping: impl Future<Output = ResultType<SocketAddr>>) -> Option<SocketAddr> {
-        let addr = match time::timeout(PROBE_TIMEOUT, ping).await {
-            Ok(Ok(addr)) => Some(addr),
-            Ok(Err(e)) => {
-                // A failed bind/DNS lookup is not evidence that the relay lacks KDUR.
+    async fn run(
+        self,
+        ping: impl Future<Output = ResultType<Option<SocketAddr>>>,
+    ) -> Option<SocketAddr> {
+        let addr = match ping.await {
+            Ok(addr) => addr,
+            Err(e) => {
                 log::trace!("KDUR probe failed: {e}");
                 return None;
             }
-            Err(_) => None,
         };
         let _in_flight = IN_FLIGHT.lock().unwrap();
         if self.epoch != PROBE_EPOCH.load(Ordering::Relaxed) {
@@ -288,7 +321,7 @@ async fn probe_address(key: &ProbeKey) -> Option<SocketAddr> {
         return addr;
     }
     if let Some(probe) = Probe::begin(key.clone()) {
-        return probe.run(ping(&key.0)).await;
+        return probe.run(ping(lookup_host(&key.0))).await;
     }
     // An explicit probe may join a background warmup. Connection attempts never wait here.
     loop {
@@ -300,7 +333,10 @@ async fn probe_address(key: &ProbeKey) -> Option<SocketAddr> {
     }
 }
 
-fn spawn_probe(key: ProbeKey, ping: impl Future<Output = ResultType<SocketAddr>> + Send + 'static) {
+fn spawn_probe(
+    key: ProbeKey,
+    ping: impl Future<Output = ResultType<Option<SocketAddr>>> + Send + 'static,
+) {
     if let Some(probe) = Probe::begin(key) {
         tokio::spawn(probe.run(ping));
     }
@@ -310,7 +346,7 @@ pub fn warm_probe_in_background(relay_server: &str, network_fp: Option<&str>) {
     if !disabled(relay_server) {
         let key = probe_key(relay_server, network_fp);
         let target = key.0.clone();
-        spawn_probe(key, async move { ping(&target).await });
+        spawn_probe(key, async move { ping(lookup_host(target)).await });
     }
 }
 
@@ -406,47 +442,64 @@ pub(crate) enum RelayChoice<K, T> {
     Tcp(T),
 }
 
-/// The client starts the stagger immediately. The host starts it after signaling.
-/// Only the client can choose TCP. On the host a TCP EOF may precede an in-flight KDGO.
-pub(crate) async fn race_kdur<K, T, E>(
+/// Start TCP at the absolute deadline, or right away on a KDUR failure.
+/// If TCP is already in flight, continue polling that same dial.
+pub(crate) async fn race_kdur<K, T>(
+    started: Instant,
     kdur: impl Future<Output = ResultType<K>>,
-    signal: impl Future<Output = Result<(), E>>,
-    tcp: impl Future<Output = T>,
-    tcp_decides: impl FnOnce(&T) -> bool,
-) -> Result<RelayChoice<K, T>, E> {
-    tokio::pin!(kdur, signal, tcp);
-    let result = tokio::select! {
+    tcp: impl Future<Output = ResultType<T>>,
+    tcp_decides: impl FnOnce(&ResultType<T>) -> bool,
+) -> ResultType<RelayChoice<K, T>> {
+    tokio::pin!(kdur, tcp);
+    let deadline = started + Duration::from_millis(KDUR_TCP_STAGGER_MS);
+    tokio::select! {
         biased;
-        result = &mut kdur => {
-            signal.await?;
-            result
-        }
-        sent = &mut signal => {
-            sent?;
-            tokio::select! {
-                biased;
-                result = &mut kdur => result,
-                value = async {
-                    time::sleep(Duration::from_millis(KDUR_TCP_STAGGER_MS)).await;
-                    tcp.as_mut().await
-                } => {
-                    if !tcp_decides(&value) {
-                        if let Ok(ready) = kdur.await {
-                            return Ok(RelayChoice::Kdur(ready));
-                        }
-                    }
-                    return Ok(RelayChoice::Tcp(value));
+        ready = &mut kdur => match ready {
+            Ok(ready) => Ok(RelayChoice::Kdur(ready)),
+            Err(e) => {
+                log::trace!("KDUR unavailable, continuing on TCP: {e}");
+                tcp.await.map(RelayChoice::Tcp)
+            }
+        },
+        result = async {
+            time::sleep_until(deadline).await;
+            tcp.as_mut().await
+        } => {
+            if !tcp_decides(&result) {
+                if let Ok(ready) = kdur.await {
+                    return Ok(RelayChoice::Kdur(ready));
                 }
             }
-        }
-    };
-    match result {
-        Ok(ready) => Ok(RelayChoice::Kdur(ready)),
-        Err(e) => {
-            log::trace!("KDUR unavailable, continuing on TCP: {e}");
-            Ok(RelayChoice::Tcp(tcp.await))
+            result.map(RelayChoice::Tcp)
         }
     }
+}
+
+/// A TCP dial can overlap signaling. Only adopt it once hbbs has the response
+/// and UDP has had a chance to report pairing during that same interval.
+pub(crate) async fn race_host<K, T>(
+    started: Instant,
+    signal: impl Future<Output = ResultType<()>>,
+    kdur: impl Future<Output = ResultType<K>>,
+    mut paired: oneshot::Receiver<()>,
+    tcp: impl Future<Output = ResultType<T>>,
+) -> ResultType<RelayChoice<K, T>> {
+    let (sent, signaled) = oneshot::channel();
+    let signal = async {
+        signal.await?;
+        let _ = sent.send(());
+        Ok(())
+    };
+    let tcp = async {
+        let result = tcp.await;
+        let _ = signaled.await;
+        result
+    };
+    let race = race_kdur(started, kdur, tcp, |result| {
+        result.is_ok() && paired.try_recv().is_err()
+    });
+    let ((), winner) = tokio::try_join!(signal, race)?;
+    Ok(winner)
 }
 
 async fn new_endpoint() -> KcpEndpoint {
@@ -617,7 +670,7 @@ impl Registration {
 }
 
 // These four-byte records travel inside the reliable KCP stream, before the
-// RustDesk framing codec. Dropping the guard sends CLOSE without committing.
+// RustDesk framing codec. KDAC is sent only after the host drops its TCP leg.
 pub(crate) struct KdurPending {
     stream: stream::KcpStream,
     local_addr: Option<SocketAddr>,
@@ -648,20 +701,23 @@ impl KdurPending {
     }
 
     #[cfg(any(not(feature = "headless"), test))]
-    async fn prepare_client(mut self) -> ResultType<Self> {
+    async fn establish_client(mut self) -> ResultType<(Stream, KcpStreamHandle)> {
         self.expect_marker(KCP_READY_HOST).await?;
-        Ok(self)
-    }
-
-    #[cfg(any(not(feature = "headless"), test))]
-    pub(crate) async fn commit(mut self) -> ResultType<(Stream, KcpStreamHandle)> {
-        time::timeout(KCP_TIMEOUT, self.send_marker(KCP_COMMIT_CLIENT)).await??;
+        self.send_marker(KCP_COMMIT_CLIENT).await?;
+        // A flushed KDGO can still be lost. Keep racing TCP until the host
+        // confirms its choice on this same ordered KCP stream.
+        self.expect_marker(KCP_ACK_HOST).await?;
         Ok(self.into_framed())
     }
 
-    async fn establish_host(mut self) -> ResultType<(Stream, KcpStreamHandle)> {
+    async fn prepare_host(mut self) -> ResultType<Self> {
         self.send_marker(KCP_READY_HOST).await?;
         self.expect_marker(KCP_COMMIT_CLIENT).await?;
+        Ok(self)
+    }
+
+    pub(crate) async fn acknowledge_host(mut self) -> ResultType<(Stream, KcpStreamHandle)> {
+        time::timeout(KCP_PAIR_GRACE, self.send_marker(KCP_ACK_HOST)).await??;
         Ok(self.into_framed())
     }
 }
@@ -679,37 +735,44 @@ async fn register_cached(
 }
 
 #[cfg(not(feature = "headless"))]
-pub(crate) async fn prepare_client(
+pub(crate) async fn establish_client(
     relay: &str,
     uuid: &str,
     key: &str,
     network_fp: Option<&str>,
-) -> ResultType<KdurPending> {
+) -> ResultType<(Stream, KcpStreamHandle)> {
     time::timeout(KCP_TIMEOUT, async {
         register_cached(relay, uuid, key, network_fp)
             .await?
             .open(false)
             .await?
-            .prepare_client()
+            .establish_client()
             .await
     })
     .await?
 }
 
-pub(crate) async fn establish_host(
+pub(crate) async fn prepare_host(
     relay: &str,
     uuid: &str,
     key: &str,
-) -> ResultType<(Stream, KcpStreamHandle)> {
-    time::timeout(KCP_TIMEOUT, async {
-        register_cached(relay, uuid, key, None)
-            .await?
-            .open(true)
-            .await?
-            .establish_host()
-            .await
+    paired: oneshot::Sender<()>,
+) -> ResultType<KdurPending> {
+    let registration =
+        time::timeout(KCP_TIMEOUT, register_cached(relay, uuid, key, None)).await??;
+    // register also succeeds on an early KCP SYN overtaking REGISTERED.
+    paired_handshake(paired, async {
+        registration.open(true).await?.prepare_host().await
     })
-    .await?
+    .await
+}
+
+async fn paired_handshake<T>(
+    paired: oneshot::Sender<()>,
+    handshake: impl Future<Output = ResultType<T>>,
+) -> ResultType<T> {
+    let _ = paired.send(());
+    time::timeout(KCP_PAIR_GRACE, handshake).await?
 }
 
 #[cfg(test)]
@@ -809,16 +872,19 @@ pub(crate) mod tests {
         let key = probe_key("warmup-only.test", Some("cold-probe-wifi"));
         let addr = "127.0.0.1:21117".parse().unwrap();
         let start = Instant::now();
-        spawn_probe(key.clone(), async move {
-            time::sleep(Duration::from_millis(220)).await;
-            Ok(addr)
-        });
+        spawn_probe(
+            key.clone(),
+            wait_for_pong(async move {
+                time::sleep(Duration::from_millis(220)).await;
+                Ok(addr)
+            }),
+        );
         // A cold connection starts TCP immediately, even during a warmup.
         assert!(!use_kdur(&key.0, Some(&key.1)));
         let (duplicate, mut polled) = oneshot::channel();
         spawn_probe(key.clone(), async move {
             let _ = duplicate.send(());
-            Ok(addr)
+            Ok(Some(addr))
         });
         assert_eq!(cached_address(&key), None);
         assert_eq!(start.elapsed(), Duration::ZERO);
@@ -842,7 +908,7 @@ pub(crate) mod tests {
         let silent = || {
             Probe::begin(key.clone())
                 .unwrap()
-                .run(std::future::pending())
+                .run(wait_for_pong(std::future::pending()))
         };
         assert!(time::timeout(Duration::from_millis(200), silent())
             .await
@@ -851,7 +917,36 @@ pub(crate) mod tests {
         let start = Instant::now();
         assert_eq!(silent().await, None);
         assert_eq!(start.elapsed(), Duration::from_millis(250));
-        assert_eq!(cached_address(&key), Some(None));
+        assert_eq!(
+            cached_udp_relay_supported(&key.0, Some(&key.1)),
+            Some(false)
+        );
+    }
+
+    #[cfg(not(feature = "headless"))]
+    #[tokio::test(start_paused = true)]
+    async fn slow_or_empty_dns_never_spends_the_pong_budget_or_caches_silence() {
+        let _permit = CACHE_TEST.acquire().await.unwrap();
+        let relay = "dns-only.test";
+        let fp = Some("slow-resolver");
+        let key = probe_key(relay, fp);
+        for delay in [400, 3_500, 0] {
+            let start = Instant::now();
+            let lookup = async {
+                time::sleep(Duration::from_millis(delay)).await;
+                if delay == 0 {
+                    Ok(std::iter::empty::<SocketAddr>())
+                } else {
+                    Err(io::Error::from(io::ErrorKind::NotFound))
+                }
+            };
+            assert_eq!(
+                Probe::begin(key.clone()).unwrap().run(ping(lookup)).await,
+                None
+            );
+            assert_eq!(cached_udp_relay_supported(relay, fp), None);
+            assert_eq!(start.elapsed(), Duration::from_millis(delay.min(3_000)));
+        }
     }
 
     #[tokio::test]
@@ -862,7 +957,7 @@ pub(crate) mod tests {
         clear_probe_cache();
         let new = Probe::begin(key.clone()).unwrap();
         assert_eq!(
-            old.run(async { Ok("127.0.0.1:21117".parse().unwrap()) })
+            old.run(async { Ok(Some("127.0.0.1:21117".parse().unwrap())) })
                 .await,
             None
         );
@@ -957,9 +1052,9 @@ pub(crate) mod tests {
             assert_eq!(buf[13..21], register[5..13]);
         };
         let paired = race_kdur(
+            Instant::now(),
             Registration::register(addr, "id", ""),
-            std::future::ready(Ok::<_, ()>(())),
-            std::future::ready(()),
+            std::future::ready(Ok(())),
             |_| true,
         );
         let (session, ()) = time::timeout(Duration::from_secs(2), async {
@@ -974,37 +1069,66 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn signaling_and_pairing_run_concurrently_before_the_tcp_stagger() {
         let (tx, rx) = oneshot::channel();
+        let (paired, waiting) = oneshot::channel();
         let register = async {
             tx.send(()).unwrap();
-            Ok("paired")
+            paired_handshake(paired, async { Ok("paired") }).await
         };
         let signal = async {
             rx.await.unwrap();
             time::sleep(Duration::from_millis(220)).await;
-            Ok::<_, ()>(())
+            Ok(())
         };
-        let choice = race_kdur(
-            register,
-            signal,
-            async { panic!("unnecessary TCP") },
-            |_| true,
-        )
-        .await;
+        let choice: ResultType<RelayChoice<_, ()>> =
+            race_host(Instant::now(), signal, register, waiting, async {
+                panic!("unnecessary TCP")
+            })
+            .await;
         assert!(matches!(choice, Ok(RelayChoice::Kdur("paired"))));
 
         let (guard, dropped) = oneshot::channel::<()>();
-        let refused = race_kdur(
-            std::future::ready(Ok(guard)),
+        let (_, waiting) = oneshot::channel();
+        let refused = race_host(
+            Instant::now(),
             async {
                 tokio::task::yield_now().await;
-                Err("refused")
+                bail!("refused")
             },
-            std::future::ready(()),
-            |_| true,
+            std::future::ready(Ok(guard)),
+            waiting,
+            std::future::ready(Ok(())),
         )
         .await;
-        assert!(matches!(refused, Err("refused")));
+        assert_eq!(refused.err().unwrap().to_string(), "refused");
         assert!(dropped.await.is_err());
+    }
+
+    #[cfg(not(feature = "headless"))]
+    #[tokio::test(start_paused = true)]
+    async fn host_dials_at_200ms_during_400ms_signaling_and_cancels_unpaired_registration() {
+        let start = Instant::now();
+        let (paired, waiting) = oneshot::channel();
+        let (register, mut dropped) = oneshot::channel::<()>();
+        let kdur = async move {
+            let _registration = (register, paired);
+            time::sleep(KCP_TIMEOUT).await;
+            Ok(())
+        };
+        let signal = async {
+            time::sleep(Duration::from_millis(400)).await;
+            Ok(())
+        };
+        let tcp = async {
+            assert_eq!(start.elapsed(), Duration::from_millis(200));
+            Ok(())
+        };
+        let winner = race_host(start, signal, kdur, waiting, tcp).await.unwrap();
+        assert!(matches!(winner, RelayChoice::Tcp(())));
+        assert_eq!(start.elapsed(), Duration::from_millis(400));
+        assert!(matches!(
+            dropped.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
     }
 
     #[cfg(not(feature = "headless"))]
@@ -1027,10 +1151,9 @@ pub(crate) mod tests {
                 if tcp_ms != 0 {
                     time::sleep(Duration::from_millis(tcp_ms)).await;
                 }
+                Ok(())
             };
-            let choice = race_kdur(kdur, std::future::ready(Ok::<_, ()>(())), tcp, |_| true)
-                .await
-                .unwrap();
+            let choice = race_kdur(start, kdur, tcp, |_| true).await.unwrap();
             assert_eq!(matches!(choice, RelayChoice::Kdur(())), kdur_ms == 320);
             assert_eq!(
                 start.elapsed().as_millis(),
@@ -1045,19 +1168,42 @@ pub(crate) mod tests {
 
     #[cfg(not(feature = "headless"))]
     #[tokio::test(start_paused = true)]
-    async fn host_tcp_eof_before_inflight_kdgo_does_not_cancel_kdur() {
-        let kdur = async {
-            time::sleep(Duration::from_millis(320)).await;
-            Ok(())
-        };
-        let choice = race_kdur(
-            kdur,
-            std::future::ready(Ok::<_, ()>(())),
-            std::future::ready(()),
-            |_| false,
-        )
-        .await;
-        assert!(matches!(choice, Ok(RelayChoice::Kdur(()))));
+    async fn paired_host_keeps_tcp_ready_only_during_the_kcp_grace() {
+        for (commit_ms, expected_ms) in [(320, 320), (3_000, 1_650)] {
+            let start = Instant::now();
+            let (paired, waiting) = oneshot::channel();
+            let kdur = async {
+                time::sleep(Duration::from_millis(150)).await;
+                paired_handshake(paired, async {
+                    time::sleep(Duration::from_millis(commit_ms - 150)).await;
+                    Ok(())
+                })
+                .await
+            };
+            let (guard, mut dropped) = oneshot::channel::<()>();
+            let tcp = async {
+                assert_eq!(start.elapsed(), Duration::from_millis(200));
+                Ok(guard)
+            };
+            let choice = race_host(start, async { Ok(()) }, kdur, waiting, tcp)
+                .await
+                .unwrap();
+            assert_eq!(start.elapsed(), Duration::from_millis(expected_ms));
+            match choice {
+                RelayChoice::Kdur(()) => {
+                    assert_eq!(commit_ms, 320);
+                    assert!(matches!(
+                        dropped.try_recv(),
+                        Err(oneshot::error::TryRecvError::Closed)
+                    ));
+                }
+                RelayChoice::Tcp(guard) => {
+                    assert_eq!(commit_ms, 3_000);
+                    guard.send(()).unwrap();
+                    dropped.await.unwrap();
+                }
+            }
+        }
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -1065,6 +1211,7 @@ pub(crate) mod tests {
         Commit,
         Abandon,
         HostTimeout,
+        LostCommit,
     }
 
     #[tokio::test]
@@ -1082,6 +1229,58 @@ pub(crate) mod tests {
         exercise_handshake(Handshake::HostTimeout).await;
     }
 
+    #[tokio::test]
+    async fn lost_kdgo_keeps_both_endpoints_on_tcp_without_kdac() {
+        exercise_handshake(Handshake::LostCommit).await;
+    }
+
+    async fn lost_commit_fallback(client: KdurPending, host: KdurPending) {
+        let start = Instant::now();
+        let (mut local, remote) = tokio::io::duplex(128);
+        let (paired, waiting) = oneshot::channel();
+        let host = async {
+            let choice = race_host(
+                start,
+                async { Ok(()) },
+                paired_handshake(paired, host.prepare_host()),
+                waiting,
+                async { Ok(remote) },
+            )
+            .await
+            .unwrap();
+            let RelayChoice::Tcp(mut tcp) = choice else {
+                panic!("host committed without KDGO")
+            };
+            assert!(start.elapsed() >= KCP_PAIR_GRACE);
+            tcp.write_all(b"SignedId").await.unwrap();
+        };
+
+        // Keep a reference to the losing future to verify CLOSE also wakes
+        // the KDAC read when the TCP frame arrives before the reset.
+        let pending = client.establish_client();
+        tokio::pin!(pending);
+        let mut reset = false;
+        let kdur = async {
+            let result = pending.as_mut().await;
+            assert!(result.is_err(), "client committed without KDAC");
+            reset = true;
+            result
+        };
+        let tcp = async {
+            let mut frame = [0; 8];
+            local.read_exact(&mut frame).await?;
+            Ok(frame)
+        };
+        let ((), choice) = tokio::join!(host, race_kdur(start, kdur, tcp, |r| r.is_ok()));
+        assert!(matches!(choice, Ok(RelayChoice::Tcp(frame)) if &frame == b"SignedId"));
+        if !reset {
+            assert!(time::timeout(Duration::from_secs(1), pending)
+                .await
+                .unwrap()
+                .is_err());
+        }
+    }
+
     async fn exercise_handshake(case: Handshake) {
         // Drive the same endpoint, framing and direction-specific keys without
         // depending on a socket or a running relay.
@@ -1097,6 +1296,7 @@ pub(crate) mod tests {
         let forward = async move {
             let mut reset = None;
             let mut client_reset = None;
+            let mut dropped_commit = false;
             loop {
                 let (packet, tag, input) = tokio::select! {
                     biased;
@@ -1107,6 +1307,9 @@ pub(crate) mod tests {
                         return;
                     }
                     _ = &mut host_stopped => {
+                        if case == Handshake::LostCommit {
+                            assert!(dropped_commit, "client never received KDOK");
+                        }
                         client_input.send(client_reset.unwrap()).await.unwrap();
                         return;
                     }
@@ -1129,8 +1332,16 @@ pub(crate) mod tests {
                         (packet, &host_tag, &client_input)
                     }
                 };
+                let packet = packet.inner();
+                if case == Handshake::LostCommit
+                    && tag == &client_tag
+                    && packet.windows(4).any(|b| b == KCP_COMMIT_CLIENT)
+                {
+                    dropped_commit = true;
+                    continue;
+                }
                 let mut data = outbound(DATA, ID, tag).to_vec();
-                data.extend_from_slice(&packet.inner());
+                data.extend_from_slice(&packet);
                 assert_eq!(&data[13..21], tag);
                 data.drain(13..21);
                 let Some(Incoming::Data(bytes)) = parse(&data, ID) else {
@@ -1153,7 +1364,7 @@ pub(crate) mod tests {
                 assert!(time::timeout(Duration::from_millis(30), host.accept())
                     .await
                     .is_err());
-                let prepare = client.prepare_client();
+                let prepare = client.establish_client();
                 tokio::pin!(prepare);
                 assert!(hbb_common::futures::poll!(prepare.as_mut()).is_pending());
                 host_stop.send(()).unwrap();
@@ -1166,20 +1377,22 @@ pub(crate) mod tests {
                 local_addr: None,
                 guard: KcpStreamHandle::from_parts(host, b, host_stop),
             };
-            let prepare = async {
-                let pending = client.prepare_client().await.unwrap();
-                if case == Handshake::Abandon {
-                    drop(pending);
-                    None
-                } else {
-                    Some(pending.commit().await.unwrap())
-                }
-            };
-            let (client, host) = tokio::join!(prepare, host.establish_host());
+            if case == Handshake::LostCommit {
+                lost_commit_fallback(client, host).await;
+                return;
+            }
             if case == Handshake::Abandon {
+                let abandon = async {
+                    let mut client = client;
+                    client.expect_marker(KCP_READY_HOST).await.unwrap();
+                    drop(client);
+                };
+                let ((), host) = tokio::join!(abandon, host.prepare_host());
                 assert!(host.is_err(), "host committed without KDGO");
                 return;
             }
+            let accept = async { host.prepare_host().await.unwrap().acknowledge_host().await };
+            let (client, host) = tokio::join!(client.establish_client(), accept);
             let (mut tx, guard) = client.unwrap();
             let (mut rx, _host_guard) = host.unwrap();
             let key = sodiumoxide::crypto::secretbox::gen_key();
@@ -1236,15 +1449,20 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn loopback_reordered_syn_framed_roundtrip_and_remote_close() {
-        loopback_roundtrip_and_close(false).await;
+        loopback_roundtrip_and_close(false, false).await;
     }
 
     #[tokio::test]
     async fn dropping_host_guard_closes_client_stream() {
-        loopback_roundtrip_and_close(true).await;
+        loopback_roundtrip_and_close(true, false).await;
     }
 
-    async fn loopback_roundtrip_and_close(close_host: bool) {
+    #[tokio::test]
+    async fn loopback_dropped_kdgo_retransmissions_fall_back_to_tcp() {
+        loopback_roundtrip_and_close(true, true).await;
+    }
+
+    async fn loopback_roundtrip_and_close(close_host: bool, lose_commit: bool) {
         time::timeout(Duration::from_secs(5), async {
             let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let addr = relay.local_addr().unwrap();
@@ -1266,6 +1484,7 @@ pub(crate) mod tests {
             // pairing is the controller's first DATA carrying the KCP SYN.
             let forward = tokio::spawn(async move {
                 let mut client = None;
+                let mut dropped_commit = false;
                 loop {
                     let (n, from) = relay.recv_from(&mut buf).await.unwrap();
                     assert_eq!(&buf[..4], b"KDUR");
@@ -1292,26 +1511,27 @@ pub(crate) mod tests {
                     if buf[4] == CLOSE {
                         assert_eq!(n, 21);
                         assert_eq!(from == host_addr, close_host);
+                        assert_eq!(dropped_commit, lose_commit);
                         relay.send_to(&buf[..13], to).await.unwrap();
                         break;
                     }
                     assert_eq!(buf[4], DATA);
+                    if lose_commit
+                        && from == *client_addr
+                        && buf[OUT_HEADER..n]
+                            .windows(4)
+                            .any(|b| b == KCP_COMMIT_CLIENT)
+                    {
+                        dropped_commit = true;
+                        continue;
+                    }
                     assert!(n <= OUT_HEADER + 1300 + size_of::<KcpPacketHeader>());
                     buf.copy_within(21..n, 13);
                     relay.send_to(&buf[..n - 8], to).await.unwrap();
                 }
             });
             let (host, client) = tokio::join!(
-                async {
-                    host.await
-                        .unwrap()
-                        .open(true)
-                        .await
-                        .unwrap()
-                        .establish_host()
-                        .await
-                        .unwrap()
-                },
+                async { host.await.unwrap().open(true).await.unwrap() },
                 async {
                     Registration::register(addr, "pair", "")
                         .await
@@ -1319,16 +1539,17 @@ pub(crate) mod tests {
                         .open(false)
                         .await
                         .unwrap()
-                        .prepare_client()
-                        .await
-                        .unwrap()
-                        .commit()
-                        .await
-                        .unwrap()
                 },
             );
-            let (mut host, host_guard) = host;
-            let (mut client, client_guard) = client;
+            if lose_commit {
+                lost_commit_fallback(client, host).await;
+                forward.await.unwrap();
+                return;
+            }
+            let accept = async { host.prepare_host().await.unwrap().acknowledge_host().await };
+            let (host, client) = tokio::join!(accept, client.establish_client());
+            let (mut host, host_guard) = host.unwrap();
+            let (mut client, client_guard) = client.unwrap();
             let payload = Bytes::from(vec![42; 8192]);
             client.send_bytes(payload.clone()).await.unwrap();
             assert_eq!(host.next().await.unwrap().unwrap(), payload);
