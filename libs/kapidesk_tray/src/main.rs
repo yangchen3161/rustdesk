@@ -2,6 +2,40 @@
 
 use kapidesk_xpc::{ActiveSessionSnapshot, AgentStatus};
 use serde::Serialize;
+#[cfg(any(target_os = "macos", test))]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(any(target_os = "macos", test))]
+struct PanelShownAckState(AtomicBool);
+
+// AppKit serializes panel notifications and polls on the same RPC queue.
+#[cfg(any(target_os = "macos", test))]
+impl PanelShownAckState {
+    const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    fn on_panel_shown_with(&self, send: impl FnOnce() -> bool) -> bool {
+        self.0.store(true, Ordering::Relaxed);
+        self.try_send(send)
+    }
+
+    fn on_poll_with(&self, active_sessions: usize, send: impl FnOnce() -> bool) -> bool {
+        if active_sessions == 0 {
+            self.0.store(false, Ordering::Relaxed);
+            return false;
+        }
+        self.0.load(Ordering::Relaxed) && self.try_send(send)
+    }
+
+    fn try_send(&self, send: impl FnOnce() -> bool) -> bool {
+        let ack = send();
+        if ack {
+            self.0.store(false, Ordering::Relaxed);
+        }
+        ack
+    }
+}
 
 #[derive(Serialize)]
 struct TraySessionRow {
@@ -207,7 +241,7 @@ fn main() {}
 
 #[cfg(target_os = "macos")]
 mod macos_main {
-    use super::TrayUiModel;
+    use super::{PanelShownAckState, TrayUiModel};
     use kapidesk_xpc::{active_agent_mach_service, send_rpc, XpcRpcRequest, XpcRpcResponse};
     use std::{
         ffi::{c_char, CString},
@@ -219,6 +253,7 @@ mod macos_main {
     };
 
     const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../res/mac-tray-dark-x2.png");
+    static PANEL_SHOWN_ACK_PENDING: PanelShownAckState = PanelShownAckState::new();
 
     type PollCb = extern "C" fn() -> *mut c_char;
     type DisconnectCb = extern "C" fn(i32);
@@ -380,7 +415,9 @@ mod macos_main {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        model_json(&TrayUiModel::new(status.as_ref(), now))
+        let model = TrayUiModel::new(status.as_ref(), now);
+        PANEL_SHOWN_ACK_PENDING.on_poll_with(model.total_count, send_tray_panel_shown);
+        model_json(&model)
     }
 
     #[no_mangle]
@@ -391,8 +428,8 @@ mod macos_main {
         }
     }
 
-    extern "C" fn on_panel_shown() {
-        if !matches!(
+    fn send_tray_panel_shown() -> bool {
+        matches!(
             send_rpc(
                 &active_agent_mach_service(),
                 false,
@@ -400,7 +437,11 @@ mod macos_main {
                 1000,
             ),
             Ok(XpcRpcResponse::Ack { ok: true, .. })
-        ) {
+        )
+    }
+
+    extern "C" fn on_panel_shown() {
+        if !PANEL_SHOWN_ACK_PENDING.on_panel_shown_with(send_tray_panel_shown) {
             eprintln!("KapiDesk could not confirm the tray capture exclusion refresh");
         }
     }
@@ -477,6 +518,35 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_polls_retry_panel_shown_until_acknowledged() {
+        let state = PanelShownAckState::new();
+        let mut attempts = 0;
+        let mut send = || {
+            attempts += 1;
+            attempts == 3
+        };
+        assert!(!state.on_panel_shown_with(&mut send));
+        assert!(!state.on_poll_with(1, &mut send));
+        assert!(state.on_poll_with(1, &mut send));
+        assert!(!state.on_poll_with(1, || panic!("already acknowledged")));
+    }
+
+    #[test]
+    fn zero_sessions_cancel_pending_panel_notification() {
+        let state = PanelShownAckState::new();
+        assert!(!state.on_panel_shown_with(|| false));
+        assert!(!state.on_poll_with(0, || panic!("panel hidden")));
+        assert!(!state.on_poll_with(1, || panic!("previous panel destroyed")));
+    }
+
+    #[test]
+    fn acknowledged_panel_needs_no_poll_retry() {
+        let state = PanelShownAckState::new();
+        assert!(state.on_panel_shown_with(|| true));
+        assert!(!state.on_poll_with(1, || panic!("unexpected retry")));
+    }
 
     fn status(sessions: Vec<ActiveSessionSnapshot>) -> AgentStatus {
         AgentStatus {

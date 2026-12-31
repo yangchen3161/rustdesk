@@ -640,6 +640,42 @@ fn decide_loginwindow_action(
     }
 }
 
+fn should_audit_loginwindow_plist(agent_exists: bool, daemon_exists: bool) -> bool {
+    agent_exists || daemon_exists
+}
+
+#[derive(Default)]
+struct LoginWindowPlist {
+    exists: bool,
+    current: bool,
+    stopped: bool,
+}
+
+fn run_loginwindow_action(
+    action: LoginWindowAction,
+    plist: LoginWindowPlist,
+    missing_tracker: Option<&mut WatchdogTracker>,
+    now: Instant,
+    migrate: impl FnOnce() -> bool,
+    reload: impl FnOnce(),
+) -> bool {
+    let migrated = match action {
+        // Migration owns its reload. A skipped migration may leave RustDesk --server running.
+        LoginWindowAction::Migrate => migrate(),
+        LoginWindowAction::RecoverMissing
+            if missing_tracker.is_some() && plist.exists && plist.current && !plist.stopped =>
+        {
+            reload();
+            false
+        }
+        _ => return false,
+    };
+    if let Some(tracker) = missing_tracker {
+        tracker.record_action(now);
+    }
+    migrated
+}
+
 fn spawn_headless_watchdog(
     heartbeats: Arc<HeartbeatRegistry>,
     xpc_server: Option<Arc<XpcMachServer>>,
@@ -739,31 +775,42 @@ fn spawn_headless_watchdog(
                         cached_lw_stop_service = None;
                         loginwindow_missing_tracker.ready_for_action(now)
                     };
-                    let (plist_exists, current, stopped) = if running.is_none() && ready {
+                    let plist = if running.is_none() && ready {
                         let path = Path::new(plists::AGENT_PLIST_PATH);
                         let exists = path.is_file();
-                        if !exists && !Path::new(plists::DAEMON_PLIST_PATH).is_file() {
+                        if !should_audit_loginwindow_plist(
+                            exists,
+                            Path::new(plists::DAEMON_PLIST_PATH).is_file(),
+                        ) {
                             continue;
                         }
                         let current = exists && plists::read_plist_bounded(path)
                             .is_some_and(|s| plists::is_phase2_agent_plist(&s, &bundle));
-                        (exists, current, is_stop_service_enabled_for_home("/var/root"))
+                        LoginWindowPlist {
+                            exists,
+                            current,
+                            stopped: is_stop_service_enabled_for_home("/var/root"),
+                        }
                     } else {
-                        (false, false, false)
+                        LoginWindowPlist::default()
                     };
                     let action = decide_loginwindow_action(
-                        running.as_ref().map(|(_, exe)| exe.as_path()), plist_exists, current, stopped, ready,
+                        running.as_ref().map(|(_, exe)| exe.as_path()),
+                        plist.exists,
+                        plist.current,
+                        plist.stopped,
+                        ready,
                     );
                     if matches!(action, LoginWindowAction::Migrate | LoginWindowAction::RecoverMissing) {
                         last_plist_audit = Some(now);
-                        let migrated = action == LoginWindowAction::Migrate
-                            && auto_migrate_legacy_plists_if_needed(&bundle);
-                        if running.is_none() {
-                            if !migrated && plist_exists {
-                                reload_loginwindow_agent_plist(&bundle);
-                            }
-                            loginwindow_missing_tracker.record_action(now);
-                        }
+                        let migrated = run_loginwindow_action(
+                            action,
+                            plist,
+                            running.is_none().then_some(&mut loginwindow_missing_tracker),
+                            now,
+                            || auto_migrate_legacy_plists_if_needed(&bundle),
+                            || reload_loginwindow_agent_plist(&bundle),
+                        );
                         if migrated {
                             cached_lw_agent_pid = None;
                             lw_agent_first_seen = None;
@@ -1125,8 +1172,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn loginwindow_migration_backs_off_without_a_fallback_reload() {
+        for success in [false, true] {
+            let mut tracker = WatchdogTracker::new(15);
+            let now = Instant::now();
+            let mut attempted = false;
+            let reset = run_loginwindow_action(
+                LoginWindowAction::Migrate,
+                LoginWindowPlist {
+                    exists: true,
+                    ..Default::default()
+                },
+                Some(&mut tracker),
+                now,
+                || {
+                    attempted = true;
+                    success
+                },
+                || panic!("migration must never fall through to reload"),
+            );
+            assert!(attempted);
+            assert_eq!(reset, success);
+            assert!(!tracker.ready_for_action(now));
+            assert!(tracker.ready_for_action(now + Duration::from_secs(15)));
+        }
+    }
+
+    #[test]
+    fn loginwindow_recovery_only_reloads_a_current_enabled_plist() {
+        for (exists, current, stopped, expected) in [
+            (true, true, false, 1),
+            (false, true, false, 0),
+            (true, false, false, 0),
+            (true, true, true, 0),
+        ] {
+            let mut tracker = WatchdogTracker::new(15);
+            let now = Instant::now();
+            let mut reloads = 0;
+            assert!(!run_loginwindow_action(
+                LoginWindowAction::RecoverMissing,
+                LoginWindowPlist {
+                    exists,
+                    current,
+                    stopped
+                },
+                Some(&mut tracker),
+                now,
+                || panic!("recovery must not migrate"),
+                || reloads += 1,
+            ));
+            assert_eq!(reloads, expected);
+            assert_eq!(tracker.ready_for_action(now), expected == 0);
+        }
+    }
+
+    #[test]
     fn absent_loginwindow_plist_is_migrated_unless_service_is_stopped() {
         use LoginWindowAction::*;
+        assert!(!should_audit_loginwindow_plist(false, false));
+        assert!(should_audit_loginwindow_plist(false, true));
         assert_eq!(
             decide_loginwindow_action(None, false, false, false, true),
             Migrate
