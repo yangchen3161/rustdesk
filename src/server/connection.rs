@@ -3020,6 +3020,10 @@ impl Connection<'_> {
                 .as_ref()
                 .map_or(0, VideoOutboundSender::take_peer_info_seq);
             if !self.retina.prepare_peer_info(&mut msg, seq) {
+                self.retina.advance_peer_info_barrier(seq);
+                if let Some(queue) = &self.inner.video_queue {
+                    queue.flush_stale_frames(&[], seq);
+                }
                 return true;
             }
             seq
@@ -10575,7 +10579,7 @@ impl CmPidExclusionGuard {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if let Some(pids) = reg.register(&mut self.registered_pid, raw_pid) {
-            scrap::quartz::set_best_effort_excluded_pids(&pids);
+            crate::server::native_host::set_best_effort_excluded_pids_for_source("cm", &pids);
         }
     }
 }
@@ -10587,7 +10591,7 @@ impl Drop for CmPidExclusionGuard {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if let Some(pids) = reg.unregister(&mut self.registered_pid) {
-            scrap::quartz::set_best_effort_excluded_pids(&pids);
+            crate::server::native_host::set_best_effort_excluded_pids_for_source("cm", &pids);
         }
     }
 }
@@ -10758,7 +10762,9 @@ impl CmReadyBarrier {
 
     fn on_cold_spawn(&mut self) {
         self.active_spawners += 1;
-        if self.known_pid.is_none() || matches!(self.current_state(Instant::now()), CmUiBoot::Ready)
+        if self.active_spawners == 1
+            || self.known_pid.is_none()
+            || matches!(self.current_state(Instant::now()), CmUiBoot::Ready)
         {
             self.known_pid = None;
             self.boot = CmUiBoot::Spawning;
@@ -10830,18 +10836,26 @@ where
         if state.closed {
             return Ok(());
         }
-        state.connected = true;
         state.login_to_send(true)
     };
     if let Some(login) = initial_login {
         stream.send(&login).await?;
+    }
+    {
+        let mut state = slot.lock().unwrap();
+        if state.closed {
+            return Ok(());
+        }
+        state.connected = true;
     }
     #[cfg(target_os = "macos")]
     let mut cm_pid_guard = CmPidExclusionGuard::new();
     loop {
         if slot.lock().unwrap().closed {
             while let Ok(data) = rx_to_cm.try_recv() {
-                if matches!(data, Data::Close | Data::Disconnected) {
+                if matches!(data, Data::FS(ipc::FS::CancelWrite { .. })) {
+                    stream.send(&data).await?;
+                } else if matches!(data, Data::Close | Data::Disconnected) {
                     stream.send(&data).await?;
                     break;
                 }
@@ -11266,16 +11280,47 @@ impl Retina {
         let mut patched = None;
         for (idx, current) in self.displays.iter().enumerate() {
             if seq < self.min_geometry_seq(idx) {
+                // If the host logical display resolution changed in the incoming PeerInfo,
+                // keep the overtaking capture dims only when logical width is unchanged so we
+                // never preserve a stale scale computed from an older logical width.
+                let mut replacement = current.clone();
+                if let Some(incoming) = displays.get(idx) {
+                    let old_logical = self.logical_size(idx, current);
+                    let new_logical = incoming
+                        .name
+                        .parse()
+                        .ok()
+                        .map(scrap::quartz::Display::logical_size)
+                        .map(|(w, h)| (w as i32, h as i32))
+                        .filter(|&(w, h)| w > 0 && h > 0)
+                        .unwrap_or_else(|| {
+                            if incoming.scale > 0.0 {
+                                (
+                                    (incoming.width as f64 / incoming.scale).round() as i32,
+                                    (incoming.height as f64 / incoming.scale).round() as i32,
+                                )
+                            } else {
+                                (0, 0)
+                            }
+                        });
+                    if new_logical.0 > 0 && old_logical.0 > 0 && new_logical.0 != old_logical.0 {
+                        replacement.scale = replacement.width as f64 / new_logical.0 as f64;
+                    }
+                }
                 let result = patched.get_or_insert_with(|| displays.to_vec());
                 if idx >= result.len() {
                     // A stale removal must not shift a newer display to another index.
                     result.extend_from_slice(&self.displays[result.len()..=idx]);
                 } else {
-                    result[idx] = current.clone();
+                    result[idx] = replacement;
                 }
             }
         }
         patched
+    }
+
+    fn advance_peer_info_barrier(&mut self, seq: u64) {
+        self.last_peer_info_seq = self.last_peer_info_seq.max(seq);
     }
 
     fn prepare_peer_info(&self, msg: &mut Arc<Message>, seq: u64) -> bool {

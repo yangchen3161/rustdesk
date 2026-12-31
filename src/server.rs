@@ -363,44 +363,38 @@ convert_host_snapshot!(
 );
 
 pub fn list_active_session_snapshots() -> Vec<LocalHostSessionSnapshot> {
-    // Never enter privacy_mode under AUTHED_CONNS. Takeover acquires them in reverse order.
-    let mut sessions: HashMap<_, _> = AUTHED_CONNS
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|c| {
-            let state = match c.conn_type {
-                AuthConnType::Remote => "controlling",
-                AuthConnType::FileTransfer => "file_transfer",
-                AuthConnType::PortForward => "port_forward",
-                AuthConnType::ViewCamera => "camera",
-                AuthConnType::Terminal => "terminal",
-            };
-            (
-                c.conn_id,
-                LocalHostSessionSnapshot {
-                    conn_id: c.conn_id,
-                    state: state.into(),
-                    controller_name: c.controller_name.clone(),
-                    controller_peer_id: c.controller_peer_id.clone(),
-                    controller_platform: c.controller_platform.clone(),
-                    actor_name: if c.kapi_actor_name.trim().is_empty() {
-                        c.kapi_actor_username.clone()
-                    } else {
-                        c.kapi_actor_name.clone()
+    // Pull authoritative authenticated + post-start connecting sessions from
+    // `connection::list_active_session_infos()` (preserving exact `view_only`,
+    // `co_connect`, `actor_name`, and `privacy_active` without lock inversion),
+    // then overlay `LIVE_CONN_META` for pre-`Connection::start` handshakes and
+    // exact relay transport hints.
+    let mut sessions: HashMap<i32, LocalHostSessionSnapshot> =
+        connection::list_active_session_infos()
+            .into_iter()
+            .map(|info| {
+                (
+                    info.conn_id,
+                    LocalHostSessionSnapshot {
+                        conn_id: info.conn_id,
+                        state: info.state,
+                        controller_name: info.controller_name,
+                        controller_peer_id: info.controller_peer_id,
+                        controller_platform: info.controller_platform,
+                        actor_name: info.actor_name,
+                        peer_addr: info.peer_addr,
+                        transport: info.transport,
+                        view_only: info.view_only,
+                        co_connect: info.co_connect,
+                        privacy_active: info.privacy_active,
+                        connected_at_epoch_secs: info.connected_at_epoch_secs,
                     },
-                    co_connect: c.kapi_co_connect,
-                    ..Default::default()
-                },
-            )
-        })
-        .collect();
-    // Coordinator: merge connection::list_active_session_infos() here after
-    // media-hotpath lands, setting view_only and state for matching conn_ids.
+                )
+            })
+            .collect();
     merge_live_connection_metadata(&mut sessions);
     let mut sessions: Vec<_> = sessions.into_values().collect();
     for session in &mut sessions {
-        if session.state != "connecting" {
+        if session.state != "connecting" && !session.privacy_active {
             session.privacy_active = crate::privacy_mode::is_privacy_participant(session.conn_id);
         }
     }
@@ -415,8 +409,11 @@ fn merge_live_connection_metadata(sessions: &mut HashMap<i32, LocalHostSessionSn
         // The TCP shutdown can outlive both the subscriber and AUTHED_CONNS entry.
         let session = match sessions.entry(conn_id) {
             Entry::Occupied(row) => {
-                meta.ever_authed = true;
-                row.into_mut()
+                let s = row.into_mut();
+                if s.state != "connecting" {
+                    meta.ever_authed = true;
+                }
+                s
             }
             Entry::Vacant(_) if meta.ever_authed || meta.closing => continue,
             Entry::Vacant(row) => row.insert(LocalHostSessionSnapshot {
@@ -425,32 +422,24 @@ fn merge_live_connection_metadata(sessions: &mut HashMap<i32, LocalHostSessionSn
                 ..Default::default()
             }),
         };
-        session.peer_addr = meta.peer_addr.clone();
-        session.transport = meta.transport.into();
-        session.connected_at_epoch_secs = meta.connected_at_epoch_secs;
+        if !meta.peer_addr.is_empty() {
+            session.peer_addr = meta.peer_addr.clone();
+        }
+        if !meta.transport.is_empty() {
+            session.transport = meta.transport.into();
+        }
+        if session.connected_at_epoch_secs == 0 {
+            session.connected_at_epoch_secs = meta.connected_at_epoch_secs;
+        }
     }
-}
-
-fn signal_authenticated_disconnect(c: &AuthedConn) -> bool {
-    if let Some(meta) = LIVE_CONN_META.lock().unwrap().get_mut(&c.conn_id) {
-        meta.ever_authed = true;
-        meta.closing = true;
-    }
-    c.sender.send(Data::KapiRemoteDisconnect).is_ok()
-}
-
-fn signal_authenticated(conn_id: i32) -> Option<bool> {
-    AUTHED_CONNS
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|c| c.conn_id == conn_id)
-        .map(signal_authenticated_disconnect)
 }
 
 pub fn disconnect_remote_session(conn_id: i32) -> bool {
-    if let Some(sent) = signal_authenticated(conn_id) {
-        return sent;
+    if let Some(meta) = LIVE_CONN_META.lock().unwrap().get_mut(&conn_id) {
+        meta.closing = true;
+    }
+    if connection::disconnect_remote_connection(conn_id) {
+        return true;
     }
     host_servers()
         .into_iter()
@@ -458,13 +447,16 @@ pub fn disconnect_remote_session(conn_id: i32) -> bool {
 }
 
 pub fn disconnect_all_remote_sessions() -> usize {
-    let mut signaled: HashSet<_> = AUTHED_CONNS
+    for meta in LIVE_CONN_META.lock().unwrap().values_mut() {
+        meta.closing = true;
+    }
+    let mut signaled: HashSet<i32> = AUTHED_CONNS
         .lock()
         .unwrap()
         .iter()
-        .filter(|c| signal_authenticated_disconnect(c))
         .map(|c| c.conn_id)
         .collect();
+    let conn_signaled = connection::disconnect_all_remote_connections();
     for server in host_servers() {
         let mut server = server.write().unwrap();
         let ids: Vec<_> = server.connections.keys().copied().collect();
@@ -474,7 +466,7 @@ pub fn disconnect_all_remote_sessions() -> usize {
             }
         }
     }
-    signaled.len()
+    conn_signaled.max(signaled.len())
 }
 
 #[cfg(test)]
@@ -704,7 +696,7 @@ pub async fn create_tcp_connection(
         Some(_) = live.stop.recv() => {
             LiveConnMeta::mark_closing(id);
             // If login won the race, let the normal close path release input and privacy.
-            if signal_authenticated(id).is_some() {
+            if connection::disconnect_remote_connection(id) {
                 session.await;
             }
         }

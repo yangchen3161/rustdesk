@@ -403,6 +403,13 @@ fn tcp_relay_decides<T>(result: &ResultType<T>) -> bool {
     }
 }
 
+fn tcp_relay_transport_decides(result: &ResultType<Transport<'_>>) -> bool {
+    match result {
+        Ok(transport) => !matches!(transport, Transport::UnverifiedRelay(..)),
+        Err(e) => adaptive_connect::terminal_handshake_error(e),
+    }
+}
+
 // A paired transport proves the host already learned this request's fresh UUID.
 // An earlier refusal or signaling timeout still cancels the transport race.
 async fn join_relay_response_and_race<T>(
@@ -2216,7 +2223,14 @@ impl Client {
                     }
                     let commit = pending.commit_client();
                     let (conn, guard) = if let Some(tcp) = tcp {
-                        match udp_relay::race_kdur(started, commit, tcp, tcp_relay_decides).await? {
+                        match udp_relay::race_kdur(
+                            started,
+                            commit,
+                            tcp,
+                            tcp_relay_transport_decides,
+                        )
+                        .await?
+                        {
                             RelayChoice::Kdur(pair) => pair,
                             RelayChoice::Tcp(fallback) => {
                                 transport = fallback;
@@ -2664,7 +2678,8 @@ impl Client {
         let tcp =
             async move { Self::finish_tcp_relay(request, &tcp_uuid, ipv4, false, None).await }
                 .boxed();
-        let choice = udp_relay::race_kdur_staged(started, kdur, tcp, tcp_relay_decides).await?;
+        let choice =
+            udp_relay::race_kdur_staged(started, kdur, tcp, tcp_relay_transport_decides).await?;
         Ok(match choice {
             RelayChoice::Kdur(staged) => {
                 Transport::KdurPending(staged.pending, staged.started, staged.tcp)

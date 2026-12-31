@@ -880,6 +880,8 @@ impl RendezvousMediator {
         // A headless handoff is irreversible. Only the winning transport may enqueue it.
         let result = match transport {
             Ok((stream, _kcp_guard)) => {
+                #[cfg(not(feature = "headless"))]
+                crate::server::record_relay_local_addr(stream.local_addr());
                 let mut meta = meta;
                 meta.is_kcp = _kcp_guard.is_some();
                 crate::create_tcp_connection(server, stream, peer_addr, secure, meta).await
