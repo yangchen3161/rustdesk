@@ -247,6 +247,7 @@ enum Transport<'a> {
         Option<BoxFuture<'a, ResultType<Transport<'a>>>>,
     ),
     Peer(Stream, Option<KcpStream>, &'static str, bool),
+    UnverifiedRelay(Stream, &'static str),
     Paired(Stream, &'static str, bytes::BytesMut),
     Secured(BranchConnection),
 }
@@ -254,7 +255,9 @@ enum Transport<'a> {
 impl Transport<'_> {
     fn label(&self) -> &'static str {
         match self {
-            Self::Peer(_, _, typ, _) | Self::Paired(_, typ, _) => typ,
+            Self::Peer(_, _, typ, _) | Self::UnverifiedRelay(_, typ) | Self::Paired(_, typ, _) => {
+                typ
+            }
             Self::Secured(branch) => branch.connection.4,
             Self::KdurPending(..) => "KDUR",
         }
@@ -263,12 +266,47 @@ impl Transport<'_> {
     fn direct(&self) -> bool {
         matches!(self, Self::Peer(_, _, _, true))
     }
+
+    fn is_verified(&self) -> bool {
+        match self {
+            Self::UnverifiedRelay(..) => false,
+            // A keyless WSS retry can finish secure_connection without reading a frame.
+            Self::Secured(branch) => !branch.unverified_relay,
+            _ => true,
+        }
+    }
 }
 
 struct BranchConnection {
     connection: Connection,
+    unverified_relay: bool,
     frame: Option<bytes::BytesMut>,
     connect_relay_rtt_ms: Option<u32>,
+}
+
+type PunchResult = (BranchConnection, (i32, String), bool, BranchTiming);
+
+enum StagedLeg<'a, T> {
+    Ready(T),
+    Gated(BoxFuture<'a, ResultType<T>>),
+}
+
+impl StagedLeg<'_, PunchResult> {
+    fn is_verified(&self) -> bool {
+        match self {
+            Self::Ready((branch, ..)) => !branch.unverified_relay,
+            Self::Gated(_) => true,
+        }
+    }
+}
+
+impl<T> StagedLeg<'_, T> {
+    async fn finish(self) -> ResultType<T> {
+        match self {
+            Self::Ready(value) => Ok(value),
+            Self::Gated(leg) => leg.await,
+        }
+    }
 }
 
 // A preferred request and an independent TCP punch can each reach KDOK.
@@ -289,15 +327,15 @@ impl KdurCommitGate {
     async fn stage<'a, T: Send + 'a>(
         &'a self,
         mut leg: BoxFuture<'a, ResultType<T>>,
-    ) -> ResultType<BoxFuture<'a, ResultType<T>>> {
+    ) -> ResultType<StagedLeg<'a, T>> {
         tokio::select! {
             // Observe a KDOK raised by polling the leg in this same turn.
             biased;
-            result = &mut leg => Ok(std::future::ready(Ok(result?)).boxed()),
-            _ = self.ready.notified() => Ok(async move {
+            result = &mut leg => result.map(StagedLeg::Ready),
+            _ = self.ready.notified() => Ok(StagedLeg::Gated(async move {
                 self.selected.notify_one();
                 leg.await
-            }.boxed()),
+            }.boxed())),
         }
     }
 }
@@ -365,11 +403,37 @@ fn tcp_relay_decides<T>(result: &ResultType<T>) -> bool {
     }
 }
 
-/// Commit the first working transport. Keep the primary failure verbatim for
-/// exact UI matches (notably "Remote desktop is offline") when every leg fails.
+// A paired transport proves the host already learned this request's fresh UUID.
+// An earlier refusal or signaling timeout still cancels the transport race.
+async fn join_relay_response_and_race<T>(
+    response: impl std::future::Future<Output = Result<(), Option<hbb_common::anyhow::Error>>>,
+    race: impl std::future::Future<Output = ResultType<T>>,
+) -> Result<T, Option<hbb_common::anyhow::Error>> {
+    tokio::pin!(response, race);
+    tokio::select! {
+        biased;
+        res = &mut race => res.map_err(Some),
+        resp = &mut response => match resp {
+            Ok(()) => race.await.map_err(Some),
+            Err(reason) => Err(reason),
+        },
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 async fn race_transports_prefer_webrtc<'a, T: 'a>(
     primary: BoxFuture<'a, ResultType<T>>,
     others: Vec<BoxFuture<'a, ResultType<T>>>,
+) -> ResultType<T> {
+    race_transports_with_predicate(primary, others, |_| true).await
+}
+
+/// Keep an unverified relay only as a last resort. Preserve the primary failure
+/// verbatim for exact UI matches when every leg fails.
+async fn race_transports_with_predicate<'a, T: 'a>(
+    primary: BoxFuture<'a, ResultType<T>>,
+    others: Vec<BoxFuture<'a, ResultType<T>>>,
+    is_verified: impl Fn(&T) -> bool,
 ) -> ResultType<T> {
     let mut legs = std::iter::once(primary)
         .chain(others)
@@ -377,15 +441,20 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
         .map(|(index, leg)| async move { (index, leg.await) })
         .collect::<FuturesUnordered<_>>();
     let mut primary_error = None;
+    let mut unverified_fallback = None;
     while let Some((index, result)) = legs.next().await {
         match result {
-            Ok(conn) => return Ok(conn),
+            Ok(conn) if is_verified(&conn) => return Ok(conn),
+            Ok(conn) => {
+                unverified_fallback.get_or_insert(conn);
+            }
             Err(e) if adaptive_connect::terminal_handshake_error(&e) => return Err(e),
             Err(e) if index == 0 => primary_error = Some(e),
             Err(e) => log::trace!("Fallback transport failed: {e}"),
         }
     }
-    Err(primary_error.unwrap_or_else(|| anyhow!("No transport available")))
+    unverified_fallback
+        .ok_or_else(|| primary_error.unwrap_or_else(|| anyhow!("No transport available")))
 }
 
 // A peer decides how many ICE candidates it sends, and the rendezvous route that carries them is
@@ -788,12 +857,13 @@ impl Client {
                 Some(&fallback_gate),
                 false,
             );
-            let winner = race_transports_prefer_webrtc(
+            let winner = race_transports_with_predicate(
                 preferred_gate.stage(fut.boxed()).boxed(),
                 vec![fallback_gate.stage(fallback_fut.boxed()).boxed()],
+                StagedLeg::is_verified,
             )
             .await?;
-            winner.await?
+            winner.finish().await?
         };
         let conn_res = branch.connection;
         let frame = branch.frame;
@@ -1106,7 +1176,7 @@ impl Client {
         allow_unconsumed_ws_frame: bool,
         commit_gate: Option<&KdurCommitGate>,
         allow_parallel_relay: bool,
-    ) -> ResultType<(BranchConnection, (i32, String), bool, BranchTiming)> {
+    ) -> ResultType<PunchResult> {
         // `webrtc_offerer` arrives already wrapped in `OffererGuard` from `webrtc_prep`, so any
         // early return below (?/bail) or cancellation closes its pc instead of leaking it in
         // SESSIONS. Disarmed via into_inner() once the stream is adopted into a connection attempt.
@@ -1669,8 +1739,12 @@ impl Client {
                             );
                         }
                         let relay = Self::create_relay(&request, rr.uuid, my_addr.is_ipv4());
-                        let race_result =
-                            race_transports_prefer_webrtc(relay.boxed(), connect_futures).await;
+                        let race_result = race_transports_with_predicate(
+                            relay.boxed(),
+                            connect_futures,
+                            Transport::is_verified,
+                        )
+                        .await;
                         if let Some(stop) = webrtc_bridge_stop {
                             let _ = stop.send(());
                         }
@@ -2053,7 +2127,7 @@ impl Client {
         let has_direct = webrtc_fut.is_some() || !direct_futures.is_empty();
         let direct = async move {
             if let Some(webrtc) = webrtc_fut {
-                race_transports_prefer_webrtc(webrtc, direct_futures).await
+                race_transports_with_predicate(webrtc, direct_futures, Transport::is_verified).await
             } else {
                 select_ok(direct_futures).await.map(|c| c.0)
             }
@@ -2076,10 +2150,15 @@ impl Client {
             relay.await
         } else if effective_force_relay {
             // WebSocket signaling can still carry full ICE. Relay policy can allow TURN.
-            race_transports_prefer_webrtc(relay.boxed(), vec![direct.boxed()]).await
+            race_transports_with_predicate(
+                relay.boxed(),
+                vec![direct.boxed()],
+                Transport::is_verified,
+            )
+            .await
         } else if let Some(delay) = adaptive_direct_window_ms.filter(|_| allow_parallel_relay) {
             // Give punching a head start, but launch the relay immediately on a
-            // direct failure and never hold either transport after it succeeds.
+            // direct failure and commit the first verified transport immediately.
             tokio::pin!(direct);
             tokio::select! {
                 result = &mut direct => match result {
@@ -2087,7 +2166,11 @@ impl Client {
                     Err(_) => relay.await,
                 },
                 _ = tokio::time::sleep(Duration::from_millis(delay)) => {
-                    race_transports_prefer_webrtc(relay.boxed(), vec![direct.boxed()]).await
+                    race_transports_with_predicate(
+                        relay.boxed(),
+                        vec![direct.boxed()],
+                        Transport::is_verified,
+                    ).await
                 }
             }
         } else {
@@ -2124,6 +2207,7 @@ impl Client {
         mut webrtc_guard: Option<OffererGuard>,
     ) -> ResultType<BranchConnection> {
         loop {
+            let unverified_relay = !transport.is_verified();
             let (mut conn, kcp, typ, direct, mut frame) = match transport {
                 Transport::KdurPending(pending, started, tcp) => {
                     drop(webrtc_guard.take());
@@ -2146,6 +2230,7 @@ impl Client {
                 }
                 Transport::Secured(branch) => return Ok(branch),
                 Transport::Peer(conn, kcp, typ, direct) => (conn, kcp, typ, direct, None),
+                Transport::UnverifiedRelay(conn, typ) => (conn, None, typ, false, None),
                 Transport::Paired(conn, typ, bytes) => (conn, None, typ, false, Some(bytes)),
             };
             if typ != "WebRTC" {
@@ -2167,6 +2252,7 @@ impl Client {
                     }
                     return Ok(BranchConnection {
                         connection: (conn, direct, pk, kcp, typ),
+                        unverified_relay,
                         frame,
                         connect_relay_rtt_ms: (!direct)
                             .then(|| start.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32),
@@ -2525,12 +2611,10 @@ impl Client {
                 attempt_timeout_ms,
                 can_failover_to_wss,
             );
-            // Start the client stagger when the request leaves. A slow hbbs
-            // response must not add another 200ms, but a refusal cancels both legs.
             let refusal = if request.can_use_kdur(prefer_wss) {
-                let race = async { Self::race_relay(request, &uuid, ipv4).await.map_err(Some) };
-                match tokio::try_join!(response, race) {
-                    Ok(((), result)) => return Ok(result),
+                let race = Self::race_relay(request, &uuid, ipv4);
+                match join_relay_response_and_race(response, race).await {
+                    Ok(transport) => return Ok(transport),
                     Err(reason) => reason,
                 }
             } else {
@@ -2657,7 +2741,7 @@ impl Client {
         // A keyless WebSocket used by port forwarding cannot push a login
         // challenge back. Leave it on the original full-duplex stream.
         if !request.can_prefetch_frame(&conn) {
-            return Ok(Transport::Peer(conn, None, typ, false));
+            return Ok(Transport::UnverifiedRelay(conn, typ));
         }
         // A successful write only places us in hbbr's waiting room. Until
         // the host speaks, a working WebRTC or KDUR leg must still be able to win.
@@ -7263,8 +7347,9 @@ async fn connect_tcp_with_mobile_wss_fallback(
 #[cfg(test)]
 mod webrtc_race_tests {
     use super::{
-        race_transports_prefer_webrtc, BranchConnection, Client, ConnType, KdurCommitGate, Message,
-        RelayRequest, SignedId,
+        join_relay_response_and_race, race_transports_prefer_webrtc,
+        race_transports_with_predicate, BranchConnection, BranchTiming, Client, ConnType,
+        KdurCommitGate, Message, PeerIdentityError, RelayRequest, SignedId, StagedLeg, Transport,
     };
     use hbb_common::{
         anyhow::anyhow,
@@ -7294,6 +7379,45 @@ mod webrtc_race_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn paired_transport_can_beat_relay_response_or_follow_it_without_delay() {
+        for response_ms in [2_000, 20] {
+            let start = Instant::now();
+            let response = async {
+                sleep(Duration::from_millis(response_ms)).await;
+                Ok(())
+            };
+            let winner = join_relay_response_and_race(response, ok_after(100, "KDOK")).await;
+            assert_eq!(winner.unwrap(), "KDOK");
+            assert_eq!(start.elapsed(), Duration::from_millis(100));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn earlier_refusal_or_mobile_timeout_cancels_the_transport_race() {
+        for (ms, reason) in [(20, Some("Remote desktop is offline")), (1_200, None)] {
+            let start = Instant::now();
+            let (guard, mut dropped) = tokio::sync::oneshot::channel::<()>();
+            let race = async move {
+                let _guard = guard;
+                std::future::pending::<ResultType<()>>().await
+            };
+            let response = async {
+                sleep(Duration::from_millis(ms)).await;
+                Err(reason.map(|text| anyhow!(text)))
+            };
+            let error = join_relay_response_and_race(response, race)
+                .await
+                .unwrap_err();
+            assert_eq!(error.map(|e| e.to_string()).as_deref(), reason);
+            assert_eq!(start.elapsed(), Duration::from_millis(ms));
+            assert!(matches!(
+                dropped.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn wss_dial_staggers_without_shortening_the_native_timeout() {
         for (native, wss, expected, elapsed_ms) in [
             (ok_after(4_000, "TCP"), err_after(100, "WSS"), "TCP", 4_000),
@@ -7309,9 +7433,8 @@ mod webrtc_race_tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn request_relay_write_alone_never_beats_webrtc() {
-        let request = RelayRequest {
+    fn keyless_request() -> RelayRequest<'static> {
+        RelayRequest {
             peer: "peer",
             relay_server: "127.0.0.1:21117",
             rendezvous_server: "",
@@ -7325,7 +7448,12 @@ mod webrtc_race_tests {
             network_fp: None,
             allow_unconsumed_ws_frame: false,
             commit_gate: None,
-        };
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_relay_write_alone_never_beats_webrtc() {
+        let request = keyless_request();
         for (paired, expected, ms) in [(false, "WebRTC", 50), (true, "Relay", 10)] {
             let (a, b) = tokio::io::duplex(1024);
             let addr = request.relay_server.parse().unwrap();
@@ -7378,6 +7506,106 @@ mod webrtc_race_tests {
         }
     }
 
+    fn memory_stream() -> (Stream, tokio::io::DuplexStream) {
+        let (client, host) = tokio::io::duplex(1024);
+        let addr = "127.0.0.1:21117".parse().unwrap();
+        (Stream::Tcp(FramedStream::from(client, addr)), host)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unverified_websocket_is_only_a_fallback_and_never_masks_identity_errors() {
+        use hbb_common::tokio::io::AsyncReadExt;
+
+        let leg = |ms, result: ResultType<Transport<'static>>| {
+            async move {
+                sleep(Duration::from_millis(ms)).await;
+                result
+            }
+            .boxed()
+        };
+        let webrtc = || Transport::Peer(memory_stream().0, None, "WebRTC", true);
+        for (others, expected, ms) in [
+            (vec![leg(50, Ok(webrtc()))], "WebRTC", 50),
+            (vec![leg(80, Err(anyhow!("ICE failed")))], "WebSocket", 80),
+            (vec![], "WebSocket", 10),
+        ] {
+            let (conn, mut peer) = memory_stream();
+            let ws = Transport::UnverifiedRelay(conn, "WebSocket");
+            let start = Instant::now();
+            let winner =
+                race_transports_with_predicate(leg(10, Ok(ws)), others, Transport::is_verified)
+                    .await
+                    .unwrap();
+            assert_eq!(winner.label(), expected);
+            assert_eq!(start.elapsed(), Duration::from_millis(ms));
+            if expected == "WebRTC" {
+                assert_eq!(peer.read(&mut [0]).now_or_never().unwrap().unwrap(), 0);
+            }
+        }
+
+        let start = Instant::now();
+        let ws = Transport::UnverifiedRelay(memory_stream().0, "WebSocket");
+        let error = race_transports_with_predicate(
+            leg(10, Ok(ws)),
+            vec![
+                leg(30, Err(anyhow!(PeerIdentityError("invalid SignedId")))),
+                leg(60_000, Ok(webrtc())),
+            ],
+            Transport::is_verified,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.is::<PeerIdentityError>());
+        assert_eq!(start.elapsed(), Duration::from_millis(30));
+
+        let start = Instant::now();
+        let paired = Transport::Paired(memory_stream().0, "Relay", Default::default());
+        let winner = race_transports_with_predicate(
+            leg(10, Ok(paired)),
+            vec![leg(60_000, Ok(webrtc()))],
+            Transport::is_verified,
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner.label(), "Relay");
+        assert_eq!(start.elapsed(), Duration::from_millis(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unverified_fallback_cannot_cancel_the_preferred_outer_punch() {
+        let request = keyless_request();
+        let preferred = KdurCommitGate::default();
+        let fallback = KdurCommitGate::default();
+        let (ws, _ws_peer) = memory_stream();
+        let (rtc, _rtc_peer) = memory_stream();
+        let punch = |ms, transport| {
+            let request = &request;
+            async move {
+                sleep(Duration::from_millis(ms)).await;
+                let branch = Client::secure_transport(request, transport, None).await?;
+                Ok((branch, (0, String::new()), false, BranchTiming::default()))
+            }
+            .boxed()
+        };
+        let direct = punch(50, Transport::Peer(rtc, None, "WebRTC", true));
+        let ws = Transport::UnverifiedRelay(ws, "WSS-443");
+        let retry = Transport::Secured(Client::secure_transport(&request, ws, None).await.unwrap());
+        assert!(!retry.is_verified());
+        let relay = punch(10, retry);
+        let start = Instant::now();
+        let winner = race_transports_with_predicate(
+            preferred.stage(direct).boxed(),
+            vec![fallback.stage(relay).boxed()],
+            StagedLeg::is_verified,
+        )
+        .await
+        .unwrap();
+        let (branch, ..) = winner.finish().await.unwrap();
+        assert_eq!(branch.connection.4, "WebRTC");
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn kdgo_waits_for_the_outer_punch_winner_even_when_kdac_is_slow() {
         for (ready_ms, expected) in [(10, "KDUR"), (60, "WebRTC")] {
@@ -7415,7 +7643,7 @@ mod webrtc_race_tests {
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty)
                 ));
             }
-            assert_eq!(winner.await.unwrap(), expected);
+            assert_eq!(winner.finish().await.unwrap(), expected);
             assert_eq!(committed.await.is_ok(), expected == "KDUR");
         }
     }
@@ -7770,9 +7998,11 @@ mod kx_tests {
             Client::finish_tcp_relay(&request, "ws-forward", true, false, Some((conn, false)))
                 .await
                 .unwrap();
+        assert!(!transport.is_verified());
         let mut branch = Client::secure_transport(&request, transport, None)
             .await
             .unwrap();
+        assert!(branch.unverified_relay);
         assert!(branch.frame.is_none());
         assert!(matches!(branch.connection.0, Stream::WebSocket(_)));
         let first = branch

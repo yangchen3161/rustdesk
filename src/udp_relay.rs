@@ -559,39 +559,41 @@ pub(crate) async fn race_host<K, T>(
     mut paired: oneshot::Receiver<()>,
     tcp: impl Future<Output = ResultType<T>>,
 ) -> ResultType<RelayChoice<K, T>> {
-    let (sent, signaled) = oneshot::channel();
+    let (sent, signaled) = oneshot::channel::<Instant>();
     let signal = async {
         signal.await?;
-        let _ = sent.send(());
+        let _ = sent.send(Instant::now());
         Ok(())
     };
     let race = async {
         let tcp = async {
             let result = tcp.await;
-            let _ = signaled.await;
-            result
+            (result, signaled.await.ok())
         };
         tokio::pin!(tcp, kdur);
-        let stream = match first_relay(started, &mut kdur, &mut tcp).await {
+        let (stream, signaled_at) = match first_relay(started, &mut kdur, &mut tcp).await {
             RelayChoice::Kdur(Ok(host)) => return Ok(RelayChoice::Kdur(host)),
-            RelayChoice::Kdur(Err(_)) => return tcp.await.map(RelayChoice::Tcp),
+            RelayChoice::Kdur(Err(_)) => return tcp.await.0.map(RelayChoice::Tcp),
             // No working fallback. Leave the entire connection budget to KDUR.
-            RelayChoice::Tcp(Err(e)) => return kdur.await.map(RelayChoice::Kdur).map_err(|_| e),
-            RelayChoice::Tcp(Ok(stream)) => stream,
+            RelayChoice::Tcp((Err(e), _)) => {
+                return kdur.await.map(RelayChoice::Kdur).map_err(|_| e)
+            }
+            RelayChoice::Tcp((Ok(stream), at)) => (stream, at),
         };
 
-        // The controller only learns a host-generated UUID from RelayResponse.
-        // Start the short KCP grace once TCP is usable AND the UDP peers paired.
+        // A slow TCP dial can use up the entire window for learning a host-generated UUID.
+        // Already paired peers still get their KCP grace once TCP is usable.
         let grace = async {
-            let paired = if initiate {
-                matches!(
-                    time::timeout(HOST_POST_SIGNAL_PAIR_GRACE, &mut paired).await,
-                    Ok(Ok(()))
-                )
-            } else {
-                paired.try_recv().is_ok()
+            let is_paired = match (paired.try_recv(), initiate, signaled_at) {
+                (Ok(()), _, _) => true,
+                (Err(oneshot::error::TryRecvError::Empty), true, Some(at)) => {
+                    let deadline = at + HOST_POST_SIGNAL_PAIR_GRACE;
+                    Instant::now() < deadline
+                        && matches!(time::timeout_at(deadline, &mut paired).await, Ok(Ok(())))
+                }
+                _ => false,
             };
-            if paired {
+            if is_paired {
                 time::sleep(KCP_PAIR_GRACE).await;
             }
         };
@@ -1239,7 +1241,7 @@ pub(crate) mod tests {
         // Only the root package enables Tokio's virtual clock.
         if cfg!(feature = "headless") {
             assert!(
-                elapsed >= expected && elapsed < expected + Duration::from_millis(300),
+                elapsed >= expected && elapsed < expected + Duration::from_millis(100),
                 "expected {expected:?}, got {elapsed:?}"
             );
         } else {
@@ -1337,6 +1339,42 @@ pub(crate) mod tests {
                 dropped.try_recv(),
                 Err(oneshot::error::TryRecvError::Closed)
             ));
+        }
+    }
+
+    #[cfg_attr(feature = "headless", tokio::test)]
+    #[cfg_attr(not(feature = "headless"), tokio::test(start_paused = true))]
+    async fn host_pairing_deadline_runs_from_signaling_even_with_a_slow_tcp_dial() {
+        for (tcp_ms, pair_early, expected_ms) in [
+            (220, false, 270),
+            (500, false, 500),
+            (1_100, false, 1_100),
+            (500, true, 700),
+        ] {
+            let start = Instant::now();
+            let (paired, waiting) = oneshot::channel();
+            let signal = async {
+                time::sleep(Duration::from_millis(20)).await;
+                Ok(())
+            };
+            let kdur = async {
+                if !pair_early {
+                    return std::future::pending().await;
+                }
+                time::sleep(Duration::from_millis(80)).await;
+                paired.send(()).unwrap();
+                time::sleep(Duration::from_millis(620)).await;
+                Ok(())
+            };
+            let tcp = async {
+                time::sleep_until(start + Duration::from_millis(tcp_ms)).await;
+                Ok(())
+            };
+            let winner = race_host(start, true, signal, kdur, waiting, tcp)
+                .await
+                .unwrap();
+            assert_eq!(matches!(winner, RelayChoice::Kdur(())), pair_early);
+            assert_race_time(start, expected_ms);
         }
     }
 
