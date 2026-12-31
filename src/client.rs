@@ -66,7 +66,7 @@ use hbb_common::{
         net::UdpSocket,
         sync::{
             mpsc::{unbounded_channel, UnboundedReceiver},
-            oneshot,
+            oneshot, Notify,
         },
         time::{interval, Duration, Instant},
     },
@@ -240,17 +240,23 @@ type Connection = (
     &'static str,
 );
 
-enum Transport {
+enum Transport<'a> {
+    KdurPending(
+        udp_relay::KdurPending,
+        Instant,
+        Option<BoxFuture<'a, ResultType<Transport<'a>>>>,
+    ),
     Peer(Stream, Option<KcpStream>, &'static str, bool),
     Paired(Stream, &'static str, bytes::BytesMut),
     Secured(BranchConnection),
 }
 
-impl Transport {
+impl Transport<'_> {
     fn label(&self) -> &'static str {
         match self {
             Self::Peer(_, _, typ, _) | Self::Paired(_, typ, _) => typ,
             Self::Secured(branch) => branch.connection.4,
+            Self::KdurPending(..) => "KDUR",
         }
     }
 
@@ -265,6 +271,37 @@ struct BranchConnection {
     connect_relay_rtt_ms: Option<u32>,
 }
 
+// A preferred request and an independent TCP punch can each reach KDOK.
+// Suspend only that path until the outer race drops the other request.
+// The boxed continuation retains the request and any in-flight TCP splice.
+#[derive(Default)]
+struct KdurCommitGate {
+    ready: Notify,
+    selected: Notify,
+}
+
+impl KdurCommitGate {
+    async fn wait_for_selection(&self) {
+        self.ready.notify_one();
+        self.selected.notified().await;
+    }
+
+    async fn stage<'a, T: Send + 'a>(
+        &'a self,
+        mut leg: BoxFuture<'a, ResultType<T>>,
+    ) -> ResultType<BoxFuture<'a, ResultType<T>>> {
+        tokio::select! {
+            // Observe a KDOK raised by polling the leg in this same turn.
+            biased;
+            result = &mut leg => Ok(std::future::ready(Ok(result?)).boxed()),
+            _ = self.ready.notified() => Ok(async move {
+                self.selected.notify_one();
+                leg.await
+            }.boxed()),
+        }
+    }
+}
+
 struct RelayRequest<'a> {
     peer: &'a str,
     relay_server: &'a str,
@@ -277,9 +314,20 @@ struct RelayRequest<'a> {
     prefer_wss_rendezvous: bool,
     prefer_wss_relay: bool,
     network_fp: Option<&'a str>,
+    allow_unconsumed_ws_frame: bool,
+    commit_gate: Option<&'a KdurCommitGate>,
 }
 
 impl RelayRequest<'_> {
+    fn can_prefetch_frame(&self, conn: &Stream) -> bool {
+        matches!(conn, Stream::Tcp(_)) || self.can_prefetch_ws_frame()
+    }
+
+    fn can_prefetch_ws_frame(&self) -> bool {
+        self.allow_unconsumed_ws_frame
+            || (!self.signed_id_pk.is_empty() && get_rs_pk(self.key).is_some())
+    }
+
     fn can_use_kdur(&self, prefer_wss: bool) -> bool {
         !prefer_wss && udp_relay::use_kdur(self.relay_server, self.network_fp)
     }
@@ -300,7 +348,7 @@ impl RelayRequest<'_> {
 // Only failures raised by local identity verification are terminal in the outer
 // race. A peer-supplied refusal may have exactly the same text.
 #[derive(Debug)]
-struct PeerIdentityError(&'static str);
+pub(crate) struct PeerIdentityError(&'static str);
 
 impl std::fmt::Display for PeerIdentityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -309,6 +357,13 @@ impl std::fmt::Display for PeerIdentityError {
 }
 
 impl std::error::Error for PeerIdentityError {}
+
+fn tcp_relay_decides<T>(result: &ResultType<T>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(e) => adaptive_connect::terminal_handshake_error(e),
+    }
+}
 
 /// Commit the first working transport. Keep the primary failure verbatim for
 /// exact UI matches (notably "Remote desktop is offline") when every leg fails.
@@ -325,12 +380,7 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
     while let Some((index, result)) = legs.next().await {
         match result {
             Ok(conn) => return Ok(conn),
-            Err(e)
-                if adaptive_connect::is_typed_rendezvous_auth_error(&e)
-                    || e.is::<PeerIdentityError>() =>
-            {
-                return Err(e)
-            }
+            Err(e) if adaptive_connect::terminal_handshake_error(&e) => return Err(e),
             Err(e) if index == 0 => primary_error = Some(e),
             Err(e) => log::trace!("Fallback transport failed: {e}"),
         }
@@ -389,134 +439,14 @@ impl Client {
         (i32, String),
     )> {
         let (mut connection, meta, frame) =
-            Self::start_with_frame(peer, key, token, conn_type, interface).await?;
+            Self::start_round(peer, key, token, conn_type, interface, false).await?;
         if let Some(frame) = frame {
-            if let Stream::Tcp(tcp) = &mut connection.0 {
-                Self::put_back_frame(tcp, frame)?;
-            } else {
-                connection.0 = Self::restore_login_frame(connection.0, frame, conn_type);
+            match &mut connection.0 {
+                Stream::Tcp(tcp) => Self::put_back_frame(tcp, frame)?,
+                _ => bail!("Unexpected prefetched frame on non-TCP stream"),
             }
         }
         Ok((connection, meta))
-    }
-
-    // WebSocket has no pushback API. The login challenge must precede any
-    // later frames, but a full local pipe must never block the opposite direction.
-    fn restore_login_frame(
-        mut conn: Stream,
-        frame: bytes::BytesMut,
-        conn_type: ConnType,
-    ) -> Stream {
-        use hbb_common::{
-            bytes_codec::BytesCodec,
-            futures::SinkExt,
-            tokio::{io::AsyncWriteExt, sync::mpsc, task::JoinSet},
-            tokio_util::codec::{FramedRead, FramedWrite},
-        };
-
-        let addr = conn.local_addr();
-        let (client, bridge) = tokio::io::duplex(64 * 1024);
-        let (bridge_read, bridge_write) = tokio::io::split(bridge);
-        let (to_local_tx, mut to_local_rx) = mpsc::channel::<(Bytes, bool)>(32);
-        let (from_local_tx, mut from_local_rx) = mpsc::channel::<Bytes>(32);
-        let (switch_raw, mut raw_requested) = oneshot::channel::<oneshot::Sender<()>>();
-        tokio::spawn(async move {
-            let mut workers = JoinSet::<ResultType<()>>::new();
-            let local_writer = async move {
-                let mut writer = FramedWrite::new(bridge_write, BytesCodec::new());
-                writer.send(frame.freeze()).await?;
-                while let Some((bytes, raw)) = to_local_rx.recv().await {
-                    if raw {
-                        // port_forward sets raw mode and flushes its prebuffer as
-                        // soon as it reads PeerInfo. Arm the reader before delivery.
-                        let (ready, armed) = oneshot::channel();
-                        if switch_raw.send(ready).is_err() {
-                            break;
-                        }
-                        armed.await?;
-                        writer.send(bytes).await?;
-                        let mut writer = writer.into_inner();
-                        while let Some((bytes, _)) = to_local_rx.recv().await {
-                            writer.write_all(&bytes).await?;
-                        }
-                        break;
-                    }
-                    writer.send(bytes).await?;
-                }
-                Ok(())
-            };
-            let local_reader = async move {
-                let mut reader = FramedRead::new(bridge_read, BytesCodec::new());
-                let mut raw = false;
-                loop {
-                    tokio::select! {
-                        biased;
-                        requested = &mut raw_requested, if !raw => {
-                            let Ok(ready) = requested else { break };
-                            reader.decoder_mut().set_raw();
-                            raw = true;
-                            let _ = ready.send(());
-                        }
-                        data = reader.next() => {
-                            let Some(data) = data else { break };
-                            if from_local_tx.send(data?.freeze()).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            };
-            workers.spawn(local_writer);
-            workers.spawn(local_reader);
-
-            let forward = async {
-                let mut login = matches!(conn_type, ConnType::PORT_FORWARD | ConnType::RDP);
-                let mut pending_to_local = None;
-                loop {
-                    tokio::select! {
-                        _ = to_local_tx.closed() => return Ok(()),
-                        permit = to_local_tx.reserve(), if pending_to_local.is_some() => {
-                            let Ok(permit) = permit else { return Ok(()) };
-                            if let Some(data) = pending_to_local.take() {
-                                permit.send(data);
-                            }
-                        }
-                        incoming = conn.next(), if pending_to_local.is_none() => {
-                            let Some(data) = incoming else { break };
-                            let data = data?;
-                            let mut raw = false;
-                            if login {
-                                if let Some(message::Union::LoginResponse(reply)) =
-                                    Message::parse_from_bytes(&data)?.union
-                                {
-                                    if let Some(login_response::Union::PeerInfo(pi)) = reply.union {
-                                        login = false;
-                                        raw = !pi.features.as_ref().is_some_and(|f| f.port_forward_mux);
-                                    }
-                                }
-                            }
-                            pending_to_local = Some((data.freeze(), raw));
-                        }
-                        outgoing = from_local_rx.recv() => {
-                            let Some(data) = outgoing else { return Ok(()) };
-                            conn.send_bytes(data).await?;
-                        }
-                    }
-                }
-                // A clean remote EOF can follow the final chunk immediately.
-                drop(to_local_tx);
-                if let Some(done) = timeout(READ_TIMEOUT, workers.join_next()).await? {
-                    done??;
-                }
-                Ok::<_, hbb_common::anyhow::Error>(())
-            };
-            if let Err(e) = forward.await {
-                log::trace!("Keyless WebSocket forwarding ended: {e}");
-            }
-            workers.shutdown().await;
-        });
-        Stream::Tcp(hbb_common::tcp::FramedStream::from(client, addr))
     }
 
     async fn start_with_frame(
@@ -526,10 +456,30 @@ impl Client {
         conn_type: ConnType,
         interface: impl Interface,
     ) -> ResultType<(Connection, (i32, String), Option<bytes::BytesMut>)> {
+        Self::start_round(peer, key, token, conn_type, interface, true).await
+    }
+
+    async fn start_round(
+        peer: &str,
+        key: &str,
+        token: &str,
+        conn_type: ConnType,
+        interface: impl Interface,
+        allow_unconsumed_ws_frame: bool,
+    ) -> ResultType<(Connection, (i32, String), Option<bytes::BytesMut>)> {
         debug_assert!(peer == interface.get_id());
         interface.update_direct(None);
         interface.update_received(false);
-        match Self::_start(peer, key, token, conn_type, interface.clone()).await {
+        match Self::_start(
+            peer,
+            key,
+            token,
+            conn_type,
+            interface.clone(),
+            allow_unconsumed_ws_frame,
+        )
+        .await
+        {
             Err(err) => {
                 let err_str = err.to_string();
                 if err_str.starts_with("Failed") {
@@ -561,6 +511,7 @@ impl Client {
         token: &str,
         conn_type: ConnType,
         interface: impl Interface,
+        allow_unconsumed_ws_frame: bool,
     ) -> ResultType<(Connection, (i32, String), bool, Option<bytes::BytesMut>)> {
         let total_start = Instant::now();
         interface.get_lch().write().unwrap().last_connect_telemetry = None;
@@ -780,6 +731,10 @@ impl Client {
                 false
             }
         };
+        let parallel_punch = !effective_force_relay
+            && (udp.0.is_some() || has_webrtc_offerer)
+            && tcp_punch_allowed();
+        let preferred_gate = KdurCommitGate::default();
         let fut = Self::_start_inner(
             peer.to_owned(),
             key.to_owned(),
@@ -797,18 +752,17 @@ impl Client {
             effective_force_relay,
             prefer_wss_relay,
             network_fp_key.as_deref(),
+            allow_unconsumed_ws_frame,
+            parallel_punch.then_some(&preferred_gate),
             true,
         );
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
         // relay.
-        let (branch, meta, update_direct_failures, timing) = if effective_force_relay
-            || (udp.0.is_none() && !has_webrtc_offerer)
-            || !tcp_punch_allowed()
-        {
+        let (branch, meta, update_direct_failures, timing) = if !parallel_punch {
             fut.await?
         } else {
-            let preferred_fut = fut.boxed();
+            let fallback_gate = KdurCommitGate::default();
             // This is deliberately a pure TCP punch request: its WebRTC argument must stay `None`.
             // TCP punching closes the rendezvous socket before binding a new connection to the same
             // local address; a WebRTC ICE bridge would retain that socket and break the port reuse.
@@ -830,10 +784,16 @@ impl Client {
                 effective_force_relay,
                 prefer_wss_relay,
                 network_fp_key.as_deref(),
+                allow_unconsumed_ws_frame,
+                Some(&fallback_gate),
                 false,
+            );
+            let winner = race_transports_prefer_webrtc(
+                preferred_gate.stage(fut.boxed()).boxed(),
+                vec![fallback_gate.stage(fallback_fut.boxed()).boxed()],
             )
-            .boxed();
-            race_transports_prefer_webrtc(preferred_fut, vec![fallback_fut]).await?
+            .await?;
+            winner.await?
         };
         let conn_res = branch.connection;
         let frame = branch.frame;
@@ -1143,6 +1103,8 @@ impl Client {
         effective_force_relay: bool,
         prefer_wss_relay: bool,
         network_fp: Option<&str>,
+        allow_unconsumed_ws_frame: bool,
+        commit_gate: Option<&KdurCommitGate>,
         allow_parallel_relay: bool,
     ) -> ResultType<(BranchConnection, (i32, String), bool, BranchTiming)> {
         // `webrtc_offerer` arrives already wrapped in `OffererGuard` from `webrtc_prep`, so any
@@ -1591,8 +1553,23 @@ impl Client {
                         );
                         start = Instant::now();
                         let transport_start = Instant::now();
+                        signed_id_pk = rr.pk().into();
+                        let request = RelayRequest {
+                            peer: &peer,
+                            relay_server: &rr.relay_server,
+                            rendezvous_server: &rendezvous_server,
+                            signed_id_pk: &signed_id_pk,
+                            key: &key,
+                            token: &token,
+                            conn_type,
+                            switch_code: interface.get_switch_code(),
+                            prefer_wss_rendezvous: rendezvous_used_wss,
+                            prefer_wss_relay,
+                            network_fp,
+                            allow_unconsumed_ws_frame,
+                            commit_gate,
+                        };
                         let mut connect_futures = Vec::new();
-                        let mut ipv6_fut = None;
                         if let Some(s) = ipv6.0 {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
                             if addr.port() > 0 {
@@ -1610,7 +1587,7 @@ impl Client {
                                     };
                                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                                     let rr_ipv6_budget: Option<u64> = None;
-                                    ipv6_fut = Some(
+                                    connect_futures.push(
                                         async move {
                                             let (conn, kcp, typ) = udp_nat_connect_with_budget(
                                                 s,
@@ -1626,7 +1603,6 @@ impl Client {
                                 }
                             }
                         }
-                        signed_id_pk = rr.pk().into();
                         let mut webrtc_bridge_stop = None;
                         let mut webrtc_for_connect = None;
                         if !rr.webrtc_sdp_answer.is_empty() {
@@ -1675,22 +1651,6 @@ impl Client {
                         // An offerer not adopted into the relay race (empty answer) is closed by
                         // the guard's drop here.
                         drop(webrtc_offerer.take());
-                        let request = RelayRequest {
-                            peer: &peer,
-                            relay_server: &rr.relay_server,
-                            rendezvous_server: &rendezvous_server,
-                            signed_id_pk: &signed_id_pk,
-                            key: &key,
-                            token: &token,
-                            conn_type,
-                            switch_code: interface.get_switch_code(),
-                            prefer_wss_rendezvous: rendezvous_used_wss,
-                            prefer_wss_relay,
-                            network_fp,
-                        };
-                        if let Some(f) = ipv6_fut {
-                            connect_futures.push(f);
-                        }
                         let webrtc_guard = webrtc_for_connect.map(OffererGuard::new);
                         if let Some(stream) = webrtc_guard.as_ref().and_then(OffererGuard::stream) {
                             let mut raced = stream.clone();
@@ -1890,6 +1850,8 @@ impl Client {
             prefer_wss_rendezvous: rendezvous_used_wss,
             prefer_wss_relay,
             network_fp,
+            allow_unconsumed_ws_frame,
+            commit_gate,
         };
         let branch = Self::connect(
             my_addr,
@@ -2103,9 +2065,7 @@ impl Client {
             Self::request_relay(request, request.prefer_wss_relay)
                 .await
                 .map_err(|e| {
-                    if adaptive_connect::is_typed_rendezvous_auth_error(&e)
-                        || e.is::<PeerIdentityError>()
-                    {
+                    if adaptive_connect::terminal_handshake_error(&e) {
                         e
                     } else {
                         anyhow!("Failed to connect via relay server: {}", e)
@@ -2158,13 +2118,32 @@ impl Client {
             })
     }
 
-    async fn secure_transport(
-        request: &RelayRequest<'_>,
-        mut transport: Transport,
+    async fn secure_transport<'a>(
+        request: &'a RelayRequest<'_>,
+        mut transport: Transport<'a>,
         mut webrtc_guard: Option<OffererGuard>,
     ) -> ResultType<BranchConnection> {
         loop {
             let (mut conn, kcp, typ, direct, mut frame) = match transport {
+                Transport::KdurPending(pending, started, tcp) => {
+                    drop(webrtc_guard.take());
+                    if let Some(gate) = request.commit_gate {
+                        gate.wait_for_selection().await;
+                    }
+                    let commit = pending.commit_client();
+                    let (conn, guard) = if let Some(tcp) = tcp {
+                        match udp_relay::race_kdur(started, commit, tcp, tcp_relay_decides).await? {
+                            RelayChoice::Kdur(pair) => pair,
+                            RelayChoice::Tcp(fallback) => {
+                                transport = fallback;
+                                continue;
+                            }
+                        }
+                    } else {
+                        commit.await?
+                    };
+                    (conn, Some(guard), "KDUR", false, None)
+                }
                 Transport::Secured(branch) => return Ok(branch),
                 Transport::Peer(conn, kcp, typ, direct) => (conn, kcp, typ, direct, None),
                 Transport::Paired(conn, typ, bytes) => (conn, None, typ, false, Some(bytes)),
@@ -2193,7 +2172,7 @@ impl Client {
                             .then(|| start.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32),
                     });
                 }
-                Err(e) if e.is::<PeerIdentityError>() => return Err(e),
+                Err(e) if adaptive_connect::terminal_handshake_error(&e) => return Err(e),
                 Err(e) if typ == "WebRTC" && !request.relay_server.is_empty() => {
                     // An unbound DTLS channel can retry on a fresh, independently verified relay.
                     log::trace!("WebRTC transport failed during handshake, requesting relay: {e}");
@@ -2392,16 +2371,16 @@ impl Client {
     fn request_relay<'a>(
         request: &'a RelayRequest<'_>,
         prefer_wss_relay: bool,
-    ) -> BoxFuture<'a, ResultType<Transport>> {
+    ) -> BoxFuture<'a, ResultType<Transport<'a>>> {
         // A silent relay socket needs a fresh UUID. Box the single WSS retry
         // so it can reuse signaling without recursively sizing this future.
         Self::request_relay_inner(request, prefer_wss_relay).boxed()
     }
 
-    async fn request_relay_inner(
-        request: &RelayRequest<'_>,
+    async fn request_relay_inner<'a>(
+        request: &'a RelayRequest<'_>,
         prefer_wss_relay: bool,
-    ) -> ResultType<Transport> {
+    ) -> ResultType<Transport<'a>> {
         let peer = request.peer;
         let relay_server = request.relay_server;
         let rendezvous_server = request.rendezvous_server;
@@ -2589,34 +2568,32 @@ impl Client {
         bail!("Timeout")
     }
 
-    async fn race_relay(
-        request: &RelayRequest<'_>,
+    async fn race_relay<'a>(
+        request: &'a RelayRequest<'_>,
         uuid: &str,
         ipv4: bool,
-    ) -> ResultType<Transport> {
-        let kdur = udp_relay::establish_client(
-            request.relay_server,
-            uuid,
-            request.key,
-            request.network_fp,
-        );
-        let tcp = Self::finish_tcp_relay(request, uuid, ipv4, false, None);
-        let choice = udp_relay::race_kdur(Instant::now(), kdur, tcp, |result| match result {
-            Ok(_) => true,
-            Err(e) => adaptive_connect::terminal_handshake_error(e),
-        })
-        .await?;
+    ) -> ResultType<Transport<'a>> {
+        let started = Instant::now();
+        let kdur =
+            udp_relay::prepare_client(request.relay_server, uuid, request.key, request.network_fp);
+        let tcp_uuid = uuid.to_owned();
+        let tcp =
+            async move { Self::finish_tcp_relay(request, &tcp_uuid, ipv4, false, None).await }
+                .boxed();
+        let choice = udp_relay::race_kdur_staged(started, kdur, tcp, tcp_relay_decides).await?;
         Ok(match choice {
-            RelayChoice::Kdur((conn, guard)) => Transport::Peer(conn, Some(guard), "KDUR", false),
+            RelayChoice::Kdur(staged) => {
+                Transport::KdurPending(staged.pending, staged.started, staged.tcp)
+            }
             RelayChoice::Tcp(transport) => transport,
         })
     }
 
-    async fn create_relay(
-        request: &RelayRequest<'_>,
+    async fn create_relay<'a>(
+        request: &'a RelayRequest<'_>,
         uuid: String,
         ipv4: bool,
-    ) -> ResultType<Transport> {
+    ) -> ResultType<Transport<'a>> {
         crate::common::check_relay_uuid(&uuid)?;
         let prefer_wss = request.prefer_wss_rendezvous || request.prefer_wss_relay;
         if request.can_use_kdur(prefer_wss) {
@@ -2625,13 +2602,13 @@ impl Client {
         Self::finish_tcp_relay(request, &uuid, ipv4, prefer_wss, None).await
     }
 
-    async fn finish_tcp_relay(
-        request: &RelayRequest<'_>,
+    async fn finish_tcp_relay<'a>(
+        request: &'a RelayRequest<'_>,
         uuid: &str,
         ipv4: bool,
         prefer_wss: bool,
         preconnected: Option<(Stream, bool)>,
-    ) -> ResultType<Transport> {
+    ) -> ResultType<Transport<'a>> {
         let relay_server = request.relay_server;
         let (conn, used_wss) = match preconnected {
             Some(stream) => stream,
@@ -2677,6 +2654,11 @@ impl Client {
         } else {
             "Relay"
         };
+        // A keyless WebSocket used by port forwarding cannot push a login
+        // challenge back. Leave it on the original full-duplex stream.
+        if !request.can_prefetch_frame(&conn) {
+            return Ok(Transport::Peer(conn, None, typ, false));
+        }
         // A successful write only places us in hbbr's waiting room. Until
         // the host speaks, a working WebRTC or KDUR leg must still be able to win.
         if !prefer_wss && request.can_fail_over_to_wss(typ) {
@@ -2695,12 +2677,12 @@ impl Client {
 
     // A first frame proves pairing, but the PublicKey reply can still fail.
     // Keep both sockets alive until one completes the entire identity exchange.
-    async fn race_secure_relays(
-        request: &RelayRequest<'_>,
-        native: impl std::future::Future<Output = ResultType<Transport>>,
+    async fn race_secure_relays<'a>(
+        request: &'a RelayRequest<'_>,
+        native: impl std::future::Future<Output = ResultType<Transport<'a>>>,
         first_frame: oneshot::Receiver<()>,
-        wss: impl std::future::Future<Output = ResultType<Transport>>,
-    ) -> ResultType<Transport> {
+        wss: impl std::future::Future<Output = ResultType<Transport<'a>>>,
+    ) -> ResultType<Transport<'a>> {
         adaptive_connect::secure_relay_with_wss_failover(
             async { Self::secure_transport(request, native.await?, None).await },
             first_frame,
@@ -2710,11 +2692,11 @@ impl Client {
         .map(Transport::Secured)
     }
 
-    async fn wait_relay_first_frame(
+    async fn wait_relay_first_frame<'a>(
         mut conn: Stream,
         typ: &'static str,
         first_frame: Option<oneshot::Sender<()>>,
-    ) -> ResultType<Transport> {
+    ) -> ResultType<Transport<'a>> {
         let bytes = timeout(READ_TIMEOUT, conn.next())
             .await?
             .ok_or_else(|| anyhow!("Reset by the peer"))??;
@@ -7281,8 +7263,8 @@ async fn connect_tcp_with_mobile_wss_fallback(
 #[cfg(test)]
 mod webrtc_race_tests {
     use super::{
-        race_transports_prefer_webrtc, BranchConnection, Client, ConnType, Message, RelayRequest,
-        SignedId,
+        race_transports_prefer_webrtc, BranchConnection, Client, ConnType, KdurCommitGate, Message,
+        RelayRequest, SignedId,
     };
     use hbb_common::{
         anyhow::anyhow,
@@ -7341,6 +7323,8 @@ mod webrtc_race_tests {
             prefer_wss_rendezvous: false,
             prefer_wss_relay: false,
             network_fp: None,
+            allow_unconsumed_ws_frame: false,
+            commit_gate: None,
         };
         for (paired, expected, ms) in [(false, "WebRTC", 50), (true, "Relay", 10)] {
             let (a, b) = tokio::io::duplex(1024);
@@ -7391,6 +7375,48 @@ mod webrtc_race_tests {
             let ((), winner) = tokio::join!(reply, race);
             assert_eq!(winner.unwrap(), expected);
             assert_eq!(start.elapsed(), Duration::from_millis(ms));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kdgo_waits_for_the_outer_punch_winner_even_when_kdac_is_slow() {
+        for (ready_ms, expected) in [(10, "KDUR"), (60, "WebRTC")] {
+            let relay = KdurCommitGate::default();
+            let direct = KdurCommitGate::default();
+            let (guard, mut closed) = tokio::sync::oneshot::channel::<()>();
+            let (commit, mut committed) = tokio::sync::oneshot::channel();
+            let kdur = async {
+                sleep(Duration::from_millis(ready_ms)).await;
+                relay.wait_for_selection().await;
+                assert!(matches!(
+                    closed.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                ));
+                commit.send(()).unwrap();
+                sleep(Duration::from_millis(100)).await;
+                Ok("KDUR")
+            };
+            let webrtc = async move {
+                let _guard = guard;
+                sleep(Duration::from_millis(50)).await;
+                Ok("WebRTC")
+            };
+            let start = Instant::now();
+            let winner = race_transports_prefer_webrtc(
+                relay.stage(kdur.boxed()).boxed(),
+                vec![direct.stage(webrtc.boxed()).boxed()],
+            )
+            .await
+            .unwrap();
+            assert_eq!(start.elapsed(), Duration::from_millis(ready_ms.min(50)));
+            if expected == "KDUR" {
+                assert!(matches!(
+                    committed.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ));
+            }
+            assert_eq!(winner.await.unwrap(), expected);
+            assert_eq!(committed.await.is_ok(), expected == "KDUR");
         }
     }
 
@@ -7614,82 +7640,6 @@ mod kx_tests {
         }
     }
 
-    #[tokio::test]
-    async fn keyless_websocket_duplex_preserves_large_framed_and_raw_prebuffers() {
-        for mux in [true, false] {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                // The far end is message-oriented just like a WebSocket. Its larger
-                // capacity lets it send all inbound traffic before reading the reply.
-                let (a, b) = tokio::io::duplex(512 * 1024);
-                let addr = "127.0.0.1:443".parse().unwrap();
-                let mut host = FramedStream::from(b, addr);
-                let mut client = Client::restore_login_frame(
-                    Stream::Tcp(FramedStream::from(a, addr)),
-                    bytes::BytesMut::from(&b"challenge"[..]),
-                    ConnType::PORT_FORWARD,
-                );
-                assert_eq!(client.next().await.unwrap().unwrap().as_ref(), b"challenge");
-                let mut login = LoginResponse::new();
-                login.set_peer_info(PeerInfo {
-                    features: Some(Features {
-                        port_forward_mux: mux,
-                        ..Default::default()
-                    })
-                    .into(),
-                    ..Default::default()
-                });
-                let mut reply = Message::new();
-                reply.set_login_response(login);
-                host.send(&reply).await.unwrap();
-                assert_eq!(
-                    client.next().await.unwrap().unwrap(),
-                    reply.write_to_bytes().unwrap()
-                );
-                if !mux {
-                    client.set_raw();
-                }
-
-                let inbound = Bytes::from(vec![0x2a; 160 * 1024]);
-                let outbound = Bytes::from(vec![0x53; 192 * 1024]);
-                host.send_bytes(inbound.clone()).await.unwrap();
-                // Fill the 32-frame queue as well as the 64 KiB pipe.
-                for i in 0..40u8 {
-                    host.send_bytes(Bytes::from(vec![i; 512])).await.unwrap();
-                }
-                tokio::task::yield_now().await;
-                client.send_bytes(outbound.clone()).await.unwrap();
-                let mut received = host.next().await.unwrap().unwrap().to_vec();
-                if !mux {
-                    while received.len() < outbound.len() {
-                        received.extend_from_slice(&host.next().await.unwrap().unwrap());
-                    }
-                }
-                assert_eq!(received.as_slice(), &outbound[..]);
-
-                if mux {
-                    assert_eq!(client.next().await.unwrap().unwrap(), inbound);
-                    for i in 0..40u8 {
-                        assert_eq!(client.next().await.unwrap().unwrap().as_ref(), &[i; 512]);
-                    }
-                } else {
-                    let mut expected = inbound.to_vec();
-                    for i in 0..40u8 {
-                        expected.extend_from_slice(&[i; 512]);
-                    }
-                    let mut received = Vec::new();
-                    while received.len() < expected.len() {
-                        received.extend_from_slice(&client.next().await.unwrap().unwrap());
-                    }
-                    assert_eq!(received, expected);
-                }
-                drop(client);
-                assert!(host.next().await.is_none());
-            })
-            .await
-            .expect("keyless port forward deadlocked under bidirectional backpressure");
-        }
-    }
-
     fn signed_relay_hello(valid: bool) -> (String, Vec<u8>, Message) {
         let (rs_pk, rs_sk) = sign::gen_keypair();
         let (peer_pk, peer_sk) = sign::gen_keypair();
@@ -7724,7 +7674,115 @@ mod kx_tests {
             prefer_wss_rendezvous: false,
             prefer_wss_relay: false,
             network_fp: None,
+            allow_unconsumed_ws_frame: false,
+            commit_gate: None,
         }
+    }
+
+    #[tokio::test]
+    async fn prefetch_requires_tcp_pushback_a_frame_consumer_or_verified_identity() {
+        let (key, identity, _) = signed_relay_hello(true);
+        let (local, _peer) = tokio::io::duplex(128);
+        let tcp = Stream::Tcp(FramedStream::from(
+            local,
+            "127.0.0.1:21117".parse().unwrap(),
+        ));
+        let mut forward = relay_request("", &identity);
+        forward.conn_type = ConnType::PORT_FORWARD;
+        assert!(forward.can_prefetch_frame(&tcp));
+        assert!(!forward.can_prefetch_ws_frame());
+        forward.allow_unconsumed_ws_frame = true;
+        assert!(forward.can_prefetch_ws_frame());
+        assert!(relay_request(&key, &identity).can_prefetch_ws_frame());
+        assert!(!relay_request(&key, &[]).can_prefetch_ws_frame());
+        assert!(!relay_request("invalid", &identity).can_prefetch_ws_frame());
+    }
+
+    // WsFramedStream exposes only a network constructor. Exercise the actual
+    // variant on loopback in addition to the socket-free policy matrix.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn websocket_loopback_keyless_port_forward_keeps_the_login_frame_on_the_socket() {
+        use hbb_common::{
+            tokio::{
+                io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+                net::TcpListener,
+            },
+            websocket::WsFramedStream,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/relay", listener.local_addr().unwrap());
+        let accept = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            let mut nonce = String::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("sec-websocket-key") {
+                        nonce = value.trim().to_owned();
+                    }
+                }
+            }
+            assert!(!nonce.is_empty());
+            nonce.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            #[cfg(target_os = "linux")]
+            let accept = crate::encode64(openssl::sha::sha1(nonce.as_bytes()));
+            #[cfg(target_os = "macos")]
+            let accept = {
+                // The openssl crate is a Linux-only dependency on desktop.
+                use std::process::Stdio;
+                let mut digest = tokio::process::Command::new("/usr/bin/openssl")
+                    .args(["dgst", "-sha1", "-binary"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                digest
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(nonce.as_bytes())
+                    .await
+                    .unwrap();
+                let output = digest.wait_with_output().await.unwrap();
+                assert!(output.status.success());
+                crate::encode64(output.stdout)
+            };
+            let response = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(b"\x82\x09challenge").await.unwrap();
+            socket
+        };
+        let (_socket, ws) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(accept, WsFramedStream::new(&url, None, 3_000))
+        })
+        .await
+        .unwrap();
+        let conn = Stream::WebSocket(ws.unwrap());
+        let mut request = relay_request("", b"keyless");
+        request.relay_server = &url;
+        request.conn_type = ConnType::PORT_FORWARD;
+        assert!(!request.can_prefetch_frame(&conn));
+        let transport =
+            Client::finish_tcp_relay(&request, "ws-forward", true, false, Some((conn, false)))
+                .await
+                .unwrap();
+        let mut branch = Client::secure_transport(&request, transport, None)
+            .await
+            .unwrap();
+        assert!(branch.frame.is_none());
+        assert!(matches!(branch.connection.0, Stream::WebSocket(_)));
+        let first = branch
+            .connection
+            .0
+            .next_timeout(1_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), b"challenge");
     }
 
     #[tokio::test(start_paused = true)]

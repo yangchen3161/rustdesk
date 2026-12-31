@@ -186,6 +186,7 @@ pub(crate) fn should_failover_to_wss_on_key_exchange_error(
 
 /// Whether an E2E `secure_connection` error is an identity/MITM authentication error
 /// rather than a transport drop/timeout on `hbbr:21117`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_e2e_identity_error_msg(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     [
@@ -222,8 +223,9 @@ pub(crate) fn relay_wss_eligible(
 
 pub(crate) fn terminal_handshake_error(err: &hbb_common::anyhow::Error) -> bool {
     is_typed_rendezvous_auth_error(err)
-        || err.is::<super::PeerIdentityError>()
-        || is_e2e_identity_error_msg(&format!("{err:#}"))
+        || err
+            .chain()
+            .any(|cause| cause.is::<super::PeerIdentityError>())
 }
 
 /// The stagger is a deadline to start a second attempt, never a deadline to
@@ -1225,6 +1227,10 @@ impl MobileAdaptiveSessionState {
 #[cfg(test)]
 mod adaptive_connect_tests {
     use super::*;
+    use crate::{
+        client::{tcp_relay_decides, PeerIdentityError},
+        udp_relay::{race_kdur, RelayChoice},
+    };
 
     #[tokio::test(start_paused = true)]
     async fn slow_tcp_identity_keeps_its_full_budget_and_early_activity_cancels_wss() {
@@ -1356,9 +1362,9 @@ mod adaptive_connect_tests {
             let start = Instant::now();
             let fail = |ms| async move {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
-                Err::<(), _>(hbb_common::anyhow::anyhow!(
-                    "Peer signature mismatch (possible MITM)"
-                ))
+                Err::<(), _>(hbb_common::anyhow::Error::new(PeerIdentityError(
+                    "Peer signature mismatch (possible MITM)",
+                )))
             };
             let wss = async {
                 assert!(
@@ -1372,6 +1378,56 @@ mod adaptive_connect_tests {
                 .unwrap_err();
             assert!(is_e2e_identity_error_msg(&err.to_string()));
             assert!(start.elapsed() < Duration::from_secs(2));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_typed_auth_errors_cancel_the_other_relay() {
+        use hbb_common::anyhow::{anyhow, Error};
+
+        for kdur in [true, false] {
+            for (error, terminal) in [
+                (anyhow!("handshake failed"), false),
+                (
+                    anyhow!("WebSocket TLS handshake failed: peer reset").context("relay"),
+                    false,
+                ),
+                (
+                    Error::new(PeerIdentityError("bad signature")).context("relay"),
+                    true,
+                ),
+                (
+                    wrap_rendezvous_auth_error(anyhow!("bad signature")).context("relay"),
+                    true,
+                ),
+            ] {
+                let start = Instant::now();
+                let surviving = async {
+                    tokio::time::sleep(Duration::from_millis(1_400)).await;
+                    Ok("working")
+                };
+                let failed = async { Err(error) };
+                let result = if kdur {
+                    race_kdur(start, surviving, failed, tcp_relay_decides)
+                        .await
+                        .map(|choice| match choice {
+                            RelayChoice::Kdur(stream) => stream,
+                            RelayChoice::Tcp(_) => panic!("failed TCP won"),
+                        })
+                } else {
+                    let (_tx, rx) = oneshot::channel();
+                    secure_relay_with_wss_failover(surviving, rx, failed).await
+                };
+                if terminal {
+                    assert!(terminal_handshake_error(&result.unwrap_err()));
+                    assert_eq!(
+                        start.elapsed(),
+                        Duration::from_millis(if kdur { 200 } else { 1_200 })
+                    );
+                } else {
+                    assert_eq!(result.unwrap(), "working");
+                }
+            }
         }
     }
 

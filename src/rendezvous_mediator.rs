@@ -861,7 +861,9 @@ impl RendezvousMediator {
                 udp_relay::prepare_host(&relay_server, &uuid, &key, paired_tx).await
             };
             let tcp = crate::connect_relay_stream(relay_server.clone(), uuid.clone(), ipv4);
-            match udp_relay::race_host(race_start, send_resp_fut, kdur, paired_rx, tcp).await? {
+            match udp_relay::race_host(race_start, initiate, send_resp_fut, kdur, paired_rx, tcp)
+                .await?
+            {
                 // The transport race has dropped TCP before KDAC can reach the client.
                 udp_relay::RelayChoice::Kdur(host) => host
                     .acknowledge_host()
