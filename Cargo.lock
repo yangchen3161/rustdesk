@@ -4252,6 +4252,7 @@ dependencies = [
  "serde_derive",
  "serde_json 1.0.118",
  "sha2",
+ "tokio-tungstenite",
  "url",
  "uuid",
 ]
@@ -4262,6 +4263,8 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "kapidesk_xpc",
+ "serde 1.0.228",
+ "serde_json 1.0.118",
 ]
 
 [[package]]
@@ -7126,6 +7129,7 @@ dependencies = [
  "impersonate_system",
  "include_dir",
  "jni",
+ "kapidesk_headless",
  "kapidesk_xpc",
  "kcp-sys",
  "keepawake",

@@ -20,6 +20,10 @@ path = "src/naming.rs"
 name = "service"
 path = "src/service.rs"
 
+[[bin]]
+name = "kapidesk-server"
+path = "src/bin/kapidesk_server.rs"
+
 [features]
 inline = []
 use_samplerate = ["samplerate", "libsamplerate-sys"]
@@ -158,6 +162,7 @@ shared_memory = "0.12"
 tauri-winrt-notification = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+kapidesk_headless = { path = "libs/kapidesk_headless" }
 kapidesk_xpc = { path = "libs/kapidesk_xpc" }
 objc = "0.2"
 cocoa = "0.24"

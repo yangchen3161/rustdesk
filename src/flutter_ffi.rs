@@ -1014,12 +1014,39 @@ pub fn main_get_http_status(url: String) -> Option<String> {
     get_async_http_status(url)
 }
 
+fn get_kapi_host_active_sessions_json() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        use kapidesk_xpc::{active_agent_mach_service, send_rpc, XpcRpcRequest, XpcRpcResponse};
+        if let Ok(XpcRpcResponse::Status(status)) = send_rpc(
+            &active_agent_mach_service(),
+            false,
+            &XpcRpcRequest::Status,
+            500,
+        ) {
+            if !status.sessions.is_empty() {
+                return serde_json::to_string(&status.sessions).unwrap_or_else(|_| "[]".into());
+            }
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        serde_json::to_string(&crate::server::list_active_session_snapshots())
+            .unwrap_or_else(|_| "[]".into())
+    }
+    #[cfg(target_os = "ios")]
+    "[]".to_owned()
+}
+
 pub fn main_get_option(key: String) -> String {
+    if key == "kapi-host-active-sessions" {
+        return get_kapi_host_active_sessions_json();
+    }
     get_option(key)
 }
 
 pub fn main_get_option_sync(key: String) -> SyncReturn<String> {
-    SyncReturn(get_option(key))
+    SyncReturn(main_get_option(key))
 }
 
 pub fn main_get_error() -> String {
@@ -1027,6 +1054,44 @@ pub fn main_get_error() -> String {
 }
 
 pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result<()> {
+    if key == "kapi-host-disconnect-session" {
+        let value = value.trim();
+        let conn_id = if value.eq_ignore_ascii_case("all") {
+            None
+        } else {
+            Some(value.parse::<i32>().map_err(|_| {
+                hbb_common::anyhow::anyhow!("Expected a numeric host connection ID or 'all'")
+            })?)
+        };
+        #[cfg(target_os = "macos")]
+        {
+            use kapidesk_xpc::{active_agent_mach_service, send_rpc, XpcRpcRequest};
+            let request = match conn_id {
+                Some(conn_id) => XpcRpcRequest::DisconnectSession { conn_id },
+                None => XpcRpcRequest::DisconnectAllSessions,
+            };
+            return crate::server::native_host::finish_host_disconnect(
+                conn_id,
+                send_rpc(&active_agent_mach_service(), false, &request, 1500),
+            );
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            if let Some(id) = conn_id {
+                if !crate::server::disconnect_remote_session(id) {
+                    hbb_common::bail!("session {id} not found");
+                }
+            } else {
+                crate::server::disconnect_all_remote_sessions();
+            }
+            return Ok(());
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let _ = conn_id;
+            return Ok(());
+        }
+    }
     if is_kapi_privacy_guard_option(&key) {
         return set_kapi_privacy_guard_option(key, value);
     }
