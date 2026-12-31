@@ -964,7 +964,8 @@ fn run(vs: VideoService) -> ResultType<()> {
 
     let start = time::Instant::now();
     let mut refresh_limiter = RefreshRateLimiter::new(start);
-    let mut last_fresh_frame_at = start;
+    let mut recovery =
+        StaleCaptureRecovery::new(start, cfg!(target_os = "macos") && vs.source.is_monitor());
     let mut last_check_displays = time::Instant::now();
     #[cfg(windows)]
     let mut try_gdi = 1;
@@ -1023,13 +1024,9 @@ fn run(vs: VideoService) -> ResultType<()> {
             let can_recover = can_recover_keyframe_without_switch(
                 input_texture,
                 !yuv.is_empty(),
-                if cfg!(target_os = "macos") && vs.source.is_monitor() {
-                    now.saturating_duration_since(last_fresh_frame_at)
-                } else {
-                    Duration::ZERO
-                },
+                recovery.frame_age(now),
             );
-            if structural || requested || (keyframe && !can_recover) {
+            if recovery.should_check_switch(now, [structural, requested, keyframe], can_recover) {
                 // A screenshot needs a real raw frame. Leave the request pending on
                 // idle desktops until a frame arrives or a full refresh is allowed.
                 let screenshot = SCREENSHOTS
@@ -1048,6 +1045,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     bail!("SWITCH");
                 }
                 if !screenshot && can_recover && encoder_warmed_up {
+                    recovery.on_cached_refresh();
                     sp.set_option_bool(OPTION_REFRESH, false);
                     if !keyframe {
                         sp.set_option_bool(OPTION_FORCE_KEYFRAME, true);
@@ -1069,6 +1067,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         Ok(())
                     },
                 )?;
+                recovery.on_cached_refresh();
                 sp.set_option_bool(OPTION_FORCE_KEYFRAME, false);
                 encoder_warmed_up = false;
                 first_frame = true;
@@ -1125,7 +1124,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
-                    last_fresh_frame_at = Instant::now();
+                    recovery.on_fresh_frame(Instant::now());
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
@@ -1631,6 +1630,52 @@ fn refresh_allowed(unfed: bool, warmed_up: bool, latency_free: bool) -> bool {
 
 const STALE_CAPTURE_RECOVERY_THRESHOLD: Duration = Duration::from_secs(2);
 
+// A cached IDR can satisfy the request without proving that capture is still alive.
+// Only watch for stalls after such a refresh, never on an otherwise idle desktop.
+struct StaleCaptureRecovery {
+    enabled: bool,
+    last_fresh_frame_at: Instant,
+    pending: bool,
+}
+
+impl StaleCaptureRecovery {
+    fn new(now: Instant, enabled: bool) -> Self {
+        Self {
+            enabled,
+            last_fresh_frame_at: now,
+            pending: false,
+        }
+    }
+
+    fn on_cached_refresh(&mut self) {
+        self.pending = self.enabled;
+    }
+
+    fn on_fresh_frame(&mut self, now: Instant) {
+        self.last_fresh_frame_at = now;
+        self.pending = false;
+    }
+
+    fn frame_age(&self, now: Instant) -> Duration {
+        if self.enabled {
+            now.saturating_duration_since(self.last_fresh_frame_at)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn should_check_switch(
+        &self,
+        now: Instant,
+        [structural, requested, keyframe]: [bool; 3],
+        can_recover: bool,
+    ) -> bool {
+        let stale_recovery_due =
+            self.pending && self.frame_age(now) >= STALE_CAPTURE_RECOVERY_THRESHOLD;
+        structural || requested || stale_recovery_due || (keyframe && !can_recover)
+    }
+}
+
 fn can_recover_keyframe_without_switch(
     input_texture: bool,
     has_cached_yuv: bool,
@@ -1970,9 +2015,9 @@ mod tests {
         build_mac_capture_failure_message, can_recover_keyframe_without_switch,
         classify_mac_capture_failure, keyframe_or_switch, message, notify_video_frame_fetched, refresh_allowed,
         register_frame_notifier, request_keyframe, MacCaptureFailureKind,
-        MacCaptureFailureNotifier, RefreshRateLimiter, VideoFrameController, VideoSource,
-        FRAME_FETCHED_NOTIFIERS, MAC_ERR_TITLE_CAPTURE_FAILED, MAC_ERR_TITLE_SCREEN_RECORDING,
-        MAC_ERR_TITLE_SERVICE_OUTDATED,
+        MacCaptureFailureNotifier, RefreshRateLimiter, StaleCaptureRecovery, VideoFrameController,
+        VideoSource, FRAME_FETCHED_NOTIFIERS, MAC_ERR_TITLE_CAPTURE_FAILED,
+        MAC_ERR_TITLE_SCREEN_RECORDING, MAC_ERR_TITLE_SERVICE_OUTDATED,
     };
     use std::{
         collections::HashSet,
@@ -2052,6 +2097,37 @@ mod tests {
         assert!(!cached_recovery);
         assert!(limiter.allow_switch(start + age, cached_recovery));
         assert!(!limiter.allow_switch(start + age + Duration::from_secs(1), false));
+    }
+
+    #[test]
+    fn cached_refresh_recovers_a_stalled_monitor_without_a_second_request() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for fresh_frame in [false, true] {
+            let mut recovery = StaleCaptureRecovery::new(start, true);
+            let mut limiter = RefreshRateLimiter::new(start);
+            recovery.on_fresh_frame(start);
+            let cached =
+                can_recover_keyframe_without_switch(false, true, recovery.frame_age(at(500)));
+            assert!(cached && refresh_allowed(false, true, false));
+            assert!(recovery.should_check_switch(at(500), [false, true, false], cached));
+            assert!(!limiter.allow_switch(at(500), true));
+            recovery.on_cached_refresh();
+            assert!(limiter.allow_keyframe(at(500), true));
+            recovery.on_cached_refresh();
+            if fresh_frame {
+                recovery.on_fresh_frame(at(1000));
+            }
+            let mut switch = |now| {
+                let cached =
+                    can_recover_keyframe_without_switch(false, true, recovery.frame_age(now));
+                recovery.should_check_switch(now, [false; 3], cached)
+                    && limiter.allow_switch(now, cached)
+            };
+            assert!(!switch(at(1999)));
+            assert_eq!(switch(at(2000)), !fresh_frame);
+            assert!(!switch(at(3000)));
+        }
     }
 
     #[test]
