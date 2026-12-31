@@ -64,6 +64,14 @@ pub trait EncoderApi {
 
     fn encode_to_message(&mut self, frame: EncodeInput, ms: i64) -> ResultType<VideoFrame>;
 
+    fn request_keyframe(&mut self) -> ResultType<()> {
+        Ok(())
+    }
+
+    fn supports_in_place_keyframe(&self) -> bool {
+        false
+    }
+
     fn yuvfmt(&self) -> EncodeYuvFormat;
 
     #[cfg(feature = "vram")]

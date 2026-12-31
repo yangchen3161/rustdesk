@@ -10,6 +10,15 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub(super) fn from_bgra(bgra: Vec<u8>, bgra_stride: usize) -> Self {
+        Self {
+            surface: ptr::null_mut(),
+            inner: &[],
+            bgra,
+            bgra_stride,
+        }
+    }
+
     pub unsafe fn new(surface: IOSurfaceRef) -> Frame {
         CFRetain(surface);
         IOSurfaceIncrementUseCount(surface);
@@ -31,7 +40,11 @@ impl Frame {
 
     #[inline]
     pub fn inner(&self) -> &[u8] {
-        self.inner
+        if self.surface.is_null() {
+            &self.bgra
+        } else {
+            self.inner
+        }
     }
 
     pub fn stride(&self) -> usize {
@@ -39,6 +52,9 @@ impl Frame {
     }
 
     pub fn surface_to_bgra<'a>(&'a mut self, h: usize) {
+        if self.surface.is_null() {
+            return;
+        }
         unsafe {
             let plane0 = IOSurfaceGetBaseAddressOfPlane(self.surface, 0);
             self.bgra_stride = IOSurfaceGetBytesPerRowOfPlane(self.surface, 0);
@@ -61,6 +77,9 @@ impl ops::Deref for Frame {
 
 impl Drop for Frame {
     fn drop(&mut self) {
+        if self.surface.is_null() {
+            return;
+        }
         unsafe {
             IOSurfaceUnlock(self.surface, SURFACE_LOCK_READ_ONLY, ptr::null_mut());
 
