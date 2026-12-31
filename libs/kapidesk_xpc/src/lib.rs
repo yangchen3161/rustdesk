@@ -121,6 +121,7 @@ pub struct WorkerConfigReload {
 #[serde(tag = "method", content = "params")]
 pub enum XpcRpcRequest {
     Status,
+    TrayPanelShown,
     DisconnectSession {
         conn_id: i32,
     },
@@ -696,6 +697,16 @@ mod serde_tests {
     use super::*;
 
     #[test]
+    fn tray_panel_shown_round_trips_without_parameters() {
+        let json = serde_json::to_string(&XpcRpcRequest::TrayPanelShown).unwrap();
+        assert_eq!(json, r#"{"method":"TrayPanelShown"}"#);
+        assert!(matches!(
+            serde_json::from_str(&json).unwrap(),
+            XpcRpcRequest::TrayPanelShown
+        ));
+    }
+
+    #[test]
     fn agent_status_accepts_legacy_payload_and_round_trips_controllers() {
         let mut status: AgentStatus = serde_json::from_str(
             r#"{"agent_pid":10,"online_state":1,"key_confirmed":true,"active_sessions":2,
@@ -778,6 +789,10 @@ mod tests {
                         stop_service: false,
                     },
                 ))),
+                XpcRpcRequest::TrayPanelShown => Ok(XpcRpcReply::json_only(XpcRpcResponse::Ack {
+                    ok: true,
+                    message: "shown".into(),
+                })),
                 XpcRpcRequest::DisconnectSession { conn_id } => {
                     Ok(XpcRpcReply::json_only(XpcRpcResponse::Ack {
                         ok: true,
@@ -796,13 +811,14 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_xpc_disconnects_one_or_all() {
+    fn anonymous_xpc_acknowledges_panel_and_disconnect_requests() {
         let server = XpcMachServer::start_anonymous(Arc::new(EchoHandler {
             streams: Mutex::new(Vec::new()),
         }))
         .unwrap();
         let endpoint = server.copy_endpoint().unwrap();
         for (request, expected) in [
+            (XpcRpcRequest::TrayPanelShown, "shown"),
             (XpcRpcRequest::DisconnectSession { conn_id: 42 }, "42"),
             (XpcRpcRequest::DisconnectAllSessions, "all"),
         ] {

@@ -249,6 +249,10 @@ impl XpcServerHandler for AgentXpcHandler {
             XpcRpcRequest::Ping => Ok(XpcRpcReply::json_only(XpcRpcResponse::Pong {
                 agent_pid: std::process::id(),
             })),
+            XpcRpcRequest::TrayPanelShown => Ok(XpcRpcReply::json_only(XpcRpcResponse::Ack {
+                ok: true,
+                message: "ok".to_owned(),
+            })),
             XpcRpcRequest::Status => {
                 let stop_service = config::option2bool(
                     "stop-service",

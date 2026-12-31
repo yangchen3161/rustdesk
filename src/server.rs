@@ -2238,7 +2238,6 @@ pub mod native_host {
     static TRAY_EXCLUDED_PIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     static SESSION_ACTIVITY_GEN: AtomicU64 = AtomicU64::new(0);
     static LAST_TRAY_EXCLUSION_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
-    static TRAY_POST_SHOW_PENDING: AtomicBool = AtomicBool::new(false);
 
     fn update_capture_exclusions(
         sources: &mut BTreeMap<&'static str, Vec<i32>>,
@@ -2309,26 +2308,16 @@ pub mod native_host {
         previous != pids.len()
     }
 
-    fn register_tray_peer_if_matching(pid: i32) {
-        let Some(candidate) = tray_peer_pid(pid) else {
-            return;
-        };
-        let active = !LIVE_CONN_META.lock().unwrap().is_empty();
-        refresh_tray_exclusions(Some(candidate), active);
-    }
-
-    fn refresh_tray_exclusions(candidate: Option<i32>, active: bool) -> bool {
+    fn refresh_tray_exclusions(tray_rpc: Option<(i32, &XpcRpcRequest)>) -> bool {
+        let active = tray_rpc.is_some() && !LIVE_CONN_META.lock().unwrap().is_empty();
         let mut tray = TRAY_EXCLUDED_PIDS.lock().unwrap();
-        let changed = update_tray_pids(&mut tray, candidate);
-        let mut refresh = changed;
-        if candidate.is_some() && active {
+        let mut refresh = update_tray_pids(&mut tray, tray_rpc.map(|(pid, _)| pid));
+        // WindowServer can acquire a new panel long after the PID and session were registered.
+        refresh |= matches!(tray_rpc, Some((_, XpcRpcRequest::TrayPanelShown)));
+        if active {
             let generation = SESSION_ACTIVITY_GEN.load(Ordering::Acquire);
-            let advanced = generation > LAST_TRAY_EXCLUSION_SESSION_GEN.load(Ordering::Relaxed);
-            // The first Status may be the very response that causes AppKit to create the panel.
-            // Also refresh on the following post-orderFront RPC, then leave timer polls alone.
-            let pending = TRAY_POST_SHOW_PENDING.swap(advanced || changed, Ordering::Relaxed);
-            refresh |= advanced || pending;
-            LAST_TRAY_EXCLUSION_SESSION_GEN.store(generation, Ordering::Relaxed);
+            refresh |=
+                generation > LAST_TRAY_EXCLUSION_SESSION_GEN.swap(generation, Ordering::Relaxed);
         }
         if refresh {
             set_best_effort_excluded_pids_for_source("tray", &tray);
@@ -2440,10 +2429,18 @@ pub mod native_host {
             if !self.authorize(peer) {
                 return Err("unauthorized agent peer".into());
             }
-            register_tray_peer_if_matching(peer.pid);
+            if let Some(pid) = tray_peer_pid(peer.pid) {
+                refresh_tray_exclusions(Some((pid, &req)));
+            } else if matches!(req, XpcRpcRequest::TrayPanelShown) {
+                return Err("TrayPanelShown requires a same-bundle kapidesk-tray peer".into());
+            }
             let agent_pid = std::process::id();
             let response = match req {
                 XpcRpcRequest::Ping => XpcRpcResponse::Pong { agent_pid },
+                XpcRpcRequest::TrayPanelShown => XpcRpcResponse::Ack {
+                    ok: true,
+                    message: "tray exclusion refreshed".into(),
+                },
                 XpcRpcRequest::Status => {
                     let sessions: Vec<_> = list_active_session_snapshots()
                         .into_iter()
@@ -2540,7 +2537,7 @@ pub mod native_host {
     pub async fn wait_for_xpc_invalidation(xpc: Arc<XpcMachServer>) {
         while xpc.is_alive() {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            refresh_tray_exclusions(None, false);
+            refresh_tray_exclusions(None);
         }
     }
 
@@ -3159,23 +3156,28 @@ pub mod native_host {
             ) {
                 return;
             }
-            let pid = Some(std::process::id() as i32);
-            assert!(refresh_tray_exclusions(pid, false));
-            assert!(!refresh_tray_exclusions(pid, false));
+            let pid = std::process::id() as i32;
+            let rpc = |req| refresh_tray_exclusions(Some((pid, &req)));
+            assert!(rpc(XpcRpcRequest::Status));
+            assert!(!rpc(XpcRpcRequest::Status));
 
             let host = new_for_test();
             let addr = "192.0.2.19:4321".parse().unwrap();
             let (live, _slot) = LiveConnection::register(&host, addr, "direct").unwrap();
-            assert!(refresh_tray_exclusions(pid, true));
-            assert!(!refresh_tray_exclusions(None, false)); // watchdog prune
-            assert!(refresh_tray_exclusions(pid, true)); // panel now visible
-            assert!(!refresh_tray_exclusions(pid, true)); // periodic Status
+            assert!(rpc(XpcRpcRequest::Status));
+            assert!(!refresh_tray_exclusions(None)); // watchdog prune
+            for _ in 0..5 {
+                assert!(!rpc(XpcRpcRequest::Status));
+            }
+            assert!(rpc(XpcRpcRequest::TrayPanelShown));
+            assert!(!rpc(XpcRpcRequest::Status));
+            assert!(rpc(XpcRpcRequest::TrayPanelShown));
             host.write().unwrap().add_monitor_connection(
                 crate::server::ConnInner::new(live.id, None, None),
                 &vec![],
                 0,
             );
-            assert!(refresh_tray_exclusions(pid, true));
+            assert!(rpc(XpcRpcRequest::Status));
         }
 
         #[test]
@@ -3356,6 +3358,8 @@ pub mod native_host {
             b.next_timeout(2000).await.unwrap().unwrap();
             let listener = XpcMachServer::start_anonymous(Arc::new(NativeAgent::new())).unwrap();
             let endpoint = listener.copy_endpoint().unwrap();
+            // The test process may query Status, but it is not the sibling tray.
+            assert!(send_rpc_endpoint(&endpoint, &XpcRpcRequest::TrayPanelShown, 2000).is_err());
             let rpc = |req| send_rpc_endpoint(&endpoint, &req, 2000).unwrap();
             let XpcRpcResponse::Status(st) = rpc(XpcRpcRequest::Status) else {
                 panic!("expected native host status");

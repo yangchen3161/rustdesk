@@ -103,6 +103,7 @@ static void Divider(NSView *parent, CGFloat y, CGFloat width) {
 @property(strong, nonatomic) NSTimer *pollTimer;
 @property(strong, nonatomic) dispatch_queue_t rpcQueue;
 @property(assign, nonatomic) kapi_tray_poll_cb pollCb;
+@property(assign, nonatomic) kapi_tray_action_cb panelShownCb;
 @property(assign, nonatomic) kapi_tray_disconnect_cb disconnectSessionCb;
 @property(assign, nonatomic) kapi_tray_action_cb disconnectAllCb;
 @property(assign, nonatomic) kapi_tray_action_cb openCb;
@@ -393,14 +394,8 @@ static void Divider(NSView *parent, CGFloat y, CGFloat width) {
     }
     if (!self.panel.visible) {
         [self.panel orderFrontRegardless];
-        // Ask the host to refresh its window snapshot after WindowServer sees the panel.
-        // This one-shot Status must not update the model or rearm the polling timer.
-        kapi_tray_poll_cb poll = self.pollCb;
-        dispatch_async(self.rpcQueue, ^{
-            @autoreleasepool {
-                kapi_tray_free_string(poll());
-            }
-        });
+        kapi_tray_action_cb panelShownCb = self.panelShownCb;
+        dispatch_async(self.rpcQueue, ^{ panelShownCb(); });
     }
 }
 
@@ -434,6 +429,7 @@ void kapi_tray_activate_pid(int32_t pid) {
 }
 
 int kapi_tray_run(const uint8_t *icon_bytes, size_t icon_len, kapi_tray_poll_cb poll_cb,
+                  kapi_tray_action_cb panel_shown_cb,
                   kapi_tray_disconnect_cb disconnect_session_cb, kapi_tray_action_cb disconnect_all_cb,
                   kapi_tray_action_cb open_cb, kapi_tray_action_cb stop_cb) {
     @autoreleasepool {
@@ -442,6 +438,7 @@ int kapi_tray_run(const uint8_t *icon_bytes, size_t icon_len, kapi_tray_poll_cb 
         KapiTrayDelegate *delegate = [[KapiTrayDelegate alloc] init];
         delegate.iconData = [NSData dataWithBytes:icon_bytes length:icon_len];
         delegate.pollCb = poll_cb;
+        delegate.panelShownCb = panel_shown_cb;
         delegate.disconnectSessionCb = disconnect_session_cb;
         delegate.disconnectAllCb = disconnect_all_cb;
         delegate.openCb = open_cb;

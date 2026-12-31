@@ -231,6 +231,7 @@ mod macos_main {
             icon_bytes: *const u8,
             icon_len: usize,
             poll_cb: PollCb,
+            panel_shown_cb: ActionCb,
             disconnect_session_cb: DisconnectCb,
             disconnect_all_cb: ActionCb,
             open_cb: ActionCb,
@@ -390,6 +391,20 @@ mod macos_main {
         }
     }
 
+    extern "C" fn on_panel_shown() {
+        if !matches!(
+            send_rpc(
+                &active_agent_mach_service(),
+                false,
+                &XpcRpcRequest::TrayPanelShown,
+                1000,
+            ),
+            Ok(XpcRpcResponse::Ack { ok: true, .. })
+        ) {
+            eprintln!("KapiDesk could not confirm the tray capture exclusion refresh");
+        }
+    }
+
     fn disconnect(request: XpcRpcRequest) {
         if !matches!(
             send_rpc(&active_agent_mach_service(), false, &request, 1500),
@@ -444,6 +459,7 @@ mod macos_main {
                 TRAY_ICON_PNG.as_ptr(),
                 TRAY_ICON_PNG.len(),
                 on_poll_json,
+                on_panel_shown,
                 on_disconnect_session,
                 on_disconnect_all,
                 on_open_app,
